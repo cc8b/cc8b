@@ -30,6 +30,10 @@ For a quick comparison, load **Byte arithmetic**, enter `average` under
 - Click **Compile** or press **⌘/Ctrl+Enter**. Tab indents and Shift+Tab
   outdents. Press Escape then Tab to leave the editor with the keyboard.
 - Both targets support O0, optimized compilation (O1) and debug contract guards.
+- Z80 at O1 automatically uses a matching [embedded profile](CC8B.md#embedded-profiles).
+  **Profile applied** appears beside the listing size. Clear **Use embedded
+  profile** and compile again to compare. The contract comparison uses the
+  same setting. O0 and the 6502 kernel compiler ignore profiles.
 - Use **Entry roots** to isolate one function or export comma-separated roots.
   A blank field selects `main` when present, otherwise every definition.
   Clicking a function's name fills this field.
@@ -146,6 +150,10 @@ object reports `prove`, `assert` and `assume` counts and a `without` build.
 The selected listing reports `output.guards`. A secondary comparison error
 leaves a successful selected build available. Only 6502 accepts `policy` with values
 `best`, `fastest`, `generic` or `candidate:N`. Omit `policy` on Z80.
+
+For Z80, `profile=0` disables automatic profile selection. The default is
+`profile=1`. The `profile_applied` field in each Z80 output indicates whether
+the compiler used a matching profile for that listing.
 
 Responses contain JSON with assembly, per-function statistics and an optional
 O0 listing, or a diagnostic. Entries in `output.functions`, `baseline.functions`

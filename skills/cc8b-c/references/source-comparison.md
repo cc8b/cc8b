@@ -127,8 +127,10 @@ storage and to vary optimization and debug settings.
 
 ## Preserve a measured size and timing choice
 
-Compare default, `--outline`, and `--outline --profile-use` whole-program
-builds with identical roots and traces. Count the extra calls inside loops.
+Measure a baseline with `--no-profile` and a size build with
+`--no-profile --outline`. Optimized whole-program builds automatically
+use a matching profile. Use `--profile-use` to require a match during
+verification. Keep roots and traces identical and count calls inside loops.
 Use exclusive time on each CPU to [train and reduce the profile](../../../docs/internals/CODEGEN.md#training-an-embedded-profile).
 Keep only the target and the retained function names in the
 [C comment](../../../docs/tools/CC8B.md#embedded-profiles). Keep counts

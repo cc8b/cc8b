@@ -73,7 +73,7 @@ A platform adapter supplies startup, its own memory map and the entry calls.
 | Physical register allocation | ABI-aware machine CFG liveness for A/X/Y and individual flags, cross-edge A retention and spill-free X/Y byte homes, state-aware commutative operand choice, then block-local allocation with canonical spill homes |
 | CPU constants | Converged A/X/Y constants across CFG joins/backedges replace immediate loads with proven transfers or index steps, or remove them when N/Z are dead; user-memory accesses remain |
 | Dead CPU writes | Up to four reanalyzed CFG rounds remove instructions whose register/flag results are all dead, while preserving memory reads/writes, stack operations, interrupt control and unknown effects |
-| Optional size outlining | After machine cleanup, `--outline` factors profitable repeated straight-line sequences into leaf subroutines and converts eligible terminal calls to jumps; relocations and register/flag effects are preserved, stack use is bounded, and cycle changes are explicit |
+| Optional size outlining | An active [profile](../tools/CC8B.md#embedded-profiles) or `--outline` enables sharing after machine cleanup. The pass extracts profitable repeated sequences into bounded leaf routines and converts eligible terminal calls to jumps. Profiled hot functions stay exempt from extraction. |
 | Assembly/linking | ca65 emits objects; ld65 resolves symbols, relocations, segments and final memory fit |
 
 Unlike the scalar SSA IR, `c99::ir` permits mutable value IDs at joins and loop

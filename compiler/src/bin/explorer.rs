@@ -300,6 +300,7 @@ struct Options {
     policy: mos6502::SelectionPolicy,
     roots: Option<Vec<String>>,
     baseline: bool,
+    profile: bool,
     contracts: bool,
 }
 
@@ -311,6 +312,7 @@ fn compile_options(query: &str) -> Result<Options, String> {
         policy: mos6502::SelectionPolicy::Best,
         roots: None,
         baseline: false,
+        profile: true,
         contracts: false,
     };
     let mut seen = BTreeMap::new();
@@ -337,6 +339,7 @@ fn compile_options(query: &str) -> Result<Options, String> {
             "opt" => options.optimize = boolean()?,
             "debug" => options.debug = boolean()?,
             "baseline" => options.baseline = boolean()?,
+            "profile" => options.profile = boolean()?,
             "contracts" => options.contracts = boolean()?,
             "policy" => {
                 options.policy = match value.as_str() {
@@ -502,13 +505,25 @@ fn prepare_z80(source: &str) -> Result<String, String> {
     Ok(expanded)
 }
 
-fn z80_output_json(source: &str, options: &Options, optimize: bool) -> Result<String, String> {
+fn z80_output_json(
+    source: &str,
+    expanded: &str,
+    options: &Options,
+    optimize: bool,
+) -> Result<String, String> {
     let program =
-        c99::compile_preprocessed(source, options.roots.as_deref(), optimize, options.debug)?;
-    let output = z80::backend::emit_with_layout(
-        &program,
-        z80::backend::EmitOptions::for_optimization(optimize),
-    )?;
+        c99::compile_preprocessed(expanded, options.roots.as_deref(), optimize, options.debug)?;
+    // Preprocessing removes the profile comment. Read the original text for
+    // both listings, then match names against each build's reachable functions.
+    let profile = if optimize && options.profile {
+        eightbit_c::profile::Profile::discover(source, "z80", &program)?
+    } else {
+        None
+    };
+    let profile_applied = profile.is_some();
+    let mut passes = z80::backend::EmitOptions::for_optimization(optimize);
+    passes.outline = profile_applied;
+    let output = z80::backend::emit_with_profile(&program, passes, &profile.unwrap_or_default())?;
     // Keep the listing usable if a new instruction has no size model yet.
     let costs = output.function_costs();
     let mut functions = String::new();
@@ -546,7 +561,7 @@ fn z80_output_json(source: &str, options: &Options, optimize: bool) -> Result<St
         .count();
     let data_bytes: usize = program.objects.iter().map(|obj| obj.data.len()).sum();
     Ok(format!(
-        "{{\"assembly\":{},\"functions\":[{functions}],\"code_bytes\":{},\"data_bytes\":{data_bytes},\"ram_bytes\":{},\"guards\":{guards}}}",
+        "{{\"assembly\":{},\"functions\":[{functions}],\"code_bytes\":{},\"data_bytes\":{data_bytes},\"ram_bytes\":{},\"guards\":{guards},\"profile_applied\":{profile_applied}}}",
         json_string(&output.assembly), optional_number(output.code_bytes()), output.ram_bytes
     ))
 }
@@ -573,7 +588,7 @@ fn compile_response(source: &str, options: Options) -> Response {
         if options.target == Target::Z80 {
             // Whole-program diagnostics refer to expanded C. Do not turn those
             // line numbers into misleading jumps in the original source.
-            return z80_output_json(input, &options, optimize)
+            return z80_output_json(source, input, &options, optimize)
                 .map_err(|error| Response::error(422, &format!("Z80 compilation: {error}")));
         }
         let program = compile_with_options(
@@ -942,6 +957,35 @@ mod tests {
     }
 
     #[test]
+    fn z80_profile_survives_preprocessing_and_contract_comparison() {
+        let mut source =
+            String::from("/* cc8b-profile\nz80:\n  - output0\n*/\nvolatile uint8_t port[4];\n");
+        for i in 0..5 {
+            source.push_str(&format!(
+                "uint8_t output{i}(void) {{
+                    uint8_t v = port[0];
+                    port[1] = v; port[2] = v; port[1] = v; port[3] = v;
+                    return {i};
+                }}\n"
+            ));
+        }
+        source.push_str("uint8_t check(uint8_t n) { /*@ assert(n < 10); @*/ return n; }");
+        for (setting, enabled) in [("", true), ("&profile=0", false)] {
+            let url = format!("/api/compile?target=z80&contracts=1&baseline=1{setting}");
+            let response = route(request("POST", &url, &source), 8765);
+            assert_eq!(response.status, 200, "{}", response.body);
+            let (selected, rest) = response.body.split_once(r#","baseline":"#).unwrap();
+            let (baseline, without) = rest.split_once(r#""without":"#).unwrap();
+            assert!(baseline.contains(r#""profile_applied":false"#));
+            assert!(!baseline.contains("__eb_z80_outline_"));
+            for listing in [selected, without] {
+                assert_eq!(listing.contains(r#""profile_applied":true"#), enabled);
+                assert_eq!(listing.contains("__eb_z80_outline_"), enabled);
+            }
+        }
+    }
+
+    #[test]
     fn z80_whole_program_accepts_macros_structs_and_debug_contracts() {
         let source = r#"#include <stdint.h>
 #include <eightbit_contracts.h>
@@ -1298,6 +1342,7 @@ const char note[] = "__eightbit_assert(a);";"#;
         for query in [
             "opt=true",
             "contracts=bad",
+            "profile=bad",
             "opt=1&opt=0",
             "entry=f%2Fbad",
             "entry=",

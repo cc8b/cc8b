@@ -47,7 +47,8 @@ Options:
   --no-flag-reuse  Disable Z80 redundant flag-test elimination
   --no-call-preservation  Assume Z80 calls clobber all registers
   --no-aggregate-copy  Disable 6502 aggregate copy coalescing (whole-program only)
-  --profile-use     With --outline, use the target YAML profile embedded in the C source
+  --profile-use     Require an embedded profile for this target and enable outlining
+  --no-profile      Ignore embedded profiles, even with --outline
   --outline         Share repeated leaves (whole-program only; 6502 +12 cycles, Z80 +27 T-states per call)
   --whole-program   Compile aggregates, globals and calls with the static native ABI
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
@@ -68,7 +69,9 @@ The caller must reserve those addresses; this is not an OS-specific ABI.
 Whole-program ABI uses exported static argument/result slots and rejects recursion.
 Z80 exports static slots and uses registers for eligible private calls; no zero-page reserve.
 Z80 keeps fixed native selection/cleanup at -O0; optional ABI/CFG passes are disabled.
---outline reserves the entire hardware stack page, including inactive bytes;
+At -O1 a matching whole-program profile automatically enables guided outlining.
+Use --no-profile for a baseline, or --no-profile --outline for size alone.
+6502 outlining reserves the entire hardware stack page, including inactive bytes;
 programs inspecting that page must opt out. It adds one bounded leaf-call level.
 The emitted stack bound reserves 16 bytes for caller/interrupt use; this budget
 must be honored by the target runtime, not assumed for arbitrary incoming SP.
@@ -78,6 +81,13 @@ must be honored by the target runtime, not assumed for arbitrary incoming SP.
 enum Target {
     Mos6502,
     Z80,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileMode {
+    Auto,
+    Require,
+    Ignore,
 }
 
 struct Options {
@@ -92,7 +102,7 @@ struct Options {
     roots: Option<Vec<String>>,
     whole_program: bool,
     outline: bool,
-    profile: bool,
+    profile: ProfileMode,
     register_allocation: bool,
     register_abi: bool,
     z80_passes: eightbit_c::z80::backend::EmitOptions,
@@ -124,7 +134,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut keep_all = false;
     let mut whole_program = false;
     let mut outline = false;
-    let mut profile = false;
+    let mut profile = ProfileMode::Auto;
     let mut register_allocation = true;
     let mut register_abi = true;
     let mut z80_passes = eightbit_c::z80::backend::EmitOptions::default();
@@ -147,7 +157,17 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--stats" => stats = true,
             "--whole-program" => whole_program = true,
             "--outline" => outline = true,
-            "--profile-use" => profile = true,
+            "--profile-use" | "--no-profile" => {
+                let mode = if arg == "--profile-use" {
+                    ProfileMode::Require
+                } else {
+                    ProfileMode::Ignore
+                };
+                if profile != ProfileMode::Auto && profile != mode {
+                    return Err("--profile-use and --no-profile are mutually exclusive".into());
+                }
+                profile = mode;
+            }
             "--no-register-allocation" => register_allocation = false,
             "--no-register-abi" => register_abi = false,
             "--no-private-locals" => z80_passes.private_locals = false,
@@ -298,8 +318,8 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if !whole_program && !defines.is_empty() {
         return Err("-D requires --whole-program".into());
     }
-    if profile && !outline {
-        return Err("--profile-use requires --outline".into());
+    if profile == ProfileMode::Require && !whole_program {
+        return Err("--profile-use requires --whole-program or --target z80".into());
     }
     if outline && !whole_program {
         return Err("--outline requires --whole-program".into());
@@ -404,25 +424,30 @@ fn run(options: Options) -> Result<(), String> {
             options.debug_contracts,
         )
         .map_err(|error| format!("{}: {error}", options.input))?;
-        let profile = if options.profile {
-            let cpu = match options.target {
-                Target::Z80 => "z80",
-                Target::Mos6502 => "6502",
-            };
-            let profile = eightbit_c::profile::Profile::from_source(&source, cpu, &program)
-                .map_err(|e| format!("{}: {e}", options.input))?;
-            if options.stats {
-                eprintln!("{cpu} profile: {}", profile.summary());
-            }
-            profile
-        } else {
-            Default::default()
+        let cpu = match options.target {
+            Target::Z80 => "z80",
+            Target::Mos6502 => "6502",
         };
+        use eightbit_c::profile::Profile;
+        let profile = match options.profile {
+            ProfileMode::Require => Profile::from_source(&source, cpu, &program).map(Some),
+            ProfileMode::Auto if options.optimize => Profile::discover(&source, cpu, &program),
+            ProfileMode::Ignore | ProfileMode::Auto => Ok(None),
+        }
+        .map_err(|e| format!("{}: {e}", options.input))?;
+        if let Some(selected) = &profile {
+            if options.stats {
+                eprintln!("{cpu} profile: {}", selected.summary());
+            }
+        }
+        // Keep the unprofiled default unchanged, including its stack budget.
+        let outline = options.outline || profile.is_some();
+        let profile = profile.unwrap_or_default();
         let assembly = match options.target {
             Target::Mos6502 => eightbit_c::c99::backend::emit_with_profile(
                 &program,
                 eightbit_c::c99::backend::EmitOptions {
-                    outline: options.outline,
+                    outline,
                     register_allocation: options.optimize && options.register_allocation,
                     aggregate_copy: options.optimize && options.aggregate_copy,
                     switch_tables: options.optimize && options.z80_passes.switch_tables,
@@ -437,7 +462,7 @@ fn run(options: Options) -> Result<(), String> {
                 if !options.optimize {
                     passes = eightbit_c::z80::backend::EmitOptions::for_optimization(false);
                 }
-                passes.outline = options.outline;
+                passes.outline = outline;
                 let native =
                     eightbit_c::z80::backend::emit_with_profile(&program, passes, &profile)?;
                 if options.stats {

@@ -13,8 +13,9 @@ byte of a 16-bit unsigned `x` against `0x12`. At the largest representable
 threshold the compiler reverses the operands to avoid incrementing the bound.
 Signed comparisons bias the high byte. Volatile reads keep their original order.
 
-After register and branch selection, `--outline` ranks repeated runs of up to
-32 instructions by net byte savings, accounting for each call, shared body,
+An active [profile](../tools/CC8B.md#embedded-profiles) or `--outline`
+enables outlining. After register and branch selection, the pass ranks runs
+of up to 32 instructions by net byte savings, accounting for each call, shared body,
 return and removable terminal return. Overlaps are removed before committing
 a group. Each CPU supplies its own eligibility rules and stack checks.
 
@@ -46,9 +47,13 @@ decisions and materialized values against host C compilers.
 ### Training an embedded profile
 
 The compiler consumes a [small YAML comment](../tools/CC8B.md#embedded-profiles).
-Use the Rust library to train a profile offline for each CPU.
+The default balances code size against measured execution time. A target's
+list protects its expensive paths from extra calls while allowing sharing
+elsewhere. The trainer uses a coverage heuristic. It cannot guarantee a frame
+deadline or the globally smallest binary. Train offline for each CPU.
 
-1. Run the linked program without outlining on a fixed representative input.
+1. Build with `--no-profile` and omit `--outline` to keep previous hints
+   out of the training run. Replay a fixed representative input.
    Sum time at executed instruction addresses by owning function. Charge
    each callee its own instructions and count every loop iteration. Exclude
    the test harness. Give `eightbit_c::profile::Profile::train` one

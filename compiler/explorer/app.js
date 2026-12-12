@@ -34,6 +34,7 @@ function policy() {
 function options() {
   const params = new URLSearchParams({
     target: $("target").value, contracts: "1", opt: $("optimization").value, entry: $("roots").value.trim(),
+    profile: $("profile").checked ? "1" : "0",
     debug: $("debug").checked ? "1" : "0", baseline: $("baseline").checked ? "1" : "0",
   });
   if ($("target").value === "6502") params.set("policy", policy());
@@ -75,6 +76,8 @@ function updateControls() {
   $("policy-label").hidden = z80;
   $("policy").disabled = z80 || noOptimize;
   $("baseline").disabled = noOptimize;
+  $("profile-label").hidden = !z80;
+  $("profile").disabled = !z80 || noOptimize;
   $("candidate").disabled = z80 || noOptimize;
   $("candidate-label").hidden = $("policy").value !== "candidate" || noOptimize || z80;
   $("target-label").textContent = z80 ? cpu : "NMOS 6502";
@@ -160,7 +163,8 @@ function showAssembly() {
   $("toggle-contracts").textContent = without ? "View with contracts" : "View without contracts";
   pane.scrollLeft = 0;
   const storage = z80 ? `${formatNumber(output.ram_bytes)} RAM B` : `${formatNumber(output.data_bytes)} data B`;
-  $("assembly-size").textContent = `${formatNumber(codeBytes(output))} code B · ${storage}`;
+  const profile = output.profile_applied ? " · Profile applied" : "";
+  $("assembly-size").textContent = `${formatNumber(codeBytes(output))} code B · ${storage}${profile}`;
   showStats(output);
 }
 function contractDelta(selected, without) {
@@ -366,7 +370,7 @@ source.addEventListener("input", changed);
 source.addEventListener("keydown", indent);
 source.addEventListener("scroll", () => { $("source-lines").scrollTop = source.scrollTop; });
 for (const event of ["click", "keyup", "select"]) source.addEventListener(event, updatePosition);
-for (const id of ["optimization", "policy", "candidate", "roots", "debug", "baseline"]) {
+for (const id of ["optimization", "policy", "candidate", "roots", "debug", "baseline", "profile"]) {
   $(id).addEventListener("change", () => { updateControls(); changed(); });
 }
 $("target").addEventListener("change", switchTarget);
@@ -424,6 +428,7 @@ async function initialize() {
     const settings = saved.options || {};
     $("target").value = settings.target === "z80" ? "z80" : "6502";
     $("optimization").value = settings.opt === "0" ? "0" : "1";
+    $("profile").checked = settings.profile !== "0";
     $("debug").checked = settings.debug === "1"; $("baseline").checked = settings.baseline !== "0";
     $("roots").value = typeof settings.entry === "string" ? settings.entry : "";
     if (typeof settings.policy === "string" && /^candidate:\d+$/.test(settings.policy)) { $("policy").value = "candidate"; $("candidate").value = settings.policy.split(":")[1]; }

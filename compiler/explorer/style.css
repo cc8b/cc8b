@@ -899,6 +899,7 @@ tbody tr:hover {
   }
   .toggles {
     flex-direction: row;
+    flex-wrap: wrap;
     gap: 15px;
     padding-top: 7px
   }

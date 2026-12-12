@@ -135,11 +135,12 @@ Proven readonly aggregate copies avoid intermediate snapshots; unknown or
 volatile copies retain them. `--no-aggregate-copy` disables this optimization
 for comparisons, and `-O0` disables it in the CLI.
 
-Both whole-program backends support `--outline` to share repeated straight-line
-instruction sequences. This opt-in size profile can slow down frequently
-executed paths. Build separate images with and without the option and compare
-the same input trace. The incremental cost per execution is relative to the
-original inline sequence, including its return when present.
+Both whole-program backends can share repeated straight-line instruction
+sequences. An applicable [embedded profile](#embedded-profiles) enables
+outlining automatically at `-O1`. Use `--outline` to request sharing even
+without a profile. Sharing can slow down frequently executed paths.
+The extra cost per execution is relative to the original inline sequence,
+including its return when present.
 
 | CPU | Ordinary leaf call | Jump to a leaf at a return |
 | --- | ---: | ---: |
@@ -149,9 +150,8 @@ original inline sequence, including its return when present.
 An ordinary call adds two executed instructions and two bytes of temporary
 stack use. A terminal jump adds one instruction and reuses the existing return
 address. The compiler checks the stack bound. Reserve the complete target stack
-page, including inactive bytes, and leave outlining disabled for programs that
-inspect those bytes. An [embedded profile](#embedded-profiles) can keep
-the most expensive routines out of the sharing pass.
+page, including inactive bytes. If a program inspects those bytes, pass
+`--no-profile` and omit `--outline` to keep outlining disabled.
 
 The whole-program target uses 8-bit char, 16-bit int/pointers, 32-bit long,
 little-endian scalars and one-byte aggregate alignment. Ordinary C structs,
@@ -234,34 +234,51 @@ it affects. For example, if repeated calls in `tick` cost too much on the
 */
 ```
 
-Build the same source twice with the same entry points.
+Optimized whole-program builds use the target's profile automatically when
+at least one listed function is reachable. Z80 always uses whole-program
+mode. On 6502, select `--whole-program` explicitly. A comment never changes
+the kernel ABI. Build the same source for both CPUs with the same entry points.
 
 ```sh
 mkdir -p build
 for cpu in 6502 z80; do
     compiler/target/release/cc8b --whole-program --target "$cpu" \
-        --outline --profile-use --stats --link program.c -o "build/program-$cpu.bin"
+        --stats --link program.c -o "build/program-$cpu.bin"
 done
 ```
 
-`--profile-use` excludes the listed functions from extraction of shared
-instruction sequences. Other functions can still share code. Existing calls
-and ordinary tail-call optimizations remain eligible. A profile supplies no
-proofs about inputs, branch outcomes or loop bounds. GCC, Clang and cc8b
-without `--profile-use` ignore the comment.
+The default balances speed and code size. cc8b keeps repeated instructions
+in the listed hot functions to avoid extra calls. In colder functions it can
+extract repeated sequences into shared routines when the savings justify
+the call and return bytes. Existing calls and tail-call optimizations remain
+eligible. GCC and Clang ignore the comment. The profile
+supplies no proofs about inputs, branch outcomes or loop bounds.
+
+| Whole-program options | Behavior |
+| --- | --- |
+| Default (`-O1`) | Use the matching profile. If the target or all listed functions are absent, compile as usual. |
+| `--outline` | Share code even if no profile applies. Honor any active profile. |
+| `--no-profile` | Skip profile parsing and disable automatic outlining. |
+| `--no-profile --outline` | Share code without protecting listed functions. |
+| `--profile-use` | Require an applicable profile and enable outlining. Fail if the target or all listed functions are absent. |
+
+`-O0` disables automatic profile selection. The explicit `--profile-use` and
+`--no-profile` options are mutually exclusive.
 
 Use the YAML subset shown above. Start each target at column one and indent
 each `- ` by two spaces. Give C function names, one per line. cc8b scans the
 file before conditional preprocessing, so keep the block outside `#if`.
 Each target may appear once and each name once per target. Duplicate or
-malformed entries, a missing target, or zero matching functions cause an
-error. `--stats` reports how many names matched and how many fell outside
+malformed entries cause an error when cc8b reads the profile. For an active
+profile, `--stats` reports how many names matched and how many fell outside
 the reachable program.
 
-To choose the names, replay a representative workload on the target. Compare
-the default, `--outline` and profiled builds for linked bytes, executed
-instructions, and both average and worst-case cycles. Keep the smallest
-build that meets the timing budget and passes the same behavior checks.
+To choose the names, record a representative workload with `--no-profile`.
+Replay it on the baseline, `--no-profile --outline` and profiled builds.
+Compare linked bytes, executed instructions, and average and worst-case
+cycles. Keep the smallest build that meets the timing budget and passes
+the same behavior checks.
+
 For an optimized build using ordinary entry points and no extra defines,
 the offline example reads a CSV headed `function,code_bytes,self_cycles,target`.
 Give one row per symbol, with exclusive cycles for a single target. For
@@ -275,7 +292,9 @@ cargo run --release --manifest-path compiler/Cargo.toml --example train_profile 
 
 The example prints a candidate comment to standard output. Review it and
 replace that target's section after comparing the new build with the best
-known run. An empty result means this build needs no hints for that target.
+known run. If the result is empty, omit that target's section and use `--outline`
+to reproduce the size build.
+
 The [offline training procedure](../internals/CODEGEN.md#training-an-embedded-profile)
 can remove names that leave assembly unchanged. Keep raw traces in the build
 directory. Compiling and running never update the source automatically.

@@ -34,7 +34,11 @@
       <label id="candidate-label" hidden>Candidate<input id="candidate" type="number" min="0" max="9999" value="0"></label>
       <label class="roots-label">Entry roots<input id="roots" type="text" placeholder="All functions / main" spellcheck="false" autocomplete="off" aria-describedby="roots-hint"></label>
       <span id="roots-hint" class="sr-only">Optional comma-separated C function names.</span>
-      <div class="toggles"><label class="checkbox"><input id="debug" type="checkbox">Debug contracts</label><label class="checkbox"><input id="baseline" type="checkbox" checked>Compare with O0</label></div>
+      <div class="toggles">
+        <label class="checkbox"><input id="debug" type="checkbox">Debug contracts</label>
+        <label class="checkbox"><input id="baseline" type="checkbox" checked>Compare with O0</label>
+        <label class="checkbox" id="profile-label" hidden><input id="profile" type="checkbox" checked>Use embedded profile</label>
+      </div>
       <button id="compile" class="compile-button"><span id="compile-label">Compile</span><span class="shortcut" aria-hidden="true">⌘ ↵</span></button>
     </section>
     <div class="run-status" role="status" aria-live="polite"><span id="status-dot" class="status-dot idle"></span><span id="status">Loading examples…</span><span id="compile-time"></span></div>

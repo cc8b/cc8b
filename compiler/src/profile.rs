@@ -12,15 +12,26 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Parse the target's list from ordinary C block comments. The accepted
-    /// YAML subset is a mapping of targets to block lists of C identifiers.
-    /// There are no external files, anchors, aliases or executable directives.
-    pub fn from_source(source: &str, target: &str, program: &Program) -> Result<Self, String> {
-        let names = program.functions.iter().map(|f| f.name.as_str()).collect();
-        Self::select(source, target, &names)
+    /// Find an applicable profile for an optimized whole-program build.
+    /// A different target or an entry-point subset with no profiled functions
+    /// is an ordinary unprofiled build. Invalid metadata is still an error.
+    pub fn discover(source: &str, target: &str, program: &Program) -> Result<Option<Self>, String> {
+        Ok(Self::parse(source, target, program)?.filter(|p| !p.hot.is_empty()))
     }
 
-    fn select(source: &str, target: &str, names: &BTreeSet<&str>) -> Result<Self, String> {
+    /// Require a matching profile, for builds that must reproduce a trained image.
+    pub fn from_source(source: &str, target: &str, program: &Program) -> Result<Self, String> {
+        let profile = Self::parse(source, target, program)?
+            .ok_or_else(|| format!("missing embedded cc8b-profile for {target}"))?;
+        if profile.hot.is_empty() {
+            return Err(format!("{target} profile has no matching functions"));
+        }
+        Ok(profile)
+    }
+
+    /// The accepted YAML subset is a mapping of targets to block lists of
+    /// C identifiers. Resolve names only after entry-point pruning and inlining.
+    fn parse(source: &str, target: &str, program: &Program) -> Result<Option<Self>, String> {
         let mut targets = BTreeSet::new();
         let mut hot = BTreeSet::new();
         for block in crate::c99::preprocess::profile_comments(source)? {
@@ -69,17 +80,15 @@ impl Profile {
             }
         }
         if !targets.contains(target) {
-            return Err(format!("missing embedded cc8b-profile for {target}"));
+            return Ok(None);
         }
+        let names: BTreeSet<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
         let listed = hot.len();
         hot.retain(|s| names.contains(s.as_str()));
-        if hot.is_empty() {
-            return Err(format!("{target} profile has no matching functions"));
-        }
-        Ok(Self {
+        Ok(Some(Self {
             unmatched: listed - hot.len(),
             hot,
-        })
+        }))
     }
 
     /// Use exclusive cycles, including all visits in loops. Keep the smallest
@@ -155,7 +164,8 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_matching_target_comment_is_used() {
-        let names = BTreeSet::from(["a", "b"]);
+        let program =
+            crate::c99::compile("void a(void) {} void b(void) {}", &[], &[], true).unwrap();
         let source = r#"
         const char *s = "/* cc8b-profile */";
         // /* cc8b-profile
@@ -167,17 +177,24 @@ mod tests {
   - b
 */
 "#;
-        let p = Profile::select(source, "z80", &names).unwrap();
+        let p = Profile::from_source(source, "z80", &program).unwrap();
         assert!(p.protects("a") && !p.protects("b"));
         assert_eq!(p.unmatched, 1);
-        assert!(Profile::select(source, "6502", &names)
+        assert!(Profile::from_source(source, "6502", &program)
             .unwrap()
             .protects("b"));
+        assert_eq!(Profile::discover(source, "z80", &program).unwrap(), Some(p));
+        assert_eq!(Profile::discover(source, "other", &program).unwrap(), None);
+        let stale = source.replace("  - b", "  - removed");
+        assert_eq!(Profile::discover(&stale, "6502", &program).unwrap(), None);
+        assert!(Profile::from_source(&stale, "6502", &program).is_err());
         let orphan = source.replace("cc8b-profile\n\"z80", "cc8b-profile\n  - orphan\n\"z80");
-        assert!(Profile::select(&orphan, "z80", &names).is_err());
-        assert!(Profile::select(&source.repeat(2), "z80", &names).is_err());
-        assert!(Profile::select(&source.replace("  - harness", "  - a"), "z80", &names).is_err());
-        assert!(Profile::select("// /* cc8b-profile\n", "z80", &names).is_err());
+        assert!(Profile::from_source(&orphan, "z80", &program).is_err());
+        assert!(Profile::from_source(&source.repeat(2), "z80", &program).is_err());
+        assert!(
+            Profile::from_source(&source.replace("  - harness", "  - a"), "z80", &program).is_err()
+        );
+        assert!(Profile::from_source("// /* cc8b-profile\n", "z80", &program).is_err());
     }
     #[test]
     fn training_is_order_independent_and_ties_are_not_split() {
