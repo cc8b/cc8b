@@ -60,8 +60,10 @@ deadline or the globally smallest binary. Train offline for each CPU.
    `(&str, u64)` pair per reachable function with its name and exclusive
    cycles or T-states.
 2. Training selects the largest contributors until they cover at least 80%
-   of the measured time, including all ties at the cutoff. This supplies a
-   starting point. Compare the resulting image with ordinary size and speed
+   of measured time by default, including all ties at the cutoff.
+   `Profile::train_for_coverage` and the offline trainer's `--coverage N`
+   accept whole percentages from 1 to 100. This supplies a starting point.
+   Compare the resulting image with ordinary size and speed
    builds on the same inputs. Verify outputs, peak time and space limits.
 3. Call `Profile::reduce` with a closure that renders the complete assembly
    for each proposed profile. Enable outlining and use the backend's
@@ -126,6 +128,9 @@ pair and flags are dead. See the [6502](../../compiler/tests/relocated_index.rs)
 and [Z80](../../compiler/tests/z80_combine.rs) comparisons.
 
 ## 6502
+
+See the [6502 optimization checklist](6502-OPTIMIZATIONS.md) for measured
+follow-ups to the Z80 passes.
 
 The current passes establish a correctness baseline: constant folding, typed
 common-expression elimination, dead-value elimination, low-byte-demand narrowing,
@@ -213,6 +218,23 @@ needs differential tests against unoptimized semantics and measured generated
 code. No claim of optimal code generation follows from enabling `-O`.
 
 ## Z80
+
+- Short private spills can keep each byte of a word in a different available
+  register. The pass checks physical aliases and interference before removing
+  stores. Adjacent pair copies can use a direct load when the original pair
+  is dead. A two-byte independent addition fixture matches hand assembly at
+  17 bytes, 10 instructions and 86 T-states including return.
+- A remaining single-use private spill within one straight-line region can use
+  a matched PUSH and POP. Only nested or disjoint pairs qualify. POP AF requires
+  dead flags. Absolute addresses that overlap a slot pin the affected bytes.
+  Crossing an untracked memory operation or call requires an isolated frame.
+  The stack budget includes simultaneous saves along the call graph.
+- Flag-neutral register moves can simplify two-way assignments. A guarded
+  direct call or tail jump can use a conditional CALL or JP when the bypassed
+  instructions have no other entry.
+- The outliner compares leaf-only sharing with a second trial that admits
+  direct compiled calls. A final call can tail-jump to the callee. Both plans
+  respect profile exclusions, dispatch labels and the stack limit.
 
 - Constant/address rematerialization, conservative temporary RAM liveness
   coloring, call-graph frame overlay, native word register operations, block

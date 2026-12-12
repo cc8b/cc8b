@@ -402,3 +402,123 @@ fn alternative_word_definitions_at_a_diamond_share_one_pair() {
         }),
     );
 }
+
+#[test]
+fn independent_byte_adds_in_packed_words_match_handwritten_z80() {
+    let fixture = Fixture::new();
+    // A private word store is consumed as two bytes, then a pair of byte
+    // stores become one word load. "tmp" overlays the first spent snapshot.
+    let slots = slots(&[
+        ("first", 0x1000, 2),
+        ("second", 0x1002, 2),
+        ("tmp", 0x1000, 1),
+        ("left", 0x1004, 2),
+        ("result", 0x1006, 2),
+    ]);
+    let source = "entry:
+    ld hl,(INPUT)
+    ld (first),hl
+    ld hl,(INPUT+2)
+    ld (second),hl
+    ld hl,(first)
+    ld (left),hl
+    ld hl,(second)
+    ld a,(left)
+    ld (tmp),a
+    ld a,l
+    ld c,a
+    ld a,(tmp)
+    add a,c
+    ld (result),a
+    ld a,(left+1)
+    ld (tmp),a
+    ld a,h
+    ld c,a
+    ld a,(tmp)
+    add a,c
+    ld (result+1),a
+    ld hl,(result)
+    ld (OUTPUT),hl
+    ret
+";
+    let hand = "entry:
+    ld bc,(INPUT)
+    ld hl,(INPUT+2)
+    ld a,c
+    add a,l
+    ld l,a
+    ld a,b
+    add a,h
+    ld h,a
+    ld (OUTPUT),hl
+    ret
+";
+    let mut settings = options(true);
+    settings.isolated_frame = false;
+    let code = machine::clean_with_options(source, &slots, &BTreeSet::new(), &settings);
+    let (mut original, original_size) = fixture.assemble("pair-add-raw", source, &slots);
+    let (mut reference, hand_size) = fixture.assemble("pair-add-hand", hand, &slots);
+    let (mut native, size) = fixture.assemble("pair-add", &code, &slots);
+    assert_eq!((original_size, hand_size), (58, 17));
+    assert!(size <= hand_size, "{size}: {code}");
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            let input = [a, b, b, !a];
+            for cpu in [&mut original, &mut reference, &mut native] {
+                run(cpu, &input);
+            }
+            equal(&original, &native);
+            equal(&reference, &native);
+            assert_eq!(reference.f, native.f);
+            assert_eq!((reference.cycles, reference.steps), (86, 10));
+            assert!(native.cycles <= reference.cycles, "{code}");
+        }
+    }
+}
+
+#[test]
+fn short_lived_snapshots_respect_aliases_and_intervening_writes() {
+    let fixture = Fixture::new();
+    let slots = slots(&[("temp", 0x1000, 2), ("upper_byte", 0x1001, 1)]);
+    let mut settings = options(true);
+    settings.isolated_frame = false;
+    for (name, middle, pinned) in [
+        ("overlap", "ld a,(INPUT+2)\nld (upper_byte),a\n", false),
+        ("pinned", "ld a,(INPUT+2)\nld (upper_byte),a\n", true),
+        ("indirect", "ld hl,4097\nld (hl),42\n", false),
+        ("absolute", "ld a,42\nld (4097),a\n", false),
+        ("registers", "ld bc,(INPUT+2)\nld de,(INPUT+4)\n", false),
+    ] {
+        let source = format!(
+            "entry:
+    ld hl,(INPUT)
+    ld (temp),hl
+    {middle}
+    ld hl,(INPUT+6)
+    inc hl
+    ld a,l
+    ld hl,(temp)
+    ld (OUTPUT),hl
+    ld (OUTPUT+2),a
+    ld (OUTPUT+3),bc
+    ld (OUTPUT+5),de
+    ret
+"
+        );
+        let pinned = if pinned {
+            BTreeSet::from(["temp".into()])
+        } else {
+            BTreeSet::new()
+        };
+        let code = machine::clean_with_options(&source, &slots, &pinned, &settings);
+        let (mut raw, old) = fixture.assemble(&format!("local-{name}-raw"), &source, &slots);
+        let (mut optimized, new) = fixture.assemble(&format!("local-{name}"), &code, &slots);
+        assert!(new <= old, "{name}: {code}");
+        for i in 0..=255u8 {
+            let input = [i, !i, i ^ 0x55, i ^ 0xaa, 1, 2, 3, 4];
+            run(&mut raw, &input);
+            run(&mut optimized, &input);
+            equal(&raw, &optimized);
+        }
+    }
+}

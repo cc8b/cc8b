@@ -11,8 +11,14 @@ mod flags;
 mod immediates;
 #[path = "indexed.rs"]
 mod indexed;
+#[path = "local_spills.rs"]
+mod local_spills;
 #[path = "promote.rs"]
 mod promote;
+#[path = "select.rs"]
+mod select;
+#[path = "stack_spills.rs"]
+pub(super) mod stack_spills;
 #[path = "timing.rs"]
 pub(super) mod timing;
 #[path = "update.rs"]
@@ -238,6 +244,17 @@ impl<'a> Slots<'a> {
                             0
                         }
                     });
+                    // An absolute user address can name the same bytes as
+                    // a symbolic slot, including one byte of a word access.
+                    // Pin these before dead-store removal or spill selection.
+                    if let Some(base) = memory(arg).and_then(number) {
+                        for offset in 0..width.max(1) {
+                            let byte = usize::from(base.wrapping_add(offset as u16));
+                            if result.cells.binary_search(&byte).is_ok() {
+                                result.pinned.insert(byte);
+                            }
+                        }
+                    }
                     let direct_private = op == "ld"
                         && width != 0
                         && memory(arg)
@@ -1110,55 +1127,62 @@ fn complete_dispatches(lines: &[Line]) -> bool {
     })
 }
 
-fn eliminate_stores(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
-    let edges = successors(lines);
-    let mut reads = Vec::with_capacity(lines.len());
-    let mut writes = Vec::with_capacity(lines.len());
-    let mut removable = vec![false; lines.len()];
-    for (index, line) in lines.iter().enumerate() {
+// Direct reads and writes to the *physical* bytes of a private slot.
+// A single cell may have several symbolic names after frame overlay.
+#[derive(Clone, Copy)]
+struct SlotAccess<'a> {
+    at: usize,
+    width: usize,
+    register: &'a str,
+    write: bool,
+}
+
+fn slot_access<'a>(line: &'a Line, slots: &Slots<'_>) -> Option<SlotAccess<'a>> {
+    let Line::Op(op, args) = line else {
+        return None;
+    };
+    if op != "ld" || args.len() != 2 {
+        return None;
+    }
+    let write = memory(&args[0]).is_some();
+    let address = memory(&args[usize::from(!write)])?;
+    let register = args[usize::from(write)].as_str();
+    let width = if reg8(register).is_some() {
+        1
+    } else if pair(register).is_some() || register == "ix" {
+        2
+    } else {
+        return None;
+    };
+    Some(SlotAccess {
+        at: slots.address(address, width)?,
+        width,
+        register,
+        write,
+    })
+}
+
+fn slot_liveness(
+    accesses: &[Option<SlotAccess<'_>>],
+    edges: &[Vec<usize>],
+    slots: &Slots<'_>,
+) -> Option<Vec<Vec<u64>>> {
+    let mut reads = Vec::with_capacity(accesses.len());
+    let mut writes = Vec::with_capacity(accesses.len());
+    for access in accesses {
         let mut read = slots.bits();
         let mut write = slots.bits();
-        if let Line::Op(op, args) = line {
-            if op == "ld" && args.len() == 2 {
-                if let Some(address) = memory(&args[1]) {
-                    let width = if reg8(&args[0]).is_some() {
-                        1
-                    } else if pair(&args[0]).is_some() || args[0] == "ix" {
-                        2
-                    } else {
-                        0
-                    };
-                    if width != 0 {
-                        if let Some(at) = slots.address(address, width) {
-                            slots.mark(&mut read, at, width);
-                        }
-                    }
-                }
-                if let Some(address) = memory(&args[0]) {
-                    let width = if reg8(&args[1]).is_some() {
-                        1
-                    } else if pair(&args[1]).is_some() || args[1] == "ix" {
-                        2
-                    } else {
-                        0
-                    };
-                    if width != 0 {
-                        if let Some(at) = slots.address(address, width) {
-                            slots.mark(&mut write, at, width);
-                            removable[index] = !slots.pinned(at, width);
-                        }
-                    }
-                }
-            }
+        if let Some(a) = access {
+            slots.mark(if a.write { &mut write } else { &mut read }, a.at, a.width);
         }
         reads.push(read);
         writes.push(write);
     }
-    let mut live = vec![slots.bits(); lines.len()];
+    let mut live = vec![slots.bits(); accesses.len()];
     let mut converged = false;
-    for _ in 0..=lines.len() {
+    for _ in 0..=accesses.len() {
         let mut changed = false;
-        for at in (0..lines.len()).rev() {
+        for at in (0..accesses.len()).rev() {
             let mut next = slots.bits();
             for &successor in &edges[at] {
                 for (word, &value) in next.iter_mut().zip(&live[successor]) {
@@ -1178,25 +1202,37 @@ fn eliminate_stores(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
             break;
         }
     }
-    if !converged {
+    converged.then_some(live)
+}
+
+fn live_after(
+    access: SlotAccess<'_>,
+    successors: &[usize],
+    live: &[Vec<u64>],
+    slots: &Slots<'_>,
+) -> bool {
+    successors.iter().any(|&next| {
+        (access.at..access.at + access.width).any(|byte| {
+            let bit = byte - slots.first;
+            live[next][bit / 64] & (1 << (bit % 64)) != 0
+        })
+    })
+}
+
+fn eliminate_stores(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
+    let edges = successors(lines);
+    let accesses: Vec<_> = lines.iter().map(|line| slot_access(line, slots)).collect();
+    let Some(live) = slot_liveness(&accesses, &edges, slots) else {
         return lines.to_vec();
-    }
+    };
     lines
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| {
-            if removable[at] {
-                let needed = edges[at].iter().any(|&successor| {
-                    writes[at]
-                        .iter()
-                        .zip(&live[successor])
-                        .any(|(&written, &live)| written & live != 0)
-                });
-                if !needed {
-                    return None;
-                }
-            }
-            Some(line.clone())
+        .filter_map(|(i, line)| {
+            let dead = accesses[i].is_some_and(|a| {
+                a.write && !slots.pinned(a.at, a.width) && !live_after(a, &edges[i], &live, slots)
+            });
+            (!dead).then(|| line.clone())
         })
         .collect()
 }
@@ -1881,7 +1917,9 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
         return Vec::new();
     }
     let live = combine_liveness(lines, slots, options);
-    if let Some(smaller) = immediates::apply(lines, &live) {
+    if let Some(smaller) =
+        local_spills::direct_pairs(lines, &live).or_else(|| immediates::apply(lines, &live))
+    {
         return smaller;
     }
     let edges = successors(lines);
@@ -1963,6 +2001,7 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
             }
         }
     }
+    local_spills::fold_copies(&mut output, slots, options);
     output
 }
 
@@ -2239,6 +2278,7 @@ pub(super) fn clean_with_options(
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::with_options(private_values, pinned, &lines, options);
         let promoted = word_promote::apply(&lines, &slots, options);
+        let promoted = local_spills::apply(&promoted, &slots, options);
         if promoted == lines {
             return baseline;
         }
@@ -2346,7 +2386,7 @@ pub(super) fn clean_with_options(
                 next = fold_pair_steps(&next);
             }
             if options.branch_fusion {
-                next = fold_control_flow(&next);
+                next = select::apply(&fold_control_flow(&next), options);
             }
             if options.memory_updates {
                 next = update::apply(&next, &slots, options);

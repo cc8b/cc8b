@@ -619,6 +619,7 @@ fn emit_native(
     // A caller may use only facts from each callee's final selected body.
     // Emit in dependency order but keep the original binary layout below.
     let (graph, order) = layout::call_order(program)?;
+    let mut spill_depth = vec![0; program.functions.len()];
     let mut preserved = vec![BTreeSet::new(); program.functions.len()];
     let mut bodies = vec![(String::new(), String::new()); program.functions.len()];
     for id in order {
@@ -747,7 +748,7 @@ fn emit_native(
             Ok((body, tables, helpers))
         };
         let candidate = emit_function(options.switch_tables)?;
-        let selected = if candidate.1.is_empty() {
+        let mut selected = if candidate.1.is_empty() {
             candidate
         } else {
             let baseline = emit_function(false)?;
@@ -762,6 +763,23 @@ fn emit_native(
                 baseline
             }
         };
+        // Charge every simultaneous spill along a call path, even for tail
+        // calls. A deep program can always keep its original static slots.
+        let child = graph[id].iter().map(|&c| spill_depth[c]).max().unwrap_or(0);
+        let budget = 256 - stack - child;
+        spill_depth[id] = child;
+        if options.spill_promotion && options.word_promotion && budget >= 2 {
+            if let Some((body, extra)) = machine::stack_spills::apply(
+                &selected.0,
+                &private_values,
+                &pinned,
+                budget,
+                &machine_options,
+            ) {
+                selected.0 = body;
+                spill_depth[id] += extra;
+            }
+        }
         if options.call_preservation && options.cfg_registers {
             let writes = machine::clobbered_registers(&selected.0, &machine_options);
             preserved[id] = machine::PHYSICAL
@@ -772,6 +790,13 @@ fn emit_native(
         }
         bodies[id] = (selected.0, selected.1);
         needed.extend(selected.2);
+    }
+    if let Some(extra) = spill_depth.into_iter().max().filter(|&n| n != 0) {
+        out = out.replacen(
+            &format!("__cc8b_stack_required equ {stack}\n"),
+            &format!("__cc8b_stack_required equ {}\n", stack + extra),
+            1,
+        );
     }
     for (body, tables) in bodies {
         out.push_str(&body);

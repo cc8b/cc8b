@@ -501,3 +501,113 @@ fn conditional_return_preserves_independent_return_entries() {
         assert!(after.contains("__eb_label_exit:\n    ret"), "{after}");
     }
 }
+
+#[test]
+fn guarded_assignments_match_handwritten_select_for_every_condition() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (condition, inverse, _, _) in CONDITIONS {
+        for other in ["ld a,71", "ld a,(INPUT+2)", "xor a"] {
+            let body = format!("{PREFIX}jp {condition},other\n__eb_label_first:\nld a,29\njp done\nother:\n{other}\ndone:\n{CAPTURE}");
+            let output = optimized(&body, true);
+            let branch = if matches!(condition, "z" | "nz" | "c" | "nc") {
+                "jr"
+            } else {
+                "jp"
+            };
+            let hand =
+                format!("{PREFIX}ld a,29\n{branch} {inverse},done\n{other}\ndone:\n{CAPTURE}");
+            let (mut raw, _) = fixture.assemble("raw-select", &body, &slots);
+            let (mut old, old_size) =
+                fixture.assemble("old-select", &optimized(&body, false), &slots);
+            let (mut new, new_size) = fixture.assemble("new-select", &output, &slots);
+            let (mut hand, hand_size) = fixture.assemble("hand-select", &hand, &slots);
+            assert_eq!(new_size, hand_size, "{output}");
+            assert_eq!(old_size - new_size, 2);
+            for flags in 0..=255 {
+                for cpu in [&mut raw, &mut old, &mut new, &mut hand] {
+                    run(cpu, flags, flags.wrapping_add(1));
+                }
+                equal(&raw, &old);
+                equal(&raw, &new);
+                equal(&raw, &hand);
+                assert_eq!(new.cycles, hand.cycles);
+            }
+        }
+    }
+}
+
+#[test]
+fn select_does_not_speculate_reads_or_cross_a_second_entry() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (first, second, setup, entry) in [
+        ("ld a,(INPUT+2)", "ld a,42", "", ""),
+        ("ld a,7", "ld a,a", "", ""),
+        ("ld h,7", "ld h,(hl)", "ld hl,INPUT\n", ""),
+        ("ld a,7", "ld a,42", "", "entry2:\n"),
+        ("ld a,7", "ld a,42", "jp z,__eb_label_first\n", ""),
+    ] {
+        let body = format!("{PREFIX}{setup}jp c,other\n{entry}__eb_label_first:\n{first}\njp done\nother:\n{second}\ndone:\nld (OUTPUT+4),hl\n{CAPTURE}");
+        let output = optimized(&body, true);
+        let (mut raw, _) = fixture.assemble("raw-no-select", &body, &slots);
+        let (mut new, _) = fixture.assemble("new-no-select", &output, &slots);
+        for flags in 0..=255 {
+            run(&mut raw, flags, flags);
+            run(&mut new, flags, flags);
+            equal(&raw, &new);
+        }
+    }
+}
+
+#[test]
+fn guarded_direct_calls_and_tail_jumps_match_hand_code() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (condition, inverse, _, _) in CONDITIONS {
+        for op in ["call", "jp"] {
+            let body = format!(
+                "{PREFIX}jp {condition},done\n__eb_label_first:\n{op} callee\ndone:\n{CAPTURE}"
+            );
+            let callee = "callee:\nld (OUTPUT+4),a\ninc a\nret\n";
+            let output = machine::clean_with_options(
+                &body,
+                &slots,
+                &BTreeSet::new(),
+                &machine::MachineOptions {
+                    cfg_registers: true,
+                    branch_fusion: true,
+                    calls: BTreeMap::from([(
+                        "callee".into(),
+                        machine::CallAbi {
+                            argument_registers: BTreeSet::from(["a".into()]),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+            let hand = format!("{PREFIX}{op} {inverse},callee\n{CAPTURE}{callee}");
+            let (mut raw, _) = fixture.assemble("raw-guard", &format!("{body}{callee}"), &slots);
+            let (mut old, old_size) = fixture.assemble(
+                "old-guard",
+                &format!("{}{callee}", optimized(&body, false)),
+                &slots,
+            );
+            let (mut new, new_size) =
+                fixture.assemble("new-guard", &format!("{output}{callee}"), &slots);
+            let (mut hand, hand_size) = fixture.assemble("hand-guard", &hand, &slots);
+            assert_eq!(new_size, hand_size, "{output}");
+            assert!(old_size > new_size);
+            for flags in 0..=255 {
+                for cpu in [&mut raw, &mut old, &mut new, &mut hand] {
+                    run(cpu, flags, 0);
+                }
+                equal(&raw, &old);
+                equal(&raw, &new);
+                equal(&raw, &hand);
+                assert_eq!(new.cycles, hand.cycles);
+                assert!(new.cycles <= old.cycles);
+            }
+        }
+    }
+}

@@ -337,6 +337,12 @@ cargo run --release --manifest-path compiler/Cargo.toml --example train_profile 
     6502 program.c build/hot-functions.csv boot tick
 ```
 
+By default the trainer protects functions covering 80% of exclusive time
+before pruning. Put `--coverage 68` before the CPU to test 68% instead.
+The trainer includes ties at the cutoff. Smaller percentages let more routines
+share code. Measure the result, since different choices can expose different
+shared sequences.
+
 The example prints a candidate comment to standard output. Review it and
 replace that target's section after comparing the new build with the best
 known run. If the result is empty, omit that target's section and use `--outline`

@@ -1,8 +1,8 @@
-//! Opt-in sharing after all ABI, register and switch selection is complete.
-//! Leaf calls preserve registers and flags, cost 27 T-states including RET,
-//! and require two bytes of the reserved hardware stack. No nested extraction.
+//! Share repeated code after ABI, register and switch selection. A helper
+//! preserves all memory effects and may include direct calls to nonrecursive
+//! functions. Its final CALL can become a tail jump on the same return address.
 use super::machine::{bytes, Line};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 // Match fixed RAM aliases at their final address. Leave relocatable code and
@@ -80,7 +80,78 @@ fn leaf(line: &str, aliases: &HashMap<&str, usize>) -> Option<(String, usize)> {
     Some((format!("{op} {}", args.join(",")), size))
 }
 
+// Direct calls are position independent. Only compiler-generated entries
+// participate, excluding absolute addresses, local labels and runtime traps.
+fn direct_call(line: &str) -> Option<&str> {
+    let name = line.trim().strip_prefix("call ")?;
+    (name.starts_with("__eb_fn_") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(name)
+}
+
+// The original stack bound covers ordinary calls and spill words. Charge
+// two more bytes for each *simultaneous* CALL to an outlined block. Walking
+// the final call graph also catches a non-leaf helper calling a function
+// with its own helpers. JP (including a tail jump) adds no return address.
+fn extra_stack(code: &str) -> Option<usize> {
+    type Graph<'a> = HashMap<&'a str, Vec<(&'a str, usize)>>;
+    fn depth<'a>(
+        name: &'a str,
+        graph: &Graph<'a>,
+        memo: &mut HashMap<&'a str, Option<usize>>,
+    ) -> Option<usize> {
+        if let Some(n) = memo.get(name) {
+            return *n;
+        }
+        memo.insert(name, None); // Reject unexpected recursion.
+        let mut peak = 0;
+        for &(child, cost) in graph.get(name).into_iter().flatten() {
+            peak = peak.max(cost + depth(child, graph, memo)?);
+        }
+        memo.insert(name, Some(peak));
+        Some(peak)
+    }
+    let mut graph = Graph::new();
+    let mut caller = "";
+    let entry = |name: &str| name.starts_with("__eb_fn_") || name.starts_with("__eb_z80_outline_");
+    for line in code.lines().map(str::trim) {
+        if let Some(label) = line.strip_suffix(':').filter(|name| entry(name)) {
+            caller = label;
+        } else if let Some((op @ ("call" | "jp"), args)) = line.split_once(' ') {
+            let name = args.rsplit(',').next()?.trim();
+            if entry(name) {
+                let cost = if op == "call" && name.starts_with("__eb_z80_outline_") {
+                    2
+                } else {
+                    0
+                };
+                graph.entry(caller).or_default().push((name, cost));
+            }
+        }
+    }
+    let mut memo = HashMap::new();
+    let mut peak = 0;
+    for name in graph.keys() {
+        peak = peak.max(depth(name, &graph, &mut memo)?);
+    }
+    Some(peak)
+}
+
 pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Option<String> {
+    // The two plans compete for overlapping sites. A non-leaf trial can
+    // also run out of stack while the simpler leaf-only choice still fits.
+    let plain = plan(source, profile, false);
+    let calls = plan(source, profile, true);
+    match (plain, calls) {
+        (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
+        (a, b) => a.or(b).map(|(_, text)| text),
+    }
+}
+
+fn plan(
+    source: &str,
+    profile: &crate::profile::Profile,
+    allow_calls: bool,
+) -> Option<(usize, String)> {
     let (header, rest) = source.split_once("__cc8b_code_start:\n")?;
     let (body, tail) = rest.split_once("__cc8b_code_end:\n")?;
     if body.lines().any(|s| s.starts_with("__eb_z80_outline_")) {
@@ -94,7 +165,23 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
         })
         .collect();
     let old_stack = *aliases.get("__cc8b_stack_required")?;
-    let lines: Vec<_> = body.lines().collect();
+    // Unreferenced block markers can split otherwise identical code. Scan
+    // every operand, including inline dispatch tables and switch comments,
+    // before removing private labels. No targeted label may move or vanish.
+    let used: HashSet<_> = body
+        .lines()
+        .filter(|l| !l.ends_with(':'))
+        .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .filter(|s| s.starts_with("__eb_label_"))
+        .collect();
+    let lines: Vec<_> = body
+        .lines()
+        .filter(|l| {
+            !l.starts_with("__eb_label_")
+                || !l.ends_with(':')
+                || used.contains(l.trim_end_matches(':'))
+        })
+        .collect();
     let mut ids = HashMap::new();
     let mut sizes = Vec::new();
     let mut functions = true;
@@ -115,7 +202,11 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
             if !functions || hot {
                 return None;
             }
-            let (key, size) = leaf(line, &aliases)?;
+            let (key, size) = if allow_calls && direct_call(line).is_some() {
+                (line.to_string(), 3)
+            } else {
+                leaf(line, &aliases)?
+            };
             let id = ids.entry((key, size)).or_insert_with(|| {
                 sizes.push(size);
                 sizes.len() - 1
@@ -135,10 +226,16 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
         let label = format!("__eb_z80_outline_{id}");
         let first = group.starts[0];
         writeln!(helpers, "{label}:").unwrap();
-        for line in &lines[first..first + group.length] {
+        let (last, prefix) = lines[first..first + group.length].split_last()?;
+        for line in prefix {
             writeln!(helpers, "{line}").unwrap();
         }
-        helpers.push_str("    ret\n");
+        if let Some(target) = direct_call(last) {
+            writeln!(helpers, "    jp {target}").unwrap();
+            saved += 1; // the callee consumes the helper's return address
+        } else {
+            writeln!(helpers, "{last}\n    ret").unwrap();
+        }
         saved += group.saved;
         for &site in &group.starts {
             replacements.insert(site, (site + group.length, id));
@@ -165,12 +262,12 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
             at += 1;
         }
     }
-    let stack = old_stack.checked_add(if calls > 0 { 2 } else { 0 })?;
+    rewritten.push_str(&helpers);
+    let stack = old_stack.checked_add(extra_stack(&rewritten)?)?;
     if stack > 256 {
         return None;
     }
-    rewritten.push_str(&helpers);
-    // Every replacement shrinks its region. Branches cannot enter a leaf
+    // Every replacement shrinks its region. Branches cannot enter a helper
     // halfway, so no existing relative displacement can get larger.
     let before = super::machine::encoded_bytes(body)?;
     if super::machine::encoded_bytes(&rewritten)?.checked_add(saved)? != before {
@@ -181,7 +278,13 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
         &format!("__cc8b_stack_required equ {stack}\n"),
         1,
     );
-    Some(format!("{header}; Size outlining: {} leaves, {calls} calls, {} tail jumps, {saved} code bytes saved.\n__cc8b_code_start:\n{rewritten}__cc8b_code_end:\n{tail}",groups.len(),replacements.len()-calls))
+    let count = groups.len();
+    let tails = replacements.len() - calls;
+    let output = format!(
+        "{header}; Size outlining: {count} helpers, {calls} calls, {tails} tail jumps, {saved} code bytes saved.\n\
+         __cc8b_code_start:\n{rewritten}__cc8b_code_end:\n{tail}"
+    );
+    Some((saved, output))
 }
 
 #[cfg(test)]
@@ -211,6 +314,46 @@ mod tests {
         let compiled = optimize(&program(256, &tails)).unwrap();
         assert_eq!(compiled.matches("jp __eb_z80_outline_0").count(), 2);
         assert!(compiled.contains("__cc8b_stack_required equ 256"));
+    }
+
+    #[test]
+    fn call_sequences_tail_jump_without_losing_real_targets() {
+        let mut source = String::new();
+        for id in 0..3 {
+            source.push_str(&format!(
+                "__eb_fn_f{id}:\n    ld a,12\n__eb_label_dead{id}:\n    ld hl,345\n    call __eb_fn_g\n    inc hl\n    ret\n"
+            ));
+        }
+        source.push_str(
+            "__eb_fn_g:\n    jr z,__eb_label_keep\n    inc a\n__eb_label_keep:\n    ret\n",
+        );
+        let compiled = optimize(&program(24, &source)).unwrap();
+        assert!(compiled.contains("__eb_label_keep:"));
+        assert!(!compiled.contains("__eb_label_dead"));
+        assert_eq!(compiled.matches("call __eb_fn_g").count(), 1);
+        assert_eq!(compiled.matches("jp __eb_z80_outline_").count(), 3);
+        let tails = source.replace("    inc hl\n", "");
+        let compiled = optimize(&program(24, &tails)).unwrap();
+        assert_eq!(compiled.matches("jp __eb_fn_g").count(), 1);
+        assert!(compiled.contains("__cc8b_stack_required equ 24"));
+    }
+
+    #[test]
+    fn stacked_helpers_count_only_simultaneous_calls() {
+        let code =
+            "__eb_fn_a:\n    call __eb_z80_outline_0\n    call __eb_z80_outline_0\n    ret\n\
+                    __eb_z80_outline_0:\n    call __eb_fn_b\n    ret\n\
+                    __eb_fn_b:\n    call nz,__eb_z80_outline_1\n    ret\n\
+                    __eb_z80_outline_1:\n    ret\n";
+        assert_eq!(super::extra_stack(code), Some(4));
+        assert_eq!(
+            super::extra_stack(&code.replace("call nz,", "jp nz,")),
+            Some(2)
+        );
+        assert_eq!(
+            super::extra_stack(&format!("{code}    jp __eb_fn_a\n")),
+            None
+        );
     }
 
     #[test]
