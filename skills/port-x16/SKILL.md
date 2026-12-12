@@ -29,6 +29,15 @@ useful under either choice. A missing measurement is a reason to measure.
 ## Translate and verify the shared C
 
 For a cc8b implementation or review, follow the [cc8b C skill](../cc8b-c/SKILL.md).
+Every contributor must deliver a maintainable C implementation of the original
+behavior. Reject decompiler output as port source. A routine such as
+`sub_8120` mutating `var_17` or `ram[0x0210]` is still analysis work.
+Identify the behavior and state, then express them as a named operation on
+meaningful fields, for example `advance_animation()` updating
+`player.animation_frame`. Keep original addresses in the source map and
+comments. Give real device registers and address-dependent tables symbolic
+names and document the hardware dependency.
+
 Keep the rules in one readable `.c` file with `<stdint.h>` and byte-sized
 locals. Keep library calls outside the core. Access a known file-scope
 instance directly. Avoid passing a state pointer through every function or
@@ -45,12 +54,18 @@ routine groups. Use [parallel translation and exhaustive tests](../cc8b-c/refere
 to establish the shared state, test every bounded input domain against
 the original, and run each increment before integration. One integrator
 owns the shared file. Report partial coverage explicitly.
+Pass the same naming, state layout and measurement requirements to every
+translator. Review each contribution as C before integrating it. A working
+display alone cannot establish that the translation is complete.
 
 [Recompile for the source CPU](../cc8b-c/references/source-comparison.md)
 when supported. A Z80 listing is the comparison point for a Z80 original,
 even when the delivery target is the X16. Investigate gaps in the C and
 compiler there. Compile the same core with `--target 6502 --whole-program`
 and measure the complete X16 build on its own hardware budget.
+Record matched routines, inputs, state changes, code bytes, instruction
+counts and cycle costs. Account for tables and adapter code separately.
+Resolve material differences or record the specific gaps as unfinished.
 
 ## Build one complete interaction
 

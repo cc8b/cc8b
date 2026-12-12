@@ -15,12 +15,18 @@
    reference runner and cases from the original, without reading the proposed
    C implementation. If workers are unavailable, keep the same work units
    and perform them sequentially.
-3. Ask each translator to return a commented C fragment, mapping of entry
-   points and state, tests actually run, results, unresolved paths and
-   source-CPU size or timing differences. Keep tests and original listings
+3. Give every translator the [C quality requirements](../SKILL.md#recover-the-meaning-before-writing-c).
+   Ask for a commented C fragment, named entry points and state mapped to
+   the listing, tests actually run, results and unresolved paths. Require a
+   cc8b build for the source CPU when supported. Compare the same work in
+   original and generated assembly, including bytes, executed instructions
+   and cycles. Keep tests and original listings
    outside the shipping core. Never accept a passing stub for a missing
    dependency. Label a stubbed comparison as partial.
-4. One integrator owns the final `.c`. Run each fragment, merge one verified
+4. One integrator owns the final `.c`. Read each fragment without the
+   disassembly. A reviewer should be able to explain its inputs, state
+   transitions and outputs. Return unexplained register shuffles, numbered
+   variables and address-based logic to the translator. Run each fragment, merge one verified
    group, rebuild the real callers, and repeat the group and earlier tests.
    Use an immutable revision for each test run. Let workers start the next
    independent group while it runs. A failure blocks dependent integration

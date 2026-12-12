@@ -11,6 +11,32 @@ Work from the source listing and observed state transitions. A desktop
 implementation can help test the translation. Verify its differences with the
 original before borrowing its abstractions.
 
+## Recover the meaning before writing C
+
+Every port must read like C written by someone who understands the program.
+Keep decompiler listings and uncertain addresses in the analysis workspace.
+Do not submit mechanical register translations, numbered temporaries such as
+`v12`, address-derived names such as `byte_42a0` or `sub_8140`, or a flat RAM
+array standing in for the program's variables.
+
+- Trace each value from writer to reader. Establish its purpose, width,
+  lifetime and units. Name the operation and the value accordingly, such as
+  `advance_animation()`, `remaining_ticks` and `player.animation_frame`.
+  Numbered channels, indexes and coordinates are useful when the number has
+  an actual meaning in the program.
+- Model related state with named fields, arrays, typed records and constants.
+  Preserve parallel arrays when indexing or the original layout benefits.
+  Use loops and decisions that expose the algorithm. Explain wraparound,
+  intentional aliasing and unusual control flow where they matter.
+- Keep numeric locations in comments and reference maps. Where an address
+  affects behavior, isolate it behind a named register, table, offset or
+  adapter operation. Explain why the location is significant. Record unknown
+  semantics as unfinished analysis and verify them before naming the field.
+- Compare the compiled result with the corresponding source-CPU routines.
+  Check the same inputs, outputs and side effects, then compare code bytes,
+  instructions and cycles including shared helpers. Investigate the largest
+  differences. Keep the readable C and reduce compiler defects to small tests.
+
 ## Map the original and divide the work
 
 Identify the source CPU, entry points, bank map, data tables, shared state,
