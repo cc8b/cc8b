@@ -89,6 +89,12 @@ keep the portable C core next to its tests and place the X16 adapter under
 assembly offsets from the target layout. A flat compiler image still needs
 X16 startup, hardware integration and packaging to boot as a PRG.
 
+For contiguous VRAM updates from C, try the [video memory intrinsics](../../docs/x16/VIDEO.md#upload-a-run-from-c)
+with `--target 6502 -DCC8B_VIDEO_X16`. Establish ownership of address generator
+0 and the source bank before the call. Compare the generated loop with a
+handwritten transfer, then check both VRAM banks and guard bytes in an
+emulator dump. Include setup cost in the frame budget.
+
 Consult the relevant [video](../../docs/x16/VIDEO.md),
 [runtime](../../docs/x16/RUNTIME.md) or [verification](../../docs/x16/MCP.md)
 section. Recalculate the worked example's addresses, bank assignments and

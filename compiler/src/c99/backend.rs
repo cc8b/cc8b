@@ -47,6 +47,8 @@ mod register_select;
 mod result_placement;
 #[path = "backend/selection.rs"]
 mod selection;
+#[path = "backend/video.rs"]
+mod video;
 pub use selection::image_stats;
 #[path = "backend/snapshot_store.rs"]
 mod snapshot_store;
@@ -61,6 +63,8 @@ enum Known {
     Address(String, i32),
     Storage(String),
     Offset(ValueId, u16),
+    /// A relocatable symbol plus an unrestricted word index, used once.
+    Relocated(String, i32, ValueId),
     /// A bounded allocated-object address with a captured byte-valued index.
     Indexed(String, i32, ValueId),
     /// A zero-extension used only by a proven deferred indexed address.
@@ -119,6 +123,7 @@ fn operands(inst: &Inst) -> Vec<ValueId> {
         Inst::Branch { condition, .. }
         | Inst::Contract { condition, .. }
         | Inst::Guard { condition, .. } => vec![*condition],
+        Inst::Vram { args, .. } => args.to_vec(),
         Inst::Call { args, .. } => args.clone(),
         Inst::Return(Some(v)) => vec![*v],
         _ => vec![],
@@ -131,7 +136,7 @@ fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
             loop {
                 value = match &known[value] {
                     Some(Known::Offset(base, _)) => *base,
-                    Some(Known::Indexed(_, _, index)) => *index,
+                    Some(Known::Indexed(_, _, index) | Known::Relocated(_, _, index)) => *index,
                     Some(Known::ByteIndex(source)) => *source,
                     _ => break,
                 };
@@ -334,7 +339,8 @@ fn known_values_with_global_stores(
                                         }
                                         matches!(
                                             inst,
-                                            Inst::Fill { .. }
+                                            Inst::Vram { .. }
+                                                | Inst::Fill { .. }
                                                 | Inst::Call { .. }
                                                 | Inst::Label(_)
                                                 | Inst::Jump(_)
@@ -361,6 +367,7 @@ fn known_values_with_global_stores(
             }
         }
         if !changed {
+            addressing::relocate_words(f, &mut known, &count, &address_taken, &uses);
             return known;
         }
     }
@@ -1097,7 +1104,10 @@ impl Emitter<'_> {
     fn memory_pointer(&mut self, value: ValueId, preferred: &'static str) -> &'static str {
         // A deferred offset requires CLC/ADC. Its carry effect cannot simply
         // disappear, so initially cache only plain two-byte pointer copies.
-        let bytes = if matches!(self.frame.known[value], Some(Known::Offset(_, _))) {
+        let bytes = if matches!(
+            self.frame.known[value],
+            Some(Known::Offset(..) | Known::Relocated(..))
+        ) {
             None
         } else {
             self.pointer_byte(self.byte(value, 0))
@@ -1151,7 +1161,7 @@ impl Emitter<'_> {
                     "#0".into()
                 }
             }
-            Some(Known::Offset(_, _) | Known::Indexed(_, _, _)) => {
+            Some(Known::Offset(..) | Known::Indexed(..) | Known::Relocated(..)) => {
                 unreachable!("deferred address used as scalar")
             }
             None => self.slot(v, byte),
@@ -1171,12 +1181,25 @@ impl Emitter<'_> {
             | Some(
                 Known::Storage(_)
                 | Known::Offset(_, _)
-                | Known::Indexed(_, _, _)
+                | Known::Indexed(..)
+                | Known::Relocated(..)
                 | Known::ByteIndex(_),
             ) => None,
         }
     }
     fn pointer(&mut self, v: ValueId, scratch: &str) {
+        if let Some(Known::Relocated(name, displacement, index)) = &self.frame.known[v] {
+            // Let the linker absorb the constant bias, including a borrow
+            // from the low byte. Preserve the carry through both additions.
+            let base = expression(name, *displacement);
+            self.line("clc", "");
+            for (byte, select) in ["<", ">"].iter().enumerate() {
+                self.line("lda", self.byte(*index, byte));
+                self.line("adc", format!("#{select}{base}"));
+                self.line("sta", format!("{scratch}+{byte}"));
+            }
+            return;
+        }
         if let Some(Known::Offset(base, offset)) = self.frame.known[v] {
             self.line("clc", "");
             for byte in 0..2 {
@@ -1389,6 +1412,59 @@ impl Emitter<'_> {
         self.line("lda", format!("#>({name})"));
         self.line("sta", self.slot(dst, 1));
     }
+    fn byte_loop(&mut self, plan: &super::byte_loop::Plan<'_>) {
+        use super::byte_loop::{Destination, Slice, Source};
+        let addr = |s: Slice| format!("__eb_obj_{}+{},x", s.name, s.offset);
+        // A descending loop saves CPX. Overlapping regions must retain the
+        // source loop's forward read/write order, including propagation.
+        let reverse = match (plan.dest, plan.source) {
+            (Destination::Bytes(d), Source::Bytes(s)) => {
+                plan.len <= 128
+                    && (s.name != d.name || s.offset.abs_diff(d.offset) >= usize::from(plan.len))
+            }
+            (Destination::Bytes(_), Source::Fill(_)) => plan.len <= 128,
+            (Destination::Port(_), _) => false,
+        };
+        // Constant data to one port needs only a countdown, even above 128.
+        let countdown = matches!(
+            (plan.dest, plan.source),
+            (Destination::Port(_), Source::Fill(_))
+        );
+        let initial = if countdown {
+            plan.len
+        } else if reverse {
+            plan.len - 1
+        } else {
+            0
+        };
+        let step = self.fresh();
+        self.line("ldx", format!("#{initial}"));
+        if let Source::Fill(n) = plan.source {
+            self.line("lda", format!("#{n}"));
+        }
+        self.label(&step);
+        if let Source::Bytes(s) = plan.source {
+            self.line("lda", addr(s));
+        }
+        let dest = match plan.dest {
+            Destination::Bytes(d) => addr(d),
+            Destination::Port(a) => format!("${a:04x}"),
+        };
+        self.line("sta", dest);
+        if reverse || countdown {
+            self.line("dex", "");
+            self.line(if reverse { "bpl" } else { "bne" }, &step);
+        } else {
+            self.line("inx", "");
+            self.line("cpx", format!("#{}", plan.len));
+            self.line("bne", &step);
+        }
+        if let Some((local, value)) = plan.write_back {
+            self.line("lda", format!("#{}", value));
+            self.line("sta", local_symbol(self.function, local));
+        }
+    }
+
     fn contract_trap(&mut self, site: u32) {
         self.line("lda", format!("#{}", site & 255));
         self.line("sta", "__eb_contract_site");
@@ -1415,6 +1491,11 @@ impl Emitter<'_> {
                 uses[value] += 1;
             }
         }
+        let transfers = if coalesce_aggregates {
+            super::byte_loop::plans(self.program, self.function)
+        } else {
+            BTreeMap::new()
+        };
         let aggregate_copies = if coalesce_aggregates {
             aggregate_copy::plans(self.program, self.function, self.frame, &uses)
         } else {
@@ -1440,6 +1521,11 @@ impl Emitter<'_> {
             if let Some(plan) = switches.get(&position) {
                 self.switch_dispatch(plan, &mut switch_output);
                 skip_until = plan.end + 1;
+                continue;
+            }
+            if let Some(plan) = transfers.get(&position) {
+                self.byte_loop(plan);
+                skip_until = plan.end;
                 continue;
             }
             if let Some(plan) = aggregate_copies.get(&position) {
@@ -1583,6 +1669,7 @@ impl Emitter<'_> {
                 Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
                 Inst::Load { dst, address, .. } => self.load(*dst, *address),
                 Inst::Store { address, src, .. } => self.store(*address, *src),
+                Inst::Vram { args, fill } => self.video_write(*args, *fill),
                 Inst::Fill {
                     address,
                     value,

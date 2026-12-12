@@ -352,12 +352,13 @@ fn forward_locals(function: &mut Function) {
             }
             Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. }
+            | Inst::Vram { .. }
             | Inst::Fill { .. } => saved.clear(),
             _ => {}
         }
         if matches!(
             inst,
-            Inst::Store { .. } | Inst::Call { .. } | Inst::Fill { .. }
+            Inst::Store { .. } | Inst::Call { .. } | Inst::Vram { .. } | Inst::Fill { .. }
         ) {
             for value in &escaped {
                 addresses[*value] = None;
@@ -441,6 +442,11 @@ fn forward_copies(function: &mut Function) {
             Inst::Branch { condition, .. }
             | Inst::Contract { condition, .. }
             | Inst::Guard { condition, .. } => rewrite(condition),
+            Inst::Vram { args, .. } => {
+                for arg in args {
+                    rewrite(arg);
+                }
+            }
             Inst::Call { args, .. } => {
                 for arg in args {
                     rewrite(arg);
@@ -500,7 +506,11 @@ fn fold_block_locals(function: &mut Function) {
         }
         if matches!(
             inst,
-            Inst::Call { .. } | Inst::Load { .. } | Inst::Store { .. } | Inst::Fill { .. }
+            Inst::Call { .. }
+                | Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::Vram { .. }
+                | Inst::Fill { .. }
         ) {
             // Only address-taken IR temporaries are C-visible storage. Other
             // scalar snapshots survive calls and writes through arbitrary C
@@ -880,6 +890,11 @@ fn compact(function: &mut Function) {
             Inst::Branch { condition, .. }
             | Inst::Contract { condition, .. }
             | Inst::Guard { condition, .. } => *condition = value_map[*condition],
+            Inst::Vram { args, .. } => {
+                for arg in args {
+                    *arg = value_map[*arg];
+                }
+            }
             Inst::Call { dst, args, .. } => {
                 if let Some(dst) = dst {
                     *dst = value_map[*dst];

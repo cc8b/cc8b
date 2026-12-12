@@ -27,6 +27,14 @@ struct Environment {
     unique: usize,
 }
 
+fn video_intrinsic(name: &str) -> Option<bool> {
+    match name {
+        "__cc8b_vram_copy" => Some(false),
+        "__cc8b_vram_fill" => Some(true),
+        _ => None,
+    }
+}
+
 fn bcd_intrinsic(name: &str) -> Option<(u8, Ty)> {
     match name {
         "__cc8b_bcd_add8" => Some((1, U8)),
@@ -57,6 +65,31 @@ pub(super) fn lower(unit: Unit, roots: &[String]) -> Result<ir::Program, String>
         );
     }
     for f in &unit.functions {
+        if let Some(fill) = video_intrinsic(&f.name) {
+            let int = |ty: Ty, expected: Ty| {
+                matches!(env.types.0[ty].kind, Kind::Integer { boolean: false, .. })
+                    && env.types.value(ty) == env.types.value(expected)
+            };
+            let valid = match f.params.as_slice() {
+                [bank, offset, src, count] => {
+                    int(bank.ty, U8)
+                        && int(offset.ty, U16)
+                        && int(count.ty, U8)
+                        && if fill {
+                            int(src.ty, U8)
+                        } else {
+                            matches!(env.types.0[src.ty].kind, Kind::Pointer(t) if int(t, U8))
+                        }
+                }
+                _ => false,
+            };
+            if f.body.is_some() || f.result != VOID || !valid {
+                return Err(format!(
+                    "'{}' is a reserved video intrinsic; use its cc8b_video.h declaration",
+                    f.name
+                ));
+            }
+        }
         if let Some((_, ty)) = bcd_intrinsic(&f.name) {
             let valid = |actual: Ty| {
                 matches!(env.types.0[actual].kind, Kind::Integer { .. })
@@ -1100,7 +1133,12 @@ impl<'a> FunctionLower<'a> {
                 } else {
                     Some(self.temp(result))
                 };
-                if let Some((bytes, _)) = bcd_intrinsic(name) {
+                if let Some(fill) = video_intrinsic(name) {
+                    self.emit(Inst::Vram {
+                        args: values.try_into().expect("validated video signature"),
+                        fill,
+                    });
+                } else if let Some((bytes, _)) = bcd_intrinsic(name) {
                     self.emit(Inst::BcdAdd {
                         dst: out.expect("validated intrinsic result").id,
                         lhs: values[0],

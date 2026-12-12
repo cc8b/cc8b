@@ -333,6 +333,7 @@ impl Context<'_> {
                 None
             }
             Inst::Call { .. }
+            | Inst::Vram { .. }
             | Inst::Fill { .. }
             | Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. } => {

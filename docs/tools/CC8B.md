@@ -56,6 +56,53 @@ short adjustment routine in binary mode. GCC and Clang use the portable
 C definition in [`cc8b.h`](../../compiler/include/cc8b.h). The same call
 works on all three paths.
 
+### Video memory transfers
+
+In whole-program C, include [`<cc8b_video.h>`](../../compiler/include/cc8b_video.h)
+when the operation is a consecutive write to video memory. The caller uses a
+logical destination on every machine.
+
+```c
+#include <stdint.h>
+#include <cc8b_video.h>
+
+uint8_t row[80];
+
+void draw_row(void)
+{
+    eb_vram_copy(0u, 0x6000u, row, 80u);
+    eb_vram_fill(0u, 0x6050u, 0u, 48u);
+}
+```
+
+The arguments are a byte bank number, a 16-bit byte offset, a CPU buffer
+or fill byte, and a byte count. A bank spans 64 KiB of logical addresses.
+The source must stay readable throughout the copy. Each byte goes to the
+next video address in increasing order. Arguments are evaluated once.
+A zero count still evaluates the arguments and performs no device or source
+access. Split long transfers at 255 bytes and at bank boundaries. Passing
+256 to an 8-bit count converts it to zero.
+
+For mapped memory, supply `volatile uint8_t *eb_vram_bank(uint8_t bank)`
+in the same file. Return the base of the bank containing the requested
+range. Only use addresses that fit the actual mapping. For instance, this
+host test adapter provides the first 32 KiB of bank zero.
+
+```c
+static volatile uint8_t video[32768];
+volatile uint8_t *eb_vram_bank(uint8_t bank)
+{
+    (void)bank;
+    return video;
+}
+```
+
+GCC and Clang use this interface with `-I compiler/include`. The 6502 and
+Z80 whole-program compilers also use it by default. For the [X16 hardware
+adapter](../x16/VIDEO.md#upload-a-run-from-c) select
+`--target 6502 -DCC8B_VIDEO_X16`. Only the adapter knows the device registers.
+No bank callback is needed in that configuration.
+
 ## Build and use
 
 ```sh

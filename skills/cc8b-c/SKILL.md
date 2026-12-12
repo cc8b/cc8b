@@ -39,6 +39,10 @@ on it. Keep other independent work moving while checks run.
   access or packed decimal arithmetic. Keep inline assembly out of portable
   code. A special machine operation belongs in an intrinsic with host semantics
   or in the adapter.
+- For consecutive video writes, use `eb_vram_copy` or `eb_vram_fill` from
+  `<cc8b_video.h>`. Keep device selection in the build and supply a mapped
+  `eb_vram_bank` for host comparisons. Split runs at 255 bytes and bank
+  boundaries. Check the [transfer contract](../../docs/tools/CC8B.md#video-memory-transfers).
 - Most persistent objects belong at file scope. Use `static` for private
   state, `const` tables for immutable data and a clear reset path. For a
   single device, prefer `advance(void)` accessing `phase` directly over

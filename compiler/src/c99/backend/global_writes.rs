@@ -246,7 +246,8 @@ impl Context<'_> {
                     state.clobber();
                 }
             }
-            Inst::Fill { .. }
+            Inst::Vram { .. }
+            | Inst::Fill { .. }
             | Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. } => {
                 state.clobber();

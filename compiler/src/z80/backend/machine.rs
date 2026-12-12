@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "flags.rs"]
 mod flags;
+#[path = "immediates.rs"]
+mod immediates;
 #[path = "indexed.rs"]
 mod indexed;
 #[path = "promote.rs"]
@@ -1878,6 +1880,10 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
     if lines.is_empty() {
         return Vec::new();
     }
+    let live = combine_liveness(lines, slots, options);
+    if let Some(smaller) = immediates::apply(lines, &live) {
+        return smaller;
+    }
     let edges = successors(lines);
     let mut leaders = BTreeSet::from([0]);
     for (at, line) in lines.iter().enumerate() {
@@ -1943,7 +1949,6 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
     if !converged {
         return lines.to_vec();
     }
-    let live = combine_liveness(lines, slots, options);
     let mut output = Vec::new();
     for block in 0..starts.len() {
         let mut registers = incoming[block].as_ref().unwrap_or(&initial).restore(slots);

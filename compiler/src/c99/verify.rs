@@ -40,6 +40,7 @@ pub(crate) fn uses(inst: &Inst) -> Vec<ValueId> {
         Inst::Branch { condition, .. }
         | Inst::Contract { condition, .. }
         | Inst::Guard { condition, .. } => vec![*condition],
+        Inst::Vram { args, .. } => args.to_vec(),
         Inst::Call { args, .. } => args.clone(),
         Inst::Return(Some(value)) => vec![*value],
         // Taking an address does not read the object's contents.
@@ -220,6 +221,13 @@ pub fn verify(program: &Program) -> Result<(), String> {
                     if ty(*address) != ValueType::WORD =>
                 {
                     return Err(error("memory address must be unsigned 16-bit"))
+                }
+                Inst::Vram { args, fill } => {
+                    let byte = ValueType::BYTE;
+                    let word = ValueType::WORD;
+                    if args.map(ty) != [byte, word, if *fill { byte } else { word }, byte] {
+                        return Err(error("incorrect video transfer operand widths"));
+                    }
                 }
                 Inst::Fill {
                     address,

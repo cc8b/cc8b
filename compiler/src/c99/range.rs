@@ -804,7 +804,7 @@ impl Context<'_> {
                     }
                 }
             }
-            Inst::Call { .. } | Inst::Fill { .. } => {
+            Inst::Call { .. } | Inst::Vram { .. } | Inst::Fill { .. } => {
                 state.clobber(None, &self.escaped, self.function)
             }
             Inst::Contract {

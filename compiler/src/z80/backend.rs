@@ -731,7 +731,7 @@ fn emit_native(
                 switch_tables,
                 forward_copies: forward_copies.get(&f.name),
             };
-            let tables = e.function()?;
+            let tables = e.function(options.copy_coalescing)?;
             let key = CleanupKey {
                 source: e.out,
                 slots: private_values.clone(),
@@ -2108,7 +2108,53 @@ impl Emitter<'_> {
             }
         }
     }
-    fn function(&mut self) -> Result<String, String> {
+    fn byte_loop(&mut self, plan: &crate::c99::byte_loop::Plan<'_>) {
+        use crate::c99::byte_loop::{Destination, Slice, Source};
+        let addr = |s: Slice| format!("__eb_obj_{}+{}", s.name, s.offset);
+        match (plan.dest, plan.source) {
+            (Destination::Port(a), source) => {
+                // LDIR would advance the destination after every write.
+                let step = self.fresh();
+                match source {
+                    Source::Bytes(s) => self.line("ld", format!("hl,{}", addr(s))),
+                    Source::Fill(n) => self.line("ld", format!("a,{n}")),
+                }
+                self.line("ld", format!("b,{}", plan.len));
+                self.label(&step);
+                if matches!(source, Source::Bytes(_)) {
+                    self.line("ld", "a,(hl)");
+                    self.line("inc", "hl");
+                }
+                self.line("ld", format!("({a}),a"));
+                self.line("djnz", step);
+            }
+            (Destination::Bytes(d), Source::Bytes(s)) => {
+                self.line("ld", format!("hl,{}", addr(s)));
+                self.line("ld", format!("de,{}", addr(d)));
+                self.line("ld", format!("bc,{}", plan.len));
+                self.line("ldir", "");
+            }
+            (Destination::Bytes(d), Source::Fill(n)) => {
+                let step = self.fresh();
+                self.line("ld", format!("hl,{}", addr(d)));
+                self.line("ld", format!("b,{}", plan.len));
+                self.label(&step);
+                self.line("ld", format!("(hl),{n}"));
+                self.line("inc", "hl");
+                self.line("djnz", step);
+            }
+        }
+        if let Some((local, value)) = plan.write_back {
+            self.line("ld", format!("a,{value}"));
+            self.line("ld", format!("({}),a", layout::local(self.function, local)));
+        }
+    }
+    fn function(&mut self, coalesce: bool) -> Result<String, String> {
+        let transfers = if coalesce {
+            crate::c99::byte_loop::plans(self.program, self.function)
+        } else {
+            BTreeMap::new()
+        };
         let rotation_plan = if self.rotate_fusion {
             rotate::plan(self.program, self.function, self.frame)
         } else {
@@ -2142,6 +2188,11 @@ impl Emitter<'_> {
             if let Some(plan) = switches.get(&at) {
                 self.switch_dispatch(plan, &mut switch_output);
                 skip_until = plan.end + 1;
+                continue;
+            }
+            if let Some(plan) = transfers.get(&at) {
+                self.byte_loop(plan);
+                skip_until = plan.end;
                 continue;
             }
             if self.fused_rotation(at, &rotation_plan) {
@@ -2242,6 +2293,12 @@ impl Emitter<'_> {
                 Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
                 Inst::Load { dst, address, .. } => self.load(*dst, *address),
                 Inst::Store { address, src, .. } => self.store(*address, *src),
+                Inst::Vram { .. } => {
+                    return Err(
+                        "CC8B_VIDEO_X16 needs the 6502 target; on Z80 supply eb_vram_bank instead"
+                            .into(),
+                    );
+                }
                 Inst::Fill {
                     address,
                     value,

@@ -91,6 +91,40 @@ overlap another span or omit callees elsewhere. Use it to locate expensive
 loops. Never add span totals together to estimate runtime. Keep these
 address-dependent measurements with the exact binary they describe.
 
+## Consecutive byte transfers
+
+The [whole-program loop selector](../../compiler/src/c99/byte_loop.rs) checks
+the unsigned bounds, induction variable, address expressions, memory effects,
+object extents and control-flow edges before either backend skips a loop.
+It restores the final counter if used. A forward overlapping copy can read
+bytes it just wrote, so preserving direction matters. On 6502 only disjoint
+copies or fills of up to 128 bytes can count down with `DEX / BPL`. A fixed
+volatile output port always gets exactly one unindexed store per iteration.
+A sequence of writes to one port cannot become a block copy.
+
+For `for (i = 0u; i < 16u; ++i) dst[i] = src[i];` with a local byte index
+and disjoint arrays, [the test](../../compiler/tests/byte_loop.rs) compares
+linked machine bytes with hand encodings. Costs include the return and
+assume no page crossings.
+
+| CPU | Code bytes | Executed instructions | Time |
+| --- | ---: | ---: | ---: |
+| 6502 indexed loop | 12 | 66 | 231 cycles |
+| Z80 block transfer | 12 | 20 | 371 T-states |
+
+The [video memory operations](../tools/CC8B.md#video-memory-transfers)
+preserve argument snapshots and block memory forwarding across a transfer.
+The X16 backend selects an absolute indexed load for a known buffer or a
+zero-page indirect load for a runtime pointer. Constant-size copies compare
+Y with the byte count. Variable-size copies count down in X while Y walks
+the source. Fills reuse the accumulator. A single byte needs no loop.
+
+For word subscripts, both backends can fold a constant bias into the linked
+base address. The 6502 can compute a single-use address directly in zero
+page. The Z80 can eliminate a second register-pair operation when the old
+pair and flags are dead. See the [6502](../../compiler/tests/relocated_index.rs)
+and [Z80](../../compiler/tests/z80_combine.rs) comparisons.
+
 ## 6502
 
 The current passes establish a correctness baseline: constant folding, typed

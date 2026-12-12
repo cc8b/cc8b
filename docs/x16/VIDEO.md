@@ -111,6 +111,46 @@ Set horizontal start and stop to 0 and 160 and vertical start and stop to
 24 and 216. With `DCSEL=0`, set both scale registers to 64. Verify the
 boundaries on the target, especially when rounding to register units.
 
+## Upload a run from C
+
+The [video memory intrinsics](../tools/CC8B.md#video-memory-transfers) write
+a run of bytes. For example, to send a prepared row of 40 two-byte entries
+and clear the remaining 24 cells of a 64-cell map row at `$16000`, use
+
+```c
+#include <stdint.h>
+#include <cc8b_video.h>
+uint8_t row[80];
+
+void send_row(void)
+{
+    eb_vram_copy(1u, 0x6000u, row, 80u);
+    eb_vram_fill(1u, 0x6050u, 0u, 48u);
+}
+```
+
+Compile the snippet as `row.c` from the project root.
+
+```sh
+compiler/target/release/cc8b --whole-program --target 6502 \
+  -DCC8B_VIDEO_X16 --entry send_row row.c -o row.asm
+```
+
+Use bank 0 or 1. Before calling, select address generator 0, turn off FX
+and ensure the source RAM stays mapped. Keep interrupt handlers and other
+users off that generator for the entire transfer. Each nonempty call sets
+[ADDR0 and its unit increment][ports], writes DATA0 once per byte and
+leaves ADDR0 advanced. It leaves CTRL and ADDR1 alone. A count of zero
+performs no register access. Split at bank boundaries and after 255 bytes.
+
+For a 16-byte aligned-source example in
+[`video.rs`](../../compiler/tests/video.rs), the linked routine including
+setup and return is 29 bytes and runs in 265 cycles without page crossings.
+Measure the actual row with its source alignment and branch placement.
+For isolated cells, compare the cost of address setup with combining nearby
+changes into one run. Test a write across a page boundary in each bank and
+check guard bytes on either side in a live VRAM dump.
+
 ## Update and verify
 
 1. Hide the layers and sprites during setup. Upload art and palette once,

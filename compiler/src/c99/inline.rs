@@ -36,6 +36,7 @@ fn candidate(function: &Function) -> bool {
                 | Inst::Contract { .. }
                 | Inst::Guard { .. }
                 | Inst::Trap { .. }
+                | Inst::Vram { .. }
                 | Inst::Fill { .. }
                 | Inst::WideningMul { .. }
                 | Inst::BcdAdd { .. }

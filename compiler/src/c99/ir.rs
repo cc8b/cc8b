@@ -121,6 +121,13 @@ pub enum Inst {
         src: ValueId,
         volatile: bool,
     },
+    /// Consecutive video writes. Snapshot bank, offset, CPU source pointer
+    /// (or repeated byte for a fill) and byte count before the first access.
+    /// Zero count touches neither the device nor the source.
+    Vram {
+        args: [ValueId; 4],
+        fill: bool,
+    },
     /// Store `count` copies of one byte at ascending 16-bit addresses. Inputs
     /// are snapshots; count zero accesses no memory. This is nonvolatile and
     /// has no C-library dependency or implied alignment requirement.

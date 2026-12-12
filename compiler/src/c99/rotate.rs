@@ -25,6 +25,7 @@ pub(super) fn recognize(function: &mut Function) {
                 | Inst::Branch { .. }
                 | Inst::Call { .. }
                 | Inst::Store { .. }
+                | Inst::Vram { .. }
                 | Inst::Fill { .. }
                 | Inst::Load { volatile: true, .. }
                 | Inst::Contract { .. }

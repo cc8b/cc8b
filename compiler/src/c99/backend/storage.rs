@@ -192,7 +192,8 @@ pub(super) fn load(
                     }
                 }
             }
-            Inst::Fill { .. }
+            Inst::Vram { .. }
+            | Inst::Fill { .. }
             | Inst::Call { .. }
             | Inst::Label(_)
             | Inst::Jump(_)

@@ -2,6 +2,7 @@
 //! aggregate storage and a call ABI, and never executes an interpreter at run
 //! time. Its conservative first passes share machine-code correctness tests.
 pub mod backend;
+pub(crate) mod byte_loop;
 pub mod frontend;
 pub mod ir;
 pub mod link;

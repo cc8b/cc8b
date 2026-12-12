@@ -325,3 +325,89 @@ fn changing_instruction_lengths_rechecks_jr_and_djnz_boundaries() {
         }
     }
 }
+
+#[test]
+fn biased_index_matches_one_relocated_add_for_every_word() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (pair, arithmetic, offset) in [
+        ("de", "or a\nsbc hl,de", -17408i32),
+        ("bc", "add hl,bc", 17408),
+    ] {
+        let source = format!("ld hl,(INPUT)\nld {pair},17408\n{arithmetic}\nld {pair},OUTPUT+3\nadd hl,{pair}\nld (OUTPUT),hl\nret\n");
+        let hand = format!(
+            "ld hl,(INPUT)\nld {pair},OUTPUT{:+}\nadd hl,{pair}\nld (OUTPUT),hl\nret\n",
+            offset + 3
+        );
+        let optimized = optimized(&source, &slots, true);
+        let (mut raw, before) = fixture.assemble("bias", &source, &slots);
+        let (mut selected, after) = fixture.assemble("fold", &optimized, &slots);
+        let (mut expected, hand_size) = fixture.assemble("one-add", &hand, &slots);
+        assert_eq!(after, hand_size, "{optimized}");
+        assert!(after < before);
+        for word in 0..=u16::MAX {
+            for cpu in [&mut raw, &mut selected, &mut expected] {
+                cpu.memory[0x9000..0x9002].copy_from_slice(&word.to_le_bytes());
+                cpu.call(0x4000).unwrap();
+            }
+            equal(&raw, &selected);
+            equal(&selected, &expected);
+        }
+        assert_eq!((selected.steps, selected.cycles), (5, 63));
+        assert_eq!(selected.cycles, expected.cycles);
+        assert_eq!(
+            raw.cycles - selected.cycles,
+            if pair == "de" { 29 } else { 21 }
+        );
+    }
+}
+
+#[test]
+fn immediate_words_and_low_first_stores_match_the_hand_bus_trace() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let source="ld a,205\nld l,a\nld a,171\nld h,a\nld (OUTPUT+2),hl\nld a,127\nld (__eb_obj_port),a\nld a,192\nld (__eb_obj_port+1),a\nld a,0\nld (OUTPUT+4),a\nret\n";
+    let hand =
+        "ld hl,43981\nld (OUTPUT+2),hl\nld hl,49279\nld (OUTPUT),hl\nxor a\nld (OUTPUT+4),a\nret\n";
+    let optimized = optimized(source, &slots, true);
+    let assemble = |name: &str, code: &str| {
+        fixture.assemble(name, &format!("__eb_obj_port EQU OUTPUT\n{code}"), &slots)
+    };
+    let (mut raw, before) = assemble("setup", source);
+    let (mut selected, after) = assemble("setup-opt", &optimized);
+    let (mut expected, hand_size) = assemble("setup-hand", hand);
+    for cpu in [&mut raw, &mut selected, &mut expected] {
+        cpu.call(0x4000).unwrap();
+    }
+    equal(&raw, &selected);
+    equal(&selected, &expected);
+    assert_eq!(after, hand_size, "{optimized}");
+    assert_eq!((before, raw.cycles), (25, 108));
+    assert_eq!((after, selected.steps, selected.cycles), (17, 7, 79));
+    assert_eq!(selected.cycles, expected.cycles);
+}
+
+#[test]
+fn live_flags_registers_and_control_flow_block_constant_fusion() {
+    let slots = Slots::new();
+    let bias = "ld hl,(INPUT)\nld de,17408\nor a\nsbc hl,de\nld de,OUTPUT\nadd hl,de\n";
+    for suffix in [
+        "push af\npop bc\nld (OUTPUT+2),bc",
+        "ld (OUTPUT+2),de",
+        "jr z,end\nld (OUTPUT+2),a\nend:",
+    ] {
+        let selected = optimized(
+            &format!("{bias}{suffix}\nld (OUTPUT),hl\nret\n"),
+            &slots,
+            true,
+        );
+        assert!(selected.contains("sbc hl,de"), "{selected}");
+    }
+    let live = optimized("ld a,(INPUT)\ncp 4\nld a,0\nld l,a\nld h,a\npush af\npop de\nld (OUTPUT+2),de\nld (OUTPUT),hl\nret\n",&slots,true);
+    assert!(!live.contains("xor a"), "{live}");
+    for suffix in ["ld (OUTPUT),hl", "ld (OUTPUT),a"] {
+        let source=format!("ld hl,(INPUT)\nld a,3\nld (__eb_obj_port),a\nld a,4\nld (__eb_obj_port+1),a\n{suffix}\nret\n");
+        let code = optimized(&source, &slots, true);
+        assert!(code.contains("ld (__eb_obj_port),a"), "{code}");
+    }
+}

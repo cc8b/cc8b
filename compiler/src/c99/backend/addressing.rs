@@ -375,6 +375,7 @@ fn barrier(inst: &Inst) -> bool {
     matches!(
         inst,
         Inst::Store { .. }
+            | Inst::Vram { .. }
             | Inst::Fill { .. }
             | Inst::Call { .. }
             | Inst::Label(_)
@@ -386,6 +387,93 @@ fn barrier(inst: &Inst) -> bool {
             | Inst::Return(_)
             | Inst::Load { volatile: true, .. }
     )
+}
+
+/// After absolute,Y selection, form a single-use full-width pointer directly
+/// in zero page. For table[word - bias] the relocation is table - bias, so
+/// there is just one word addition and no intermediate pointer spill. Keep
+/// the actual (zp),Y access and its bus behavior, even for volatile objects.
+pub(super) fn relocate_words(
+    f: &Function,
+    known: &mut [Option<Known>],
+    count: &[usize],
+    address_taken: &[bool],
+    uses: &[Vec<usize>],
+) {
+    let mut defs = vec![None; known.len()];
+    let word = |v: ValueId| f.values[v].size == 2 && count[v] == 1 && !address_taken[v];
+    for (at, inst) in f.instructions.iter().enumerate() {
+        if let Some(dst) = destination(inst) {
+            defs[dst] = Some(at);
+        }
+        let Inst::Binary {
+            dst,
+            op: Binary::Add,
+            lhs,
+            rhs,
+        } = *inst
+        else {
+            continue;
+        };
+        if known[dst].is_some() || !word(dst) || !word(lhs) || !word(rhs) {
+            continue;
+        }
+        let [end] = uses[dst][..] else { continue };
+        if end <= at || f.instructions[at + 1..end].iter().any(barrier) {
+            continue;
+        }
+        match f.instructions[end] {
+            Inst::Load { address, .. } if address == dst => (),
+            Inst::Store { address, src, .. } if address == dst && src != dst => (),
+            _ => continue,
+        }
+        let (name, offset, index) = match (&known[lhs], &known[rhs]) {
+            (Some(Known::Address(name, offset)), None | Some(Known::Storage(_))) => {
+                (name.clone(), *offset, rhs)
+            }
+            (None | Some(Known::Storage(_)), Some(Known::Address(name, offset))) => {
+                (name.clone(), *offset, lhs)
+            }
+            _ => continue,
+        };
+        // Walk back through unsigned word arithmetic, including the IR's
+        // unit scale for a byte subscript. Only defer a single-use snapshot
+        // across straight-line instructions that cannot modify its backing.
+        let mut adjustment = offset as u16;
+        let mut source = index;
+        let mut consumer = at;
+        for _ in 0..8 {
+            let Some(start) = defs[source] else { break };
+            if uses[source] != [consumer]
+                || known[source].is_some()
+                || start >= consumer
+                || f.instructions[start + 1..consumer].iter().any(barrier)
+            {
+                break;
+            }
+            let Inst::Binary { op, lhs, rhs, .. } = f.instructions[start] else {
+                break;
+            };
+            let (base, bias) = match (op, &known[lhs], &known[rhs]) {
+                (Binary::Mul, _, Some(Known::Constant(1))) => (lhs, 0),
+                (Binary::Mul, Some(Known::Constant(1)), _) => (rhs, 0),
+                (Binary::Add, _, Some(Known::Constant(n))) => (lhs, *n as u16),
+                (Binary::Add, Some(Known::Constant(n)), _) => (rhs, *n as u16),
+                (Binary::Sub, _, Some(Known::Constant(n))) => (lhs, (*n as u16).wrapping_neg()),
+                _ => break,
+            };
+            if !word(base) || !matches!(known[base], None | Some(Known::Storage(_))) {
+                break;
+            }
+            known[source] = Some(Known::Offset(base, bias));
+            adjustment = adjustment.wrapping_add(bias);
+            source = base;
+            consumer = start;
+        }
+        // Word arithmetic wraps modulo 2^16. A signed relocation keeps
+        // linker expressions small even for a negative array bias.
+        known[dst] = Some(Known::Relocated(name, i32::from(adjustment as i16), source));
+    }
 }
 
 impl Emitter<'_> {

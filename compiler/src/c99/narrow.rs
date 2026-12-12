@@ -160,6 +160,11 @@ pub(super) fn narrow(function: &mut Function) -> bool {
                 Inst::Branch { condition, .. }
                 | Inst::Contract { condition, .. }
                 | Inst::Guard { condition, .. } => use_bytes(*condition, original[*condition].size),
+                Inst::Vram { args, .. } => {
+                    for arg in args {
+                        use_bytes(*arg, original[*arg].size);
+                    }
+                }
                 Inst::Call { args, .. } => {
                     for arg in args {
                         use_bytes(*arg, original[*arg].size);
