@@ -15,6 +15,12 @@ same CPU. Look for unnecessary loads, stores or wider arithmetic. Save a
 small C example and the expected instruction sequence as a regression test
 when fixing the compiler.
 
+**Function costs** follows the visible assembly, including O0 and builds
+without contracts. Compare code bytes and instruction counts separately.
+Each emitted instruction counts once, even inside a loop. The timing column
+shows 6502 cycles or Z80 T-states including the return. For **dynamic**
+entries, measure the paths you care about on the target.
+
 When translating from Z80, check the generated Z80 against the original
 listing before changing targets. Load **Contract effects** to compare
 the same optimization level with and without range information. Try

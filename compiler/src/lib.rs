@@ -8,8 +8,10 @@ pub mod lexer;
 pub mod machine;
 pub mod mos6502;
 pub mod opt;
+mod outline;
 pub mod parser;
 pub mod pipeline;
+pub mod profile;
 pub mod search;
 pub mod z80;
 

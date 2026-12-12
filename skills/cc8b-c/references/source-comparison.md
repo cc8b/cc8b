@@ -124,3 +124,14 @@ storage and to vary optimization and debug settings.
 6. Only the destination build establishes whether the port fits. Measure
    its actual clock, available memory, interrupts, adapter work and busiest
    tick. Never extrapolate 6502 cycles from a Z80 size ratio or clock ratio.
+
+## Preserve a measured size and timing choice
+
+Compare default, `--outline`, and `--outline --profile-use` whole-program
+builds with identical roots and traces. Count the extra calls inside loops.
+Use exclusive time on each CPU to [train and reduce the profile](../../../docs/internals/CODEGEN.md#training-an-embedded-profile).
+Keep only the target and the retained function names in the
+[C comment](../../../docs/tools/CC8B.md#embedded-profiles). Keep counts
+and branch addresses in build reports. Rebuild from the C file, compare
+the linked bytes with the selected image and verify peak time on a second
+trace. A trace cannot prove a contract or justify removing an unobserved path.

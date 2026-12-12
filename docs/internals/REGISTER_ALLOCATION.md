@@ -44,12 +44,13 @@ it neither isolates promotion's savings nor reaches the hand-code optimum.
 The branch and loop corpus shrank from 276 to 248 bytes with allocation enabled.
 The bounded-global field kernel improves from the prior 86 bytes / 143 cycles
 to 47 / 99, versus 40 / 90 handwritten (routine cycles, excluding the thunk).
-An existing outlined volatile-store corpus now exactly matches its independent
-handwritten implementation: 86 total bytes and 42–44 cycles per call. Its
-unoutlined version uses 166 bytes and 30–32 cycles. All observable writes stay
-in order. The aggregate-copy pass separately matches a handwritten fixed-copy
-routine and its helper at 44 total bytes / 553 cycles, versus 65 / 1,100 with
-an intermediate snapshot.
+In the eight-entry volatile-store test, outlining reduces 166 bytes to 82
+and increases the cost per call from 30–32 to 45–47 cycles. The handwritten
+version uses 86 bytes and 42–44 cycles. Sharing the final store saves four
+bytes across eight sites and costs one extra JMP per call. All observable
+writes stay in order. The aggregate-copy pass separately matches a handwritten
+fixed-copy routine and its helper at 44 total bytes / 553 cycles, versus
+65 / 1,100 with an intermediate snapshot.
 
 | Kernel | Baseline | X/Y only | Final | Independent best-order hand |
 | --- | --- | --- | --- | --- |

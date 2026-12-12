@@ -81,10 +81,7 @@ function updateControls() {
   $("pipeline-target").textContent = cpu;
   $("assembly-title").textContent = `${cpu} assembly`;
   $("assembly-format").textContent = `${z80 ? "Pasmo" : "ca65"} · little endian`;
-  $("cost-summary").textContent = z80
-    ? "Z80 code, static frames and argument sizes."
-    : "Final instruction bytes, static timing, and zero-page usage.";
-  $("cycles-heading").hidden = z80;
+  $("cycles-heading").textContent = z80 ? "T-states" : "Cycles";
   $("selection-heading").hidden = z80;
   $("storage-heading").textContent = z80 ? "Frame" : "Scratch";
   for (const section of ["help", "note"]) {
@@ -101,6 +98,8 @@ function switchTarget() {
   $("assembly-size").textContent = "No output yet";
   $("copy-assembly").disabled = $("download-assembly").disabled = true;
   $("assembly-mode").replaceChildren(new Option("Selected output", "output"));
+  $("results-title").textContent = "Function costs";
+  document.querySelectorAll(".contract-column, .baseline-column").forEach((th) => { th.hidden = true; });
   $("function-stats").replaceChildren();
   $("totals").replaceChildren();
   $("baseline-note").hidden = true;
@@ -162,6 +161,7 @@ function showAssembly() {
   pane.scrollLeft = 0;
   const storage = z80 ? `${formatNumber(output.ram_bytes)} RAM B` : `${formatNumber(output.data_bytes)} data B`;
   $("assembly-size").textContent = `${formatNumber(codeBytes(output))} code B · ${storage}`;
+  showStats(output);
 }
 function contractDelta(selected, without) {
   if (selected == null || without == null) return "—";
@@ -203,11 +203,16 @@ function showContracts() {
     }
   }
 }
-function showStats() {
+function showStats(output) {
   const z80 = result.target === "z80";
-  const functions = result.output.functions;
-  const baseline = result.baseline?.functions;
-  const without = result.contracts?.without?.functions;
+  const functions = output.functions;
+  // Keep byte deltas relative to the selected build. Alternate listings
+  // have their own timing, function set and storage requirements.
+  const selected = output === result.output;
+  const baseline = selected && result.baseline?.functions;
+  const without = selected && result.contracts?.without?.functions;
+  const modeName = $("assembly-mode").selectedOptions[0].textContent;
+  $("results-title").textContent = selected ? "Function costs" : `Function costs · ${modeName}`;
   document.querySelectorAll(".contract-column").forEach((element) => { element.hidden = !without; });
   document.querySelectorAll(".baseline-column").forEach((element) => { element.hidden = !baseline; });
   const body = $("function-stats");
@@ -219,7 +224,13 @@ function showStats() {
     button.title = `Use ${fn.name} as the entry root`;
     button.addEventListener("click", () => { $("roots").value = fn.name; changed(); toast(`Entry root: ${fn.name}`); });
     name.append(button);
-    row.append(name, text("td", formatNumber(fn.bytes), "numeric"));
+    const time = z80 ? fn.t_states : fn.cycles;
+    const dynamic = time == null && fn.instructions != null;
+    const timing = text("td", dynamic ? "dynamic" : formatNumber(time), dynamic ? "numeric dynamic" : "numeric");
+    timing.title = dynamic ? "Run representative inputs to measure this function."
+      : time == null ? "Timing unavailable." : "Static timing includes the return instruction.";
+    row.append(name, text("td", formatNumber(fn.bytes), "numeric"),
+      text("td", formatNumber(fn.instructions), "numeric"), timing);
     if (without) {
       const other = without.find((f) => f.name === fn.name);
       const delta = fn.bytes != null && other?.bytes != null ? fn.bytes - other.bytes : 0;
@@ -236,9 +247,7 @@ function showStats() {
     if (z80) {
       row.append(text("td", `${fn.frame_bytes} B`, "numeric"), text("td", `${fn.arguments} B`, "numeric"));
     } else {
-      const cycles = text("td", fn.cycles === null ? "dynamic" : fn.cycles.toLocaleString(), `numeric ${fn.cycles === null ? "dynamic" : ""}`);
-      cycles.title = fn.cycles === null ? "Static timing is unknown. Execute with representative inputs to measure cycles." : "Static cycles include the return instruction.";
-      row.append(cycles, text("td", `${fn.scratch} B`, "numeric"), text("td", `${fn.arguments} B`, "numeric"));
+      row.append(text("td", `${fn.scratch} B`, "numeric"), text("td", `${fn.arguments} B`, "numeric"));
       const selection = text("td", fn.selection, "selection-name");
       const candidate = text("span", `${fn.candidate} / ${fn.candidates - 1}`, "candidate-tag");
       candidate.title = `Selected candidate ${fn.candidate}; ${fn.candidates} available (indices 0–${fn.candidates - 1})`;
@@ -249,13 +258,13 @@ function showStats() {
   }
   if (!functions.length) {
     const cell = text("td", "No reachable functions were emitted.", "empty-cell");
-    cell.colSpan = (z80 ? 4 : 6) + (baseline ? 2 : 0) + (without ? 2 : 0);
+    cell.colSpan = document.querySelectorAll("#cost-headings th:not([hidden])").length;
     const row = document.createElement("tr"); row.append(cell); body.append(row);
   }
   $("totals").replaceChildren();
-  const totals = [[functions.length, functions.length === 1 ? "function" : "functions"], [codeBytes(result.output), "code B"],
-    [result.output.data_bytes, z80 ? "object B" : "data B"]];
-  if (z80) totals.push([result.output.ram_bytes, "static RAM B"]);
+  const totals = [[functions.length, functions.length === 1 ? "function" : "functions"], [codeBytes(output), "code B"],
+    [output.data_bytes, z80 ? "object B" : "data B"]];
+  if (z80) totals.push([output.ram_bytes, "static RAM B"]);
   for (const [number, label] of totals) {
     const item = document.createElement("span"); item.append(text("strong", formatNumber(number)), document.createTextNode(label)); $("totals").append(item);
   }
@@ -307,7 +316,7 @@ async function compile() {
     $("copy-assembly").disabled = false;
     $("download-assembly").disabled = false;
     $("version").textContent = `v${result.version}`;
-    showContracts(); showAssembly(); showStats();
+    showContracts(); showAssembly();
     markStale(signature() !== lastCompiled);
     $("compile-time").textContent = `${result.elapsed_ms} ms · compiler time`;
     status(signature() === lastCompiled ? "Compilation complete" : "Compilation complete · newer edits not compiled", signature() === lastCompiled ? "success" : "idle");

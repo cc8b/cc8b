@@ -224,7 +224,7 @@ impl Candidate {
 /// Size the native addressing mode, including ca65's zero-page selection.
 /// Absolute,Y accumulator operations have no zero-page encoding; only LDX/STX
 /// can use zero-page,Y. Counting those as two bytes would bias the table trial.
-fn instruction_bytes(code: &str) -> Option<usize> {
+pub(super) fn instruction_bytes(code: &str) -> Option<usize> {
     let (op, operand) = code
         .split_once(char::is_whitespace)
         .map_or((code, ""), |(op, operand)| (op, operand.trim()));
@@ -364,6 +364,13 @@ fn instruction_bytes(code: &str) -> Option<usize> {
 /// alignments fit in a byte, so their power-of-two boundaries divide that base.
 /// Other syntax fails closed; no code/data payload is silently omitted.
 pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
+    let (code, image, _) = image_stats(text)?;
+    Some((code, image))
+}
+
+/// CODE bytes, aligned image bytes and static instruction count.
+pub fn image_stats(text: &str) -> Option<(usize, usize, usize)> {
+    let mut instructions = 0;
     let mut segment = "";
     let (mut code_size, mut rodata_size, mut rodata_align) = (0usize, 0usize, 1usize);
     for line in text.lines() {
@@ -380,6 +387,7 @@ pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
         }
         if segment == "\"CODE\"" {
             code_size += instruction_bytes(line)?;
+            instructions += 1;
             continue;
         }
         if let Some(n) = line.strip_prefix(".align ") {
@@ -400,6 +408,7 @@ pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
     Some((
         code_size,
         code_size.next_multiple_of(rodata_align) + rodata_size,
+        instructions,
     ))
 }
 

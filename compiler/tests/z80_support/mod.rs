@@ -44,6 +44,11 @@ pub struct Cpu {
     pub accesses: Vec<Access>,
     /// Optional cumulative T-states at each opcode PC; calls never reset it.
     pub profile_cycles: Option<Box<[u64]>>,
+    /// Completed instructions at each opcode PC, including each block repeat.
+    pub profile_hits: Option<Box<[u64]>>,
+    /// Taken direct JR/JP, DJNZ and repeating LDIR/LDDR edges. Unconditional
+    /// jumps always count. Calls, returns and indirect jumps are excluded.
+    pub profile_taken: Option<Box<[u64]>>,
     profiling_enabled: bool,
 }
 
@@ -75,6 +80,8 @@ impl Cpu {
             traced: vec![],
             accesses: vec![],
             profile_cycles: None,
+            profile_hits: None,
+            profile_taken: None,
             profiling_enabled: false,
         };
         cpu.add_code(image, origin);
@@ -420,7 +427,8 @@ impl Cpu {
                     | (sum & 8)
                     | ((sum & 2) << 4);
                 if op & 16 != 0 && self.bc() != 0 {
-                    self.pc = self.pc.wrapping_sub(2);
+                    let start = self.pc.wrapping_sub(2);
+                    self.direct_jump(start, start);
                     self.cycles += 21;
                 } else {
                     self.cycles += 16;
@@ -543,17 +551,28 @@ impl Cpu {
     pub fn enable_profile(&mut self, enabled: bool) {
         if enabled && self.profile_cycles.is_none() {
             self.profile_cycles = Some(vec![0u64; 65536].into_boxed_slice());
+            self.profile_hits = Some(vec![0u64; 65536].into_boxed_slice());
+            self.profile_taken = Some(vec![0u64; 65536].into_boxed_slice());
         }
         self.profiling_enabled = enabled;
     }
-    pub fn step(&mut self) -> Result<(), String> {
-        let pc = self.pc;
-        let before = self.cycles;
-        let result = self.execute_instruction();
+    // Record the actual decision. A taken jump to the next instruction is
+    // indistinguishable from fallthrough if we only compare PC values.
+    fn direct_jump(&mut self, start: u16, target: u16) {
+        self.pc = target;
         if self.profiling_enabled {
-            self.profile_cycles.as_mut().unwrap()[usize::from(pc)] += self.cycles - before;
+            self.profile_taken.as_mut().unwrap()[usize::from(start)] += 1;
         }
-        result
+    }
+    pub fn step(&mut self) -> Result<(), String> {
+        let pc = usize::from(self.pc);
+        let before = self.cycles;
+        self.execute_instruction()?;
+        if self.profiling_enabled {
+            self.profile_cycles.as_mut().unwrap()[pc] += self.cycles - before;
+            self.profile_hits.as_mut().unwrap()[pc] += 1;
+        }
+        Ok(())
     }
     fn execute_instruction(&mut self) -> Result<(), String> {
         let start = self.pc;
@@ -648,7 +667,7 @@ impl Cpu {
         if op & 0xc7 == 0xc2 {
             let address = self.fetch_word()?;
             if self.condition((op >> 3) & 7) {
-                self.pc = address;
+                self.direct_jump(start, address);
             }
             self.cycles += 10;
             return Ok(());
@@ -727,7 +746,7 @@ impl Cpu {
                     op == 0x18 || self.condition((op >> 3) - 4)
                 };
                 if taken {
-                    self.pc = self.pc.wrapping_add_signed(i16::from(displacement));
+                    self.direct_jump(start, self.pc.wrapping_add_signed(i16::from(displacement)));
                 }
                 self.cycles += if op == 0x10 {
                     if taken {
@@ -781,7 +800,8 @@ impl Cpu {
                 self.cycles += 4;
             }
             0xc3 => {
-                self.pc = self.fetch_word()?;
+                let address = self.fetch_word()?;
+                self.direct_jump(start, address);
                 self.cycles += 10;
             }
             0xc9 => {
@@ -1111,8 +1131,11 @@ mod tests {
     #[test]
     fn optional_profiling_counts_only_opcode_pcs_and_survives_calls() {
         let mut cpu = Cpu::new(&[0x3e, 7, 0x3c, 0xc9], 0x4000);
+        cpu.enable_profile(false);
         cpu.call(0x4000).unwrap();
         assert!(cpu.profile_cycles.is_none());
+        assert!(cpu.profile_hits.is_none());
+        assert!(cpu.profile_taken.is_none());
         cpu.enable_profile(true);
         cpu.call(0x4000).unwrap();
         cpu.call(0x4000).unwrap();
@@ -1129,6 +1152,89 @@ mod tests {
             &cpu.profile_cycles.as_ref().unwrap()[0x4000..0x4004],
             &[21, 0, 12, 30]
         );
+        assert_eq!(&cpu.profile_hits.unwrap()[0x4000..0x4004], &[3, 0, 3, 3]);
+        assert_eq!(cpu.profile_taken.unwrap().iter().sum::<u64>(), 0);
+    }
+    #[test]
+    fn profiling_distinguishes_taken_from_fallthrough_at_the_same_pc() {
+        // All twelve conditional JR/JP forms target the next instruction.
+        // JP cc also takes the same time for both outcomes.
+        let mut code = Vec::new();
+        let mut sites = Vec::new();
+        for (i, flag) in [Z, Z, C, C, PV, PV, S, S].into_iter().enumerate() {
+            let opcode_bits = (i as u8) << 3;
+            let pc = 0x4000 + code.len();
+            sites.push((pc, flag, i % 2 != 0, 3));
+            code.push(0xc2 | opcode_bits);
+            code.extend_from_slice(&((pc + 3) as u16).to_le_bytes());
+            if i < 4 {
+                sites.push((pc + 3, flag, i % 2 != 0, 2));
+                code.extend_from_slice(&[0x20 | opcode_bits, 0]);
+            }
+        }
+        let mut cpu = Cpu::new(&code, 0x4000);
+        cpu.enable_profile(true);
+        for (pc, flag, set, len) in sites {
+            let mut taken = 0;
+            for flags in 0..=255 {
+                cpu.pc = pc as u16;
+                cpu.f = flags;
+                cpu.step().unwrap();
+                taken += u64::from((flags & flag != 0) == set);
+                assert_eq!(usize::from(cpu.pc), pc + len);
+                assert_eq!(cpu.profile_taken.as_ref().unwrap()[pc], taken);
+            }
+            assert_eq!(cpu.profile_hits.as_ref().unwrap()[pc], 256);
+            let cycles = if len == 3 { 256 * 10 } else { 128 * (7 + 12) };
+            assert_eq!(cpu.profile_cycles.as_ref().unwrap()[pc], cycles);
+        }
+    }
+    #[test]
+    fn profiling_counts_loop_trips_and_direct_jumps_across_pause() {
+        // B starts at zero, so DJNZ iterates 256 times. CALL, RET and JP (HL)
+        // must not look like loop edges, even when their target is backward.
+        let code = [
+            0x06, 0, 0x10, 0xfe, // LD B,0 / DJNZ self
+            0x18, 0, 0xc3, 9, 0x40, // JR next / JP next
+            0xcd, 13, 0x40, 0xc9, // CALL sub / RET
+            0x21, 12, 0x40, 0xe9, // sub: LD HL,ret / JP (HL)
+        ];
+        let mut cpu = Cpu::new(&code, 0x4000);
+        for enabled in [true, false, true] {
+            cpu.enable_profile(enabled);
+            cpu.call(0x4000).unwrap();
+        }
+        let hits = cpu.profile_hits.unwrap();
+        let taken = cpu.profile_taken.unwrap();
+        let cycles = cpu.profile_cycles.unwrap();
+        assert_eq!(hits[0x4002], 2 * 256);
+        assert_eq!(taken[0x4002], 2 * 255);
+        assert_eq!(cycles[0x4002], 2 * (255 * 13 + 8));
+        assert_eq!(taken[0x4004], 2);
+        assert_eq!(taken[0x4006], 2);
+        assert_eq!(taken.iter().sum::<u64>(), 2 * (255 + 2));
+        assert_eq!(hits.iter().sum::<u64>(), 2 * cpu.steps as u64);
+        assert_eq!(cycles.iter().sum::<u64>(), 2 * cpu.cycles);
+    }
+    #[test]
+    fn profiling_counts_block_transfer_repeats_at_the_prefix() {
+        for op in [0xa0, 0xa8, 0xb0, 0xb8] {
+            let mut cpu = Cpu::new(&[0xed, op], 0x4000);
+            cpu.set_bc(3);
+            cpu.set_de(0x8002);
+            cpu.allow_memory(0x8000, 5);
+            cpu.enable_profile(true);
+            while cpu.pc == 0x4000 {
+                cpu.step().unwrap();
+            }
+            let repeats = if op & 16 == 0 { 0 } else { 2 };
+            assert_eq!(
+                &cpu.profile_hits.unwrap()[0x4000..0x4002],
+                &[repeats + 1, 0]
+            );
+            assert_eq!(&cpu.profile_taken.unwrap()[0x4000..0x4002], &[repeats, 0]);
+            assert_eq!(cpu.profile_cycles.unwrap()[0x4000], 21 * repeats + 16);
+        }
     }
     #[test]
     fn stack_and_page_crossing_word_bus_order_is_explicit() {

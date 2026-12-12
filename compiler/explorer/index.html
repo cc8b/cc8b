@@ -22,6 +22,7 @@
       <p>Choose a target to recompile the same C source for another CPU. The local Rust compiler produces an assembly listing. It never runs the generated program.</p>
       <p id="help-6502"><strong>NMOS 6502</strong> uses the byte and word kernel compiler. Enter with the decimal flag clear. <strong>Best size</strong> ranks code bytes first. <strong>Fastest</strong> prefers known cycle counts. <strong>Generic</strong> disables competing instruction choices. Candidate numbers are local to each function, so select a single entry root to try one.</p>
       <p id="help-z80" hidden><strong>Z80</strong> uses the whole-program compiler. The Pasmo listing opens at the code section. Scroll up to inspect the memory layout and down for constants. Copy and download include the full listing. Frames on separate call paths can share RAM.</p>
+      <p><strong>Function costs</strong> follows the visible assembly. Code bytes measure space. Instructions count each emitted instruction once, including all paths through a branch. Timing uses 6502 cycles or Z80 T-states and includes the return. A <strong>dynamic</strong> entry means a single static time is unavailable.</p>
       <p>Load <strong>Contract effects</strong> to compare the same program with and without assumptions, assertions and proofs. <strong>Checked division · Z80</strong> shows how checking a range can eliminate a larger division routine.</p>
       <p>Blank <strong>Entry roots</strong> selects <code>main</code> when present, otherwise every definition. Separate multiple roots with commas. This browser saves your source and settings. Loading an example asks before replacing your work.</p>
       <p><kbd>⌘ / Ctrl</kbd> + <kbd>Enter</kbd> compiles. <kbd>Tab</kbd> and <kbd>Shift</kbd> + <kbd>Tab</kbd> indent. <kbd>Esc</kbd> then <kbd>Tab</kbd> leaves the editor. Sources are limited to 64 KiB, 8,192 tokens, and 128 nesting levels.</p>
@@ -62,11 +63,28 @@
     </section>
     <section id="diagnostics" class="diagnostics" hidden aria-labelledby="diagnostic-title"><div><h2 id="diagnostic-title">Compilation needs attention</h2><button id="jump-error" class="quiet-button" hidden>Go to source</button></div><pre id="diagnostic-message"></pre></section>
     <section class="results" aria-labelledby="results-title">
-      <header class="results-header"><div><h2 id="results-title">Function costs</h2><p id="cost-summary">Final instruction bytes, static timing, and zero-page usage.</p></div><div class="totals" id="totals"><span>Compile to see measurements</span></div></header>
-      <div class="table-scroll"><table><thead><tr><th scope="col">Function</th><th scope="col" class="numeric">Code bytes</th><th scope="col" class="numeric contract-column" hidden>Without contracts</th><th scope="col" class="numeric contract-column" hidden>Effect of contracts</th><th scope="col" class="numeric baseline-column">O0 bytes</th><th scope="col" class="numeric baseline-column">Saved vs O0</th><th scope="col" class="numeric" id="cycles-heading">Cycles</th><th scope="col" class="numeric" id="storage-heading">Scratch</th><th scope="col" class="numeric">Arguments</th><th scope="col" id="selection-heading">Selected lowering</th></tr></thead><tbody id="function-stats"><tr><td colspan="8" class="empty-cell">Your compiled functions will appear here.</td></tr></tbody></table></div>
+      <header class="results-header"><div><h2 id="results-title">Function costs</h2><p id="cost-summary">Each instruction counts once in the listing. Dynamic timing requires an execution trace.</p></div><div class="totals" id="totals"><span>Compile to see measurements</span></div></header>
+      <div class="table-scroll">
+        <table>
+          <thead><tr id="cost-headings">
+            <th scope="col">Function</th>
+            <th scope="col" class="numeric">Code bytes</th>
+            <th scope="col" class="numeric">Instructions</th>
+            <th scope="col" class="numeric" id="cycles-heading">Cycles</th>
+            <th scope="col" class="numeric contract-column" hidden>Without contracts</th>
+            <th scope="col" class="numeric contract-column" hidden>Effect of contracts</th>
+            <th scope="col" class="numeric baseline-column">O0 bytes</th>
+            <th scope="col" class="numeric baseline-column">Saved vs O0</th>
+            <th scope="col" class="numeric" id="storage-heading">Scratch</th>
+            <th scope="col" class="numeric">Arguments</th>
+            <th scope="col" id="selection-heading">Selected lowering</th>
+          </tr></thead>
+          <tbody id="function-stats"><tr><td colspan="9" class="empty-cell">Your compiled functions will appear here.</td></tr></tbody>
+        </table>
+      </div>
       <p id="baseline-note" class="baseline-note" hidden></p>
-      <p class="cost-note" id="note-6502">Scratch measures private zero-page use from $40. Array data counts separately. Dynamic timing depends on execution.</p>
-      <p class="cost-note" id="note-z80" hidden>Function sizes include switch tables. Total code includes shared helpers and traps. Frames can overlap, so use static RAM for the total. Object bytes include constants and mutable globals. Mutable globals also count toward RAM.</p>
+      <p class="cost-note" id="note-6502">Scratch measures private zero-page use from $40. Array data counts separately.</p>
+      <p class="cost-note" id="note-z80" hidden>Code bytes include switch tables. Instruction counts exclude table data. Total code includes shared helpers and traps. Frames can overlap, so use static RAM for the total. Object bytes include constants and mutable globals. Mutable globals also count toward RAM.</p>
     </section>
   </main>
   <footer class="page-footer"><span>cc8b <span id="version"></span><span class="footer-separator">/</span>Rust frontend → typed IR → <span id="pipeline-target">6502</span> → machine optimization</span><span>No external services. No generated code executed.</span></footer>

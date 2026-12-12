@@ -51,13 +51,18 @@ answers a different question by keeping the contracts and changing optimization.
 
 | Function | 6502 bytes with / without | Z80 bytes with / without | What changed |
 | --- | ---: | ---: | --- |
-| `tile_column` | 6 / 101 | 13 / 53 | A caller guarantee eliminates a clamp. |
-| `checked_column` | 193 / 101 | 96 / 53 | Runtime checks enforce the input range. |
+| `tile_column` | 6 / 101 | 13 / 43 | A caller guarantee eliminates a clamp. |
+| `checked_column` | 193 / 101 | 82 / 43 | Runtime checks enforce the input range. |
 | `wrapped_column` | 5 / 5 | 9 / 9 | The mask proves the bound without extra code. |
 
+Watch the instruction count for `tile_column` as you switch listings. On
+6502 the caller guarantee cuts 52 instructions to 5 and gives a fixed
+15-cycle path. On Z80 it cuts 22 instructions to 8 and gives a fixed
+62-T-state path. Both versions show **dynamic** timing without contracts.
+
 Choose **Checked division · Z80**. The range check allows byte division.
-The function grows from 23 to 104 bytes, while shared helpers and traps
-shrink from 207 to 57. **Total code falls from 230 to 161 bytes.**
+The function grows from 23 to 90 bytes, while shared helpers and traps
+shrink from 207 to 57. **Total code falls from 230 to 147 bytes.**
 Delete only `EIGHTBIT_ASSERT` and compile again. The remaining proof now
 fails because an arbitrary input can produce a digit greater than nine.
 A failed proof always produces a diagnostic. Restore the check to continue.
@@ -70,24 +75,43 @@ checks in the selected program. One assertion can generate several checks.
 
 ## Reading the costs
 
+The **Function costs** table and totals follow the assembly dropdown.
+Switch back to **Selected output** to see byte savings against O0 and
+the effects of contracts.
+
+- **Code bytes** measure the encoded size of each function.
+- **Instructions** count each emitted instruction once, even in loops or
+  on mutually exclusive paths. Labels and embedded table data add no
+  instructions.
+- **Cycles** (6502) and **T-states** (Z80) measure the time for a straight
+  path through a function, including the return. The estimate excludes
+  the caller and hardware wait states. **Dynamic** means there is no
+  single static estimate. Run representative inputs on the target to
+  measure those paths.
+
+Try `uint8_t f(uint8_t x) { return x + 1u; }` at O1 on Z80. The two memory
+transfers, increment and return take **8 bytes** and **4 instructions**.
+The transfers take 13 T-states each, the increment 4 and the return 10,
+for a total of **40 T-states**. Branches, calls and repeating block
+instructions keep their size and instruction count but show dynamic timing.
+
 **NMOS 6502** uses the [kernel compiler](CC8B.md) and emits ca65 assembly.
 Choose Best size, Fastest, Generic or a specific candidate. Candidate numbers
 are local to each function. Isolate one entry root before forcing a candidate.
 Candidate zero is the generic lowering.
 
-Cycles are static estimates. Branches and loops show **dynamic** when timing
-depends on inputs and code or data placement. Fastest falls back to code size
-and scratch when timing is unknown. Scratch measures private zero-page use
+6502 timing can also depend on code or data placement. Fastest falls back
+to code size and scratch when timing is unknown. Scratch measures private zero-page use
 from `$40`. Arrays count as separate data bytes. Callers must enter with
 decimal flag D clear. Compiled routines preserve binary mode.
 
 **Z80** uses the [whole-program compiler](Z80.md) and emits Pasmo assembly.
 Each function's code size includes its switch tables. Total code also includes
 shared arithmetic helpers and contract traps. The comparison panel breaks
-out this cost when present. Argument bytes describe the parameters. Functions on separate call
-paths can share frame storage. Use the static RAM total for the memory budget
-instead of adding the frame sizes. The explorer hides 6502 selection controls
-and omits cycle estimates for Z80.
+out this cost when present. Argument bytes describe the parameters.
+Functions on separate call paths can share frame storage. Use the static
+RAM total for the memory budget. The explorer hides the 6502 instruction
+selection controls on Z80.
 
 ## Implementation and limits
 
@@ -124,7 +148,13 @@ leaves a successful selected build available. Only 6502 accepts `policy` with va
 `best`, `fastest`, `generic` or `candidate:N`. Omit `policy` on Z80.
 
 Responses contain JSON with assembly, per-function statistics and an optional
-O0 listing, or a diagnostic. `GET /api/examples` returns the embedded examples.
+O0 listing, or a diagnostic. Entries in `output.functions`, `baseline.functions`
+and `contracts.without.functions` include `bytes`, `instructions` and one timing
+field, `cycles` on 6502 or `t_states` on Z80. A null time with a known count
+means dynamic timing. If a Z80 encoding cannot be counted, its costs are
+null and the listing remains available.
+
+`GET /api/examples` returns the embedded examples.
 Unknown options and ambiguous HTTP framing are errors.
 
 Run the server and API tests from the repository root.
@@ -134,6 +164,7 @@ cargo test --manifest-path compiler/Cargo.toml --bin eightbit-explorer
 ```
 
 They cover actual compilation, diagnostics, roots/debug/selection options,
-baseline output, example validity, JSON escaping, HTTP limits, fixed routing,
+baseline output, instruction counts, straight-line and dynamic timing,
+example validity, JSON escaping, HTTP limits, fixed routing,
 host/origin checks, and nesting limits. Browser checks cover editing, option
 changes, compilation errors, and responsive layout.

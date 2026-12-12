@@ -270,11 +270,12 @@ fn same_abi_costs_include_all_helpers_and_execute_every_byte() {
         if optimized {
             // Retaining the private argument in A removes four reloads per
             // routine. All volatile writes above still match the hand trace;
-            // the outlined result now matches that independent size/cost.
+            // an extra JMP to a shared terminal store saves four bytes
+            // across eight sites and costs three cycles per execution.
             assert_eq!(base.code, 166);
-            assert_eq!(size.code, 86);
+            assert_eq!(size.code, 82);
             assert_eq!(hand_bytes, 86);
-            assert_eq!(ranges, [(30, 32), (42, 44), (42, 44)]);
+            assert_eq!(ranges, [(30, 32), (45, 47), (42, 44)]);
         }
         for (profile, bytes, range) in [
             ("default", base.code, ranges[0]),

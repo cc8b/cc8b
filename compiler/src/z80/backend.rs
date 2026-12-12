@@ -14,6 +14,9 @@ mod cast;
 mod layout;
 #[path = "backend/machine.rs"]
 mod machine;
+pub use machine::timing::FunctionCost;
+#[path = "backend/outline.rs"]
+mod outline;
 #[path = "backend/private.rs"]
 mod private;
 #[path = "backend/rotate.rs"]
@@ -76,6 +79,8 @@ fn object_data(out: &mut String, object: &Object, program: &Program) {
 /// The linker separates the appended initialized-RAM image from ROM bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct EmitOptions {
+    /// Extract repeated leaves after selecting the final program layout.
+    pub outline: bool,
     pub register_abi: bool,
     pub cfg_registers: bool,
     pub private_locals: bool,
@@ -111,6 +116,7 @@ impl EmitOptions {
     /// O0 still runs required storage allocation and local cleanup.
     pub fn for_optimization(enabled: bool) -> Self {
         Self {
+            outline: false,
             register_abi: enabled,
             cfg_registers: enabled,
             private_locals: enabled,
@@ -148,6 +154,40 @@ pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<Stri
 
 /// Keep the winning layout so tools can report the actual selected frames.
 pub fn emit_with_layout(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    emit_with_profile(program, options, &crate::profile::Profile::default())
+}
+
+pub fn emit_with_profile(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+) -> Result<NativeOutput, String> {
+    let mut cache = CleanupCache::default();
+    let result = select_dispatch(program, options, &mut cache)?;
+    Ok(if options.outline {
+        result.outlined(profile)
+    } else {
+        result
+    })
+}
+
+// Whole-image trials often change just a few functions. Cache the expensive
+// machine pass by all its inputs, including physical slot aliases, pinned
+// values and callee clobbers. The cache belongs to one compilation only.
+#[derive(PartialEq, Eq, Hash)]
+struct CleanupKey {
+    source: String,
+    slots: BTreeMap<String, (usize, usize)>,
+    pinned: BTreeSet<String>,
+    options: machine::MachineOptions,
+}
+type CleanupCache = HashMap<CleanupKey, String>;
+
+fn select_dispatch(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut CleanupCache,
+) -> Result<NativeOutput, String> {
     verify::verify(program)?;
     if options.switch_tables
         && program.functions.iter().any(|function| {
@@ -161,8 +201,8 @@ pub fn emit_with_layout(program: &Program, options: EmitOptions) -> Result<Nativ
     {
         let mut baseline_options = options;
         baseline_options.switch_tables = false;
-        let baseline = emit_abi_selected(program, baseline_options)?;
-        let candidate = emit_abi_selected(program, options)?;
+        let baseline = emit_abi_selected(program, baseline_options, cache)?;
+        let candidate = emit_abi_selected(program, options, cache)?;
         if matches!((candidate.cost(), baseline.cost()),
             (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
         {
@@ -170,10 +210,14 @@ pub fn emit_with_layout(program: &Program, options: EmitOptions) -> Result<Nativ
         }
         return Ok(baseline);
     }
-    emit_abi_selected(program, options)
+    emit_abi_selected(program, options, cache)
 }
 
-fn emit_abi_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+fn emit_abi_selected(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut CleanupCache,
+) -> Result<NativeOutput, String> {
     if options.aggregate_returns
         && options.register_abi
         && program.functions.iter().any(|function| {
@@ -185,8 +229,8 @@ fn emit_abi_selected(program: &Program, options: EmitOptions) -> Result<NativeOu
     {
         let mut baseline_options = options;
         baseline_options.aggregate_returns = false;
-        let baseline = emit_layout_selected(program, baseline_options)?;
-        let candidate = emit_layout_selected(program, options)?;
+        let baseline = emit_layout_selected(program, baseline_options, cache)?;
+        let candidate = emit_layout_selected(program, options, cache)?;
         if matches!((candidate.cost(), baseline.cost()),
             (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
         {
@@ -194,10 +238,14 @@ fn emit_abi_selected(program: &Program, options: EmitOptions) -> Result<NativeOu
         }
         return Ok(baseline);
     }
-    emit_layout_selected(program, options)
+    emit_layout_selected(program, options, cache)
 }
 
-fn emit_layout_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+fn emit_layout_selected(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut CleanupCache,
+) -> Result<NativeOutput, String> {
     if options.aggregate_isolation
         && program
             .functions
@@ -209,8 +257,8 @@ fn emit_layout_selected(program: &Program, options: EmitOptions) -> Result<Nativ
         // complete emitted images, including all other enabled optimizations.
         let mut baseline_options = options;
         baseline_options.aggregate_isolation = false;
-        let baseline = emit_selected(program, baseline_options)?;
-        let candidate = emit_selected(program, options)?;
+        let baseline = emit_selected(program, baseline_options, cache)?;
+        let candidate = emit_selected(program, options, cache)?;
         if matches!((candidate.cost(), baseline.cost()),
             (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
         {
@@ -218,12 +266,16 @@ fn emit_layout_selected(program: &Program, options: EmitOptions) -> Result<Nativ
         }
         return Ok(baseline);
     }
-    emit_selected(program, options)
+    emit_selected(program, options, cache)
 }
 
-fn emit_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+fn emit_selected(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut CleanupCache,
+) -> Result<NativeOutput, String> {
     let mut selected = program.clone();
-    let mut emitted = emit_native(&selected, options)?;
+    let mut emitted = emit_native(&selected, options, cache)?;
     // Select each pass against the previously accepted program. Rejection of
     // expression reuse must not discard profitable global-load reuse.
     for (enabled, optimize) in [
@@ -248,7 +300,8 @@ fn emit_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput
             };
             if operations(&candidate) < operations(&selected) {
                 verify::verify(&candidate)?;
-                (selected, emitted) = select_rewrites(selected, candidate, emitted, options)?;
+                (selected, emitted) =
+                    select_rewrites(selected, candidate, emitted, options, cache)?;
             }
         }
     }
@@ -263,6 +316,7 @@ fn select_rewrites(
     mut optimized: Program,
     baseline: NativeOutput,
     options: EmitOptions,
+    cache: &mut CleanupCache,
 ) -> Result<(Program, NativeOutput), String> {
     let Some(old_sizes) = baseline.function_code_sizes() else {
         return Ok((original, baseline));
@@ -270,7 +324,7 @@ fn select_rewrites(
     // Revert growing functions independently, then relower to account for
     // shared helper and overlaid frame interactions.
     for _ in 0..3 {
-        let candidate = emit_native(&optimized, options)?;
+        let candidate = emit_native(&optimized, options, cache)?;
         let Some(new_sizes) = candidate.function_code_sizes() else {
             return Ok((original, baseline));
         };
@@ -321,6 +375,7 @@ fn select_rewrites(
 }
 
 /// Pasmo source and static storage selected for this particular program.
+#[derive(Clone)]
 pub struct NativeOutput {
     pub assembly: String,
     /// Disjoint call paths can share frame storage. Do not sum these sizes.
@@ -330,6 +385,15 @@ pub struct NativeOutput {
 }
 
 impl NativeOutput {
+    /// Compare different size profiles from the same selected machine code.
+    /// Each trial starts with a fresh copy of the unoutlined output.
+    pub fn outlined(mut self, profile: &crate::profile::Profile) -> Self {
+        if let Some(assembly) = outline::optimize(&self.assembly, profile) {
+            self.assembly = assembly;
+        }
+        self
+    }
+
     fn code(&self) -> Option<&str> {
         Some(
             self.assembly
@@ -351,6 +415,39 @@ impl NativeOutput {
 
     /// Charge each table to its owner. Shared helpers belong only to CODE.
     pub fn function_code_sizes(&self) -> Option<BTreeMap<String, usize>> {
+        self.function_bodies()?
+            .into_iter()
+            .map(|(name, code)| Some((name, machine::encoded_bytes(&code)?)))
+            .collect()
+    }
+
+    /// Static count includes shared helpers and excludes table data.
+    pub fn code_instructions(&self) -> Option<usize> {
+        let lines = self
+            .code()?
+            .lines()
+            .map(machine::Line::parse)
+            .collect::<Vec<_>>();
+        Some(machine::timing::cost(&lines)?.instructions)
+    }
+
+    /// Function timings include the final RET. Paths with unknown execution
+    /// counts require measurement in a runner.
+    pub fn function_costs(&self) -> Option<BTreeMap<String, FunctionCost>> {
+        self.function_bodies()?
+            .into_iter()
+            .map(|(name, code)| {
+                Some((
+                    name,
+                    machine::timing::cost(
+                        &code.lines().map(machine::Line::parse).collect::<Vec<_>>(),
+                    )?,
+                ))
+            })
+            .collect()
+    }
+
+    fn function_bodies(&self) -> Option<BTreeMap<String, String>> {
         let code = self.code()?;
         let mut functions = BTreeMap::<String, String>::new();
         let mut current = None;
@@ -382,14 +479,15 @@ impl NativeOutput {
                 body.push('\n');
             }
         }
-        functions
-            .into_iter()
-            .map(|(name, code)| Some((name, machine::encoded_bytes(&code)?)))
-            .collect()
+        Some(functions)
     }
 }
 
-fn emit_native(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+fn emit_native(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut CleanupCache,
+) -> Result<NativeOutput, String> {
     let coalesced = options
         .copy_coalescing
         .then(|| super::copy::optimize(program));
@@ -564,7 +662,7 @@ fn emit_native(program: &Program, options: EmitOptions) -> Result<NativeOutput, 
                 );
             }
         }
-        let pinned = verify::escaped_values(f)
+        let pinned: BTreeSet<_> = verify::escaped_values(f)
             .into_iter()
             .map(|value| layout::value(f, value))
             .collect();
@@ -612,7 +710,7 @@ fn emit_native(program: &Program, options: EmitOptions) -> Result<NativeOutput, 
         // the arms have to reload a value formerly kept live in those pairs.
         // Each candidate owns its helper set so rejected lowering cannot pull
         // an otherwise unused arithmetic routine into the final image.
-        let emit_function = |switch_tables| -> Result<_, String> {
+        let mut emit_function = |switch_tables| -> Result<_, String> {
             let mut helpers = BTreeSet::new();
             let mut e = Emitter {
                 out: String::new(),
@@ -634,8 +732,18 @@ fn emit_native(program: &Program, options: EmitOptions) -> Result<NativeOutput, 
                 forward_copies: forward_copies.get(&f.name),
             };
             let tables = e.function()?;
-            let body =
-                machine::clean_with_options(&e.out, &private_values, &pinned, &machine_options);
+            let key = CleanupKey {
+                source: e.out,
+                slots: private_values.clone(),
+                pinned: pinned.clone(),
+                options: machine_options.clone(),
+            };
+            let body = cache
+                .entry(key)
+                .or_insert_with_key(|k| {
+                    machine::clean_with_options(&k.source, &k.slots, &k.pinned, &k.options)
+                })
+                .clone();
             Ok((body, tables, helpers))
         };
         let candidate = emit_function(options.switch_tables)?;
@@ -1079,169 +1187,114 @@ impl Emitter<'_> {
             self.store_a(dst, byte);
         }
     }
-    fn compare(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize) {
-        if matches!(op, Binary::Eq | Binary::Ne) {
-            let other = if self.frame.known[lhs] == Some(Known::Constant(0)) {
-                Some(rhs)
-            } else if self.frame.known[rhs] == Some(Known::Constant(0)) {
-                Some(lhs)
-            } else {
-                None
-            };
-            if let Some(other) = other {
-                self.normalize(dst, other, op == Binary::Eq);
-                return;
-            }
-        }
-        let yes = self.fresh();
-        let no = self.fresh();
-        let end = self.fresh();
+    /// Leave equality in Z or an ordered result in carry. Neither the
+    /// conditional branch nor a materialized boolean needs a three-way split.
+    fn comparison_flags(&mut self, op: Binary, lhs: usize, rhs: usize) -> &'static str {
+        let ty = self.function.values[lhs];
         let size = self.size(lhs);
-        let less = if matches!(op, Binary::Lt | Binary::Le | Binary::Ne) {
-            &yes
-        } else {
-            &no
+        let constant = |v: usize| match self.frame.known[v] {
+            Some(Known::Constant(k)) => Some(k),
+            _ => None,
         };
-        let greater = if matches!(op, Binary::Gt | Binary::Ge | Binary::Ne) {
-            &yes
+        let equality = matches!(op, Binary::Eq | Binary::Ne);
+        let (lhs, rhs, k, low, condition) = if equality {
+            let condition = if op == Binary::Eq { "z" } else { "nz" };
+            if constant(rhs) == Some(0) || constant(lhs) == Some(0) {
+                self.test(if constant(rhs) == Some(0) { lhs } else { rhs });
+                return condition;
+            }
+            let (lhs, rhs) = if constant(lhs).is_some() {
+                (rhs, lhs)
+            } else {
+                (lhs, rhs)
+            };
+            (lhs, rhs, constant(rhs), 0, condition)
         } else {
-            &no
+            let order = crate::c99::ordering::order(op, lhs, rhs, ty, constant);
+            (
+                order.lhs,
+                order.rhs,
+                order.constant,
+                order.low,
+                if order.less { "c" } else { "nc" },
+            )
         };
-        if size == 2 {
+
+        let signed = ty.signed && !equality;
+        if size == 2 && low == 0 {
             self.load_pair(lhs, "hl");
-            self.load_pair(rhs, "de");
-            if self.function.values[lhs].signed {
+            if let Some(k) = k {
+                let bound = k as u16 ^ if signed { 0x8000 } else { 0 };
+                self.line("ld", format!("de,{bound}"));
+            } else {
+                self.load_pair(rhs, "de");
+            }
+            if signed {
                 self.line("ld", "a,h");
                 self.line("xor", "128");
                 self.line("ld", "h,a");
-                self.line("ld", "a,d");
-                self.line("xor", "128");
-                self.line("ld", "d,a");
+                if k.is_none() {
+                    self.line("ld", "a,d");
+                    self.line("xor", "128");
+                    self.line("ld", "d,a");
+                }
             }
             self.line("or", "a");
             self.line("sbc", "hl,de");
-            self.line("jp", format!("c,{less}"));
-            self.line("jp", format!("nz,{greater}"));
         } else {
-            for byte in (0..size).rev() {
-                self.load_a(rhs, byte);
-                if byte + 1 == size && self.function.values[lhs].signed {
-                    self.line("xor", "128");
-                }
-                self.line("ld", "c,a");
+            let done = (size > low + 1).then(|| self.fresh());
+            for byte in (low..size).rev() {
+                let bias = signed && byte + 1 == size;
+                let operand = if let Some(k) = k {
+                    let n = (k >> (8 * byte)) as u8;
+                    (if bias { n ^ 128 } else { n }).to_string()
+                } else {
+                    self.load_a(rhs, byte);
+                    if bias {
+                        self.line("xor", "128");
+                    }
+                    self.line("ld", "c,a");
+                    "c".to_string()
+                };
                 self.load_a(lhs, byte);
-                if byte + 1 == size && self.function.values[lhs].signed {
+                if bias {
                     self.line("xor", "128");
                 }
-                self.line("cp", "c");
-                self.line("jp", format!("c,{less}"));
-                self.line("jp", format!("nz,{greater}"));
+                self.line("cp", operand);
+                if byte != low {
+                    self.line("jp", format!("nz,{}", done.as_ref().unwrap()));
+                }
+            }
+            if let Some(done) = done {
+                self.label(&done);
             }
         }
-        self.line(
-            "jp",
-            if matches!(op, Binary::Eq | Binary::Le | Binary::Ge) {
-                &yes
-            } else {
-                &no
-            },
-        );
-        self.label(&yes);
-        self.line("ld", "a,1");
-        self.line("jp", &end);
-        self.label(&no);
-        self.line("xor", "a");
-        self.label(&end);
+        condition
+    }
+
+    fn compare(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize) {
+        let condition = self.comparison_flags(op, lhs, rhs);
+        // LD preserves flags. Shift a single carry into an otherwise zero
+        // byte, or increment only for the matching equality condition.
+        self.line("ld", "a,0");
+        if matches!(condition, "c" | "nc") {
+            if condition == "nc" {
+                self.line("ccf", "");
+            }
+            self.line("rla", "");
+        } else {
+            let done = self.fresh();
+            let skip = if condition == "z" { "nz" } else { "z" };
+            self.line("jp", format!("{skip},{done}"));
+            self.line("inc", "a");
+            self.label(&done);
+        }
         self.boolean(dst);
     }
     fn compare_branch(&mut self, op: Binary, lhs: usize, rhs: usize, yes: &str, no: &str) {
-        if matches!(op, Binary::Eq | Binary::Ne) {
-            let other = if self.frame.known[lhs] == Some(Known::Constant(0)) {
-                Some(rhs)
-            } else if self.frame.known[rhs] == Some(Known::Constant(0)) {
-                Some(lhs)
-            } else {
-                None
-            };
-            if let Some(other) = other {
-                self.test(other);
-                self.line(
-                    "jp",
-                    format!("{},{yes}", if op == Binary::Eq { "z" } else { "nz" }),
-                );
-                self.line("jp", no);
-                return;
-            }
-        }
-        let less = if matches!(op, Binary::Lt | Binary::Le | Binary::Ne) {
-            yes
-        } else {
-            no
-        };
-        let greater = if matches!(op, Binary::Gt | Binary::Ge | Binary::Ne) {
-            yes
-        } else {
-            no
-        };
-        let equal = if matches!(op, Binary::Eq | Binary::Le | Binary::Ge) {
-            yes
-        } else {
-            no
-        };
-        let size = self.size(lhs);
-        if size == 2 {
-            self.load_pair(lhs, "hl");
-            self.load_pair(rhs, "de");
-            if self.function.values[lhs].signed && !matches!(op, Binary::Eq | Binary::Ne) {
-                self.line("ld", "a,h");
-                self.line("xor", "128");
-                self.line("ld", "h,a");
-                self.line("ld", "a,d");
-                self.line("xor", "128");
-                self.line("ld", "d,a");
-            }
-            self.line("or", "a");
-            self.line("sbc", "hl,de");
-            match op {
-                Binary::Eq | Binary::Ne => {
-                    self.line("jp", format!("nz,{less}"));
-                    self.line("jp", equal);
-                }
-                Binary::Lt | Binary::Ge => {
-                    self.line("jp", format!("c,{less}"));
-                    self.line("jp", equal);
-                }
-                _ => {
-                    self.line("jp", format!("c,{less}"));
-                    self.line("jp", format!("nz,{greater}"));
-                    self.line("jp", equal);
-                }
-            }
-        } else {
-            for byte in (0..size).rev() {
-                self.load_a(rhs, byte);
-                if byte + 1 == size
-                    && self.function.values[lhs].signed
-                    && !matches!(op, Binary::Eq | Binary::Ne)
-                {
-                    self.line("xor", "128");
-                }
-                self.line("ld", "c,a");
-                self.load_a(lhs, byte);
-                if byte + 1 == size
-                    && self.function.values[lhs].signed
-                    && !matches!(op, Binary::Eq | Binary::Ne)
-                {
-                    self.line("xor", "128");
-                }
-                self.line("cp", "c");
-                if !matches!(op, Binary::Eq | Binary::Ne) {
-                    self.line("jp", format!("c,{less}"));
-                }
-                self.line("jp", format!("nz,{greater}"));
-            }
-            self.line("jp", equal);
-        }
+        let condition = self.comparison_flags(op, lhs, rhs);
+        self.line("jp", format!("{condition},{yes}"));
+        self.line("jp", no);
     }
     /// Constant counts split into a byte permutation and at most seven bit
     /// steps. Copy direction preserves snapshots even when dst == src.
@@ -2551,6 +2604,51 @@ fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_z80_timing_needs_the_instruction_form_and_a_single_path() {
+        fn cost(source: &str) -> FunctionCost {
+            let code = source.lines().map(machine::Line::parse).collect::<Vec<_>>();
+            machine::timing::cost(&code).unwrap()
+        }
+        // Same size, same instruction count, different execution time.
+        let literal = cost("ld hl,1000\nret");
+        let read = cost("ld hl,(1000)\nret");
+        assert_eq!(
+            (literal.bytes, literal.instructions, literal.t_states),
+            (4, 2, Some(20))
+        );
+        assert_eq!(
+            (read.bytes, read.instructions, read.t_states),
+            (4, 2, Some(26))
+        );
+        let update = cost("ld a,(1000)\ninc a\nand 15\nld (1000),a\nret");
+        assert_eq!(
+            (update.bytes, update.instructions, update.t_states),
+            (10, 5, Some(47))
+        );
+        let indexed = cost("ld ix,(1000)\nld a,(ix+2)\ninc (ix-1)\nret");
+        assert_eq!(
+            (indexed.bytes, indexed.instructions, indexed.t_states),
+            (11, 4, Some(72))
+        );
+        let table = cost("jp (hl) ; cc8b targets: one,two\ntable:\ndw one,two");
+        assert_eq!(
+            (table.bytes, table.instructions, table.t_states),
+            (5, 1, None)
+        );
+        for code in [
+            "jr nz,exit\nexit:\nret",
+            "call f\nret",
+            "ret z\nret",
+            "ldir\nret",
+            "nop\ndw 0\nret",
+            "ret\nnop\nret",
+            "nop",
+        ] {
+            assert_eq!(cost(code).t_states, None, "{code}");
+        }
+    }
 
     fn cleanup(source: &str) -> String {
         machine::clean(

@@ -47,6 +47,7 @@ mod register_select;
 mod result_placement;
 #[path = "backend/selection.rs"]
 mod selection;
+pub use selection::image_stats;
 #[path = "backend/snapshot_store.rs"]
 mod snapshot_store;
 #[path = "backend/storage.rs"]
@@ -682,7 +683,16 @@ pub fn emit(program: &Program) -> Result<String, String> {
 }
 
 pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<String, String> {
-    let selected = emit_selected(program, options)?;
+    emit_with_profile(program, options, &crate::profile::Profile::default())
+}
+
+/// Profile information only guides optional extraction. It never changes the ABI.
+pub fn emit_with_profile(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+) -> Result<String, String> {
+    let selected = emit_selected(program, options, profile)?;
     if !options.switch_tables || !selected.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
@@ -692,6 +702,7 @@ pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<Stri
             switch_tables: false,
             ..options
         },
+        profile,
     )?;
     // Outlining and section alignment can reverse a local win. Compare both
     // final emitted images, including the gap before aligned RODATA, and keep
@@ -707,7 +718,11 @@ pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<Stri
     )
 }
 
-fn emit_selected(program: &Program, options: EmitOptions) -> Result<String, String> {
+fn emit_selected(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+) -> Result<String, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
         for inst in &function.instructions {
@@ -841,7 +856,7 @@ fn emit_selected(program: &Program, options: EmitOptions) -> Result<String, Stri
         }
         helpers::emit(&mut assembly, &helpers);
         if options.outline {
-            outline::optimize(assembly, program, &frames, &indirect_edges)
+            outline::optimize(assembly, program, &frames, &indirect_edges, profile)
         } else {
             assembly
         }

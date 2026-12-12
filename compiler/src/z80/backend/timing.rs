@@ -1,0 +1,122 @@
+//! Original Z80 T-states without wait states. Size alone cannot predict
+//! execution time. Stop at control flow, calls and variable block repeats.
+//! Unsupported instructions must not silently contribute zero T-states.
+use super::{bytes, indexed, memory, pair, reg8, Line};
+
+fn fixed(line: &Line) -> Option<u32> {
+    let Line::Op(op, args) = line else {
+        return None;
+    };
+    let a = args.first().map(String::as_str).unwrap_or("");
+    let b = args.get(1).map(String::as_str).unwrap_or("");
+    if args.iter().any(|s| indexed(s)) {
+        return Some(match op.as_str() {
+            "ld" if a == "ix" => {
+                if memory(b).is_some() {
+                    20
+                } else {
+                    14
+                }
+            }
+            "inc" | "dec" => 23,
+            "ld" | "add" | "adc" | "sub" | "sbc" | "cp" | "and" | "or" | "xor" => 19,
+            _ => return None,
+        });
+    }
+    Some(match op.as_str() {
+        "ld" if a == "sp" && b == "hl" => 6,
+        "ld" if a == "(hl)" => {
+            if reg8(b).is_some() {
+                7
+            } else {
+                10
+            }
+        }
+        "ld" if matches!(a, "(de)" | "(bc)") || matches!(b, "(hl)" | "(de)" | "(bc)") => 7,
+        "ld" if memory(a).is_some() || memory(b).is_some() => {
+            match if memory(a).is_some() { b } else { a } {
+                "a" => 13,
+                "hl" => 16,
+                "bc" | "de" | "sp" => 20,
+                _ => return None,
+            }
+        }
+        "ld" if pair(a).is_some() || a == "sp" => 10,
+        "ld" if reg8(a).is_some() => {
+            if reg8(b).is_some() {
+                4
+            } else {
+                7
+            }
+        }
+        "inc" | "dec" if a == "(hl)" => 11,
+        "inc" | "dec" if pair(a).is_some() || a == "sp" => 6,
+        "inc" | "dec" => 4,
+        "add" if a == "hl" => 11,
+        "adc" | "sbc" if a == "hl" => 15,
+        "add" | "adc" | "sbc" | "sub" | "and" | "or" | "xor" | "cp" => {
+            if reg8(args.last()?).is_some() {
+                4
+            } else {
+                7
+            }
+        }
+        "bit" if b == "(hl)" => 12,
+        "rl" | "rr" | "rlc" | "rrc" | "sla" | "sra" | "srl" | "bit" | "set" | "res" => {
+            if args.last()? == "(hl)" {
+                15
+            } else {
+                8
+            }
+        }
+        "neg" => 8,
+        "ldi" | "ldd" => 16,
+        "push" => 11,
+        "pop" => 10,
+        "ex" if a == "(sp)" => 19,
+        "ex" | "nop" | "di" | "ei" | "daa" | "cpl" | "scf" | "ccf" | "rlca" | "rrca" | "rla"
+        | "rra" => 4,
+        "ret" if args.is_empty() => 10,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunctionCost {
+    pub bytes: usize,
+    /// Static instructions in the listing. Table words are data.
+    pub instructions: usize,
+    /// Exact timing including RET only for a single straight-line path.
+    pub t_states: Option<u32>,
+}
+
+pub(crate) fn cost<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Option<FunctionCost> {
+    let mut total = FunctionCost {
+        bytes: 0,
+        instructions: 0,
+        t_states: Some(0),
+    };
+    let mut returned = false;
+    for line in lines {
+        total.bytes += bytes(line)?;
+        if matches!(line, Line::Other(_) | Line::Label(_)) {
+            continue;
+        }
+        if matches!(line, Line::Op(op, _) if op == "dw") {
+            if !returned {
+                total.t_states = None;
+            }
+            continue;
+        }
+        total.instructions += 1;
+        total.t_states = total
+            .t_states
+            .filter(|_| !returned)
+            .and_then(|t| t.checked_add(fixed(line)?));
+        returned = matches!(line, Line::Op(op, args) if op == "ret" && args.is_empty());
+    }
+    if !returned {
+        total.t_states = None;
+    }
+    Some(total)
+}

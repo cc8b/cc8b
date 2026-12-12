@@ -31,6 +31,8 @@ pub struct FunctionStats {
     pub name: String,
     /// Exact instruction bytes, excluding comments and assembler directives.
     pub code_bytes: u32,
+    /// Static instructions after final assembly cleanup.
+    pub instructions: usize,
     /// Bytes selected before the separate assembly optimization pass.
     pub selected_code_bytes: u32,
     pub assembly_instructions_removed: u32,
@@ -176,6 +178,11 @@ fn finish_assembly(
     let stats = FunctionStats {
         name: function.name.clone(),
         code_bytes: final_cost.bytes,
+        instructions: assembly
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Instruction(_)))
+            .count(),
         selected_code_bytes: selected.bytes,
         assembly_instructions_removed: removed,
         cycles: final_cost.cycles,

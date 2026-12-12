@@ -46,6 +46,13 @@ pub struct Cpu {
     scratch_end: usize,
     scratch_written: u16,
     cycles: u64,
+    /// Optional cumulative cycles at each opcode PC. Calls never reset it.
+    pub profile_cycles: Option<Box<[u64]>>,
+    /// Executions and taken direct branches indexed by opcode address.
+    /// Absolute JMP always counts as taken. Indirect jumps and calls are excluded.
+    pub profile_hits: Option<Box<[u64]>>,
+    pub profile_taken: Option<Box<[u64]>>,
+    profiling_enabled: bool,
     putchar_hook: Option<u16>,
     output: Vec<u8>,
     code_range: std::ops::Range<usize>,
@@ -70,6 +77,10 @@ impl Cpu {
             scratch_end: 0xf0,
             scratch_written: 0,
             cycles: 0,
+            profile_cycles: None,
+            profile_hits: None,
+            profile_taken: None,
+            profiling_enabled: false,
             putchar_hook: None,
             output: Vec::new(),
             code_range: start..start + program.len(),
@@ -361,12 +372,38 @@ impl Cpu {
         let offset = self.fetch() as i8;
         if condition {
             let from = self.pc; // branch penalty uses PC after the operand fetch
+            if self.profiling_enabled {
+                // A taken branch with displacement zero also lands at fallthrough.
+                let pc = usize::from(from.wrapping_sub(2));
+                self.profile_taken.as_mut().unwrap()[pc] += 1;
+            }
             self.pc = self.pc.wrapping_add_signed(i16::from(offset));
             self.cycles += 1 + u64::from(from & 0xff00 != self.pc & 0xff00);
         }
     }
 
+    /// Start or pause profiling without losing counts from earlier calls.
+    pub fn enable_profile(&mut self, enabled: bool) {
+        if enabled && self.profile_cycles.is_none() {
+            self.profile_cycles = Some(vec![0u64; 65536].into_boxed_slice());
+            self.profile_hits = Some(vec![0u64; 65536].into_boxed_slice());
+            self.profile_taken = Some(vec![0u64; 65536].into_boxed_slice());
+        }
+        self.profiling_enabled = enabled;
+    }
+
     fn step(&mut self) -> Result<(), String> {
+        let pc = self.pc;
+        let before = self.cycles;
+        self.execute_instruction()?;
+        if self.profiling_enabled {
+            self.profile_cycles.as_mut().unwrap()[usize::from(pc)] += self.cycles - before;
+            self.profile_hits.as_mut().unwrap()[usize::from(pc)] += 1;
+        }
+        Ok(())
+    }
+
+    fn execute_instruction(&mut self) -> Result<(), String> {
         let address = self.pc;
         let opcode = self.fetch();
         self.cycles += u64::from(
@@ -493,7 +530,12 @@ impl Cpu {
             0xc8 => self.y = self.nz(self.y.wrapping_add(1)),
             0xca => self.x = self.nz(self.x.wrapping_sub(1)),
             0x88 => self.y = self.nz(self.y.wrapping_sub(1)),
-            0x4c => self.pc = self.word(),
+            0x4c => {
+                self.pc = self.word();
+                if self.profiling_enabled {
+                    self.profile_taken.as_mut().unwrap()[usize::from(address)] += 1;
+                }
+            }
             0x6c => {
                 let ptr = self.word();
                 let high = (ptr & 0xff00) | (ptr.wrapping_add(1) & 0xff);
@@ -887,6 +929,63 @@ fn dynamic_stack_subroutine_and_jump_cycles_are_hardcoded() {
     cpu.memory[0x2300] = 0x12;
     cpu.call(0x8000, &[]).unwrap();
     assert_eq!(cpu.last_cycles(), 11);
+}
+
+#[test]
+fn optional_profile_counts_selected_calls_and_penalties_at_opcode_pcs() {
+    // LDX #2, DEX, BNE $80fe, JSR $8105, RTS. The taken BNE crosses
+    // a page. In the subroutine LDA $21ff,Y crosses another page (Y=$33).
+    let code = [
+        0xa2, 2, 0xca, 0xd0, 0xfd, 0x20, 0x05, 0x81, 0x60, 0xb9, 0xff, 0x21, 0x60,
+    ];
+    let mut cpu = Cpu::new(&code, 0x80fc);
+    cpu.call(0x80fc, &[]).unwrap();
+    assert!(cpu.profile_cycles.is_none());
+    for (enabled, calls) in [(true, 1), (false, 1), (true, 2)] {
+        cpu.enable_profile(enabled);
+        cpu.call(0x80fc, &[]).unwrap();
+        assert_eq!(cpu.last_cycles(), 35);
+        let profile = cpu.profile_cycles.as_ref().unwrap();
+        let expected = [2, 0, 4, 6, 0, 6, 0, 0, 6, 5, 0, 0, 6];
+        assert_eq!(&profile[0x80fc..0x8109], &expected.map(|n| n * calls));
+        assert_eq!(profile.iter().sum::<u64>(), 35 * calls);
+        let hits = cpu.profile_hits.as_ref().unwrap();
+        let taken = cpu.profile_taken.as_ref().unwrap();
+        assert_eq!(hits.iter().sum::<u64>(), 9 * calls);
+        assert_eq!(hits[0x80ff], 2 * calls);
+        assert_eq!(taken.iter().sum::<u64>(), calls);
+        assert_eq!(taken[0x80ff], calls);
+    }
+}
+
+#[test]
+fn rejected_opcode_is_not_an_executed_instruction() {
+    let mut cpu = Cpu::new(&[0x02], 0x8000);
+    cpu.enable_profile(true);
+    assert!(cpu.call(0x8000, &[]).is_err());
+    assert_eq!(cpu.profile_hits.unwrap()[0x8000], 0);
+    assert_eq!(cpu.profile_cycles.unwrap()[0x8000], 0);
+}
+
+#[test]
+fn taken_branch_profile_uses_flags_even_with_zero_displacement() {
+    // LDA #0, BEQ +0, BNE +0, JMP $8009, JMP ($2000), RTS.
+    // All four transfers land at the next instruction.
+    let code = [
+        0xa9, 0, 0xf0, 0, 0xd0, 0, 0x4c, 9, 0x80, 0x6c, 0, 0x20, 0x60,
+    ];
+    let mut cpu = Cpu::new(&code, 0x8000);
+    cpu.memory[0x2000..0x2002].copy_from_slice(&0x800cu16.to_le_bytes());
+    cpu.enable_profile(true);
+    cpu.call(0x8000, &[]).unwrap();
+    assert_eq!(
+        &cpu.profile_hits.unwrap()[0x8002..0x800a],
+        &[1, 0, 1, 0, 1, 0, 0, 1]
+    );
+    assert_eq!(
+        &cpu.profile_taken.unwrap()[0x8002..0x800a],
+        &[1, 0, 0, 0, 1, 0, 0, 0]
+    );
 }
 
 #[test]

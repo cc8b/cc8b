@@ -456,11 +456,15 @@ fn diagnostic_response(source: &str, diagnostic: Diagnostic) -> Response {
         json_string(&diagnostic.message), diagnostic.span.start, diagnostic.span.end))
 }
 
+fn optional_number(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "null".into(), |n| n.to_string())
+}
+
 fn output_json(output: &mos6502::Output, guards: usize) -> String {
     let functions = output.functions.iter().map(|f| format!(
-        "{{\"name\":{},\"bytes\":{},\"selected_bytes\":{},\"cycles\":{},\"scratch\":{},\"arguments\":{},\"removed\":{},\"candidate\":{},\"candidates\":{},\"selection\":{}}}",
-        json_string(&f.name), f.code_bytes, f.selected_code_bytes,
-        f.cycles.map_or_else(|| "null".into(), |cycles| cycles.to_string()),
+        "{{\"name\":{},\"bytes\":{},\"selected_bytes\":{},\"instructions\":{},\"cycles\":{},\"scratch\":{},\"arguments\":{},\"removed\":{},\"candidate\":{},\"candidates\":{},\"selection\":{}}}",
+        json_string(&f.name), f.code_bytes, f.selected_code_bytes, f.instructions,
+        optional_number(f.cycles),
         f.scratch_bytes, f.argument_bytes, f.assembly_instructions_removed,
         f.selected_candidate, f.selection_candidates, json_string(&f.selection_name)
     )).collect::<Vec<_>>().join(",");
@@ -506,8 +510,7 @@ fn z80_output_json(source: &str, options: &Options, optimize: bool) -> Result<St
         z80::backend::EmitOptions::for_optimization(optimize),
     )?;
     // Keep the listing usable if a new instruction has no size model yet.
-    let sizes = output.function_code_sizes();
-    let number = |n: Option<usize>| n.map_or_else(|| "null".into(), |value| value.to_string());
+    let costs = output.function_costs();
     let mut functions = String::new();
     for f in &program.functions {
         if !functions.is_empty() {
@@ -518,13 +521,15 @@ fn z80_output_json(source: &str, options: &Options, optimize: bool) -> Result<St
             .iter()
             .map(|&i| usize::from(f.locals[i].size))
             .sum();
-        let bytes = sizes.as_ref().and_then(|map| map.get(&f.name)).copied();
+        let cost = costs.as_ref().and_then(|map| map.get(&f.name));
         write!(
             functions,
-            "{{\"name\":{},\"bytes\":{},\"frame_bytes\":{},\"arguments\":{arguments}}}",
+            "{{\"name\":{},\"bytes\":{},\"frame_bytes\":{},\"arguments\":{arguments},\"instructions\":{},\"t_states\":{}}}",
             json_string(&f.name),
-            number(bytes),
-            output.frames[&f.name]
+            optional_number(cost.map(|v| v.bytes)),
+            output.frames[&f.name],
+            optional_number(cost.map(|v| v.instructions)),
+            optional_number(cost.and_then(|v| v.t_states))
         )
         .unwrap();
     }
@@ -542,7 +547,7 @@ fn z80_output_json(source: &str, options: &Options, optimize: bool) -> Result<St
     let data_bytes: usize = program.objects.iter().map(|obj| obj.data.len()).sum();
     Ok(format!(
         "{{\"assembly\":{},\"functions\":[{functions}],\"code_bytes\":{},\"data_bytes\":{data_bytes},\"ram_bytes\":{},\"guards\":{guards}}}",
-        json_string(&output.assembly), number(output.code_bytes()), output.ram_bytes
+        json_string(&output.assembly), optional_number(output.code_bytes()), output.ram_bytes
     ))
 }
 
@@ -840,7 +845,11 @@ mod tests {
         assert!(response.body.contains("adc $20"));
         assert!(response.body.contains("\"baseline\":{\"assembly\""));
         assert!(response.body.contains("\"bytes\":7"));
-        assert!(response.body.contains("\"cycles\":16"));
+        let (selected, baseline) = response.body.split_once(r#","baseline":"#).unwrap();
+        // LDA, ASL, CLC, ADC and RTS take seven bytes in all.
+        assert!(selected.contains(r#""instructions":5,"cycles":16"#));
+        assert!(baseline.contains(r#""instructions":"#));
+        assert!(!response.body.contains(r#""t_states":"#));
     }
     #[test]
     fn targets_default_to_6502_and_reject_conflicting_options_in_either_order() {
@@ -884,6 +893,10 @@ mod tests {
             .contains(r#"ld a,(__eb_local_f_0)\n    inc a\n    ld (__eb_result_f),a\n    ret"#));
         assert!(selected.contains(r#""name":"f","bytes":8,"frame_bytes":4,"arguments":1"#));
         assert!(selected.contains(r#""code_bytes":8,"data_bytes":0,"ram_bytes":4"#));
+        // LD from memory, INC A, LD to memory, RET take 13 + 4 + 13 + 10.
+        assert!(selected.contains(r#""instructions":4,"t_states":40"#));
+        assert!(baseline.contains(r#""instructions":"#));
+        assert!(baseline.contains(r#""t_states":"#));
         assert!(!response.body.contains("\"scratch\""));
         assert!(!response.body.contains("\"cycles\""));
         let o0 = route(
@@ -901,6 +914,31 @@ mod tests {
             .0;
         assert!(baseline.starts_with(output));
         assert!(!selected.contains(output));
+    }
+
+    #[test]
+    fn branching_functions_still_report_static_instruction_counts() {
+        let source = "uint8_t f(uint8_t x){if (x < 4u) return 9u; return x;}";
+        for (cpu, timing) in [("6502", "cycles"), ("z80", "t_states")] {
+            let path = format!("/api/compile?target={cpu}");
+            let response = route(request("POST", &path, source), 8765);
+            assert_eq!(response.status, 200, "{}", response.body);
+            let json = &response.body;
+            assert!(json.contains(&format!(r#""{timing}":null"#)), "{json}");
+            // Count the actual opcodes in this simple listing. Its labels
+            // and the Pasmo origin directive do not consume instructions.
+            let assembly = json.split_once(r#""assembly":""#).unwrap().1;
+            let assembly = assembly.split_once(r#"","functions":"#).unwrap().0;
+            let count = assembly
+                .split(r"\n")
+                .filter(|s| s.starts_with("    ") && !s.starts_with("    org "))
+                .count();
+            assert!(count > 1);
+            assert!(
+                json.contains(&format!(r#""instructions":{count},"#)),
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -1019,6 +1057,15 @@ uint8_t unused(void) { return 42u; }"#;
                 );
                 assert!(!json.contains(r#""bytes":null"#));
                 assert!(!json.contains(r#""code_bytes":null"#));
+                assert!(!json.contains(r#""instructions":null"#));
+                assert_eq!(
+                    json.matches(r#""instructions":"#).count(),
+                    program.functions.len()
+                );
+                assert_eq!(
+                    json.matches(r#""t_states":"#).count(),
+                    program.functions.len()
+                );
             }
         }
     }

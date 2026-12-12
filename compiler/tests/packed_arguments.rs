@@ -436,10 +436,10 @@ fn four_site_byte_pair_matches_handwritten_results_and_reports_exact_costs() {
     }
     assert_eq!(hand_size, 74);
     // Cross-edge promotion keeps the first argument in Y, eliminating its
-    // canonical store and reloads. This beats the original handwritten
-    // memory-home reference by three bytes.
-    assert_eq!(n.code, hand_size - 3);
-    assert_eq!((min, max), (178, 178));
+    // canonical store and reloads. Shortening the conditional branch
+    // saves three more bytes over the original memory-home reference.
+    assert_eq!(n.code, hand_size - 6);
+    assert_eq!((min, max), (170, 174));
     assert_eq!((hand_min, hand_max), (186, 190));
     if let Some(old) = &old {
         assert!(n.code < old.code);

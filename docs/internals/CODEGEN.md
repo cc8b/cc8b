@@ -5,6 +5,87 @@ and the [Z80 backend](../tools/Z80.md) for whole programs. For the shared
 stages and the order of the passes, see the [pipeline](PIPELINE.md).
 Measurements below describe specific revisions of the compiler.
 
+## Shared decisions and measurement
+
+Both whole-program backends normalize ordered comparisons after evaluating
+the C operands. For example, `x <= 0x11ff` and `0x11ff >= x` compare the high
+byte of a 16-bit unsigned `x` against `0x12`. At the largest representable
+threshold the compiler reverses the operands to avoid incrementing the bound.
+Signed comparisons bias the high byte. Volatile reads keep their original order.
+
+After register and branch selection, `--outline` ranks repeated runs of up to
+32 instructions by net byte savings, accounting for each call, shared body,
+return and removable terminal return. Overlaps are removed before committing
+a group. Each CPU supplies its own eligibility rules and stack checks.
+
+Use three measures for each candidate.
+
+1. Count encoded bytes, including required helpers and dispatch data.
+2. Count static instructions separately from dynamic instructions executed.
+3. Compare cycles on the same inputs. Include taken paths, page penalties,
+   block repeats, helper calls and returns. Use T-states for the Z80. Convert
+   to elapsed time with each target's clock and account for system stalls.
+
+A smaller program can execute more instructions per frame. The
+[`outline_cost` test](../../compiler/tests/outline_cost.rs) runs four entry
+points on every byte value and checks the order of volatile accesses. In
+this fixture each outlined path calls a shared leaf and jumps to a shared
+return sequence. These totals include all 1,024 calls.
+
+| CPU | CODE bytes, default → outlined | Instructions executed | CPU time |
+| --- | ---: | ---: | ---: |
+| 6502 | 124 → 82 | 10,240 → 13,312 | 37,196 → 52,556 cycles |
+| Z80 | 184 → 97 | 15,360 → 18,432 | 179,836 → 217,724 T-states |
+
+Each call executes three extra instructions on either CPU. The time cost
+is 15 cycles on the 6502 and 37 T-states on the Z80. Run
+`cargo test --release --manifest-path compiler/Cargo.toml --test outline_cost -- --nocapture`
+to repeat the measurement. The separate `ordered_bounds` test checks branch
+decisions and materialized values against host C compilers.
+
+### Training an embedded profile
+
+The compiler consumes a [small YAML comment](../tools/CC8B.md#embedded-profiles).
+Use the Rust library to train a profile offline for each CPU.
+
+1. Run the linked program without outlining on a fixed representative input.
+   Sum time at executed instruction addresses by owning function. Charge
+   each callee its own instructions and count every loop iteration. Exclude
+   the test harness. Give `eightbit_c::profile::Profile::train` one
+   `(&str, u64)` pair per reachable function with its name and exclusive
+   cycles or T-states.
+2. Training selects the largest contributors until they cover at least 80%
+   of the measured time, including all ties at the cutoff. This supplies a
+   starting point. Compare the resulting image with ordinary size and speed
+   builds on the same inputs. Verify outputs, peak time and space limits.
+3. Call `Profile::reduce` with a closure that renders the complete assembly
+   for each proposed profile. Enable outlining and use the backend's
+   `emit_with_profile`. On Z80, trials can also clone the same unoutlined
+   `NativeOutput` and call `outlined`. A change in one function can affect
+   sharing elsewhere. Reduction drops names in sorted order when assembly
+   stays identical and repeats until no single name can be dropped.
+   This local test provides no guarantee of a globally shortest list.
+4. Copy the winning `profile.yaml(target)` text into the comment. Rebuild
+   from that source alone and compare the linked bytes with the chosen
+   image. Recheck on a separate input trace before accepting the change.
+
+### Interpreting branch costs
+
+[`profile::control::report`](../../compiler/src/profile/control.rs) emits
+separate diagnostic YAML keyed by executed branch addresses. It counts
+direct branches and jumps, including Z80 `DJNZ` and repeated `LDIR`/`LDDR`
+steps. Calls, returns and indirect transfers have no rows. `self_cycles`
+is the time spent on the instruction itself across both outcomes. For
+example, a 6502 BNE taken twice across a page and then falling through
+costs 4 + 4 + 2 cycles.
+
+A taken backward or self edge within CODE also has `span_instructions` and
+`span_cycles`. These sum all observed executions from the destination
+through the branch, inclusive. A span can include unrelated entries,
+overlap another span or omit callees elsewhere. Use it to locate expensive
+loops. Never add span totals together to estimate runtime. Keep these
+address-dependent measurements with the exact binary they describe.
+
 ## 6502
 
 The current passes establish a correctness baseline: constant folding, typed
@@ -144,7 +225,9 @@ code. No claim of optimal code generation follows from enabling `-O`.
 - Independent definition/use lifetimes split remaining byte spills; atomic private
   words can use spare BC/DE/HL pairs with full alias and hardware interference checks.
 - Repeated byte-field addresses can use IX within proven call-free blocks.
-  Known register constants cross CFG joins; pointer identities remain local.
+  Known register constants cross CFG joins. Pointer identities remain local.
+  For equal-size IX trials, known straight-line T-state costs break ties.
+  An unknown duration cannot prove a speed improvement.
 - Private small aggregates return in registers, with ordered direct load/return
   and call/store fusion. Exported static result records remain compatible.
 

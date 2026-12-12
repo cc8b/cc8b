@@ -6,6 +6,7 @@ pub mod frontend;
 pub mod ir;
 pub mod link;
 pub mod opt;
+pub(crate) mod ordering;
 pub mod preprocess;
 pub mod range;
 pub mod verify;

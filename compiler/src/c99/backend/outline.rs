@@ -4,7 +4,6 @@
 //! bytes) is ABI-owned; programs inspecting it must leave outlining disabled.
 use super::*;
 
-const MAX_WINDOW: usize = 24;
 const IRQ_HEADROOM: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -418,12 +417,6 @@ fn stack_bound(
     (required <= 256).then_some(required)
 }
 
-#[derive(Clone)]
-struct Site {
-    start: usize,
-    end: usize,
-}
-
 /// With the size profile's hardware-stack ownership contract, a terminal
 /// call can reuse its caller's return address. The original stack proof has
 /// already rejected unknown targets, stack inspection and unbalanced pushes.
@@ -485,6 +478,7 @@ pub(super) fn optimize(
     program: &Program,
     frames: &[Frame],
     indirect: &BTreeMap<String, Vec<String>>,
+    profile: &crate::profile::Profile,
 ) -> String {
     let Some(stack) = stack_bound(&source, program, indirect) else {
         return format!("{source}; Size outlining declined: unknown/deep emitted stack use.\n");
@@ -495,11 +489,24 @@ pub(super) fn optimize(
     let mut unique = Vec::<Instruction>::new();
     let mut ids = BTreeMap::new();
     let mut parsed = Vec::new();
+    let mut hot = false;
     for line in &lines {
         if line.trim().starts_with(".segment ") {
             code = line.trim() == ".segment \"CODE\"";
         }
-        let item = if code { facts.instruction(line) } else { None };
+        if let Some(name) = line
+            .strip_prefix("__eb_fn_")
+            .and_then(|s| s.strip_suffix(':'))
+        {
+            hot = profile.protects(name);
+        } else if line.starts_with("__eb_") && line.ends_with(':') {
+            hot = false;
+        }
+        let item = if code && !hot {
+            facts.instruction(line)
+        } else {
+            None
+        };
         parsed.push(item.map(|item| {
             if let Some(&id) = ids.get(&item) {
                 id
@@ -511,63 +518,17 @@ pub(super) fn optimize(
             }
         }));
     }
-    let mut patterns = BTreeMap::<Vec<usize>, Vec<Site>>::new();
-    for start in 0..parsed.len() {
-        let mut key = Vec::new();
-        let mut bytes = 0;
-        for (end, item) in parsed.iter().enumerate().skip(start).take(MAX_WINDOW) {
-            let Some(id) = item else {
-                break;
-            };
-            key.push(*id);
-            bytes += unique[*id].bytes;
-            if key.len() >= 4 && bytes >= 10 {
-                patterns.entry(key.clone()).or_default().push(Site {
-                    start,
-                    end: end + 1,
-                });
-            }
-        }
-    }
-    fn sites_available(sites: &[Site], used: &BTreeSet<usize>) -> Vec<Site> {
-        let mut out = Vec::new();
-        let mut end = 0;
-        for site in sites {
-            if site.start >= end && !used.range(site.start..site.end).any(|_| true) {
-                out.push(site.clone());
-                end = site.end;
-            }
-        }
-        out
-    }
-    fn saving(bytes: usize, count: usize) -> usize {
-        count
-            .saturating_mul(bytes.saturating_sub(3))
-            .saturating_sub(bytes + 1)
-    }
-    let mut ranked: Vec<_> = patterns
-        .into_iter()
-        .filter_map(|(key, sites)| {
-            let bytes = key.iter().map(|&id| unique[id].bytes).sum();
-            let count = sites_available(&sites, &BTreeSet::new()).len();
-            let saved = saving(bytes, count);
-            (count >= 2 && saved > 0).then_some((saved, key, sites, bytes))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut used = BTreeSet::new();
+    let sizes: Vec<_> = unique.iter().map(|instruction| instruction.bytes).collect();
+    let tail_return = |at: usize| lines.get(at).is_some_and(|line| line.trim() == "rts");
+    let planned = crate::outline::plan(&parsed, &sizes, tail_return);
     let mut replacements = BTreeMap::new();
     let mut helpers = String::new();
     let mut groups = 0;
     let mut total_saved = 0;
     let mut total_sites = 0;
     let mut serial = 0;
-    for (_, key, sites, bytes) in ranked {
-        let sites = sites_available(&sites, &used);
-        let saved = saving(bytes, sites.len());
-        if sites.len() < 2 || saved == 0 {
-            continue;
-        }
+    for group in planned {
+        let first = group.starts[0];
         let label = loop {
             let label = format!("__eb_outline_{serial}");
             serial += 1;
@@ -576,8 +537,8 @@ pub(super) fn optimize(
             }
         };
         writeln!(helpers, "{label}:").unwrap();
-        for id in key {
-            let inst = &unique[id];
+        for id in &parsed[first..first + group.length] {
+            let inst = &unique[id.expect("outlined instruction")];
             writeln!(
                 helpers,
                 "    {}{}{}",
@@ -589,11 +550,10 @@ pub(super) fn optimize(
         }
         helpers.push_str("    rts\n");
         groups += 1;
-        total_saved += saved;
-        total_sites += sites.len();
-        for site in sites {
-            used.extend(site.start..site.end);
-            replacements.insert(site.start, (site.end, label.clone()));
+        total_saved += group.saved;
+        total_sites += group.starts.len();
+        for start in group.starts {
+            replacements.insert(start, (start + group.length, label.clone()));
         }
     }
     if groups == 0 {
@@ -603,14 +563,19 @@ pub(super) fn optimize(
     let mut i = 0;
     while i < lines.len() {
         if let Some((end, label)) = replacements.get(&i) {
-            writeln!(output, "    jsr {label}").unwrap();
             i = *end;
+            if tail_return(i) {
+                writeln!(output, "    jmp {label}").unwrap();
+                i += 1;
+            } else {
+                writeln!(output, "    jsr {label}").unwrap();
+            }
         } else {
             writeln!(output, "{}", lines[i]).unwrap();
             i += 1;
         }
     }
-    writeln!(output,".segment \"CODE\"\n; Size outlining: {groups} leaves, {total_sites} sites, {total_saved} code bytes saved; +12 cycles/site.\n; Stack bound including entry, added leaf and {IRQ_HEADROOM}-byte IRQ reserve: {stack}/256.").unwrap();
+    writeln!(output,".segment \"CODE\"\n; Size outlining: {groups} leaves, {total_sites} sites, {total_saved} code bytes saved; +12 cycles/call or +3 cycles/tail jump.\n; Stack bound including entry, added leaf and {IRQ_HEADROOM}-byte IRQ reserve: {stack}/256.").unwrap();
     output.push_str(&helpers);
     tail_calls(output, program)
 }
@@ -706,10 +671,16 @@ mod tests {
     #[test]
     fn repeated_regions_are_relocated_and_nonoverlapping() {
         let source=".segment \"CODE\"\n__eb_fn_entry:\n    lda entry__arg0\n    sta __eb_obj_data\n    lda entry__arg0+1\n    sta __eb_obj_data+1\nfirst:\n    lda __eb_frames\n    sta __eb_obj_data\n    lda __eb_frames+1\n    sta __eb_obj_data+1\nsecond:\n    lda entry__local0\n    sta __eb_obj_data\n    lda entry__local0+1\n    sta __eb_obj_data+1\n    rts\n";
-        let result = optimize(source.into(), &program(), &[frame()], &BTreeMap::new());
+        let result = optimize(
+            source.into(),
+            &program(),
+            &[frame()],
+            &BTreeMap::new(),
+            &Default::default(),
+        );
         assert_eq!(result.matches("jsr __eb_outline_").count(), 2);
         assert_eq!(result.matches("jmp __eb_outline_").count(), 1);
-        assert!(result.contains("1 leaves, 3 sites, 14 code bytes saved"));
+        assert!(result.contains("1 leaves, 3 sites, 15 code bytes saved"));
         assert_eq!(result.matches("sta __eb_obj_data\n").count(), 1);
         assert!(result.contains("lda __eb_frames+1"));
     }
@@ -719,7 +690,13 @@ mod tests {
         let source =
             ".segment \"CODE\"\n__eb_fn_entry:\n jsr __eb_leaf\n rts\n__eb_leaf:\n lda #1\n rts\n";
         assert_eq!(stack_bound(source, &program(), &BTreeMap::new()), Some(22));
-        let result = optimize(source.into(), &program(), &[frame()], &BTreeMap::new());
+        let result = optimize(
+            source.into(),
+            &program(),
+            &[frame()],
+            &BTreeMap::new(),
+            &Default::default(),
+        );
         assert!(result.contains("__eb_fn_entry:\n    jmp __eb_leaf\n__eb_leaf:"));
         assert!(result.contains("Size tail calls: 1 code bytes saved; -9 cycles/site"));
         assert_eq!(stack_bound(&result, &program(), &BTreeMap::new()), Some(20));
@@ -734,7 +711,13 @@ mod tests {
             "\n",
         ] {
             let source = format!(".segment \"CODE\"\n__eb_fn_entry:\n jsr __eb_leaf\n{between} rts\n__eb_leaf:\n rts\n");
-            let result = optimize(source, &program(), &[frame()], &BTreeMap::new());
+            let result = optimize(
+                source,
+                &program(),
+                &[frame()],
+                &BTreeMap::new(),
+                &Default::default(),
+            );
             assert!(result.contains("jsr __eb_leaf"), "{between}");
         }
         for body in [
@@ -743,7 +726,13 @@ mod tests {
             "pha\njsr __eb_leaf\nrts",
         ] {
             let source = format!(".segment \"CODE\"\n__eb_fn_entry:\n{body}\n__eb_leaf:\nrts\n");
-            let result = optimize(source, &program(), &[frame()], &BTreeMap::new());
+            let result = optimize(
+                source,
+                &program(),
+                &[frame()],
+                &BTreeMap::new(),
+                &Default::default(),
+            );
             assert!(result.contains("outlining declined"), "{body}");
             assert!(!result.contains("Size tail calls:"));
         }
@@ -769,8 +758,14 @@ mod tests {
                 None,
                 "{body}"
             );
-            assert!(optimize(source, &program(), &[frame()], &BTreeMap::new())
-                .contains("outlining declined"));
+            assert!(optimize(
+                source,
+                &program(),
+                &[frame()],
+                &BTreeMap::new(),
+                &Default::default()
+            )
+            .contains("outlining declined"));
         }
     }
     #[test]

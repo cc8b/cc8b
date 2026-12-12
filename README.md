@@ -97,6 +97,13 @@ For small routines it can try several instruction sequences and compare
 their cost. For a complete program, measure the busiest frame on the target
 hardware. Memory layout, branches and I/O all affect the result.
 
+When sharing repeated code saves space but slows a hot loop, keep the
+[measured choice](docs/tools/CC8B.md#embedded-profiles) in the C file.
+A short YAML comment lists the functions to protect on each CPU. With
+`--whole-program --outline --profile-use`, cc8b can reproduce that choice
+without a trace file. Compare linked bytes and executed instructions, then
+check the time budget in 6502 cycles or Z80 T-states.
+
 The compiler is written in Rust, with its own [C subset](docs/tools/CC8B.md),
 [optimizer](docs/internals/PIPELINE.md) and native code generators. New
 CPU backends can reuse the same C front end. Each platform supplies a

@@ -82,7 +82,8 @@ library argument types); data storage and arithmetic have explicit widths.
 and automatically uses the whole-program frontend. Use `-O0` to inspect
 unoptimized IR lowering; the normal
 optimized path performs the currently implemented safe transformations.
-In the default kernel path, `--stats` reports instruction bytes, zero-page usage, and cycle counts for
+In the default kernel path, `--stats` reports instruction bytes, static instruction
+counts, zero-page usage and cycle counts for
 branch-free generated functions. Data-dependent paths require execution-based
 measurement; no single fixed cycle count is claimed for them.
 
@@ -114,8 +115,7 @@ functions. Private calls can use register arguments/results and compatible tail
 jumps. RAM temporaries are colored by liveness and call frames are overlaid
 across disjoint call paths. Register equalities survive proven CFG joins and
 loop backedges, with ABI-aware dead-register cleanup. The remaining allocation,
-CPU-state reuse,
-outlining and instruction-selection descriptions below refer to the 6502
+CPU-state reuse and instruction-selection descriptions below refer to the 6502
 backend unless stated otherwise. See [Z80.md](Z80.md) for its ABI and limits.
 
 6502 whole-program `-O1` enables [physical register allocation](../internals/REGISTER_ALLOCATION.md).
@@ -135,15 +135,23 @@ Proven readonly aggregate copies avoid intermediate snapshots; unknown or
 volatile copies retain them. `--no-aggregate-copy` disables this optimization
 for comparisons, and `-O0` disables it in the CLI.
 
-Add `--outline` in whole-program mode to share repeated instruction sequences
-through leaf subroutines. This is an explicit size tradeoff: each ordinary
-extracted call adds 12 cycles. The size profile also converts eligible adjacent
-terminal JSR/RTS pairs to JMP, saving one byte and nine cycles per site relative
-to the call/return pair. It preserves symbolic relocations and checks emitted stack
-use; the hardware stack page, including inactive bytes, must be reserved by the
-runtime. Code inspecting that page must leave the option disabled. Normal
-emission does not outline. Compare builds with and without `--outline`.
-Use separate output names to preserve both layout manifests.
+Both whole-program backends support `--outline` to share repeated straight-line
+instruction sequences. This opt-in size profile can slow down frequently
+executed paths. Build separate images with and without the option and compare
+the same input trace. The incremental cost per execution is relative to the
+original inline sequence, including its return when present.
+
+| CPU | Ordinary leaf call | Jump to a leaf at a return |
+| --- | ---: | ---: |
+| 6502 | 12 cycles | 3 cycles |
+| Z80 | 27 T-states | 10 T-states |
+
+An ordinary call adds two executed instructions and two bytes of temporary
+stack use. A terminal jump adds one instruction and reuses the existing return
+address. The compiler checks the stack bound. Reserve the complete target stack
+page, including inactive bytes, and leave outlining disabled for programs that
+inspect those bytes. An [embedded profile](#embedded-profiles) can keep
+the most expensive routines out of the sharing pass.
 
 The whole-program target uses 8-bit char, 16-bit int/pointers, 32-bit long,
 little-endian scalars and one-byte aggregate alignment. Ordinary C structs,
@@ -175,8 +183,11 @@ intervening stores remain barriers. Full pointer arithmetic remains where this
 proof does not hold. It also handles branch relaxation. Literal printf specialization,
 aggressive inlining and evolutionary search remain kernel-path features;
 incompatible CLI options fail explicitly.
-`--stats` reports IR counts for assembly output, while `--link` reports measured
-segment sizes. Cycle costs come from native execution tests.
+`--stats` reports whole-program object totals, native CODE bytes and static
+instruction counts for both assembly and linked output. `--link` also reports
+actual segment sizes. The Z80 backend lists T-states for straight-line
+functions. Measure dynamic paths with native execution tests, including
+control flow and any shared routines they execute.
 
 Whole-program sources can include `<eightbit_contracts.h>` (use
 `-Icompiler/include` with GCC/Clang):
@@ -207,6 +218,67 @@ Proven checks have no runtime cost, and
 release assumptions emit no guard or diagnostic storage. Facts describe values
 at the check: writes, aliases, calls and loop joins invalidate them as required.
 Proof obligations are enforced even at `-O0`; unsupported proofs diagnose.
+
+## Embedded profiles
+
+Keep the measured choice for each target in the same C file as the functions
+it affects. For example, if repeated calls in `tick` cost too much on the
+6502 and `emit` dominates the Z80 trace, add this ordinary C comment.
+
+```c
+/* cc8b-profile
+"6502":
+  - "tick"
+"z80":
+  - "emit"
+*/
+```
+
+Build the same source twice with the same entry points.
+
+```sh
+mkdir -p build
+for cpu in 6502 z80; do
+    compiler/target/release/cc8b --whole-program --target "$cpu" \
+        --outline --profile-use --stats --link program.c -o "build/program-$cpu.bin"
+done
+```
+
+`--profile-use` excludes the listed functions from extraction of shared
+instruction sequences. Other functions can still share code. Existing calls
+and ordinary tail-call optimizations remain eligible. A profile supplies no
+proofs about inputs, branch outcomes or loop bounds. GCC, Clang and cc8b
+without `--profile-use` ignore the comment.
+
+Use the YAML subset shown above. Start each target at column one and indent
+each `- ` by two spaces. Give C function names, one per line. cc8b scans the
+file before conditional preprocessing, so keep the block outside `#if`.
+Each target may appear once and each name once per target. Duplicate or
+malformed entries, a missing target, or zero matching functions cause an
+error. `--stats` reports how many names matched and how many fell outside
+the reachable program.
+
+To choose the names, replay a representative workload on the target. Compare
+the default, `--outline` and profiled builds for linked bytes, executed
+instructions, and both average and worst-case cycles. Keep the smallest
+build that meets the timing budget and passes the same behavior checks.
+For an optimized build using ordinary entry points and no extra defines,
+the offline example reads a CSV headed `function,code_bytes,self_cycles,target`.
+Give one row per symbol, with exclusive cycles for a single target. For
+example, `tick,24,17100,6502` means 24 code bytes and 17,100 cycles across all
+observed executions. Pass the same entry points as the release build.
+
+```sh
+cargo run --release --manifest-path compiler/Cargo.toml --example train_profile -- \
+    6502 program.c build/hot-functions.csv boot tick
+```
+
+The example prints a candidate comment to standard output. Review it and
+replace that target's section after comparing the new build with the best
+known run. An empty result means this build needs no hints for that target.
+The [offline training procedure](../internals/CODEGEN.md#training-an-embedded-profile)
+can remove names that leave assembly unchanged. Keep raw traces in the build
+directory. Compiling and running never update the source automatically.
 
 ## Kernel optimization and search
 

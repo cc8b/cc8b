@@ -453,3 +453,51 @@ fn return_shortcuts_require_an_actual_local_unconditional_return() {
         }
     }
 }
+
+#[test]
+fn conditional_return_matches_handwritten_all_flags_and_costs() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (cond, inverse, mask, set) in CONDITIONS {
+        for jump in ["jp", "jr"] {
+            if jump == "jr" && !matches!(cond, "z" | "nz" | "c" | "nc") {
+                continue;
+            }
+            let source = format!(
+                "{PREFIX}{jump} {cond},next_block\n__eb_label_exit:\nret\nnext_block:\n{CAPTURE}"
+            );
+            let hand = format!("{PREFIX}ret {inverse}\n{CAPTURE}");
+            let output = optimized(&source, true);
+            assert!(output.contains(&format!("ret {inverse}")), "{output}");
+            let (mut raw, original) = fixture.assemble("source", &source, &slots);
+            let (mut new, bytes) = fixture.assemble("compiled", &output, &slots);
+            let (mut reference, expected) = fixture.assemble("hand", &hand, &slots);
+            assert_eq!(bytes, expected);
+            assert!(bytes < original);
+            for flags in 0..=255 {
+                for cpu in [&mut raw, &mut new, &mut reference] {
+                    run(cpu, flags, 0);
+                }
+                equal(&raw, &new);
+                equal(&reference, &new);
+                assert_eq!(new.cycles, reference.cycles);
+                assert!(new.cycles < raw.cycles);
+                assert_eq!(new.memory[0x9010] != 0, (flags & mask != 0) == set);
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_return_preserves_independent_return_entries() {
+    for edge in [
+        "djnz __eb_label_exit",
+        "jp (hl) ; cc8b targets: __eb_label_exit,other",
+    ] {
+        let source =
+            format!("jp c,more\n__eb_label_exit:\nret\nmore:\nld a,(INPUT)\n{edge}\nother:\nret\n");
+        let after = optimized(&source, true);
+        assert!(!after.contains("ret nc"), "{after}");
+        assert!(after.contains("__eb_label_exit:\n    ret"), "{after}");
+    }
+}

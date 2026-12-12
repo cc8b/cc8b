@@ -3,10 +3,19 @@
 //! Replacing a two-access window is often profitable for distant fields, but
 //! can grow a compact sequential HL walk. Every trial therefore uses the normal
 //! function-wide register/flag liveness, private-store DCE and branch layout,
-//! then accepts only a strict byte reduction with valid relative displacements.
+//! then accepts smaller code, or an equal size with a proven T-state saving.
 //! The accepted legacy IX result is the starting point, so a new search never
 //! gives up savings already delivered by the previous selector.
 use super::*;
+use timing::FunctionCost;
+
+// Instructions are a diagnostic, never a speed proxy. Keep the old selection
+// on size ties unless both straight-line timings are known.
+fn better(new: FunctionCost, old: FunctionCost) -> bool {
+    new.bytes < old.bytes
+        || new.bytes == old.bytes
+            && matches!((new.t_states,old.t_states), (Some(a),Some(b)) if a < b)
+}
 
 fn text(lines: &[Line]) -> String {
     lines.iter().map(Line::text).collect::<Vec<_>>().join("\n")
@@ -16,16 +25,16 @@ fn clean(
     lines: &[Line],
     slots: &Slots<'_>,
     options: &MachineOptions,
-) -> Option<(Vec<Line>, usize)> {
+) -> Option<(Vec<Line>, FunctionCost)> {
     let source = text(lines);
     let mut cleanup = options.clone();
     // Do not recursively enter this search (or the legacy IX selector).
     cleanup.indexed_addressing = false;
     cleanup.indexed_trials = false;
     let source = clean_with_options(&source, slots.values, &BTreeSet::new(), &cleanup);
-    let bytes = encoded_bytes(&source)?;
     let lines: Vec<_> = source.lines().map(Line::parse).collect();
-    relative_ranges_valid(&lines).then_some((lines, bytes))
+    let cost = timing::cost(&lines)?;
+    relative_ranges_valid(&lines).then_some((lines, cost))
 }
 
 struct Candidate {
@@ -70,7 +79,7 @@ fn candidates(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Ve
         }
     }
     // Stable ordering makes the bounded search reproducible. More accesses are
-    // only a trial priority; actual native byte costs decide every acceptance.
+    // only a trial priority; native bytes and T-states decide acceptance.
     result.sort_by_key(|candidate| std::cmp::Reverse(candidate.accesses));
     result
 }
@@ -79,16 +88,16 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
     if !slots.retain_private || has_indexed(lines) {
         return lines.to_vec();
     }
-    let Some(mut size) = encoded_bytes(&text(lines)) else {
+    let Some(mut current_cost) = timing::cost(lines) else {
         return lines.to_vec();
     };
     let mut current = lines.to_vec();
     let legacy = super::apply(lines, slots, options);
     if legacy != current {
         if let Some((cleaned, cost)) = clean(&legacy, slots, options) {
-            if cost <= size {
+            if cost.bytes <= current_cost.bytes && !better(current_cost, cost) {
                 current = cleaned;
-                size = cost;
+                current_cost = cost;
             }
         }
     }
@@ -98,7 +107,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         if !memory.retain_private || budget == 0 {
             break;
         }
-        let mut best: Option<(Vec<Line>, usize)> = None;
+        let mut best: Option<(Vec<Line>, FunctionCost)> = None;
         for candidate in candidates(&current, &memory, options) {
             if budget == 0 {
                 break;
@@ -108,14 +117,42 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
             rewritten.extend(candidate.replacement);
             rewritten.extend_from_slice(&current[candidate.end..]);
             if let Some((cleaned, cost)) = clean(&rewritten, &memory, options) {
-                if cost < size && best.as_ref().is_none_or(|(_, old)| cost < *old) {
+                if better(cost, current_cost)
+                    && best.as_ref().is_none_or(|(_, old)| better(cost, *old))
+                {
                     best = Some((cleaned, cost));
                 }
             }
         }
         let Some((selected, cost)) = best else { break };
         current = selected;
-        size = cost;
+        current_cost = cost;
     }
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ties_use_known_t_states_even_if_the_faster_listing_is_longer_by_count() {
+        let slow = FunctionCost {
+            bytes: 4,
+            instructions: 2,
+            t_states: Some(26),
+        };
+        let fast = FunctionCost {
+            bytes: 4,
+            instructions: 3,
+            t_states: Some(21),
+        };
+        let unknown = FunctionCost {
+            t_states: None,
+            ..slow
+        };
+        assert!(better(fast, slow));
+        assert!(!better(slow, fast));
+        assert!(!better(unknown, fast));
+        assert!(!better(fast, unknown));
+    }
 }

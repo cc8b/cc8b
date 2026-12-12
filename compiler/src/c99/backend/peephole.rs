@@ -4,7 +4,7 @@ use super::*;
 
 fn parsed(line: &str) -> (&str, &str) {
     let line = line.split_once(';').map_or(line, |(code, _)| code).trim();
-    line.split_once(' ')
+    line.split_once(char::is_whitespace)
         .map_or((line, ""), |(a, b)| (a, b.trim()))
 }
 fn offset(operand: &str) -> Option<usize> {
@@ -439,43 +439,6 @@ fn dead_stores(
         .map(|(_, line)| line.clone())
         .collect()
 }
-fn instruction_size(line: &str) -> usize {
-    let (op, operand) = parsed(line);
-    if line.trim().ends_with(':') || line.trim().is_empty() {
-        return 0;
-    }
-    if matches!(
-        op,
-        "beq" | "bne" | "bcc" | "bcs" | "bmi" | "bpl" | "bvc" | "bvs"
-    ) {
-        return 2;
-    }
-    if matches!(op, "jmp" | "jsr") {
-        return 3;
-    }
-    if operand.is_empty() || (operand == "a" && matches!(op, "asl" | "lsr" | "rol" | "ror")) {
-        return 1;
-    }
-    if operand.starts_with('#') || operand.starts_with('(') {
-        return 2;
-    }
-    let base = operand.split('+').next().unwrap_or(operand);
-    if matches!(
-        base,
-        "__eb_a"
-            | "__eb_b"
-            | "__eb_r"
-            | "__eb_src"
-            | "__eb_dst"
-            | "__eb_len"
-            | "__eb_tmp"
-            | "__eb_sign"
-    ) {
-        2
-    } else {
-        3
-    }
-}
 fn fallthrough(lines: &[String], start: usize, target: &str) -> bool {
     for line in &lines[start..] {
         if let Some(label) = line.trim().strip_suffix(':') {
@@ -488,21 +451,53 @@ fn fallthrough(lines: &[String], start: usize, target: &str) -> bool {
     }
     false
 }
-fn branches(lines: &[String]) -> Vec<String> {
-    let mut addresses = Vec::new();
+fn branches(lines: &[String], indirect_edges: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut addresses = Vec::with_capacity(lines.len());
     let mut labels = HashMap::new();
-    let mut pc = 0usize;
-    for line in lines {
-        addresses.push(pc);
-        if let Some(label) = line.trim().strip_suffix(':') {
-            labels.insert(label.to_owned(), pc);
-        }
-        pc += instruction_size(line);
+    let mut returns = HashSet::new();
+    // Switch table references live in RODATA, outside this function's text.
+    // The site label itself identifies the machine CFG edge for later passes.
+    let mut referenced = HashSet::new();
+    for (site, targets) in indirect_edges {
+        referenced.insert(site.as_str());
+        referenced.extend(targets.iter().map(String::as_str));
     }
-    let mut out = Vec::new();
-    let mut skip = None;
+    let mut pc = 0usize;
     for (i, line) in lines.iter().enumerate() {
-        if skip == Some(i) {
+        addresses.push(pc);
+        let code = line.split(';').next().unwrap().trim();
+        if let Some(label) = code.strip_suffix(':') {
+            if labels.insert(label, pc).is_some() {
+                return lines.to_vec();
+            }
+        } else if !code.is_empty() {
+            let Some(bytes) = selection::instruction_bytes(code) else {
+                return lines.to_vec();
+            };
+            let (op, operand) = parsed(code);
+            if op == "jmp" && operand.starts_with('(') {
+                let site = i
+                    .checked_sub(1)
+                    .and_then(|prev| lines[prev].trim().strip_suffix(':'));
+                if !site.is_some_and(|name| indirect_edges.contains_key(name)) {
+                    return lines.to_vec();
+                }
+            }
+            if code == "rts" {
+                returns.insert(pc);
+            }
+            // Address expressions such as #<(label+1) count as uses too.
+            if operand.contains("__internal") {
+                referenced.extend(operand.split(|c: char| c != '_' && !c.is_ascii_alphanumeric()));
+            }
+            pc += bytes;
+        }
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut skip_until = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if i < skip_until {
             continue;
         }
         let (op, operand) = parsed(line);
@@ -520,20 +515,48 @@ fn branches(lines: &[String]) -> Vec<String> {
         if (op == "jmp" || opposite.is_some()) && fallthrough(lines, i + 1, operand) {
             continue;
         }
-        if let (Some(opposite), Some(next)) = (opposite, lines.get(i + 1)) {
-            let (next_op, target) = parsed(next);
-            if next_op == "jmp" && fallthrough(lines, i + 2, operand) {
+        if let Some(opposite) = opposite {
+            // Folding one long branch often leaves its now-unused internal
+            // label between the next branch and JMP. Cross only private
+            // labels when every alias of the JMP is unreferenced.
+            let mut jump = i + 1;
+            while let Some(label) = lines.get(jump).and_then(|s| s.trim().strip_suffix(':')) {
+                if referenced.contains(label)
+                    || label
+                        .rsplit_once("__internal")
+                        .is_none_or(|(_, n)| n.parse::<usize>().is_err())
+                {
+                    break;
+                }
+                jump += 1;
+            }
+            if let Some(("jmp", target)) = lines.get(jump).map(|s| parsed(s)) {
                 if let Some(&target_pc) = labels.get(target) {
-                    let distance = target_pc as isize - (addresses[i] + 2) as isize;
-                    if (-128..=127).contains(&distance) {
+                    // The replacement removes three bytes before a forward
+                    // target. The displacement starts just after the branch.
+                    let end = addresses[i] + 2;
+                    let distance = target_pc as isize
+                        - end as isize
+                        - if target_pc > addresses[jump] { 3 } else { 0 };
+                    if (-128..=127).contains(&distance) && fallthrough(lines, jump + 1, operand) {
                         out.push(format!("    {opposite} {target}"));
-                        skip = Some(i + 1);
+                        skip_until = jump + 1;
                         continue;
                     }
                 }
             }
         }
         out.push(line.clone());
+    }
+    // Let branch shortening converge first. Branching directly to a shared
+    // RTS saves three bytes. An isolated JMP to that RTS can still save two.
+    if out.len() == lines.len() {
+        for line in &mut out {
+            let (op, target) = parsed(line);
+            if op == "jmp" && labels.get(target).is_some_and(|pc| returns.contains(pc)) {
+                *line = "    rts".to_owned();
+            }
+        }
     }
     out
 }
@@ -546,10 +569,13 @@ pub(super) fn optimize(
     let private = private_bytes(f, frame);
     let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
     for _ in 0..8 {
-        let next = branches(&dead_loads(
-            &dead_stores(&forward(&lines, &private), &private, indirect_edges),
-            &private,
-        ));
+        let next = branches(
+            &dead_loads(
+                &dead_stores(&forward(&lines, &private), &private, indirect_edges),
+                &private,
+            ),
+            indirect_edges,
+        );
         if next == lines {
             break;
         }
@@ -599,6 +625,109 @@ mod cleanup_tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn branch_cleanup_crosses_only_unused_internal_aliases() {
+        let edges = BTreeMap::new();
+        for (op, inverse) in [
+            ("bne", "beq"),
+            ("beq", "bne"),
+            ("bcs", "bcc"),
+            ("bcc", "bcs"),
+            ("bpl", "bmi"),
+            ("bmi", "bpl"),
+            ("bvc", "bvs"),
+            ("bvs", "bvc"),
+        ] {
+            let body = format!(
+                "{op} skip\nf__internal1:\nf__internal2:\njmp end\nskip:\nlda #3\nend:\nrts"
+            );
+            assert_eq!(
+                branches(&lines(&body), &edges),
+                lines(&format!("    {inverse} end\nskip:\nlda #3\nend:\nrts"))
+            );
+        }
+        // Actual two-jump lowering. The first iteration makes the internal
+        // label unused. The next iteration can fold the remaining JMP.
+        let body =
+            lines("beq f__internal1\njmp yes\nf__internal1:\njmp no\nyes:\nlda #1\nno:\nrts");
+        let first = branches(&body, &edges);
+        assert_eq!(
+            branches(&first, &edges),
+            lines("    beq no\nyes:\nlda #1\nno:\nrts")
+        );
+    }
+
+    #[test]
+    fn branch_cleanup_protects_other_entries_and_ambiguous_layouts() {
+        let body = "beq skip\nf__internal1:\nf__internal2:\njmp target\nskip:\nlda #1\ntarget:\nsta value\nrts";
+        for reference in [
+            "bne f__internal1",
+            "jmp f__internal2",
+            "jsr f__internal1",
+            "lda #<(f__internal2+1)",
+            "lda\t#<f__internal2",
+            "ldx #>f__internal1",
+            "ldy f__internal2,x",
+            "jmp (unknown)",
+            "f__internal2:",
+            ".byte $00",
+        ] {
+            let source = lines(&format!("{reference}\n{body}"));
+            assert_eq!(branches(&source, &BTreeMap::new()), source, "{reference}");
+        }
+        let source = lines(&format!("site:\njmp (__eb_dst)\n{body}"));
+        let switch = BTreeMap::from([("site".to_string(), vec!["f__internal2".to_string()])]);
+        assert_eq!(branches(&source, &switch), source);
+        let other = BTreeMap::from([("site".to_string(), vec!["skip".to_string()])]);
+        assert!(branches(&source, &other)
+            .iter()
+            .any(|s| s.trim() == "bne target"));
+        let public = lines(&body.replace("f__internal2", "entry"));
+        assert_eq!(branches(&public, &BTreeMap::new()), public);
+    }
+
+    #[test]
+    fn relative_range_uses_the_post_rewrite_pc_and_native_address_widths() {
+        let edges = BTreeMap::new();
+        let branch = "bcc skip\nf__internal3:\njmp target\nskip:\n";
+        // A zero-page object indexed by Y still needs absolute,Y for LDA.
+        for n in [124, 125] {
+            let source = lines(&format!(
+                "{branch}lda __eb_a+0,y\n{}target:\nlda #1\nrts",
+                "nop\n".repeat(n)
+            ));
+            let output = branches(&source, &edges);
+            assert_eq!(output[0].trim() == "bcs target", n + 3 <= 127);
+        }
+        for n in [126, 127] {
+            let source = lines(&format!("target:\n{}{branch}rts", "nop\n".repeat(n)));
+            let output = branches(&source, &edges);
+            assert_eq!(output[n + 1].trim() == "bcs target", n + 2 <= 128);
+        }
+    }
+
+    #[test]
+    fn local_jumps_to_bare_returns_fold_even_out_of_branch_range() {
+        let edges = BTreeMap::new();
+        let source = lines(&format!(
+            "bne skip\nf__internal1:\njmp alias\nskip:\n{}end:\nalias:\nrts",
+            "nop\n".repeat(128)
+        ));
+        let mut expected = source.clone();
+        expected[2] = "    rts".into();
+        assert_eq!(branches(&source, &edges), expected);
+        for jump in [
+            "jmp external",
+            "jmp end+1",
+            "jmp (end)",
+            "jsr end",
+            "jmp value",
+        ] {
+            let source = lines(&format!("{jump}\nlda #1\nvalue:\nldx #0\nend:\nrts"));
+            assert_eq!(branches(&source, &edges), source);
+        }
     }
 
     #[test]

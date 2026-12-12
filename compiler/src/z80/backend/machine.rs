@@ -11,6 +11,8 @@ mod flags;
 mod indexed;
 #[path = "promote.rs"]
 mod promote;
+#[path = "timing.rs"]
+pub(super) mod timing;
 #[path = "update.rs"]
 mod update;
 #[path = "webs.rs"]
@@ -20,11 +22,11 @@ mod word_promote;
 
 /// Registers read by a known direct callee. The native ABI currently permits
 /// every call to clobber all general registers; unknown callees read all of them.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct CallAbi {
     pub argument_registers: BTreeSet<String>,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct MachineOptions {
     pub cfg_registers: bool,
     /// Additional instruction selection. Kept separate so the established
@@ -48,14 +50,14 @@ pub(super) struct MachineOptions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Line {
+pub(super) enum Line {
     Label(String),
     Op(String, Vec<String>),
     Other(String),
     IndirectJump(Vec<String>),
 }
 impl Line {
-    fn parse(text: &str) -> Self {
+    pub(super) fn parse(text: &str) -> Self {
         if let Some((code, comment)) = text.split_once(';') {
             if code.trim().eq_ignore_ascii_case("jp (hl)") {
                 if let Some(targets) = comment.trim().strip_prefix("cc8b targets: ") {
@@ -589,6 +591,62 @@ fn fold_pair_steps(lines: &[Line]) -> Vec<Line> {
 /// C branches often arrive as two jumps even when one destination is the
 /// following block. Invert the condition to make that block fall through.
 /// Only local labels participate; external tail interfaces remain unchanged.
+fn inverse_condition(condition: &str) -> Option<&'static str> {
+    Some(match condition {
+        "z" => "nz",
+        "nz" => "z",
+        "c" => "nc",
+        "nc" => "c",
+        "pe" => "po",
+        "po" => "pe",
+        "p" => "m",
+        "m" => "p",
+        _ => return None,
+    })
+}
+
+// A branch around a bare RET can become a conditional RET. Internal labels
+// often mark the return block even if it has no incoming branch. Never move
+// a second entry point, including one referenced by a switch table.
+fn fold_early_returns(lines: &mut [Line]) {
+    let incoming: BTreeSet<_> = lines
+        .iter()
+        .flat_map(|line| match line {
+            Line::Op(_, args) | Line::IndirectJump(args) => args.as_slice(),
+            _ => &[],
+        })
+        .cloned()
+        .collect();
+    for at in 0..lines.len() {
+        let Line::Op(op, args) = &lines[at] else {
+            continue;
+        };
+        if !matches!(op.as_str(), "jp" | "jr") || args.len() != 2 {
+            continue;
+        }
+        let Some(inverse) = inverse_condition(&args[0]) else {
+            continue;
+        };
+        let mut ret = at + 1;
+        while matches!(lines.get(ret),Some(Line::Label(name)) if name.starts_with("__eb_label_") && !incoming.contains(name))
+            || matches!(lines.get(ret),Some(Line::Other(s)) if s.trim().is_empty())
+        {
+            ret += 1;
+        }
+        if !matches!(lines.get(ret),Some(Line::Op(op,params)) if op=="ret" && params.is_empty()) {
+            continue;
+        }
+        if lines[ret + 1..]
+            .iter()
+            .take_while(|l| matches!(l, Line::Label(_) | Line::Other(_)))
+            .any(|l| matches!(l,Line::Label(target) if target==&args[1]))
+        {
+            lines[at] = Line::Op("ret".into(), vec![inverse.into()]);
+            lines[ret] = Line::Other(String::new());
+        }
+    }
+}
+
 fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
     let labels: BTreeSet<_> = lines
         .iter()
@@ -605,16 +663,8 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
         if !matches!(op.as_str(), "jp" | "jr") || args.len() != 2 {
             continue;
         }
-        let inverse = match args[0].as_str() {
-            "z" => "nz",
-            "nz" => "z",
-            "c" => "nc",
-            "nc" => "c",
-            "pe" => "po",
-            "po" => "pe",
-            "p" => "m",
-            "m" => "p",
-            _ => continue,
+        let Some(inverse) = inverse_condition(&args[0]) else {
+            continue;
         };
         let Some(next) =
             (at + 1..lines.len()).find(|&index| !matches!(lines[index], Line::Other(_)))
@@ -687,6 +737,7 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
             output[at] = Line::Op("ret".into(), args[..args.len() - 1].to_vec());
         }
     }
+    fold_early_returns(&mut output);
     output
 }
 fn forward_state(
@@ -1912,7 +1963,7 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
 
 /// Exact documented lengths for instructions emitted by this backend. A new or
 /// unknown addressing mode disables shortening, rather than guessing a range.
-fn bytes(line: &Line) -> Option<usize> {
+pub(super) fn bytes(line: &Line) -> Option<usize> {
     if matches!(line, Line::IndirectJump(_)) {
         return Some(1);
     }

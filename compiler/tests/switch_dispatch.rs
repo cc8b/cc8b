@@ -331,39 +331,64 @@ fn signed_and_word_selectors_keep_full_width_fallbacks() {
         }
     }
 }
-#[test]
-fn split_table_matches_handwritten_same_abi_for_every_input() {
-    let cases = (0..8)
+fn byte_switch_source(count: u32) -> String {
+    let cases = (0..count)
         .map(|i| format!("case {i}:return {};", i * 7 + 3))
         .collect::<String>();
-    let source=format!("#include <stdint.h>\nuint8_t choose(uint8_t key){{switch(key){{{cases}default:return 199;}}}}");
-    let mut hand=String::from("\n.export hand,hand_end\nhand:\n lda choose__arg0\n cmp #8\n bcs hand_default\nhand_valid:\n tax\n lda hand_low,x\n sta __eb_dst\n lda hand_high,x\n sta __eb_dst+1\n jmp (__eb_dst)\n");
-    for i in 0..8 {
+    format!("#include <stdint.h>\nuint8_t choose(uint8_t key){{switch(key){{{cases}default:return 199;}}}}")
+}
+
+#[test]
+fn shortened_eight_case_chain_beats_the_complete_table_by_one_byte() {
+    // Short branches make eight cases fit in 90 bytes. The split dispatch
+    // would take 75 bytes of instructions plus two eight-byte address tables.
+    let (linear, mut selected) = switch_pair(&byte_switch_source(8), true);
+    assert_eq!(linear.rom, 90);
+    assert_eq!((selected.code, selected.rodata), (90, 0));
+    assert!(!selected.assembly.contains("jmp (__eb_dst)"));
+    for key in 0..256 {
+        let expected = if key < 8 { key * 7 + 3 } else { 199 };
+        assert_eq!(selected.call("choose", "choose", &[key]), expected);
+    }
+}
+
+#[test]
+fn split_table_matches_handwritten_same_abi_for_every_input() {
+    // At nine cases the split dispatch first wins, 81 + 18 versus 100 bytes.
+    let source = byte_switch_source(9);
+    let mut hand=String::from("\n.export hand,hand_end\nhand:\n lda choose__arg0\n cmp #9\n bcs hand_default\nhand_valid:\n tax\n lda hand_low,x\n sta __eb_dst\n lda hand_high,x\n sta __eb_dst+1\n jmp (__eb_dst)\n");
+    for i in 0..9 {
         hand.push_str(&format!(
             "hand_case{i}:\n lda #{}\n sta choose__result\n rts\n",
             i * 7 + 3
         ));
     }
     hand.push_str("hand_default:\n lda #199\n sta choose__result\n rts\nhand_end:\n.segment \"RODATA\"\nhand_low:\n");
-    for i in 0..8 {
+    for i in 0..9 {
         hand.push_str(&format!(" .byte <hand_case{i}\n"));
     }
     hand.push_str("hand_high:\n");
-    for i in 0..8 {
+    for i in 0..9 {
         hand.push_str(&format!(" .byte >hand_case{i}\n"));
     }
     let mut n = Native::source(&source, true, &hand);
-    assert_eq!(n.code, 75);
-    assert_eq!(n.symbols["hand_end"] - n.symbols["hand"], 75);
+    let generated = n.assembly.split_once("generated_end:").unwrap().0;
+    assert!(generated.contains("jmp (__eb_dst)"));
+    assert_eq!(n.code, 81);
+    assert_eq!(n.rodata, 2 * 18); // generated and handwritten address tables
+    assert_eq!(n.symbols["hand_end"] - n.symbols["hand"], 81);
     for key in 0..256 {
-        let expected = if key < 8 { key * 7 + 3 } else { 199 };
+        let expected = if key < 9 { key * 7 + 3 } else { 199 };
         assert_eq!(n.call("choose", "choose", &[key]), expected);
         let cycles = n.cpu.last_cycles();
         assert_eq!(n.call("hand", "choose", &[key]), expected);
         assert_eq!(cycles, n.cpu.last_cycles());
-        assert_eq!(cycles, if key < 8 { 41 } else { 21 });
+        assert_eq!(cycles, if key < 9 { 41 } else { 21 });
     }
-    println!("eight-case switch: generated75B CODE+16B RODATA = handwritten;41cycles inrange/21default; {}",n.directory.display());
+    println!(
+        "Nine cases match handwritten dispatch in 81 B CODE + 18 B RODATA, 41 cycles in range and 21 for default. {}",
+        n.directory.display()
+    );
 }
 
 #[test]

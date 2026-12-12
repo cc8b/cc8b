@@ -536,6 +536,25 @@ fn splice_lines(source: &str) -> (String, Vec<usize>) {
 }
 
 fn remove_comments(source: &str) -> Result<String, String> {
+    scan_comments(source, |_| {})
+}
+
+/// Visit file-level metadata before preprocessing, using the same handling
+/// of literals, line splices and ordinary comments as the C frontend.
+pub(crate) fn profile_comments(source: &str) -> Result<Vec<String>, String> {
+    let (spliced, _) = splice_lines(source);
+    let mut profiles = Vec::new();
+    scan_comments(&spliced, |body| {
+        if let Some((marker, data)) = body.trim().split_once('\n') {
+            if marker.trim() == "cc8b-profile" {
+                profiles.push(data.to_owned());
+            }
+        }
+    })?;
+    Ok(profiles)
+}
+
+fn scan_comments(source: &str, mut visit: impl FnMut(&str)) -> Result<String, String> {
     let bytes = source.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -560,6 +579,7 @@ fn remove_comments(source: &str) -> Result<String, String> {
             if at == bytes.len() {
                 return Err("unterminated block comment".into());
             }
+            visit(&source[start..at]);
             if annotation {
                 let body = &source[start + 1..at];
                 if let Some(body) = body.strip_suffix('@') {

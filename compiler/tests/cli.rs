@@ -119,6 +119,7 @@ fn stdin_stdout_and_stats_keep_machine_output_separate() {
     assert!(assembly.contains(".proc _answer"));
     assert!(!assembly.contains("instruction bytes"));
     assert!(text(&result.stderr).contains("_answer: 3 instruction bytes; cycles 8"));
+    assert!(text(&result.stderr).contains("2 static instructions"));
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
@@ -210,12 +211,19 @@ fn z80_rejects_target_specific_options_and_preserves_source_sidecars() {
     let source = "#include <cc8b.h>\nuint8_t answer(void) { return 42u; }";
     fs::write(dir.file("source.c"), source).unwrap();
     fs::write(dir.file("output.asm"), "preserved").unwrap();
-    for option in ["--outline", "--no-aggregate-copy"] {
-        let output = dir.run(&["--target", "z80", option, "source.c", "output.asm"], None);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(text(&output.stderr).contains("6502-only"));
-        unchanged(&dir.file("output.asm"), "preserved");
-    }
+    let output = dir.run(
+        &[
+            "--target",
+            "z80",
+            "--no-aggregate-copy",
+            "source.c",
+            "output.asm",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("6502-only"));
+    unchanged(&dir.file("output.asm"), "preserved");
     for extension in ["asm", "lbl", "json", "data.bin"] {
         let input = format!("core.{extension}");
         fs::write(dir.file(&input), source).unwrap();
@@ -972,6 +980,38 @@ fn whole_program_contracts_are_checked_and_never_silently_stripped() {
             );
             assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
             unchanged(&dir.file("out.asm"), "preserved");
+        }
+    }
+}
+
+#[test]
+fn stats_and_outlining_are_available_on_both_link_targets() {
+    let dir = Workspace::new();
+    for cpu in ["z80", "6502"] {
+        let source = "#include <cc8b.h>\nuint8_t answer(void) { return 42u; }";
+        let output = dir.run(
+            &[
+                "--target",
+                cpu,
+                "--whole-program",
+                "--outline",
+                "--stats",
+                "--link",
+                "-",
+                "core.bin",
+            ],
+            Some(source),
+        );
+        expect_success(&output);
+        let stats = text(&output.stderr);
+        assert!(stats.contains("static instructions"), "{stats}");
+        let bytes = fs::metadata(dir.file("core.bin")).unwrap().len();
+        assert!(stats.contains(&format!("CODE: {bytes} bytes;")), "{stats}");
+        if cpu == "z80" {
+            assert!(
+                stats.contains("answer: 6 code bytes; 3 instructions; T-states 30"),
+                "{stats}"
+            );
         }
     }
 }

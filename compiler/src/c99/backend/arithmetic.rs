@@ -358,24 +358,11 @@ impl Emitter<'_> {
             self.line("jmp", self.block(if op == Binary::Eq { no } else { yes }));
             return;
         }
-        let (left, right) = if matches!(op, Binary::Le | Binary::Gt) {
-            (rhs, lhs)
-        } else {
-            (lhs, rhs)
-        };
-        self.order_carry(left, right);
+        let less = self.order_carry(op, lhs, rhs);
         let other = self.fresh();
-        // C already answers >=. Reverse operands for <=/> rather than testing
-        // an equality path too. Keep distant targets behind absolute jumps;
-        // branch cleanup can shorten them when their real layout permits it.
-        self.line(
-            if matches!(op, Binary::Lt | Binary::Gt) {
-                "bcs"
-            } else {
-                "bcc"
-            },
-            &other,
-        );
+        // C already answers >=. Keep distant targets behind absolute jumps
+        // until branch cleanup has the final layout.
+        self.line(if less { "bcs" } else { "bcc" }, &other);
         self.line("jmp", self.block(yes));
         self.label(&other);
         self.line("jmp", self.block(no));
@@ -384,28 +371,37 @@ impl Emitter<'_> {
     /// Compare most-significant bytes first. The first unequal CMP (or the
     /// final low-byte CMP) leaves C = lhs >= rhs. Bias the signed high bytes
     /// only; lower bytes still compare as unsigned digits of the same word.
-    fn order_carry(&mut self, lhs: ValueId, rhs: ValueId) {
-        let size = usize::from(self.ty(lhs).size);
-        let done = (size > 1).then(|| self.fresh());
-        for byte in (0..size).rev() {
-            if byte + 1 == size && self.ty(lhs).signed {
-                self.line("lda", self.byte(rhs, byte));
+    fn order_carry(&mut self, op: Binary, lhs: ValueId, rhs: ValueId) -> bool {
+        let ty = self.ty(lhs);
+        let order = crate::c99::ordering::order(op, lhs, rhs, ty, |v| self.scalar_constant(v));
+        let size = usize::from(ty.size);
+        let done = (size > order.low + 1).then(|| self.fresh());
+        for byte in (order.low..size).rev() {
+            let signed = byte + 1 == size && ty.signed;
+            let operand = if let Some(k) = order.constant {
+                let value = (k >> (8 * byte)) as u8;
+                format!("#{}", if signed { value ^ 128 } else { value })
+            } else if signed {
+                self.line("lda", self.byte(order.rhs, byte));
                 self.line("eor", "#$80");
                 self.line("sta", "__eb_tmp");
-                self.line("lda", self.byte(lhs, byte));
-                self.line("eor", "#$80");
-                self.line("cmp", "__eb_tmp");
+                "__eb_tmp".into()
             } else {
-                self.line("lda", self.byte(lhs, byte));
-                self.line("cmp", self.byte(rhs, byte));
+                self.byte(order.rhs, byte)
+            };
+            self.line("lda", self.byte(order.lhs, byte));
+            if signed {
+                self.line("eor", "#$80");
             }
-            if byte != 0 {
+            self.line("cmp", operand);
+            if byte != order.low {
                 self.line("bne", done.as_ref().unwrap());
             }
         }
         if let Some(done) = done {
             self.label(&done);
         }
+        order.less
     }
     fn compare(&mut self, dst: ValueId, op: Binary, lhs: ValueId, rhs: ValueId) {
         // Equality observes only Z, even for signed operands. Do not build a
@@ -426,15 +422,10 @@ impl Emitter<'_> {
             self.boolean_result(dst);
             return;
         }
-        let (left, right) = if matches!(op, Binary::Le | Binary::Gt) {
-            (rhs, lhs)
-        } else {
-            (lhs, rhs)
-        };
-        self.order_carry(left, right);
+        let less = self.order_carry(op, lhs, rhs);
         self.line("lda", "#0");
         self.line("rol", "a");
-        if matches!(op, Binary::Lt | Binary::Gt) {
+        if less {
             self.line("eor", "#1");
         }
         self.boolean_result(dst);

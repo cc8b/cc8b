@@ -22,7 +22,7 @@ Options:
   --seed N          Reproducible search seed, unsigned integer (default 1)
   --entry NAME      Export this root and remove unreachable functions (repeatable)
   --keep-all-functions  Preserve all definitions as exported roots
-  --stats           Report instruction/data bytes, known cycles, and zero-page use
+  --stats           Report bytes, instruction counts, known cycles or T-states and storage
   --no-register-allocation  Disable 6502 allocation or Z80 CFG register passes
   --no-register-abi  Keep static memory arguments/results for private Z80 calls
   --no-private-locals  Disable Z80 nonescaping local promotion
@@ -47,7 +47,8 @@ Options:
   --no-flag-reuse  Disable Z80 redundant flag-test elimination
   --no-call-preservation  Assume Z80 calls clobber all registers
   --no-aggregate-copy  Disable 6502 aggregate copy coalescing (whole-program only)
-  --outline         6502 size outlining (whole-program only; +12 cycles per extracted call)
+  --profile-use     With --outline, use the target YAML profile embedded in the C source
+  --outline         Share repeated leaves (whole-program only; 6502 +12 cycles, Z80 +27 T-states per call)
   --whole-program   Compile aggregates, globals and calls with the static native ABI
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
@@ -59,7 +60,7 @@ Use '-' as input to read stdin. The kernel subset supports byte/word scalar func
 branches, loops, inlined helper calls and literal printf specialization.
 Whole-program mode adds byte/word/32-bit integers, aggregates and direct calls.
 Z80 always uses this whole-program frontend; --whole-program is optional there.
-Z80 does not yet support evolutionary search, checked-C output or size outlining.
+Z80 does not yet support evolutionary search or checked-C output.
 No floating-point or 64-bit runtime is included. Unsupported types
 and formats are errors. Roots default to main, or all functions if main is absent.
 6502 kernel ABI: parameters at $20..$3f, scratch $40..$ef, result A or A/X.
@@ -91,6 +92,7 @@ struct Options {
     roots: Option<Vec<String>>,
     whole_program: bool,
     outline: bool,
+    profile: bool,
     register_allocation: bool,
     register_abi: bool,
     z80_passes: eightbit_c::z80::backend::EmitOptions,
@@ -122,6 +124,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut keep_all = false;
     let mut whole_program = false;
     let mut outline = false;
+    let mut profile = false;
     let mut register_allocation = true;
     let mut register_abi = true;
     let mut z80_passes = eightbit_c::z80::backend::EmitOptions::default();
@@ -144,6 +147,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--stats" => stats = true,
             "--whole-program" => whole_program = true,
             "--outline" => outline = true,
+            "--profile-use" => profile = true,
             "--no-register-allocation" => register_allocation = false,
             "--no-register-abi" => register_abi = false,
             "--no-private-locals" => z80_passes.private_locals = false,
@@ -247,8 +251,8 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         }
     };
     if target == Target::Z80 {
-        if outline || !aggregate_copy {
-            return Err("--outline and --no-aggregate-copy are currently 6502-only options".into());
+        if !aggregate_copy {
+            return Err("--no-aggregate-copy is currently a 6502-only option".into());
         }
         whole_program = true;
     }
@@ -293,6 +297,9 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     }
     if !whole_program && !defines.is_empty() {
         return Err("-D requires --whole-program".into());
+    }
+    if profile && !outline {
+        return Err("--profile-use requires --outline".into());
     }
     if outline && !whole_program {
         return Err("--outline requires --whole-program".into());
@@ -368,6 +375,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         },
         whole_program,
         outline,
+        profile,
         register_allocation,
         register_abi,
         z80_passes,
@@ -396,8 +404,22 @@ fn run(options: Options) -> Result<(), String> {
             options.debug_contracts,
         )
         .map_err(|error| format!("{}: {error}", options.input))?;
+        let profile = if options.profile {
+            let cpu = match options.target {
+                Target::Z80 => "z80",
+                Target::Mos6502 => "6502",
+            };
+            let profile = eightbit_c::profile::Profile::from_source(&source, cpu, &program)
+                .map_err(|e| format!("{}: {e}", options.input))?;
+            if options.stats {
+                eprintln!("{cpu} profile: {}", profile.summary());
+            }
+            profile
+        } else {
+            Default::default()
+        };
         let assembly = match options.target {
-            Target::Mos6502 => eightbit_c::c99::backend::emit_with_options(
+            Target::Mos6502 => eightbit_c::c99::backend::emit_with_profile(
                 &program,
                 eightbit_c::c99::backend::EmitOptions {
                     outline: options.outline,
@@ -405,6 +427,7 @@ fn run(options: Options) -> Result<(), String> {
                     aggregate_copy: options.optimize && options.aggregate_copy,
                     switch_tables: options.optimize && options.z80_passes.switch_tables,
                 },
+                &profile,
             )?,
             Target::Z80 => {
                 let mut passes = options.z80_passes;
@@ -414,9 +437,42 @@ fn run(options: Options) -> Result<(), String> {
                 if !options.optimize {
                     passes = eightbit_c::z80::backend::EmitOptions::for_optimization(false);
                 }
-                eightbit_c::z80::backend::emit_with_options(&program, passes)?
+                passes.outline = options.outline;
+                let native =
+                    eightbit_c::z80::backend::emit_with_profile(&program, passes, &profile)?;
+                if options.stats {
+                    if let Some(costs) = native.function_costs() {
+                        for (name, cost) in costs {
+                            eprintln!(
+                                "{name}: {} code bytes; {} instructions; T-states {}",
+                                cost.bytes,
+                                cost.instructions,
+                                cycle_text(cost.t_states)
+                            );
+                        }
+                    }
+                    if let (Some(bytes), Some(count)) =
+                        (native.code_bytes(), native.code_instructions())
+                    {
+                        eprintln!("Z80 CODE: {bytes} bytes; {count} static instructions including shared helpers");
+                    }
+                }
+                native.assembly
             }
         };
+        if options.stats {
+            if options.target == Target::Mos6502 {
+                if let Some((bytes, _, count)) = eightbit_c::c99::backend::image_stats(&assembly) {
+                    eprintln!("6502 CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
+                }
+            }
+            eprintln!(
+                "whole program: {} functions, {} objects, {} object bytes; static nonrecursive ABI",
+                program.functions.len(),
+                program.objects.len(),
+                program.objects.iter().map(|o| o.data.len()).sum::<usize>()
+            );
+        }
         if options.link {
             let report = match options.target {
                 Target::Mos6502 => eightbit_c::c99::link::build(
@@ -432,14 +488,6 @@ fn run(options: Options) -> Result<(), String> {
             }?;
             eprintln!("{report}");
             return Ok(());
-        }
-        if options.stats {
-            eprintln!(
-                "whole program: {} functions, {} objects, {} object bytes; static nonrecursive ABI",
-                program.functions.len(),
-                program.objects.len(),
-                program.objects.iter().map(|o| o.data.len()).sum::<usize>()
-            );
         }
         if options.output == "-" {
             io::stdout()
@@ -536,13 +584,14 @@ fn run(options: Options) -> Result<(), String> {
         for function in output.functions {
             let cycles = cycle_text(function.cycles);
             eprintln!(
-                "_{}: {} instruction bytes; cycles {}; arguments {} bytes; scratch {} bytes; selected {} bytes; assembly removed {} instructions; lowering {} (candidate {}, {} considered)",
+                "_{}: {} instruction bytes; cycles {}; arguments {} bytes; scratch {} bytes; selected {} bytes; {} static instructions; assembly removed {} instructions; lowering {} (candidate {}, {} considered)",
                 function.name,
                 function.code_bytes,
                 cycles,
                 function.argument_bytes,
                 function.scratch_bytes,
                 function.selected_code_bytes,
+                function.instructions,
                 function.assembly_instructions_removed,
                 function.selection_name,
                 function.selected_candidate,
@@ -622,12 +671,13 @@ mod tests {
         };
         assert_eq!(result.target, Target::Z80);
         assert!(result.whole_program && result.link);
-        for flag in ["--outline", "--no-aggregate-copy"] {
-            assert!(options(&["--target", "z80", flag, "a.c", "b.asm"])
+        assert!(
+            options(&["--target", "z80", "--no-aggregate-copy", "a.c", "b.asm"])
                 .err()
                 .unwrap()
-                .contains("6502-only"));
-        }
+                .contains("6502-only")
+        );
+        assert!(options(&["--target", "z80", "--outline", "a.c", "b.asm"]).is_ok());
         for args in [vec!["--search", "size"], vec!["--emit-checked-c"]] {
             let mut all = vec!["--target", "z80"];
             all.extend(args);
