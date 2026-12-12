@@ -1,0 +1,1829 @@
+//! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
+use super::ir::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+#[path = "backend/abi.rs"]
+mod abi;
+#[path = "backend/addressing.rs"]
+mod addressing;
+#[path = "backend/aggregate_copy.rs"]
+mod aggregate_copy;
+#[path = "backend/arithmetic.rs"]
+mod arithmetic;
+#[path = "backend/byte_update.rs"]
+mod byte_update;
+#[path = "backend/call_preservation.rs"]
+mod call_preservation;
+#[path = "backend/global_writes.rs"]
+mod global_writes;
+#[path = "backend/helpers.rs"]
+mod helpers;
+#[path = "backend/outline.rs"]
+mod outline;
+#[path = "backend/peephole.rs"]
+mod peephole;
+#[path = "backend/pointer_flow.rs"]
+mod pointer_flow;
+#[cfg(test)]
+#[path = "backend/pointer_tests.rs"]
+mod pointer_tests;
+#[path = "backend/register_alloc.rs"]
+mod register_alloc;
+#[path = "backend/register_constants.rs"]
+mod register_constants;
+#[path = "backend/register_dead.rs"]
+mod register_dead;
+#[path = "backend/register_flow.rs"]
+mod register_flow;
+#[path = "backend/register_globals.rs"]
+mod register_globals;
+#[path = "backend/register_liveness.rs"]
+mod register_liveness;
+#[path = "backend/register_promotion.rs"]
+mod register_promotion;
+#[path = "backend/register_select.rs"]
+mod register_select;
+#[path = "backend/result_placement.rs"]
+mod result_placement;
+#[path = "backend/selection.rs"]
+mod selection;
+#[path = "backend/snapshot_store.rs"]
+mod snapshot_store;
+#[path = "backend/storage.rs"]
+mod storage;
+#[path = "backend/switch.rs"]
+mod switch;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Known {
+    Constant(u32),
+    Address(String, i32),
+    Storage(String),
+    Offset(ValueId, u16),
+    /// A bounded allocated-object address with a captured byte-valued index.
+    Indexed(String, i32, ValueId),
+    /// A zero-extension used only by a proven deferred indexed address.
+    ByteIndex(ValueId),
+}
+#[derive(Default)]
+struct Frame {
+    locals: Vec<usize>,
+    values: Vec<Option<usize>>,
+    known: Vec<Option<Known>>,
+    /// Converged IR facts are independent of layout and frame refinement.
+    operand_maxima: Vec<[Option<u32>; 2]>,
+    result: usize,
+    size: usize,
+    base: usize,
+}
+fn align(value: usize, alignment: usize) -> usize {
+    (value + alignment - 1) & !(alignment - 1)
+}
+fn destination(inst: &Inst) -> Option<ValueId> {
+    match inst {
+        Inst::Const { dst, .. }
+        | Inst::Address { dst, .. }
+        | Inst::Copy { dst, .. }
+        | Inst::Cast { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::Unary { dst, .. }
+        | Inst::Rotate { dst, .. }
+        | Inst::Binary { dst, .. }
+        | Inst::WideningMul { dst, .. }
+        | Inst::BcdAdd { dst, .. } => Some(*dst),
+        Inst::Call { dst, .. } => *dst,
+        _ => None,
+    }
+}
+fn operands(inst: &Inst) -> Vec<ValueId> {
+    match inst {
+        Inst::Address {
+            address: Address::Value(v),
+            ..
+        } => vec![*v],
+        Inst::Copy { src, .. }
+        | Inst::Cast { src, .. }
+        | Inst::Unary { src, .. }
+        | Inst::Rotate { src, .. } => vec![*src],
+        Inst::Load { address, .. } => vec![*address],
+        Inst::Store { address, src, .. } => vec![*address, *src],
+        Inst::Fill {
+            address,
+            value,
+            count,
+        } => vec![*address, *value, *count],
+        Inst::Binary { lhs, rhs, .. }
+        | Inst::WideningMul { lhs, rhs, .. }
+        | Inst::BcdAdd { lhs, rhs, .. } => vec![*lhs, *rhs],
+        Inst::Branch { condition, .. }
+        | Inst::Contract { condition, .. }
+        | Inst::Guard { condition, .. } => vec![*condition],
+        Inst::Call { args, .. } => args.clone(),
+        Inst::Return(Some(v)) => vec![*v],
+        _ => vec![],
+    }
+}
+fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
+    operands(inst)
+        .into_iter()
+        .map(|mut value| {
+            loop {
+                value = match &known[value] {
+                    Some(Known::Offset(base, _)) => *base,
+                    Some(Known::Indexed(_, _, index)) => *index,
+                    Some(Known::ByteIndex(source)) => *source,
+                    _ => break,
+                };
+            }
+            value
+        })
+        .collect()
+}
+fn local_symbol(f: &Function, id: usize) -> String {
+    format!("{}__local{id}", f.name)
+}
+fn expression(name: &str, addend: i32) -> String {
+    if addend == 0 {
+        name.into()
+    } else {
+        format!("({name}{addend:+})")
+    }
+}
+fn global_symbol(program: &Program, name: &str) -> String {
+    if program
+        .functions
+        .iter()
+        .any(|function| function.name == name)
+    {
+        format!("__eb_fn_{name}")
+    } else {
+        format!("__eb_obj_{name}")
+    }
+}
+#[cfg(test)]
+fn known_values(f: &Function, program: &Program) -> Vec<Option<Known>> {
+    let bounds = super::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    known_values_with_global_stores(f, program, &[], &bounds)
+}
+fn known_values_with_global_stores(
+    f: &Function,
+    program: &Program,
+    global_write_flags: &[bool],
+    operand_maxima: &[[Option<u32>; 2]],
+) -> Vec<Option<Known>> {
+    let global_stores = storage::GlobalStores::new(f, global_write_flags);
+    let mut count = vec![0; f.values.len()];
+    let mut address_taken = vec![false; f.values.len()];
+    let mut uses = vec![Vec::new(); f.values.len()];
+    for (i, inst) in f.instructions.iter().enumerate() {
+        for value in operands(inst) {
+            uses[value].push(i);
+        }
+    }
+    for inst in &f.instructions {
+        if let Some(dst) = destination(inst) {
+            if dst < count.len() {
+                count[dst] += 1;
+            }
+        }
+    }
+    for inst in &f.instructions {
+        if let Inst::Address {
+            address: Address::Value(v),
+            ..
+        } = inst
+        {
+            address_taken[*v] = true;
+        }
+    }
+    let mut known = vec![None; count.len()];
+    loop {
+        let mut changed = false;
+        for (position, inst) in f.instructions.iter().enumerate() {
+            let Some(dst) = destination(inst) else {
+                continue;
+            };
+            if dst >= count.len() || count[dst] != 1 || known[dst].is_some() || address_taken[dst] {
+                continue;
+            }
+            let value = match inst {
+                Inst::Const { value, .. } => Some(Known::Constant(*value)),
+                Inst::Address { address, .. } => match address {
+                    Address::Global(s) => Some(Known::Address(global_symbol(program, s), 0)),
+                    Address::Local(id) => Some(Known::Address(local_symbol(f, *id), 0)),
+                    Address::Value(id) => Some(Known::Address(format!("{}__value{id}", f.name), 0)),
+                },
+                Inst::Copy { src, .. } => match known.get(*src).cloned().flatten() {
+                    Some(Known::Storage(_)) => None,
+                    other => other,
+                },
+                Inst::Cast {
+                    src,
+                    boolean: false,
+                    ..
+                } if f.values[dst].size == f.values[*src].size => match &known[*src] {
+                    Some(Known::Storage(_)) => None,
+                    other => other.clone(),
+                },
+                Inst::Load {
+                    address,
+                    volatile: false,
+                    ..
+                } if f.values[dst].size <= 4 => storage::load(
+                    program,
+                    &known,
+                    &uses[dst],
+                    position,
+                    dst,
+                    *address,
+                    &global_stores,
+                ),
+                Inst::Binary { op, lhs, rhs, .. } => match (&known[*lhs], &known[*rhs], op) {
+                    (Some(Known::Address(s, o)), Some(Known::Constant(n)), Binary::Add) => {
+                        Some(Known::Address(s.clone(), o.wrapping_add(*n as i32)))
+                    }
+                    (Some(Known::Address(s, o)), Some(Known::Constant(n)), Binary::Sub) => {
+                        Some(Known::Address(s.clone(), o.wrapping_sub(*n as i32)))
+                    }
+                    (Some(Known::Constant(n)), Some(Known::Address(s, o)), Binary::Add) => {
+                        Some(Known::Address(s.clone(), o.wrapping_add(*n as i32)))
+                    }
+                    _ => {
+                        let facts = addressing::AddressFacts {
+                            operand_maxima,
+                            function: f,
+                            program,
+                            known: &known,
+                            count: &count,
+                            address_taken: &address_taken,
+                            uses: &uses,
+                        };
+                        if let Some(indexed) = facts.indexed(position, dst, *op, *lhs, *rhs) {
+                            let byte_snapshot = facts.byte_snapshot(position, dst, &indexed);
+                            known[dst] = Some(indexed);
+                            if let Some((cast, source)) = byte_snapshot {
+                                known[cast] = Some(Known::ByteIndex(source));
+                            }
+                            changed = true;
+                            continue;
+                        }
+                        let pair = match op {
+                            Binary::Add => match (&known[*lhs], &known[*rhs]) {
+                                (_, Some(Known::Constant(n))) => Some((*lhs, *n as u16)),
+                                (Some(Known::Constant(n)), _) => Some((*rhs, *n as u16)),
+                                _ => None,
+                            },
+                            Binary::Sub => match known[*rhs] {
+                                Some(Known::Constant(n)) => Some((*lhs, (n as u16).wrapping_neg())),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        pair.and_then(|(base, offset)| {
+                            if f.values[dst].size != 2
+                                || f.values[base].size != 2
+                                || count[base] != 1
+                                || address_taken[base]
+                            {
+                                return None;
+                            }
+                            let address_only =
+                                uses[dst].iter().all(|&index| match &f.instructions[index] {
+                                    Inst::Load { address, .. } => *address == dst,
+                                    Inst::Store { address, src, .. } => {
+                                        *address == dst && *src != dst
+                                    }
+                                    _ => false,
+                                });
+                            if !address_only || uses[dst].is_empty() {
+                                return None;
+                            }
+                            // One textual definition may execute repeatedly in
+                            // a loop. Keep this deferred pointer computation in
+                            // the original straight-line region so its base is
+                            // still the snapshot used by the C expression.
+                            let last = *uses[dst].iter().max().unwrap();
+                            if uses[dst].iter().any(|&index| index <= position)
+                                || f.instructions[position + 1..last].iter().any(|inst| {
+                                    matches!(
+                                        inst,
+                                        Inst::Label(_)
+                                            | Inst::Jump(_)
+                                            | Inst::Branch { .. }
+                                            | Inst::Contract { .. }
+                                            | Inst::Guard { .. }
+                                            | Inst::Trap { .. }
+                                            | Inst::Return(_)
+                                    )
+                                })
+                            {
+                                return None;
+                            }
+                            if let Some(Known::Storage(name)) = &known[base] {
+                                let last = uses[dst].iter().copied().max().unwrap_or(position);
+                                if f.instructions[position + 1..last].iter().enumerate().any(
+                                    |(relative, inst)| {
+                                        let at = position + 1 + relative;
+                                        if matches!(inst, Inst::Store { .. }) {
+                                            return !global_stores.preserves_storage(
+                                                name,
+                                                f.values[base].size,
+                                                at,
+                                            );
+                                        }
+                                        matches!(
+                                            inst,
+                                            Inst::Fill { .. }
+                                                | Inst::Call { .. }
+                                                | Inst::Label(_)
+                                                | Inst::Jump(_)
+                                                | Inst::Branch { .. }
+                                                | Inst::Contract { .. }
+                                                | Inst::Guard { .. }
+                                                | Inst::Trap { .. }
+                                                | Inst::Load { volatile: true, .. }
+                                        )
+                                    },
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Some(Known::Offset(base, offset))
+                        })
+                    }
+                },
+                _ => None,
+            };
+            if value.is_some() {
+                known[dst] = value;
+                changed = true;
+            }
+        }
+        if !changed {
+            return known;
+        }
+    }
+}
+fn bit_set(bits: &mut [u64], v: usize) {
+    bits[v / 64] |= 1u64 << (v % 64);
+}
+fn bit_clear(bits: &mut [u64], v: usize) {
+    bits[v / 64] &= !(1u64 << (v % 64));
+}
+fn bit_values(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter()
+        .enumerate()
+        .flat_map(|(w, &v)| (0..64).filter_map(move |b| ((v >> b) & 1 != 0).then_some(w * 64 + b)))
+}
+
+/// A private local returned by every exit can itself be the ABI result object.
+/// Restrict this to complete objects whose final loads are already proven to
+/// read current storage. Parameters, volatile objects and escaped addresses
+/// retain separate storage; saved snapshots and mixed return paths do too.
+fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
+    let result = f.return_type?;
+    if result.size > 4 {
+        return None;
+    }
+    let mut candidate = None;
+    for inst in &f.instructions {
+        if let Inst::Return(value) = inst {
+            let Some(Known::Storage(name)) = known.get((*value)?).and_then(Option::as_ref) else {
+                return None;
+            };
+            let local = (0..f.locals.len()).find(|&id| *name == local_symbol(f, id))?;
+            if candidate.is_some_and(|previous| previous != local) {
+                return None;
+            }
+            candidate = Some(local);
+        }
+    }
+    let local = candidate?;
+    if f.params.contains(&local)
+        || f.locals[local].volatile
+        || f.locals[local].size != result.size
+        || super::opt::escaping_locals(f).0.contains(&local)
+    {
+        return None;
+    }
+    Some(local)
+}
+
+fn frame(f: &Function, program: &Program) -> Result<Frame, String> {
+    let bounds = super::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    frame_with_stores(f, program, &[], bounds)
+}
+fn frame_with_stores(
+    f: &Function,
+    program: &Program,
+    stores: &[bool],
+    operand_maxima: Vec<[Option<u32>; 2]>,
+) -> Result<Frame, String> {
+    let mut frame = Frame {
+        known: known_values_with_global_stores(f, program, stores, &operand_maxima),
+        operand_maxima,
+        ..Frame::default()
+    };
+    for local in &f.locals {
+        let alignment = usize::from(local.alignment.max(1));
+        if !alignment.is_power_of_two() {
+            return Err("invalid local alignment".into());
+        }
+        frame.size = align(frame.size, alignment);
+        frame.locals.push(frame.size);
+        frame.size += usize::from(local.size);
+    }
+    if let Some(local) = returned_local(f, &frame.known) {
+        frame.result = frame.locals[local];
+    } else {
+        frame.result = frame.size;
+        frame.size += f.return_type.map_or(0, |t| usize::from(t.size));
+    }
+    let temp_base = align(frame.size, 4);
+    let n = f.instructions.len();
+    let words = f.values.len().div_ceil(64);
+    let mut labels = HashMap::new();
+    for (i, inst) in f.instructions.iter().enumerate() {
+        if let Inst::Label(l) = inst {
+            labels.insert(*l, i);
+        }
+        for v in operands(inst).into_iter().chain(destination(inst)) {
+            if v >= f.values.len() {
+                return Err(format!("{}: invalid value {v}", f.name));
+            }
+        }
+    }
+    let mut successors = vec![vec![]; n];
+    for (i, inst) in f.instructions.iter().enumerate() {
+        let targets = match inst {
+            Inst::Jump(l) => vec![*l],
+            Inst::Branch { yes, no, .. } => vec![*yes, *no],
+            Inst::Return(_) | Inst::Trap { .. } => continue,
+            _ => {
+                if i + 1 < n {
+                    successors[i].push(i + 1);
+                }
+                continue;
+            }
+        };
+        for target in targets {
+            successors[i].push(*labels.get(&target).ok_or("missing branch label")?);
+        }
+    }
+    let mut incoming = vec![vec![0u64; words]; n];
+    let mut outgoing = incoming.clone();
+    loop {
+        let mut changed = false;
+        for i in (0..n).rev() {
+            let mut live = vec![0u64; words];
+            for &next in &successors[i] {
+                for (a, b) in live.iter_mut().zip(&incoming[next]) {
+                    *a |= *b;
+                }
+            }
+            outgoing[i] = live.clone();
+            if let Some(dst) = destination(&f.instructions[i]) {
+                bit_clear(&mut live, dst);
+            }
+            for v in effective_operands(&f.instructions[i], &frame.known) {
+                if frame.known[v].is_none() {
+                    bit_set(&mut live, v);
+                }
+            }
+            if incoming[i] != live {
+                incoming[i] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut edges = vec![BTreeSet::new(); f.values.len()];
+    for inst in &f.instructions {
+        if let Inst::Address {
+            address: Address::Value(pinned),
+            ..
+        } = inst
+        {
+            for v in 0..f.values.len() {
+                if v != *pinned && frame.known[v].is_none() {
+                    edges[*pinned].insert(v);
+                    edges[v].insert(*pinned);
+                }
+            }
+        }
+    }
+    for (i, inst) in f.instructions.iter().enumerate() {
+        if let Some(dst) = destination(inst) {
+            if frame.known[dst].is_some() {
+                continue;
+            }
+            let mut live: Vec<_> = bit_values(&outgoing[i]).collect();
+            // Scalar cells allow exact in-place reuse. Aggregates prohibit
+            // partial overlaps because a value copy must preserve its source.
+            if f.values[dst].size > 4 {
+                live.extend(effective_operands(inst, &frame.known));
+            }
+            for v in live {
+                if v != dst && frame.known[v].is_none() {
+                    edges[dst].insert(v);
+                    edges[v].insert(dst);
+                }
+            }
+        }
+    }
+    let mut order: Vec<_> = (0..f.values.len())
+        .filter(|&v| frame.known[v].is_none())
+        .collect();
+    order.sort_by_key(|&v| {
+        (
+            std::cmp::Reverse(edges[v].len()),
+            std::cmp::Reverse(f.values[v].size),
+            v,
+        )
+    });
+    frame.values = vec![None; f.values.len()];
+    for v in order {
+        let size = align(usize::from(f.values[v].size), 4);
+        if size == 0 {
+            return Err("zero-sized value".into());
+        }
+        let mut offset = 0;
+        loop {
+            let collision = edges[v]
+                .iter()
+                .filter_map(|&other| {
+                    frame.values[other].map(|p| (p, align(usize::from(f.values[other].size), 4)))
+                })
+                .find(|&(p, s)| offset < p + s && p < offset + size);
+            if let Some((p, s)) = collision {
+                offset = align(p + s, 4);
+            } else {
+                break;
+            }
+        }
+        frame.values[v] = Some(offset);
+        frame.size = frame.size.max(temp_base + offset + size);
+    }
+    for offset in frame.values.iter_mut().flatten() {
+        *offset += temp_base;
+    }
+    Ok(frame)
+}
+fn frames(program: &Program) -> Result<Vec<Frame>, String> {
+    let frames: Vec<_> = program
+        .functions
+        .iter()
+        .map(|function| frame(function, program))
+        .collect::<Result<_, _>>()?;
+    layout_frames(program, frames).map(|(frames, _)| frames)
+}
+
+/// Refine loads once from independently proven store destinations. The proof
+/// comes from conservative frames, never from facts it enables itself.
+fn refine_frames(
+    program: &Program,
+    original: Vec<Frame>,
+    stores: &[Vec<bool>],
+) -> Result<(Vec<Frame>, Vec<usize>), String> {
+    let frames = program
+        .functions
+        .iter()
+        .zip(original)
+        .zip(stores)
+        .map(|((function, mut frame), stores)| {
+            if stores.iter().any(|&known_global| known_global) {
+                frame_with_stores(function, program, stores, frame.operand_maxima)
+            } else {
+                frame.base = 0;
+                Ok(frame)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    layout_frames(program, frames)
+}
+
+fn layout_frames(
+    program: &Program,
+    mut frames: Vec<Frame>,
+) -> Result<(Vec<Frame>, Vec<usize>), String> {
+    let names: HashMap<_, _> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let mut edges = vec![BTreeSet::new(); frames.len()];
+    let mut incoming = vec![0; frames.len()];
+    for (i, f) in program.functions.iter().enumerate() {
+        for inst in &f.instructions {
+            if let Inst::Call { function, .. } = inst {
+                let next = *names
+                    .get(function.as_str())
+                    .ok_or_else(|| format!("undefined function {function}"))?;
+                if edges[i].insert(next) {
+                    incoming[next] += 1;
+                }
+            }
+        }
+    }
+    let mut ready: Vec<_> = (0..frames.len()).filter(|&i| incoming[i] == 0).collect();
+    let mut order = Vec::with_capacity(frames.len());
+    while let Some(i) = ready.pop() {
+        order.push(i);
+        let base = align(frames[i].base + frames[i].size, 4);
+        for &next in &edges[i] {
+            frames[next].base = frames[next].base.max(base);
+            incoming[next] -= 1;
+            if incoming[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+    if order.len() != frames.len() {
+        return Err("recursive call graph is unsupported by static 6502 ABI".into());
+    }
+    if frames.iter().any(|f| f.base + f.size > 65535) {
+        return Err("activation arena exceeds 16-bit address space".into());
+    }
+    Ok((frames, order))
+}
+/// Size/speed choices for native whole-program emission.
+#[derive(Clone, Copy, Debug)]
+pub struct EmitOptions {
+    /// Extract repeated leaves: twelve extra cycles and one stack level per call.
+    /// The hardware stack page, including inactive bytes, must be ABI-owned.
+    /// Emission reserves sixteen bytes beyond its bounded entry/call/push use
+    /// for caller/interrupt use; callers must honor that combined stack budget.
+    pub outline: bool,
+    /// Keep private temporary bytes in spare physical registers when liveness
+    /// and the 6502 instruction constraints prove a strict size improvement.
+    pub register_allocation: bool,
+    /// Coalesce aggregate snapshots only with a proven disjoint copy source.
+    pub aggregate_copy: bool,
+    /// Compare dense table dispatch with the fully optimized linear body.
+    pub switch_tables: bool,
+}
+
+impl Default for EmitOptions {
+    fn default() -> Self {
+        Self {
+            outline: false,
+            register_allocation: true,
+            aggregate_copy: true,
+            switch_tables: true,
+        }
+    }
+}
+
+pub fn emit(program: &Program) -> Result<String, String> {
+    emit_with_options(program, EmitOptions::default())
+}
+
+pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<String, String> {
+    let selected = emit_selected(program, options)?;
+    if !options.switch_tables || !selected.contains("jmp (__eb_dst)") {
+        return Ok(selected);
+    }
+    let linear = emit_selected(
+        program,
+        EmitOptions {
+            switch_tables: false,
+            ..options
+        },
+    )?;
+    // Outlining and section alignment can reverse a local win. Compare both
+    // final emitted images, including the gap before aligned RODATA, and keep
+    // the conservative chain when exact accounting cannot be established.
+    Ok(
+        if matches!((selection::image_bytes(&selected), selection::image_bytes(&linear)),
+        (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code && rom <= old_rom)
+        {
+            selected
+        } else {
+            linear
+        },
+    )
+}
+
+fn emit_selected(program: &Program, options: EmitOptions) -> Result<String, String> {
+    let mut contracts_checked = false;
+    for function in &program.functions {
+        for inst in &function.instructions {
+            match inst {
+                Inst::Contract { site, .. } => return Err(format!(
+                    "{}: unresolved contract site {site}; run contract analysis before native emission",
+                    function.name
+                )),
+                Inst::Rotate { dst, src, left } => {
+                    let source = function.values.get(*src);
+                    let valid = source.is_some_and(|ty| {
+                        !ty.signed && matches!(ty.size, 1 | 2 | 4)
+                            && *left > 0 && u16::from(*left) < ty.size * 8
+                            && function.values.get(*dst) == Some(ty)
+                    });
+                    if !valid {
+                        return Err(format!("{}: invalid unsigned rotate types/count", function.name));
+                    }
+                }
+                Inst::Guard { site, .. } | Inst::Trap { site } => {
+                    if *site > u32::from(u16::MAX) {
+                        return Err(format!("{}: contract site {site} exceeds the 16-bit failure ABI", function.name));
+                    }
+                    contracts_checked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let conservative_frames = frames(program)?;
+    let proven_stores = global_writes::plans(program, &conservative_frames);
+    let (frames, order) = refine_frames(program, conservative_frames, &proven_stores)?;
+    let mut out = String::from(
+        "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
+    );
+    out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
+    emit_objects(&mut out, program)?;
+    let size = frames
+        .iter()
+        .map(|f| f.base + f.size)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    writeln!(out, ".segment \"BSS\"\n.align 4\n__eb_frames: .res {size}").unwrap();
+    if contracts_checked {
+        out.push_str(".export __eb_contract_site\n__eb_contract_site: .res 2\n");
+    }
+    for (f, frame) in program.functions.iter().zip(&frames) {
+        writeln!(
+            out,
+            "; {}: {} frame bytes at activation offset {}",
+            f.name, frame.size, frame.base
+        )
+        .unwrap();
+        writeln!(out, ".export .ident(\"{0}\") := __eb_fn_{0}", f.name).unwrap();
+        for (id, offset) in frame.locals.iter().enumerate() {
+            writeln!(
+                out,
+                "{} = __eb_frames + {}",
+                local_symbol(f, id),
+                frame.base + offset
+            )
+            .unwrap();
+        }
+        for (id, offset) in frame.values.iter().enumerate() {
+            if let Some(offset) = offset {
+                writeln!(
+                    out,
+                    "{}__value{id} = __eb_frames + {}",
+                    f.name,
+                    frame.base + offset
+                )
+                .unwrap();
+            }
+        }
+        for (index, &local) in f.params.iter().enumerate() {
+            let offset = frame.locals.get(local).ok_or("invalid parameter local")?;
+            writeln!(
+                out,
+                ".export {0}__arg{1}\n{0}__arg{1} = __eb_frames + {2}",
+                f.name,
+                index,
+                frame.base + offset
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            ".export {0}__result\n{0}__result = __eb_frames + {1}",
+            f.name,
+            frame.base + frame.result
+        )
+        .unwrap();
+    }
+    out.push_str(".segment \"CODE\"\n");
+    let mut helpers = BTreeSet::new();
+    let mut indirect_edges = BTreeMap::new();
+    let global_writes = global_writes::plans(program, &frames);
+    let call_inputs = abi::call_inputs(program);
+    let mut bodies = Vec::with_capacity(frames.len());
+    for ((f, frame), writes) in program.functions.iter().zip(&frames).zip(&global_writes) {
+        let mut selected = selection::emit(
+            program,
+            f,
+            frame,
+            writes,
+            &call_inputs,
+            options,
+            options.switch_tables,
+        )?;
+        if !selected.switches.tables.is_empty() {
+            let linear = selection::emit(program, f, frame, writes, &call_inputs, options, false)?;
+            // Helper sets normally agree because equality dispatch has no
+            // arithmetic helpers. An unfamiliar difference is not a size proof.
+            if selected.helpers != linear.helpers
+                || !matches!((selected.bytes(), linear.bytes()),
+                (Some(table), Some(chain)) if table < chain)
+            {
+                selected = linear;
+            }
+        }
+        helpers.append(&mut selected.helpers);
+        indirect_edges.extend(selected.switches.edges.clone());
+        bodies.push(selected);
+    }
+    let finish = |bodies: &[selection::Candidate]| {
+        let mut assembly = out.clone();
+        for body in bodies {
+            assembly.push_str(&body.text);
+            assembly.push_str(&body.switches.tables);
+        }
+        helpers::emit(&mut assembly, &helpers);
+        if options.outline {
+            outline::optimize(assembly, program, &frames, &indirect_edges)
+        } else {
+            assembly
+        }
+    };
+    // Outlining can lose a repeated sequence after a locally profitable
+    // allocation. Keep the original complete image if that reverses the win.
+    let baseline = finish(&bodies);
+    if options.register_allocation
+        && call_preservation::optimize(program, &frames, &order, &call_inputs, &mut bodies)
+    {
+        let improved = finish(&bodies);
+        if matches!((selection::image_bytes(&improved), selection::image_bytes(&baseline)),
+            (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
+        {
+            return Ok(improved);
+        }
+    }
+    Ok(baseline)
+}
+fn emit_objects(out: &mut String, program: &Program) -> Result<(), String> {
+    for object in &program.objects {
+        let segment = if object.read_only {
+            "RODATA"
+        } else if object.relocations.is_empty() && object.data.iter().all(|&b| b == 0) {
+            "BSS"
+        } else {
+            "DATA"
+        };
+        writeln!(
+            out,
+            ".segment \"{segment}\"\n.export .ident(\"{0}\") := __eb_obj_{0}",
+            object.name
+        )
+        .unwrap();
+        if object.alignment > 1 {
+            writeln!(out, ".align {}", object.alignment).unwrap();
+        }
+        writeln!(out, "__eb_obj_{}:", object.name).unwrap();
+        if segment == "BSS" {
+            writeln!(out, "    .res {}", object.data.len()).unwrap();
+            continue;
+        }
+        let relocations: BTreeMap<_, _> = object
+            .relocations
+            .iter()
+            .map(|r| (usize::from(r.offset), r))
+            .collect();
+        let mut offset = 0;
+        while offset < object.data.len() {
+            if let Some(r) = relocations.get(&offset) {
+                if offset + 2 > object.data.len() {
+                    return Err("relocation past object".into());
+                }
+                writeln!(
+                    out,
+                    "    .word {}",
+                    expression(&global_symbol(program, &r.symbol), i32::from(r.addend))
+                )
+                .unwrap();
+                offset += 2;
+            } else {
+                let start = offset;
+                while offset < object.data.len()
+                    && offset - start < 16
+                    && !relocations.contains_key(&offset)
+                {
+                    offset += 1;
+                }
+                out.push_str("    .byte ");
+                for (i, byte) in object.data[start..offset].iter().enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    write!(out, "${byte:02x}").unwrap();
+                }
+                out.push('\n');
+            }
+        }
+    }
+    Ok(())
+}
+struct Emitter<'a> {
+    program: &'a Program,
+    function: &'a Function,
+    frame: &'a Frame,
+    text: String,
+    serial: usize,
+    helpers: &'a mut BTreeSet<String>,
+    // Facts describe physical source bytes, not ValueIds: colored slots and
+    // mutable IR definitions can give different values the same storage.
+    pointers: [Option<[PointerByte; 2]>; 2],
+    global_writes: &'a [bool],
+    global_write: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PointerByte {
+    Frame(usize),
+    Immediate(String),
+}
+
+fn scratch_byte(operand: &str) -> Option<(&str, usize)> {
+    let mut parts = operand.split('+');
+    let name = parts.next()?;
+    let size = match name {
+        "__eb_a" | "__eb_b" | "__eb_r" => 4,
+        "__eb_src" | "__eb_dst" | "__eb_len" | "__eb_sign" => 2,
+        "__eb_tmp" => 1,
+        _ => return None,
+    };
+    let byte = parts.try_fold(0usize, |sum, part| sum.checked_add(part.parse().ok()?))?;
+    // Out-of-object offsets can alias another scratch object. Do not retain
+    // facts for an expression whose complete physical destination is unknown.
+    (byte < size).then_some((name, byte))
+}
+
+impl Emitter<'_> {
+    fn line(&mut self, opcode: &str, operand: impl AsRef<str>) {
+        let operand = operand.as_ref();
+        self.pointer_effect(opcode, operand);
+        let global_store = self.global_write
+            && opcode == "sta"
+            && (operand.ends_with(",y") || operand.ends_with(",x"));
+        if operand.is_empty() {
+            writeln!(self.text, "    {opcode}").unwrap();
+        } else {
+            writeln!(
+                self.text,
+                "    {opcode} {operand}{}",
+                if global_store {
+                    " ; cc8b:global-store"
+                } else {
+                    ""
+                }
+            )
+            .unwrap();
+        }
+    }
+    fn label(&mut self, label: &str) {
+        self.pointers = [None, None];
+        writeln!(self.text, "{label}:").unwrap();
+    }
+
+    // Normalize all local aliases to an activation-arena byte. In particular,
+    // writes through __localN, __valueN, __argN and __eb_frames must invalidate
+    // the same fact. Unknown expressions deliberately fail closed.
+    fn frame_byte(&self, operand: &str) -> Option<usize> {
+        let split = operand.find(['+', '-']).unwrap_or(operand.len());
+        let (name, mut suffix) = operand.split_at(split);
+        let mut address = if name == "__eb_frames" {
+            0
+        } else {
+            let name = name.strip_prefix(&format!("{}__", self.function.name))?;
+            let offset = if let Some(id) = name.strip_prefix("local") {
+                *self.frame.locals.get(id.parse::<usize>().ok()?)?
+            } else if let Some(id) = name.strip_prefix("value") {
+                self.frame
+                    .values
+                    .get(id.parse::<usize>().ok()?)?
+                    .as_ref()
+                    .copied()?
+            } else if let Some(id) = name.strip_prefix("arg") {
+                let local = *self.function.params.get(id.parse::<usize>().ok()?)?;
+                *self.frame.locals.get(local)?
+            } else if name == "result" {
+                self.frame.result
+            } else {
+                return None;
+            };
+            self.frame.base.checked_add(offset)?
+        };
+        while !suffix.is_empty() {
+            let sign = suffix.as_bytes()[0];
+            suffix = &suffix[1..];
+            let end = suffix.find(['+', '-']).unwrap_or(suffix.len());
+            let amount = suffix[..end].parse::<usize>().ok()?;
+            address = match sign {
+                b'+' => address.checked_add(amount)?,
+                b'-' => address.checked_sub(amount)?,
+                _ => return None,
+            };
+            suffix = &suffix[end..];
+        }
+        Some(address)
+    }
+
+    fn pointer_byte(&self, operand: String) -> Option<PointerByte> {
+        if operand.starts_with('#') {
+            Some(PointerByte::Immediate(operand))
+        } else {
+            self.frame_byte(&operand).map(PointerByte::Frame)
+        }
+    }
+
+    fn pointer_effect(&mut self, opcode: &str, operand: &str) {
+        match opcode {
+            "sta" | "stx" | "sty" | "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" => {
+                if matches!(opcode, "asl" | "lsr" | "rol" | "ror")
+                    && (operand == "a" || operand.is_empty())
+                {
+                    return;
+                }
+                if let Some(address) = self.frame_byte(operand) {
+                    for pointer in &mut self.pointers {
+                        if pointer
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.contains(&PointerByte::Frame(address)))
+                        {
+                            *pointer = None;
+                        }
+                    }
+                } else if let Some((scratch, byte)) = scratch_byte(operand) {
+                    if byte < 2 {
+                        if scratch == "__eb_src" {
+                            self.pointers[0] = None;
+                        }
+                        if scratch == "__eb_dst" {
+                            self.pointers[1] = None;
+                        }
+                    }
+                } else if !self.global_write {
+                    // An indirect, indexed, or otherwise unknown write may
+                    // change a pointer's backing bytes or scratch itself.
+                    self.pointers = [None, None];
+                }
+            }
+            "lda" | "ldx" | "ldy" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp" | "cpx"
+            | "cpy" | "bit" | "tax" | "tay" | "txa" | "tya" | "inx" | "iny" | "dex" | "dey"
+            | "clc" | "sec" | "cld" | "sed" | "clv" | "cli" | "sei" | "pha" | "pla" | "php"
+            | "plp" | "nop" => {}
+            // Calls, all control-flow edges, and unknown instructions end the
+            // straight-line proof. In particular, no first-iteration fact can
+            // leak into a loop or across the static call ABI's frame overlay.
+            _ => self.pointers = [None, None],
+        }
+    }
+
+    fn memory_pointer(&mut self, value: ValueId, preferred: &'static str) -> &'static str {
+        // A deferred offset requires CLC/ADC. Its carry effect cannot simply
+        // disappear, so initially cache only plain two-byte pointer copies.
+        let bytes = if matches!(self.frame.known[value], Some(Known::Offset(_, _))) {
+            None
+        } else {
+            self.pointer_byte(self.byte(value, 0))
+                .zip(self.pointer_byte(self.byte(value, 1)))
+                .map(|(low, high)| [low, high])
+        };
+        if let Some(bytes) = &bytes {
+            for (index, pointer) in self.pointers.iter().enumerate() {
+                if pointer.as_ref() == Some(bytes) {
+                    return if index == 0 { "__eb_src" } else { "__eb_dst" };
+                }
+            }
+        }
+        self.pointer(value, preferred);
+        self.pointers[usize::from(preferred == "__eb_dst")] = bytes;
+        preferred
+    }
+    fn fresh(&mut self) -> String {
+        self.serial += 1;
+        format!("{}__internal{}", self.function.name, self.serial)
+    }
+    fn block(&self, label: Label) -> String {
+        format!("{}__block{label}", self.function.name)
+    }
+    fn ty(&self, v: ValueId) -> ValueType {
+        self.function.values[v]
+    }
+    fn slot(&self, v: ValueId, byte: usize) -> String {
+        format!(
+            "__eb_frames+{}",
+            self.frame.base + self.frame.values[v].expect("materialized value") + byte
+        )
+    }
+    fn byte(&self, v: ValueId, byte: usize) -> String {
+        match &self.frame.known[v] {
+            Some(Known::Constant(n)) => format!(
+                "#{}{:02x}",
+                '$',
+                if byte < 4 { (n >> (byte * 8)) & 255 } else { 0 }
+            ),
+            Some(Known::Address(name, offset)) => match byte {
+                0 => format!("#<{}", expression(name, *offset)),
+                1 => format!("#>{}", expression(name, *offset)),
+                _ => "#0".into(),
+            },
+            Some(Known::Storage(name)) => format!("{name}+{byte}"),
+            Some(Known::ByteIndex(source)) => {
+                if byte == 0 {
+                    self.byte(*source, 0)
+                } else {
+                    "#0".into()
+                }
+            }
+            Some(Known::Offset(_, _) | Known::Indexed(_, _, _)) => {
+                unreachable!("deferred address used as scalar")
+            }
+            None => self.slot(v, byte),
+        }
+    }
+    fn direct_address(&self, v: ValueId) -> Option<String> {
+        match &self.frame.known[v] {
+            // Parentheses in an instruction operand select indirect addressing
+            // in ca65. Keep grouping only in immediate/relocation expressions.
+            Some(Known::Address(s, o)) => Some(if *o == 0 {
+                s.clone()
+            } else {
+                format!("{s}{o:+}")
+            }),
+            Some(Known::Constant(n)) => Some(format!("{}{:04x}", '$', n & 65535)),
+            None
+            | Some(
+                Known::Storage(_)
+                | Known::Offset(_, _)
+                | Known::Indexed(_, _, _)
+                | Known::ByteIndex(_),
+            ) => None,
+        }
+    }
+    fn pointer(&mut self, v: ValueId, scratch: &str) {
+        if let Some(Known::Offset(base, offset)) = self.frame.known[v] {
+            self.line("clc", "");
+            for byte in 0..2 {
+                self.line("lda", self.byte(base, byte));
+                self.line("adc", format!("#{}", (offset >> (byte * 8)) & 255));
+                self.line("sta", format!("{scratch}+{byte}"));
+            }
+            return;
+        }
+        for b in 0..2 {
+            self.line("lda", self.byte(v, b));
+            self.line("sta", format!("{scratch}+{b}"));
+        }
+    }
+    fn fixed_pointer(&mut self, address: &str, scratch: &str) {
+        self.line("lda", format!("#<({address})"));
+        self.line("sta", scratch);
+        self.line("lda", format!("#>({address})"));
+        self.line("sta", format!("{scratch}+1"));
+    }
+    fn helper(&mut self, name: &str) {
+        self.helpers.insert(name.into());
+        self.line("jsr", format!("__eb_{name}"));
+    }
+    fn count(&mut self, n: u16) {
+        self.line("lda", format!("#{}", n & 255));
+        self.line("sta", "__eb_len");
+        self.line("lda", format!("#{}", n >> 8));
+        self.line("sta", "__eb_len+1");
+    }
+    fn copy_count(&mut self, size: u16) {
+        if (9..=255).contains(&size) {
+            self.line("ldx", format!("#{size}"));
+            self.helper("copy_small");
+        } else {
+            self.count(size);
+            self.helper("copy");
+        }
+    }
+    fn value_to_memory(&mut self, v: ValueId, address: &str, size: u16) {
+        if size <= 8 {
+            for b in 0..usize::from(size) {
+                self.line("lda", self.byte(v, b));
+                self.line("sta", format!("{address}+{b}"));
+            }
+        } else {
+            self.fixed_pointer(address, "__eb_dst");
+            if let Some(Known::Constant(0)) = self.frame.known[v] {
+                self.count(size);
+                self.helper("zero");
+            } else {
+                self.fixed_pointer(&self.slot(v, 0), "__eb_src");
+                self.copy_count(size);
+            }
+        }
+    }
+    fn copy_value(&mut self, dst: ValueId, src: ValueId) {
+        let address = self.slot(dst, 0);
+        if self.frame.known[src].is_none() && address == self.slot(src, 0) {
+            return;
+        }
+        self.value_to_memory(src, &address, self.ty(dst).size);
+    }
+    fn boolean_result(&mut self, dst: ValueId) {
+        self.line("sta", self.slot(dst, 0));
+        if self.ty(dst).size > 1 {
+            self.line("lda", "#0");
+            for b in 1..usize::from(self.ty(dst).size) {
+                self.line("sta", self.slot(dst, b));
+            }
+        }
+    }
+    fn normalize(&mut self, dst: ValueId, src: ValueId, invert: bool) {
+        let zero = self.fresh();
+        let done = self.fresh();
+        self.line("lda", self.byte(src, 0));
+        for b in 1..usize::from(self.ty(src).size) {
+            self.line("ora", self.byte(src, b));
+        }
+        self.line("beq", &zero);
+        self.line("lda", if invert { "#0" } else { "#1" });
+        self.line("jmp", &done);
+        self.label(&zero);
+        self.line("lda", if invert { "#1" } else { "#0" });
+        self.label(&done);
+        self.boolean_result(dst);
+    }
+    fn cast(&mut self, dst: ValueId, src: ValueId, boolean: bool) {
+        if boolean {
+            self.normalize(dst, src, false);
+            return;
+        }
+        let from = usize::from(self.ty(src).size);
+        let to = usize::from(self.ty(dst).size);
+        if to > from && self.ty(src).signed {
+            let positive = self.fresh();
+            let done = self.fresh();
+            self.line("lda", self.byte(src, from - 1));
+            self.line("bpl", &positive);
+            self.line("lda", "#$ff");
+            self.line("jmp", &done);
+            self.label(&positive);
+            self.line("lda", "#0");
+            self.label(&done);
+            self.line("sta", "__eb_tmp");
+        }
+        for b in 0..from.min(to) {
+            self.line("lda", self.byte(src, b));
+            self.line("sta", self.slot(dst, b));
+        }
+        if to > from {
+            self.line(
+                "lda",
+                if self.ty(src).signed {
+                    "__eb_tmp"
+                } else {
+                    "#0"
+                },
+            );
+            for b in from..to {
+                self.line("sta", self.slot(dst, b));
+            }
+        }
+    }
+    fn load(&mut self, dst: ValueId, address: ValueId) {
+        let size = self.ty(dst).size;
+        if let Some((base, index)) = self.absolute_index(address) {
+            self.line("ldy", self.byte(index, 0));
+            for byte in 0..usize::from(size) {
+                self.line("lda", format!("{base}+{byte},y"));
+                self.line("sta", self.slot(dst, byte));
+            }
+            return;
+        }
+        if size > 8 {
+            self.pointer(address, "__eb_src");
+            self.fixed_pointer(&self.slot(dst, 0), "__eb_dst");
+            self.copy_count(size);
+        } else if let Some(base) = self.direct_address(address) {
+            for b in 0..usize::from(size) {
+                self.line("lda", format!("{base}+{b}"));
+                self.line("sta", self.slot(dst, b));
+            }
+        } else {
+            let (base, offset) = self.indexed_address(address, size);
+            let pointer = self.memory_pointer(base, "__eb_src");
+            self.line("ldy", format!("#{offset}"));
+            for b in 0..usize::from(size) {
+                self.line("lda", format!("({pointer}),y"));
+                self.line("sta", self.slot(dst, b));
+                if b + 1 < usize::from(size) {
+                    self.line("iny", "");
+                }
+            }
+        }
+    }
+    fn store(&mut self, address: ValueId, src: ValueId) {
+        let size = self.ty(src).size;
+        if let Some((base, index)) = self.absolute_index(address) {
+            self.line("ldy", self.byte(index, 0));
+            for byte in 0..usize::from(size) {
+                self.line("lda", self.byte(src, byte));
+                self.line("sta", format!("{base}+{byte},y"));
+            }
+            return;
+        }
+        if let Some(base) = self.direct_address(address) {
+            self.value_to_memory(src, &base, size);
+        } else {
+            let (base, offset) = if size <= 8 {
+                self.indexed_address(address, size)
+            } else {
+                (address, 0)
+            };
+            if size > 8 {
+                self.pointer(base, "__eb_dst");
+                if let Some(Known::Constant(0)) = self.frame.known[src] {
+                    self.count(size);
+                    self.helper("zero");
+                } else {
+                    self.fixed_pointer(&self.slot(src, 0), "__eb_src");
+                    self.copy_count(size);
+                }
+            } else {
+                // Both paths immediately overwrite A/NZ with LDY/LDA. Reusing
+                // the pointer therefore need not reconstruct the setup's A.
+                let pointer = self.memory_pointer(base, "__eb_dst");
+                self.line("ldy", format!("#{offset}"));
+                for b in 0..usize::from(size) {
+                    self.line("lda", self.byte(src, b));
+                    self.line("sta", format!("({pointer}),y"));
+                    if b + 1 < usize::from(size) {
+                        self.line("iny", "");
+                    }
+                }
+            }
+        }
+    }
+    fn indexed_address(&self, address: ValueId, size: u16) -> (ValueId, u16) {
+        match self.frame.known[address] {
+            Some(Known::Offset(base, offset)) if u32::from(offset) + u32::from(size) <= 256 => {
+                (base, offset)
+            }
+            _ => (address, 0),
+        }
+    }
+    fn fixed_address_value(&mut self, dst: ValueId, name: &str) {
+        self.line("lda", format!("#<({name})"));
+        self.line("sta", self.slot(dst, 0));
+        self.line("lda", format!("#>({name})"));
+        self.line("sta", self.slot(dst, 1));
+    }
+    fn contract_trap(&mut self, site: u32) {
+        self.line("lda", format!("#{}", site & 255));
+        self.line("sta", "__eb_contract_site");
+        self.line("lda", format!("#{}", site >> 8));
+        self.line("sta", "__eb_contract_site+1");
+        let stopped = self.fresh();
+        self.label(&stopped);
+        self.line("brk", "");
+        // BRK stacks PC+2. A handler returning with RTI must land on the jump
+        // and trap again, never resume code whose contract did not hold.
+        self.line("nop", "");
+        self.line("jmp", &stopped);
+    }
+    fn function(
+        &mut self,
+        coalesce_aggregates: bool,
+        switch_tables: bool,
+    ) -> Result<switch::Output, String> {
+        self.label(&format!("__eb_fn_{}", self.function.name));
+        self.receive_register_argument();
+        let mut uses = vec![0usize; self.function.values.len()];
+        for inst in &self.function.instructions {
+            for value in operands(inst) {
+                uses[value] += 1;
+            }
+        }
+        let aggregate_copies = if coalesce_aggregates {
+            aggregate_copy::plans(self.program, self.function, self.frame, &uses)
+        } else {
+            BTreeMap::new()
+        };
+        let switches = if switch_tables {
+            switch::plans(self.program, self.function, &self.frame.known, &uses)
+        } else {
+            BTreeMap::new()
+        };
+        let omitted: BTreeSet<_> = switches
+            .values()
+            .flat_map(|plan| plan.omitted.iter().copied())
+            .collect();
+        let mut switch_output = switch::Output::default();
+        let mut skip_until = 0;
+        let mut skip = None;
+        for (position, inst) in self.function.instructions.iter().enumerate() {
+            self.global_write = self.global_writes.get(position).copied().unwrap_or(false);
+            if position < skip_until || skip == Some(position) || omitted.contains(&position) {
+                continue;
+            }
+            if let Some(plan) = switches.get(&position) {
+                self.switch_dispatch(plan, &mut switch_output);
+                skip_until = plan.end + 1;
+                continue;
+            }
+            if let Some(plan) = aggregate_copies.get(&position) {
+                self.aggregate_copy(plan);
+                skip = Some(position + 1);
+                continue;
+            }
+            if self.byte_update(position, &uses) {
+                skip = Some(position + 1);
+                continue;
+            }
+            if self.snapshot_store(position, &uses) {
+                skip = Some(position + 1);
+                continue;
+            }
+            if self.result_placement(position, &uses) {
+                skip = Some(position + 1);
+                continue;
+            }
+            if let Inst::Rotate { dst, src, left } = inst {
+                if abi::register_result(self.program, self.function).is_none()
+                    && uses[*dst] == 1
+                    && matches!(self.function.instructions.get(position + 1),
+                        Some(Inst::Return(Some(value))) if value == dst)
+                {
+                    self.rotate(None, *src, *left);
+                    self.line("rts", "");
+                    skip = Some(position + 1);
+                    continue;
+                }
+            }
+            if let Inst::WideningMul { dst, lhs, rhs } = inst {
+                // Address-taking counts as a use too: a sole return guarantees
+                // no observer requires this private temporary's storage.
+                if abi::register_result(self.program, self.function).is_none()
+                    && uses[*dst] == 1
+                    && matches!(
+                        self.function.instructions.get(position + 1),
+                        Some(Inst::Return(Some(value))) if value == dst
+                    )
+                {
+                    self.widening_mul(None, *lhs, *rhs);
+                    self.line("rts", "");
+                    skip = Some(position + 1);
+                    continue;
+                }
+            }
+            if let Inst::BcdAdd {
+                dst,
+                lhs,
+                rhs,
+                bytes,
+            } = inst
+            {
+                if abi::register_result(self.program, self.function).is_none()
+                    && uses[*dst] == 1
+                    && matches!(self.function.instructions.get(position + 1),
+                        Some(Inst::Return(Some(value))) if value == dst)
+                {
+                    self.bcd_add(None, *lhs, *rhs, *bytes);
+                    self.line("rts", "");
+                    skip = Some(position + 1);
+                    continue;
+                }
+            }
+            if let Some(Inst::Branch { condition, yes, no }) =
+                self.function.instructions.get(position + 1)
+            {
+                if destination(inst) == Some(*condition) && uses[*condition] == 1 {
+                    let fused = match inst {
+                        Inst::Binary { op, lhs, rhs, .. }
+                            if matches!(
+                                op,
+                                Binary::Eq
+                                    | Binary::Ne
+                                    | Binary::Lt
+                                    | Binary::Le
+                                    | Binary::Gt
+                                    | Binary::Ge
+                            ) =>
+                        {
+                            self.compare_branch(*op, *lhs, *rhs, *yes, *no);
+                            true
+                        }
+                        Inst::Unary {
+                            op: Unary::LogicalNot,
+                            src,
+                            ..
+                        } => {
+                            self.branch_value(*src, *no, *yes);
+                            true
+                        }
+                        Inst::Cast {
+                            boolean: true, src, ..
+                        } => {
+                            self.branch_value(*src, *yes, *no);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if fused {
+                        skip = Some(position + 1);
+                        continue;
+                    }
+                }
+            }
+            if destination(inst).is_some_and(|dst| self.frame.known[dst].is_some()) {
+                continue;
+            }
+            match inst {
+                Inst::Const { dst, value } => {
+                    if self.ty(*dst).size > 4 && *value != 0 {
+                        return Err("nonzero aggregate constant".into());
+                    }
+                    if self.ty(*dst).size > 8 {
+                        self.fixed_pointer(&self.slot(*dst, 0), "__eb_dst");
+                        self.count(self.ty(*dst).size);
+                        self.helper("zero");
+                    } else {
+                        for b in 0..usize::from(self.ty(*dst).size) {
+                            self.line(
+                                "lda",
+                                format!("#{}", if b < 4 { (value >> (b * 8)) & 255 } else { 0 }),
+                            );
+                            self.line("sta", self.slot(*dst, b));
+                        }
+                    }
+                }
+                Inst::Address { dst, address } => match address {
+                    Address::Value(v) => {
+                        self.fixed_address_value(*dst, &format!("{}__value{v}", self.function.name))
+                    }
+                    Address::Global(s) => {
+                        self.fixed_address_value(*dst, &global_symbol(self.program, s))
+                    }
+                    Address::Local(id) => {
+                        self.fixed_address_value(*dst, &local_symbol(self.function, *id))
+                    }
+                },
+                Inst::Copy { dst, src } => self.copy_value(*dst, *src),
+                Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
+                Inst::Load { dst, address, .. } => self.load(*dst, *address),
+                Inst::Store { address, src, .. } => self.store(*address, *src),
+                Inst::Fill {
+                    address,
+                    value,
+                    count,
+                } => {
+                    self.pointer(*address, "__eb_dst");
+                    self.value_to_memory(*count, "__eb_len", 2);
+                    self.line("lda", self.byte(*value, 0));
+                    self.helper("fill");
+                }
+                Inst::Unary { dst, op, src } => {
+                    if matches!(op, Unary::LogicalNot) {
+                        self.normalize(*dst, *src, true);
+                    } else {
+                        if matches!(op, Unary::Neg) {
+                            self.line("sec", "");
+                        }
+                        for b in 0..usize::from(self.ty(*dst).size) {
+                            if matches!(op, Unary::Neg) {
+                                self.line("lda", "#0");
+                                self.line("sbc", self.byte(*src, b));
+                            } else {
+                                self.line("lda", self.byte(*src, b));
+                                self.line("eor", "#$ff");
+                            }
+                            self.line("sta", self.slot(*dst, b));
+                        }
+                    }
+                }
+                Inst::Binary { dst, op, lhs, rhs } => self.binary(*dst, *op, *lhs, *rhs)?,
+                Inst::Rotate { dst, src, left } => self.rotate(Some(*dst), *src, *left),
+                Inst::WideningMul { dst, lhs, rhs } => self.widening_mul(Some(*dst), *lhs, *rhs),
+                Inst::BcdAdd {
+                    dst,
+                    lhs,
+                    rhs,
+                    bytes,
+                } => self.bcd_add(Some(*dst), *lhs, *rhs, *bytes),
+                Inst::Label(l) => self.label(&self.block(*l)),
+                Inst::Jump(l) => self.line("jmp", self.block(*l)),
+                Inst::Branch { condition, yes, no } => {
+                    self.line("lda", self.byte(*condition, 0));
+                    for b in 1..usize::from(self.ty(*condition).size) {
+                        self.line("ora", self.byte(*condition, b));
+                    }
+                    let zero = self.fresh();
+                    self.line("beq", &zero);
+                    self.line("jmp", self.block(*yes));
+                    self.label(&zero);
+                    self.line("jmp", self.block(*no));
+                }
+                Inst::Guard { condition, site } => {
+                    // Test every original condition byte before any facts
+                    // supplied by this guard may affect subsequent code.
+                    self.line("lda", self.byte(*condition, 0));
+                    for byte in 1..usize::from(self.ty(*condition).size) {
+                        self.line("ora", self.byte(*condition, byte));
+                    }
+                    let passed = self.fresh();
+                    self.line("bne", &passed);
+                    self.contract_trap(*site);
+                    self.label(&passed);
+                }
+                Inst::Trap { site } => self.contract_trap(*site),
+                Inst::Contract { site, .. } => {
+                    return Err(format!("unresolved contract site {site}"))
+                }
+                Inst::Call {
+                    dst,
+                    function,
+                    args,
+                } => {
+                    let callee = self
+                        .program
+                        .functions
+                        .iter()
+                        .find(|f| &f.name == function)
+                        .ok_or("undefined call")?;
+                    if args.len() != callee.params.len() {
+                        return Err("call argument count mismatch".into());
+                    }
+                    let register_argument = abi::register_argument(self.program, callee);
+                    for (i, arg) in args.iter().enumerate() {
+                        if register_argument.is_some_and(|argument| i >= argument.first_parameter) {
+                            continue;
+                        }
+                        self.value_to_memory(
+                            *arg,
+                            &format!("{function}__arg{i}"),
+                            callee.locals[callee.params[i]].size,
+                        );
+                    }
+                    if let Some(argument) = register_argument {
+                        self.pass_register_argument(args, argument);
+                    }
+                    self.line("jsr", format!("__eb_fn_{function}"));
+                    if let Some(dst) = dst {
+                        if self.capture_register_result(callee, *dst) {
+                            continue;
+                        }
+                        let size = self.ty(*dst).size;
+                        if size > 8 {
+                            self.fixed_pointer(&format!("{function}__result"), "__eb_src");
+                            self.fixed_pointer(&self.slot(*dst, 0), "__eb_dst");
+                            self.copy_count(size);
+                        } else {
+                            for b in 0..usize::from(size) {
+                                self.line("lda", format!("{function}__result+{b}"));
+                                self.line("sta", self.slot(*dst, b));
+                            }
+                        }
+                    }
+                }
+                Inst::Return(value) => {
+                    if let Some(v) = value {
+                        if self.return_in_registers(*v) {
+                            self.line("rts", "");
+                            continue;
+                        }
+                        let already_in_result = (0..usize::from(self.ty(*v).size)).all(|byte| {
+                            self.frame_byte(&self.byte(*v, byte))
+                                == Some(self.frame.base + self.frame.result + byte)
+                        });
+                        if !already_in_result {
+                            self.value_to_memory(
+                                *v,
+                                &format!("{}__result", self.function.name),
+                                self.ty(*v).size,
+                            );
+                        }
+                    }
+                    self.line("rts", "");
+                }
+            }
+        }
+        if !matches!(
+            self.function.instructions.last(),
+            Some(Inst::Return(_) | Inst::Trap { .. })
+        ) {
+            self.line("rts", "");
+        }
+        Ok(switch_output)
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn guard_program(width: u16, site: u32) -> Program {
+        Program {
+            objects: Vec::new(),
+            roots: vec!["guarded".into()],
+            functions: vec![Function {
+                name: "guarded".into(),
+                params: vec![0],
+                return_type: None,
+                locals: vec![Local {
+                    name: "condition".into(),
+                    size: width,
+                    alignment: 1,
+                    volatile: false,
+                }],
+                values: vec![
+                    ValueType::WORD,
+                    ValueType {
+                        size: width,
+                        signed: false,
+                    },
+                ],
+                instructions: vec![
+                    Inst::Address {
+                        dst: 0,
+                        address: Address::Local(0),
+                    },
+                    Inst::Load {
+                        dst: 1,
+                        address: 0,
+                        volatile: false,
+                    },
+                    Inst::Guard { condition: 1, site },
+                    Inst::Return(None),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn guards_test_every_original_byte_and_report_full_site_word() {
+        for width in [1, 2, 4] {
+            let assembly = emit(&guard_program(width, 0x1234)).unwrap();
+            assert!(assembly.contains("lda guarded__local0+0"));
+            for byte in 1..width {
+                assert!(assembly.contains(&format!("ora guarded__local0+{byte}")));
+            }
+            assert!(assembly.contains("lda #52\n    sta __eb_contract_site"));
+            assert!(assembly.contains("lda #18\n    sta __eb_contract_site+1"));
+            assert!(assembly.contains(".export __eb_contract_site\n__eb_contract_site: .res 2"));
+            assert!(assembly.contains("brk\n    nop\n    jmp guarded__internal"));
+        }
+    }
+
+    #[test]
+    fn guard_conditions_keep_pre_store_snapshot_alive() {
+        let mut program = guard_program(4, 1);
+        let function = &mut program.functions[0];
+        function.values.push(ValueType {
+            size: 4,
+            signed: false,
+        });
+        function.instructions.splice(
+            2..2,
+            [
+                Inst::Const { dst: 2, value: 0 },
+                Inst::Store {
+                    address: 0,
+                    src: 2,
+                    volatile: false,
+                },
+            ],
+        );
+        let known = known_values(&program.functions[0], &program);
+        assert_eq!(
+            known[1], None,
+            "the guard must not reread the overwritten local"
+        );
+        assert_eq!(operands(&program.functions[0].instructions[4]), vec![1]);
+        let assembly = emit(&program).unwrap();
+        let save = assembly.find("sta __eb_frames+").unwrap();
+        let overwrite = assembly.find("sta guarded__local0").unwrap();
+        assert!(save < overwrite);
+    }
+
+    #[test]
+    fn trap_storage_is_lazy_and_failed_traps_do_not_return() {
+        let mut program = guard_program(1, 1);
+        program.functions[0].instructions = vec![Inst::Return(None)];
+        assert!(!emit(&program).unwrap().contains("__eb_contract_site"));
+        program.functions[0].instructions = vec![Inst::Trap { site: 65535 }];
+        let assembly = emit(&program).unwrap();
+        assert!(assembly.contains("__eb_contract_site"));
+        assert!(assembly.contains("brk\n    nop\n    jmp guarded__internal"));
+        assert!(!assembly.contains("    rts"));
+    }
+
+    #[test]
+    fn unresolved_and_unrepresentable_contract_sites_are_diagnostics() {
+        let mut program = guard_program(1, 65536);
+        assert!(emit(&program).unwrap_err().contains("16-bit failure ABI"));
+        program.functions[0].instructions[2] = Inst::Contract {
+            kind: ContractKind::Assume,
+            condition: 1,
+            site: 7,
+        };
+        assert!(emit(&program)
+            .unwrap_err()
+            .contains("unresolved contract site 7"));
+    }
+}

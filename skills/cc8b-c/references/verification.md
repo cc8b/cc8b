@@ -1,0 +1,120 @@
+# Parallel translation and exhaustive tests
+
+## Split at verified boundaries
+
+1. Run the original first. Record its revision or hash, CPU mode, bank,
+   address intervals, entry and return conditions, register and flag inputs,
+   stack convention, RAM inputs, permitted writes, outputs and device events.
+   Identify shared tails, alternate entries and interrupt interactions.
+   Verify a raw assembly round trip. Resolve ambiguous code and data with
+   traces. Keep a single agreed symbol and state layout.
+2. Group overlapping code and mutually dependent routines under one owner.
+   Assign disjoint groups to subagents in parallel. Give each its listing
+   ranges, dependencies, interface, domain, fixtures and test command. Use
+   isolated files or worktrees. Have one agent independently build the
+   reference runner and cases from the original, without reading the proposed
+   C implementation. If workers are unavailable, keep the same work units
+   and perform them sequentially.
+3. Ask each translator to return a commented C fragment, mapping of entry
+   points and state, tests actually run, results, unresolved paths and
+   source-CPU size or timing differences. Keep tests and original listings
+   outside the shipping core. Never accept a passing stub for a missing
+   dependency. Label a stubbed comparison as partial.
+4. One integrator owns the final `.c`. Run each fragment, merge one verified
+   group, rebuild the real callers, and repeat the group and earlier tests.
+   Use an immutable revision for each test run. Let workers start the next
+   independent group while it runs. A failure blocks dependent integration
+   until the mismatch is understood. Keep the failing input as a regression.
+
+## Make “exhaustive” a testable claim
+
+Define a finite input domain **including live state** before counting cases.
+Use independent execution of the original instructions on a trusted runner
+or captured hardware results as the reference. A round trip checks encoding.
+Recompiling the translated C twice can reproduce the same translation error.
+
+| Input domain | Required cases |
+| --- | ---: |
+| One byte, including signed bit patterns | 256 |
+| Two independent bytes, or one word | 65,536 |
+| Two bytes and an incoming carry | 131,072 |
+| Three independent bytes | 16,777,216 |
+| Two valid packed decimal bytes and an incoming carry | 20,000 |
+
+Multiply by the number of relevant initial modes, bank settings and other
+independent inputs. Include decimal mode when it can reach an operation.
+For packed decimal, test all 256 byte patterns if invalid digits are
+reachable. Use a wide host counter so that enumeration terminates. Record
+the number of distinct tuples, skipped cases and any exclusions with reasons.
+Testing a byte in one state covers that state alone.
+
+Run a loop equivalent to the following in the host harness. Shard the outer
+range across workers if needed. Merge only disjoint shards, checking that no
+range was skipped. Reset each engine independently for every tuple.
+
+```text
+for a in 0..255 inclusive
+  for b in 0..255 inclusive
+    for carry in [0, 1]
+      initial = fixture(a, b, carry)
+      expected = run_original(copy(initial), stop_at_return, step_limit)
+      for engine in [host_c, source_cpu_build, destination_cpu_build]
+        actual = run(engine, copy(initial), stop_at_return, step_limit)
+        compare_observables(expected, actual)
+        check_allowed_writes_and_stack(actual)
+      passed += 1
+require passed == 131072
+```
+
+- Initialize registers, live flags, RAM, bank mappings and device reads.
+  Guard adjacent memory. Repeat with different scratch fill patterns to
+  expose uninitialized reads. Fail on timeout, unexpected trap, unsupported
+  instruction or unmapped device access. Test expected traps separately.
+- Compare returns, live flags used by callers, changed state, untouched
+  regions and ordered device writes. Compare logical fields across layouts.
+  Use exact bytes at externally defined memory boundaries. Exclude scratch
+  and clobbered registers only when the interface permits it. Preserve
+  observable read and write order even when the final values agree.
+- Compile the unchanged C with GCC and Clang, including checked host builds.
+  Run cc8b at O0 and O1, with debug contracts and production settings.
+  Execute assembled code using a runner that supports the required CPU and
+  hardware. The [6502 runner](../../../compiler/tests/support/mod.rs) and
+  [Z80 runner](../../../compiler/tests/z80_support/README.md) cover compiler
+  tests. Check their instruction and device limits. Resolve addresses from
+  the link manifest and labels (`.lbl` for 6502). For the 6502 ABI enter
+  with decimal mode clear, configure allowed memory, use `call_guarded` and
+  check `last_cycles`. A flat linked routine still needs platform integration.
+- Exercise a bound just below, at and above its threshold, wraparound and
+  carry or borrow transitions. Verify that bad inputs reach their required
+  guard. Keep violations of trusted assumptions out of release equivalence
+  claims. Check them in debug builds. A passing proof can still rest on a
+  false precondition.
+
+For executable patterns in a cc8b checkout, inspect
+[6502 contract tests](../../../compiler/tests/contracts.rs) and
+[Z80 differential tests](../../../compiler/tests/z80_native.rs).
+Run them from the repository root with the host compilers and both assemblers
+available. These validate the harness examples. Add cases for the actual
+translation and run them too.
+
+```sh
+cargo test --release --manifest-path compiler/Cargo.toml --test contracts --test z80_native
+```
+
+## Test stateful behavior separately
+
+For small state machines explore every reachable (state, input) transition
+from reset, retaining a visited set keyed by all state affecting the future.
+Include timers and interrupt phase. Verify that every reachable transition
+was exercised before claiming completeness. When the full state space is
+too large, exhaust smaller primitives, then use boundary cases, deterministic
+seeded sequences, captured traces and long replays. Report these as sampled
+coverage. Include rare branches, warm reset, wraparound and the busiest tick.
+
+Stop on the first mismatch. Save the revision, flags, input tuple or shortest
+replay prefix, before and after state, program counters and first differing
+event. Trace backward to the first divergent operation. Fix the cause and
+rerun the failed case, complete domain and integrated suite. Recheck the
+[source comparison](source-comparison.md) and time the packaged target with
+all services active. State which binaries actually ran, what remained
+unavailable, and exactly which domains were exhaustive.

@@ -1,0 +1,280 @@
+//! Delete selected CPU computations whose complete results are dead.
+//!
+//! Memory accesses remain observable even when their loaded values are dead.
+//! This first stage therefore accepts only instructions with no memory effect;
+//! it never changes user reads, writes, stack traffic, or control flow. Each
+//! decision uses the original CFG liveness, so deleting several instructions
+//! together is conservative. A caller can reanalyze to expose another layer.
+use super::register_liveness::{Analysis, LineEffects};
+use crate::machine::{Cost, Flow, Instruction, MemoryEffect, Opcode, Operand, StateSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stats {
+    pub instructions_removed: usize,
+    pub bytes_saved: usize,
+    /// Static instruction cycles; execution frequency is deliberately unknown.
+    pub cycles_saved: usize,
+}
+
+pub(super) struct Output {
+    pub lines: Vec<String>,
+    pub stats: Stats,
+}
+
+/// Recover only the non-memory addressing forms accepted by this pass, and
+/// obtain their size/timing from the shared instruction model. No cost table
+/// or assumption about linker-selected addressing widths is needed here.
+fn cost(effect: &LineEffects) -> Option<Cost> {
+    let opcode = effect.opcode?;
+    let operand = if effect.operand.starts_with('#') {
+        Operand::Immediate(0)
+    } else if matches!(
+        opcode,
+        Opcode::Asl | Opcode::Lsr | Opcode::Rol | Opcode::Ror
+    ) && (effect.operand.is_empty() || effect.operand == "a")
+    {
+        Operand::Accumulator
+    } else if effect.operand.is_empty() {
+        Operand::Implied
+    } else {
+        return None;
+    };
+    Instruction { opcode, operand }.cost().ok()
+}
+
+pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
+    let mut output = Output {
+        lines: lines.to_vec(),
+        stats: Stats::default(),
+    };
+    let n = lines.len();
+    if analysis.effects.len() != n
+        || analysis.successors.len() != n
+        || analysis.live_in.len() != n
+        || analysis.live_out.len() != n
+        || analysis.successors.iter().flatten().any(|&next| next >= n)
+    {
+        return output;
+    }
+    output.lines.clear();
+    for (at, line) in lines.iter().enumerate() {
+        let effect = &analysis.effects[at];
+        let removable = effect.known
+            && effect.flow == Flow::Next
+            && effect.memory == MemoryEffect::None
+            && !effect.writes.is_empty()
+            // CLI/SEI affect interrupt delivery between instructions. Their
+            // effects are externally visible even before another I write.
+            // Keep stack-state writes independently of the memory guard too.
+            && !effect.writes.intersects(StateSet::I | StateSet::SP)
+            && !effect.writes.intersects(analysis.live_out[at]);
+        if let Some(cost) = removable.then(|| cost(effect)).flatten() {
+            output.stats.instructions_removed += 1;
+            output.stats.bytes_saved += cost.bytes as usize;
+            output.stats.cycles_saved += cost.cycles.unwrap_or(0) as usize;
+        } else {
+            output.lines.push(line.clone());
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::register_liveness::analyze;
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn run(source: &str, returns: StateSet) -> Output {
+        let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+        let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
+        optimize(&lines, &analysis)
+    }
+
+    #[test]
+    fn overwritten_immediates_and_transfers_report_exact_static_cost() {
+        let output = run(
+            "lda #1\ntax\nldx #2\nlda #3\nrts",
+            StateSet::A | StateSet::D,
+        );
+        assert_eq!(output.lines, ["lda #1", "lda #3", "rts"]);
+        assert_eq!(
+            output.stats,
+            Stats {
+                instructions_removed: 2,
+                bytes_saved: 3,
+                cycles_saved: 4,
+            }
+        );
+        // The first LDA was used by TAX in the original graph. Removing it is
+        // left to fresh analysis rather than reusing stale dependency facts.
+        let second = run(&output.lines.join("\n"), StateSet::A | StateSet::D);
+        assert_eq!(second.lines, ["lda #3", "rts"]);
+    }
+
+    #[test]
+    fn each_status_output_keeps_its_definition_live() {
+        for (instruction, observed) in [
+            ("lda #0", StateSet::N),
+            ("ldx #0", StateSet::Z),
+            ("cmp #1", StateSet::C),
+            ("adc #1", StateSet::V),
+            ("sed", StateSet::D),
+            ("clv", StateSet::V),
+        ] {
+            let source = format!("{instruction}\nrts");
+            assert_eq!(run(&source, observed).lines.join("\n"), source);
+        }
+    }
+
+    #[test]
+    fn adc_remains_when_only_overflow_is_observed_after_register_overwrite() {
+        let output = run("adc #1\nlda #0\nbvs yes\nyes:\nrts", StateSet::A);
+        assert!(output.lines.iter().any(|line| line == "adc #1"));
+    }
+
+    #[test]
+    fn branch_uses_survive_even_when_destination_register_is_dead() {
+        for branch in ["bne", "beq", "bmi", "bpl"] {
+            let source = format!("ldx #0\n{branch} yes\nyes:\nlda #1\nrts");
+            assert_eq!(run(&source, StateSet::A).lines.join("\n"), source);
+        }
+    }
+
+    #[test]
+    fn register_values_live_on_either_diamond_arm_remain() {
+        let source = "ldx #3\nbeq other\ntxa\nrts\nother:\nlda #2\nrts";
+        assert_eq!(run(source, StateSet::A).lines.join("\n"), source);
+    }
+
+    #[test]
+    fn loop_carried_updates_and_exit_value_remain() {
+        let source = "ldx #3\nloop:\ndex\nbne loop\ntxa\nrts";
+        assert_eq!(run(source, StateSet::A).lines.join("\n"), source);
+    }
+
+    #[test]
+    fn dead_register_updates_inside_loop_can_disappear() {
+        let source = "ldx #3\nloop:\nldy #9\ndex\nbne loop\ntxa\nrts";
+        assert!(!run(source, StateSet::A)
+            .lines
+            .iter()
+            .any(|line| line == "ldy #9"));
+    }
+
+    #[test]
+    fn self_feeding_dead_cycles_remain_conservative() {
+        let source = "ldx #3\nloop:\niny\ndex\nbne loop\ntxa\nrts";
+        assert_eq!(run(source, StateSet::A).lines.join("\n"), source);
+    }
+
+    #[test]
+    fn all_memory_reads_stores_and_rmw_remain_observable() {
+        for instruction in [
+            "lda $9000",
+            "ldx __eb_frames+7",
+            "ldy volatile_cell",
+            "lda (__eb_src),y",
+            "adc io,x",
+            "sta cell",
+            "stx cell",
+            "sty cell",
+            "inc cell",
+            "dec cell",
+            "ror cell",
+            "bit cell",
+        ] {
+            let source = format!("{instruction}\nlda #0\nclc\nclv\nrts");
+            assert_eq!(run(&source, StateSet::EMPTY).lines[0], instruction);
+        }
+    }
+
+    #[test]
+    fn stack_interrupt_control_padding_and_traps_are_preserved() {
+        for instruction in ["pha", "pla", "php", "plp", "cli", "sei", "nop", "brk"] {
+            let source = format!("{instruction}\nlda #0\nclc\nclv\nsei\nrts");
+            assert_eq!(run(&source, StateSet::EMPTY).lines[0], instruction);
+        }
+    }
+
+    #[test]
+    fn php_observes_all_flags_even_when_computed_register_is_dead() {
+        for instruction in ["adc #1", "and #0", "rol a", "clc", "clv", "sed"] {
+            let source = format!("{instruction}\nphp\npla\ncld\nrts");
+            assert_eq!(
+                run(&source, StateSet::A | StateSet::D).lines[0],
+                instruction
+            );
+        }
+    }
+
+    #[test]
+    fn known_call_inputs_and_unknown_calls_preserve_contracts() {
+        let lines: Vec<_> = "lda #1\nldx #2\nldy #3\njsr callee\nrts"
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let calls = BTreeMap::from([("callee".into(), StateSet::X | StateSet::D)]);
+        let analysis = analyze(&lines, &BTreeMap::new(), &calls, StateSet::A | StateSet::D);
+        let result = optimize(&lines, &analysis);
+        assert_eq!(result.lines, ["ldx #2", "jsr callee", "rts"]);
+        assert_eq!(run(&lines.join("\n"), StateSet::A).lines, lines);
+    }
+
+    #[test]
+    fn accumulator_shifts_and_flag_writes_may_be_removed_when_fully_dead() {
+        for instruction in ["asl a", "lsr", "rol a", "ror a", "clc", "sec", "clv"] {
+            let source = format!("{instruction}\nlda #1\nclc\nclv\nrts");
+            assert!(!run(&source, StateSet::A)
+                .lines
+                .iter()
+                .any(|line| line == instruction));
+        }
+    }
+
+    #[test]
+    fn decimal_mode_consumption_and_return_contract_are_preserved() {
+        let source = "sed\nadc #1\ncld\nrts";
+        assert_eq!(
+            run(source, StateSet::A | StateSet::D).lines.join("\n"),
+            source
+        );
+        let output = run("sed\ncld\nlda #1\nrts", StateSet::A | StateSet::D);
+        assert_eq!(output.lines, ["cld", "lda #1", "rts"]);
+    }
+
+    #[test]
+    fn unresolved_control_and_unknown_syntax_fail_closed() {
+        for instruction in ["jmp missing", "jmp (vector)", "unrecognized", ".byte $ff"] {
+            let source = format!("lda #7\n{instruction}");
+            assert_eq!(run(&source, StateSet::EMPTY).lines.join("\n"), source);
+        }
+    }
+
+    #[test]
+    fn malformed_analysis_is_ignored() {
+        let lines = vec!["lda #1".into(), "rts".into()];
+        let original = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::EMPTY);
+        for field in 0..5 {
+            let mut analysis = original.clone();
+            match field {
+                0 => {
+                    analysis.effects.pop();
+                }
+                1 => {
+                    analysis.successors.pop();
+                }
+                2 => {
+                    analysis.live_in.pop();
+                }
+                3 => {
+                    analysis.live_out.pop();
+                }
+                _ => analysis.successors[0].push(lines.len()),
+            }
+            let output = optimize(&lines, &analysis);
+            assert_eq!(output.lines, lines);
+            assert_eq!(output.stats, Stats::default());
+        }
+    }
+}

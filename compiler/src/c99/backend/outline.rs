@@ -1,0 +1,810 @@
+//! Opt-in code-size outlining after ordinary machine cleanup. Extracted leaves
+//! preserve the original sequence's register/flag effects, but add twelve cycles and one
+//! two-byte hardware-stack entry. The hardware stack page (including inactive
+//! bytes) is ABI-owned; programs inspecting it must leave outlining disabled.
+use super::*;
+
+const MAX_WINDOW: usize = 24;
+const IRQ_HEADROOM: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Instruction {
+    opcode: String,
+    operand: String,
+    bytes: usize,
+}
+
+fn split(line: &str) -> (&str, &str) {
+    line.trim()
+        .split_once(char::is_whitespace)
+        .map_or((line.trim(), ""), |(a, b)| (a, b.trim()))
+}
+
+pub(super) fn expression(text: &str) -> Option<(Option<String>, i64)> {
+    let mut text = text.trim();
+    while text.starts_with('(') && text.ends_with(')') {
+        text = &text[1..text.len() - 1];
+    }
+    if text
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b',' | b':' | b'*'))
+    {
+        return None;
+    }
+    let initial = text.find(['+', '-']).unwrap_or(text.len());
+    let (base, mut rest) = text.split_at(initial);
+    let number = |s: &str| {
+        if let Some(hex) = s.strip_prefix('$') {
+            i64::from_str_radix(hex, 16).ok()
+        } else {
+            s.parse::<i64>().ok()
+        }
+    };
+    let (symbol, mut offset) = if base.is_empty() {
+        (None, 0)
+    } else if let Some(n) = number(base) {
+        (None, n)
+    } else if base
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+    {
+        (Some(base.to_owned()), 0)
+    } else {
+        return None;
+    };
+    while !rest.is_empty() {
+        let sign = rest.as_bytes()[0];
+        rest = &rest[1..];
+        let end = rest.find(['+', '-']).unwrap_or(rest.len());
+        let n = number(&rest[..end])?;
+        offset = if sign == b'+' {
+            offset.checked_add(n)?
+        } else if sign == b'-' {
+            offset.checked_sub(n)?
+        } else {
+            return None;
+        };
+        rest = &rest[end..];
+    }
+    Some((symbol, offset))
+}
+
+fn render(symbol: Option<&str>, offset: i64) -> String {
+    match symbol {
+        None => offset.to_string(),
+        Some(s) if offset == 0 => s.to_owned(),
+        Some(s) => format!("{s}{offset:+}"),
+    }
+}
+
+struct Facts {
+    aliases: BTreeMap<String, usize>,
+    objects: BTreeMap<String, (usize, bool)>,
+    frame_bytes: usize,
+}
+impl Facts {
+    fn new(program: &Program, frames: &[Frame]) -> Self {
+        let mut aliases = BTreeMap::new();
+        for (f, frame) in program.functions.iter().zip(frames) {
+            for (id, &offset) in frame.locals.iter().enumerate() {
+                aliases.insert(local_symbol(f, id), frame.base + offset);
+            }
+            for (id, offset) in frame.values.iter().enumerate() {
+                if let Some(offset) = offset {
+                    aliases.insert(format!("{}__value{id}", f.name), frame.base + offset);
+                }
+            }
+            for (id, &local) in f.params.iter().enumerate() {
+                aliases.insert(
+                    format!("{}__arg{id}", f.name),
+                    frame.base + frame.locals[local],
+                );
+            }
+            aliases.insert(format!("{}__result", f.name), frame.base + frame.result);
+        }
+        Self {
+            aliases,
+            objects: program
+                .objects
+                .iter()
+                .map(|o| (global_symbol(program, &o.name), (o.data.len(), o.read_only)))
+                .collect(),
+            frame_bytes: frames.iter().map(|f| f.base + f.size).max().unwrap_or(0),
+        }
+    }
+    fn atom(&self, text: &str) -> Option<(Option<String>, i64)> {
+        let (symbol, mut offset) = expression(text)?;
+        let symbol = if let Some(symbol) = symbol {
+            if let Some(base) = self.aliases.get(&symbol) {
+                offset = offset.checked_add(i64::try_from(*base).ok()?)?;
+                Some("__eb_frames".to_owned())
+            } else {
+                Some(symbol)
+            }
+        } else {
+            None
+        };
+        Some((symbol, offset))
+    }
+    fn instruction(&self, line: &str) -> Option<Instruction> {
+        let (op, operand) = split(line);
+        if matches!(
+            op,
+            "tax"
+                | "tay"
+                | "txa"
+                | "tya"
+                | "inx"
+                | "iny"
+                | "dex"
+                | "dey"
+                | "clc"
+                | "sec"
+                | "clv"
+                | "nop"
+        ) && operand.is_empty()
+        {
+            return Some(Instruction {
+                opcode: op.into(),
+                operand: String::new(),
+                bytes: 1,
+            });
+        }
+        if matches!(op, "asl" | "lsr" | "rol" | "ror") && matches!(operand, "" | "a") {
+            return Some(Instruction {
+                opcode: op.into(),
+                operand: "a".into(),
+                bytes: 1,
+            });
+        }
+        if let Some(value) = operand.strip_prefix('#') {
+            if !matches!(
+                op,
+                "lda"
+                    | "ldx"
+                    | "ldy"
+                    | "adc"
+                    | "sbc"
+                    | "and"
+                    | "ora"
+                    | "eor"
+                    | "cmp"
+                    | "cpx"
+                    | "cpy"
+            ) {
+                return None;
+            }
+            let (kind, value) = if value.starts_with(['<', '>']) {
+                (&value[..1], &value[1..])
+            } else {
+                ("", value)
+            };
+            let (symbol, offset) = self.atom(value)?;
+            let operand = if symbol.is_none() {
+                let n = if kind == ">" {
+                    (offset >> 8) & 255
+                } else if kind == "<" {
+                    offset & 255
+                } else {
+                    if !(-128..=255).contains(&offset) {
+                        return None;
+                    }
+                    offset & 255
+                };
+                format!("#{n}")
+            } else if kind.is_empty() {
+                return None;
+            } else {
+                format!("#{kind}({})", render(symbol.as_deref(), offset))
+            };
+            return Some(Instruction {
+                opcode: op.into(),
+                operand,
+                bytes: 2,
+            });
+        }
+        if !matches!(
+            op,
+            "lda"
+                | "ldx"
+                | "ldy"
+                | "sta"
+                | "stx"
+                | "sty"
+                | "adc"
+                | "sbc"
+                | "and"
+                | "ora"
+                | "eor"
+                | "cmp"
+                | "cpx"
+                | "cpy"
+                | "bit"
+                | "asl"
+                | "lsr"
+                | "rol"
+                | "ror"
+                | "inc"
+                | "dec"
+        ) || operand.starts_with('(')
+            || operand.contains(',')
+        {
+            return None;
+        }
+        let (symbol, offset) = self.atom(operand)?;
+        let symbol = symbol?;
+        let offset = usize::try_from(offset).ok()?;
+        let write = matches!(
+            op,
+            "sta" | "stx" | "sty" | "asl" | "lsr" | "rol" | "ror" | "inc" | "dec"
+        );
+        let canonical = render(Some(&symbol), i64::try_from(offset).ok()?);
+        let bytes = if symbol == "__eb_frames" {
+            if offset >= self.frame_bytes {
+                return None;
+            }
+            3
+        } else if let Some(&(extent, readonly)) = self.objects.get(&symbol) {
+            if offset >= extent || (write && readonly) {
+                return None;
+            }
+            3
+        } else if scratch_byte(&canonical).is_some() {
+            2
+        } else {
+            return None;
+        };
+        Some(Instruction {
+            opcode: op.into(),
+            operand: canonical,
+            bytes,
+        })
+    }
+}
+
+/// Bound real emitted call/temporary-stack use, including runtime helpers.
+/// Explicit switch successor sets make indirect dispatch auditable. Unknown
+/// targets, unbalanced stack paths, recursion and positive stack cycles fail
+/// closed. The bound includes an external JSR, the added leaf, and IRQ margin.
+fn stack_bound(
+    source: &str,
+    program: &Program,
+    indirect: &BTreeMap<String, Vec<String>>,
+) -> Option<usize> {
+    let mut code = false;
+    let mut instructions = Vec::<(String, String)>::new();
+    let mut labels = BTreeMap::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.starts_with(".segment ") {
+            code = line == ".segment \"CODE\"";
+            continue;
+        }
+        if !code {
+            continue;
+        }
+        if let Some(label) = line.strip_suffix(':') {
+            labels.insert(label.to_owned(), instructions.len());
+            continue;
+        }
+        let (op, operand) = split(line);
+        if op.len() == 3 && op.bytes().all(|b| b.is_ascii_lowercase()) {
+            instructions.push((op.to_owned(), operand.to_owned()));
+        }
+    }
+    let mut entries: BTreeSet<String> = program
+        .functions
+        .iter()
+        .map(|f| format!("__eb_fn_{}", f.name))
+        .collect();
+    for (op, operand) in &instructions {
+        if op == "jsr" {
+            entries.insert(operand.clone());
+        }
+    }
+    let mut starts: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in entries {
+        starts.entry(*labels.get(&name)?).or_default().push(name);
+    }
+    let starts: Vec<_> = starts.into_iter().collect();
+    let mut owner = BTreeMap::new();
+    for (i, (_, names)) in starts.iter().enumerate() {
+        for name in names {
+            owner.insert(name.clone(), i);
+        }
+    }
+    let mut edges = vec![Vec::<(usize, usize)>::new(); starts.len()];
+    let mut peaks = vec![0; starts.len()];
+    for (region, (start, _)) in starts.iter().enumerate() {
+        let end = starts.get(region + 1).map_or(instructions.len(), |x| x.0);
+        if *start >= end {
+            return None;
+        }
+        let mut depths = vec![None; end - start];
+        let mut pending = vec![(*start, 0usize)];
+        while let Some((at, depth)) = pending.pop() {
+            if at < *start || at >= end {
+                return None;
+            }
+            if let Some(old) = depths[at - start] {
+                if old != depth {
+                    return None;
+                }
+                continue;
+            }
+            depths[at - start] = Some(depth);
+            let (op, operand) = &instructions[at];
+            let after = match op.as_str() {
+                "pha" | "php" => depth.checked_add(1)?,
+                "pla" | "plp" => depth.checked_sub(1)?,
+                "tsx" | "txs" | "brk" | "rti" => return None,
+                _ => depth,
+            };
+            peaks[region] = peaks[region].max(after);
+            if op == "jsr" {
+                edges[region].push((*owner.get(operand)?, after + 2));
+            }
+            let mut targets = Vec::new();
+            match op.as_str() {
+                "rts" => {
+                    if after != 0 {
+                        return None;
+                    }
+                }
+                "jmp" if operand.starts_with('(') => {
+                    let names = indirect.iter().find_map(|(name, targets)| {
+                        (*labels.get(name)? == at).then_some(targets)
+                    })?;
+                    for name in names {
+                        targets.push(*labels.get(name)?);
+                    }
+                }
+                "jmp" => {
+                    let target = *labels.get(operand)?;
+                    if target < *start || target >= end {
+                        if after != 0 {
+                            return None;
+                        }
+                        edges[region].push((*owner.get(operand)?, 0));
+                    } else {
+                        targets.push(target);
+                    }
+                }
+                "beq" | "bne" | "bcc" | "bcs" | "bmi" | "bpl" | "bvc" | "bvs" => {
+                    targets.push(*labels.get(operand)?);
+                    targets.push(at + 1);
+                }
+                _ => targets.push(at + 1),
+            }
+            for target in targets {
+                pending.push((target, after));
+            }
+        }
+    }
+    fn visit(
+        node: usize,
+        edges: &[Vec<(usize, usize)>],
+        peaks: &[usize],
+        active: &mut BTreeSet<usize>,
+        done: &mut [Option<usize>],
+    ) -> Option<usize> {
+        if let Some(n) = done[node] {
+            return Some(n);
+        }
+        if !active.insert(node) {
+            return None;
+        }
+        let mut maximum = peaks[node];
+        for &(callee, pushed) in &edges[node] {
+            maximum = maximum.max(pushed.checked_add(visit(callee, edges, peaks, active, done)?)?);
+        }
+        active.remove(&node);
+        done[node] = Some(maximum);
+        Some(maximum)
+    }
+    let mut maximum = 0;
+    let mut done = vec![None; starts.len()];
+    for node in 0..starts.len() {
+        maximum = maximum.max(visit(
+            node,
+            &edges,
+            &peaks,
+            &mut BTreeSet::new(),
+            &mut done,
+        )?);
+    }
+    let required = maximum.checked_add(4 + IRQ_HEADROOM)?;
+    (required <= 256).then_some(required)
+}
+
+#[derive(Clone)]
+struct Site {
+    start: usize,
+    end: usize,
+}
+
+/// With the size profile's hardware-stack ownership contract, a terminal
+/// call can reuse its caller's return address. The original stack proof has
+/// already rejected unknown targets, stack inspection and unbalanced pushes.
+/// Keep labels/directives/comments as boundaries; no other entry may lose
+/// its RTS. Registers, flags and memory effects are unchanged, while each
+/// replacement saves one byte, nine cycles and one two-byte stack entry.
+fn tail_calls(source: String, program: &Program) -> String {
+    let lines: Vec<_> = source.lines().collect();
+    let functions: BTreeSet<_> = program
+        .functions
+        .iter()
+        .map(|function| format!("__eb_fn_{}", function.name))
+        .collect();
+    let mut code = false;
+    let mut targets = BTreeSet::new();
+    for line in &lines {
+        let text = line.trim();
+        if text.starts_with(".segment ") {
+            code = text == ".segment \"CODE\"";
+        } else if code {
+            if let Some(label) = text.strip_suffix(':') {
+                if functions.contains(label) || label.starts_with("__eb_") {
+                    targets.insert(label);
+                }
+            }
+        }
+    }
+    let mut output = String::new();
+    let mut replacements = 0;
+    let mut at = 0;
+    code = false;
+    while at < lines.len() {
+        let text = lines[at].trim();
+        if text.starts_with(".segment ") {
+            code = text == ".segment \"CODE\"";
+        }
+        let (op, target) = split(lines[at]);
+        if code
+            && op == "jsr"
+            && targets.contains(target)
+            && lines.get(at + 1).is_some_and(|line| line.trim() == "rts")
+        {
+            writeln!(output, "    jmp {target}").unwrap();
+            replacements += 1;
+            at += 2;
+        } else {
+            writeln!(output, "{}", lines[at]).unwrap();
+            at += 1;
+        }
+    }
+    if replacements != 0 {
+        writeln!(output, "; Size tail calls: {replacements} code bytes saved; -9 cycles/site; original stack bound retained.").unwrap();
+    }
+    output
+}
+
+pub(super) fn optimize(
+    source: String,
+    program: &Program,
+    frames: &[Frame],
+    indirect: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let Some(stack) = stack_bound(&source, program, indirect) else {
+        return format!("{source}; Size outlining declined: unknown/deep emitted stack use.\n");
+    };
+    let facts = Facts::new(program, frames);
+    let lines: Vec<_> = source.lines().collect();
+    let mut code = false;
+    let mut unique = Vec::<Instruction>::new();
+    let mut ids = BTreeMap::new();
+    let mut parsed = Vec::new();
+    for line in &lines {
+        if line.trim().starts_with(".segment ") {
+            code = line.trim() == ".segment \"CODE\"";
+        }
+        let item = if code { facts.instruction(line) } else { None };
+        parsed.push(item.map(|item| {
+            if let Some(&id) = ids.get(&item) {
+                id
+            } else {
+                let id = unique.len();
+                ids.insert(item.clone(), id);
+                unique.push(item);
+                id
+            }
+        }));
+    }
+    let mut patterns = BTreeMap::<Vec<usize>, Vec<Site>>::new();
+    for start in 0..parsed.len() {
+        let mut key = Vec::new();
+        let mut bytes = 0;
+        for (end, item) in parsed.iter().enumerate().skip(start).take(MAX_WINDOW) {
+            let Some(id) = item else {
+                break;
+            };
+            key.push(*id);
+            bytes += unique[*id].bytes;
+            if key.len() >= 4 && bytes >= 10 {
+                patterns.entry(key.clone()).or_default().push(Site {
+                    start,
+                    end: end + 1,
+                });
+            }
+        }
+    }
+    fn sites_available(sites: &[Site], used: &BTreeSet<usize>) -> Vec<Site> {
+        let mut out = Vec::new();
+        let mut end = 0;
+        for site in sites {
+            if site.start >= end && !used.range(site.start..site.end).any(|_| true) {
+                out.push(site.clone());
+                end = site.end;
+            }
+        }
+        out
+    }
+    fn saving(bytes: usize, count: usize) -> usize {
+        count
+            .saturating_mul(bytes.saturating_sub(3))
+            .saturating_sub(bytes + 1)
+    }
+    let mut ranked: Vec<_> = patterns
+        .into_iter()
+        .filter_map(|(key, sites)| {
+            let bytes = key.iter().map(|&id| unique[id].bytes).sum();
+            let count = sites_available(&sites, &BTreeSet::new()).len();
+            let saved = saving(bytes, count);
+            (count >= 2 && saved > 0).then_some((saved, key, sites, bytes))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut used = BTreeSet::new();
+    let mut replacements = BTreeMap::new();
+    let mut helpers = String::new();
+    let mut groups = 0;
+    let mut total_saved = 0;
+    let mut total_sites = 0;
+    let mut serial = 0;
+    for (_, key, sites, bytes) in ranked {
+        let sites = sites_available(&sites, &used);
+        let saved = saving(bytes, sites.len());
+        if sites.len() < 2 || saved == 0 {
+            continue;
+        }
+        let label = loop {
+            let label = format!("__eb_outline_{serial}");
+            serial += 1;
+            if !source.contains(&label) {
+                break label;
+            }
+        };
+        writeln!(helpers, "{label}:").unwrap();
+        for id in key {
+            let inst = &unique[id];
+            writeln!(
+                helpers,
+                "    {}{}{}",
+                inst.opcode,
+                if inst.operand.is_empty() { "" } else { " " },
+                inst.operand
+            )
+            .unwrap();
+        }
+        helpers.push_str("    rts\n");
+        groups += 1;
+        total_saved += saved;
+        total_sites += sites.len();
+        for site in sites {
+            used.extend(site.start..site.end);
+            replacements.insert(site.start, (site.end, label.clone()));
+        }
+    }
+    if groups == 0 {
+        return tail_calls(source, program);
+    }
+    let mut output = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some((end, label)) = replacements.get(&i) {
+            writeln!(output, "    jsr {label}").unwrap();
+            i = *end;
+        } else {
+            writeln!(output, "{}", lines[i]).unwrap();
+            i += 1;
+        }
+    }
+    writeln!(output,".segment \"CODE\"\n; Size outlining: {groups} leaves, {total_sites} sites, {total_saved} code bytes saved; +12 cycles/site.\n; Stack bound including entry, added leaf and {IRQ_HEADROOM}-byte IRQ reserve: {stack}/256.").unwrap();
+    output.push_str(&helpers);
+    tail_calls(output, program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn program() -> Program {
+        Program {
+            objects: vec![
+                Object {
+                    name: "data".into(),
+                    data: vec![0; 8],
+                    relocations: vec![],
+                    read_only: false,
+                    alignment: 1,
+                },
+                Object {
+                    name: "other".into(),
+                    data: vec![0; 8],
+                    relocations: vec![],
+                    read_only: true,
+                    alignment: 1,
+                },
+            ],
+            functions: vec![Function {
+                name: "entry".into(),
+                params: vec![0],
+                return_type: None,
+                locals: vec![Local {
+                    name: "x".into(),
+                    size: 2,
+                    alignment: 1,
+                    volatile: false,
+                }],
+                values: vec![],
+                instructions: vec![Inst::Return(None)],
+            }],
+            roots: vec!["entry".into()],
+        }
+    }
+    fn frame() -> Frame {
+        Frame {
+            locals: vec![0],
+            size: 4,
+            result: 2,
+            ..Frame::default()
+        }
+    }
+    #[test]
+    fn bounded_memory_and_symbolic_relocations() {
+        let facts = Facts::new(&program(), &[frame()]);
+        for line in [
+            "lda $01fc",
+            "sta (__eb_dst),y",
+            "lda __eb_obj_data,x",
+            "sta __eb_obj_other",
+            "lda __eb_obj_data+8",
+            "lda __eb_frames-1",
+            "lda __eb_frames+4",
+            "jsr anywhere",
+            "pha",
+            "tsx",
+            "jmp somewhere",
+        ] {
+            assert!(facts.instruction(line).is_none(), "{line}");
+        }
+        for line in [
+            "lda __eb_obj_data+7",
+            "lda __eb_obj_other",
+            "sta __eb_frames+3",
+            "sta __eb_src+1",
+        ] {
+            assert!(facts.instruction(line).is_some(), "{line}");
+        }
+        assert_eq!(
+            facts.instruction("lda entry__arg0+1"),
+            facts.instruction("lda __eb_frames+1")
+        );
+        assert_eq!(
+            facts.instruction("lda #<(entry__arg0+1)"),
+            facts.instruction("lda #<(__eb_frames+1)")
+        );
+        assert_ne!(
+            facts.instruction("lda #<(__eb_obj_data+3)"),
+            facts.instruction("lda #<(__eb_obj_other+3)")
+        );
+        assert_ne!(
+            facts.instruction("lda #>(__eb_obj_data+3)"),
+            facts.instruction("lda #<(__eb_obj_data+3)")
+        );
+    }
+    #[test]
+    fn repeated_regions_are_relocated_and_nonoverlapping() {
+        let source=".segment \"CODE\"\n__eb_fn_entry:\n    lda entry__arg0\n    sta __eb_obj_data\n    lda entry__arg0+1\n    sta __eb_obj_data+1\nfirst:\n    lda __eb_frames\n    sta __eb_obj_data\n    lda __eb_frames+1\n    sta __eb_obj_data+1\nsecond:\n    lda entry__local0\n    sta __eb_obj_data\n    lda entry__local0+1\n    sta __eb_obj_data+1\n    rts\n";
+        let result = optimize(source.into(), &program(), &[frame()], &BTreeMap::new());
+        assert_eq!(result.matches("jsr __eb_outline_").count(), 2);
+        assert_eq!(result.matches("jmp __eb_outline_").count(), 1);
+        assert!(result.contains("1 leaves, 3 sites, 14 code bytes saved"));
+        assert_eq!(result.matches("sta __eb_obj_data\n").count(), 1);
+        assert!(result.contains("lda __eb_frames+1"));
+    }
+
+    #[test]
+    fn terminal_known_calls_reuse_the_existing_return_address() {
+        let source =
+            ".segment \"CODE\"\n__eb_fn_entry:\n jsr __eb_leaf\n rts\n__eb_leaf:\n lda #1\n rts\n";
+        assert_eq!(stack_bound(source, &program(), &BTreeMap::new()), Some(22));
+        let result = optimize(source.into(), &program(), &[frame()], &BTreeMap::new());
+        assert!(result.contains("__eb_fn_entry:\n    jmp __eb_leaf\n__eb_leaf:"));
+        assert!(result.contains("Size tail calls: 1 code bytes saved; -9 cycles/site"));
+        assert_eq!(stack_bound(&result, &program(), &BTreeMap::new()), Some(20));
+    }
+
+    #[test]
+    fn tail_calls_keep_labels_unknown_targets_and_stack_failures_conservative() {
+        for between in [
+            "entry_return:\n",
+            ".export entry_return\nentry_return:\n",
+            "; boundary\n",
+            "\n",
+        ] {
+            let source = format!(".segment \"CODE\"\n__eb_fn_entry:\n jsr __eb_leaf\n{between} rts\n__eb_leaf:\n rts\n");
+            let result = optimize(source, &program(), &[frame()], &BTreeMap::new());
+            assert!(result.contains("jsr __eb_leaf"), "{between}");
+        }
+        for body in [
+            "jsr missing\nrts",
+            "jsr __eb_fn_entry\nrts",
+            "pha\njsr __eb_leaf\nrts",
+        ] {
+            let source = format!(".segment \"CODE\"\n__eb_fn_entry:\n{body}\n__eb_leaf:\nrts\n");
+            let result = optimize(source, &program(), &[frame()], &BTreeMap::new());
+            assert!(result.contains("outlining declined"), "{body}");
+            assert!(!result.contains("Size tail calls:"));
+        }
+        let data = ".segment \"RODATA\"\njsr __eb_leaf\nrts\n.segment \"CODE\"\n__eb_fn_entry:\nrts\n__eb_leaf:\nrts\n";
+        assert!(tail_calls(data.into(), &program()).contains("jsr __eb_leaf\nrts"));
+    }
+    #[test]
+    fn stack_bound_includes_live_pushes_and_nested_calls() {
+        let source=".segment \"CODE\"\n__eb_fn_entry:\n php\n jsr child\n plp\n rts\nchild:\n pha\n php\n plp\n pla\n rts\n";
+        assert_eq!(stack_bound(source, &program(), &BTreeMap::new()), Some(25));
+        for body in [
+            "tsx\n rts",
+            "pla\n rts",
+            "pha\n rts",
+            "jmp (__eb_src)",
+            "jsr __eb_fn_entry\n rts",
+            "jsr unknown\n rts",
+            "again:\n pha\n bne again\n pla\n rts",
+        ] {
+            let source = format!(".segment \"CODE\"\n__eb_fn_entry:\n{body}\n");
+            assert_eq!(
+                stack_bound(&source, &program(), &BTreeMap::new()),
+                None,
+                "{body}"
+            );
+            assert!(optimize(source, &program(), &[frame()], &BTreeMap::new())
+                .contains("outlining declined"));
+        }
+    }
+    #[test]
+    fn near_limit_call_chain_declines_extra_leaf() {
+        for (links, expected) in [(0, Some(20)), (118, Some(256)), (119, None)] {
+            let mut source = String::from(".segment \"CODE\"\n__eb_fn_entry:\n");
+            for n in 0..links {
+                writeln!(source, "jsr chain{n}\nrts\nchain{n}:").unwrap();
+            }
+            source.push_str("rts\n");
+            assert_eq!(stack_bound(&source, &program(), &BTreeMap::new()), expected);
+        }
+    }
+    #[test]
+    fn known_indirect_switch_has_explicit_successors() {
+        let source=".segment \"CODE\"\n__eb_fn_entry:\ndispatch:\n jmp (__eb_src)\na:\n php\n plp\n rts\nb:\n rts\n";
+        let edges = BTreeMap::from([("dispatch".into(), vec!["a".into(), "b".into()])]);
+        assert_eq!(stack_bound(source, &program(), &edges), Some(21));
+        assert_eq!(stack_bound(source, &program(), &BTreeMap::new()), None);
+    }
+    #[test]
+    fn readonly_code_symbols_and_unbounded_addends_do_not_alias_data() {
+        let facts = Facts::new(&program(), &[frame()]);
+        for line in [
+            "lda __eb_fn_entry",
+            "sta __eb_obj_data-1",
+            "sta __eb_obj_data+65536",
+            "lda __eb_obj_data+9223372036854775807+1",
+            "lda #<(__eb_obj_data+3*2)",
+        ] {
+            assert!(facts.instruction(line).is_none(), "{line}");
+        }
+        // Relocations can name code and arbitrary addends without accessing it.
+        assert!(facts.instruction("lda #>(__eb_fn_entry+2)").is_some());
+        assert!(facts.instruction("lda #<(__eb_obj_data-1)").is_some());
+    }
+}

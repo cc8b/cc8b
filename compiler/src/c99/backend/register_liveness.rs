@@ -1,0 +1,806 @@
+//! CPU-state liveness for the whole-program backend's selected instructions.
+//!
+//! This is a bridge from the existing emitter to the shared typed machine
+//! effects, not another opcode-effect table. Symbolic operands are retained
+//! for clients, while address syntax supplies the implicit index-register
+//! reads. Unknown syntax, missing edges and unknown callees fail closed.
+use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, StateSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CallSummary {
+    /// Only A, X and Y can survive. Flags, memory and SP keep the JSR model.
+    pub preserved: StateSet,
+    /// Separate proof that no access can touch an ancestor's activation.
+    pub isolated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LineEffects {
+    pub opcode: Option<Opcode>,
+    pub operand: String,
+    pub reads: StateSet,
+    pub writes: StateSet,
+    pub memory: MemoryEffect,
+    pub flow: Flow,
+    /// False means that a client must not infer anything from the syntax.
+    pub known: bool,
+    /// Calls, control boundaries, unknowns and exposed/indirect storage.
+    /// This is deliberately stronger than a register clobber: an allocator
+    /// which defers a private store must also respect memory observations.
+    pub barrier: bool,
+    /// Trusted emitter metadata: this STA writes wholly inside an allocated
+    /// global object, so it cannot observe/change compiler frame storage.
+    /// It does not establish disjointness between any two user pointers.
+    pub global_write: bool,
+    pub isolated_call: bool,
+}
+
+impl LineEffects {
+    fn empty(barrier: bool) -> Self {
+        Self {
+            opcode: None,
+            operand: String::new(),
+            reads: StateSet::EMPTY,
+            writes: StateSet::EMPTY,
+            memory: MemoryEffect::None,
+            flow: Flow::Next,
+            known: true,
+            barrier,
+            global_write: false,
+            isolated_call: false,
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            reads: StateSet::ALL,
+            writes: StateSet::ALL,
+            memory: MemoryEffect::Unknown,
+            known: false,
+            ..Self::empty(true)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Analysis {
+    /// Every vector uses the original source-line indices, including labels.
+    pub effects: Vec<LineEffects>,
+    pub successors: Vec<Vec<usize>>,
+    pub live_in: Vec<StateSet>,
+    pub live_out: Vec<StateSet>,
+}
+
+fn code(line: &str) -> &str {
+    line.split_once(';').map_or(line, |(code, _)| code).trim()
+}
+
+fn symbol(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || b"_@.".contains(&c))
+        && bytes.all(|c| c.is_ascii_alphanumeric() || b"_@.$".contains(&c))
+}
+
+fn label(line: &str) -> Option<&str> {
+    let name = code(line).strip_suffix(':')?;
+    symbol(name).then_some(name)
+}
+
+/// Only the emitter's expression alphabet is accepted. Expressions are not
+/// evaluated: their numeric value cannot affect CPU-register use/def facts.
+fn expression(text: &str) -> bool {
+    let mut depth = 0usize;
+    if text.is_empty() {
+        return false;
+    }
+    for byte in text.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth != 0 => depth -= 1,
+            b')' => return false,
+            c if c.is_ascii_alphanumeric() || b"_@.$+-<>*/&|^~".contains(&c) => {}
+            _ => return false,
+        }
+    }
+    depth == 0
+}
+
+fn implied(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        Clc | Sec
+            | Cld
+            | Sed
+            | Clv
+            | Cli
+            | Sei
+            | Tax
+            | Txa
+            | Tay
+            | Tya
+            | Inx
+            | Dex
+            | Iny
+            | Dey
+            | Rts
+            | Nop
+            | Pha
+            | Pla
+            | Php
+            | Plp
+    )
+}
+
+fn branch(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(op, Bcc | Bcs | Beq | Bne | Bmi | Bpl | Bvc | Bvs)
+}
+
+/// Convert just the addressing shape needed by machine::Instruction::effects.
+/// X-indexed symbolic forms are not yet represented in the shared Operand
+/// enum; their base effect is identical and the X read is added explicitly.
+fn operand(op: Opcode, text: &str) -> Option<(Operand, StateSet, bool)> {
+    use Opcode::*;
+    if implied(op) {
+        return text
+            .is_empty()
+            .then_some((Operand::Implied, StateSet::EMPTY, false));
+    }
+    if branch(op) || op == Jsr {
+        return symbol(text).then(|| (Operand::Label(text.into()), StateSet::EMPTY, false));
+    }
+    if op == Jmp {
+        if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            return expression(inner).then(|| (Operand::Label(text.into()), StateSet::EMPTY, true));
+        }
+        return symbol(text).then(|| (Operand::Label(text.into()), StateSet::EMPTY, false));
+    }
+    if matches!(op, Asl | Lsr | Rol | Ror) && (text.is_empty() || text == "a") {
+        return Some((Operand::Accumulator, StateSet::EMPTY, false));
+    }
+    if let Some(value) = text.strip_prefix('#') {
+        if !matches!(
+            op,
+            Lda | Ldx | Ldy | Adc | Sbc | And | Ora | Eor | Cmp | Cpx | Cpy
+        ) || !expression(value)
+        {
+            return None;
+        }
+        // Taking a compiler-storage address can expose a deferred store.
+        let escape = value.contains("__eb_frames") || value.contains("__value");
+        return Some((Operand::Immediate(0), StateSet::EMPTY, escape));
+    }
+    if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix("),y")) {
+        return expression(inner).then_some((Operand::IndirectY(0), StateSet::EMPTY, true));
+    }
+    if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(",x)")) {
+        return expression(inner)
+            .then(|| (Operand::AbsoluteLabel(inner.into(), 0), StateSet::X, true));
+    }
+    if let Some(base) = text.strip_suffix(",x") {
+        return expression(base)
+            .then(|| (Operand::AbsoluteLabel(base.into(), 0), StateSet::X, false));
+    }
+    if let Some(base) = text.strip_suffix(",y") {
+        return expression(base).then(|| {
+            (
+                Operand::AbsoluteLabelY(base.into(), 0),
+                StateSet::EMPTY,
+                false,
+            )
+        });
+    }
+    // Parenthesized unindexed memory is meaningful only for JMP on NMOS 6502.
+    if text.starts_with('(') {
+        return None;
+    }
+    expression(text).then(|| {
+        (
+            Operand::AbsoluteLabel(text.into(), 0),
+            StateSet::EMPTY,
+            false,
+        )
+    })
+}
+
+/// Only compiler-produced pointer cells and global indexed destinations use
+/// this internal marker. Keep unsupported or malformed forms conservative;
+/// in particular a marker on a numeric address never asserts a memory map.
+fn global_store_operand(text: &str) -> bool {
+    if matches!(text, "(__eb_src),y" | "(__eb_dst),y") {
+        return true;
+    }
+    let Some(base) = text.strip_suffix(",x").or_else(|| text.strip_suffix(",y")) else {
+        return false;
+    };
+    let end = base.find(['+', '-']).unwrap_or(base.len());
+    let (name, mut suffix) = base.split_at(end);
+    if !name.starts_with("__eb_obj_") || name.len() == "__eb_obj_".len() || !symbol(name) {
+        return false;
+    }
+    while !suffix.is_empty() {
+        suffix = &suffix[1..];
+        let end = suffix.find(['+', '-']).unwrap_or(suffix.len());
+        if suffix[..end].is_empty()
+            || !suffix[..end].bytes().all(|byte| byte.is_ascii_digit())
+            || suffix[..end].parse::<u16>().is_err()
+        {
+            return false;
+        }
+        suffix = &suffix[end..];
+    }
+    true
+}
+
+fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEffects {
+    let text = code(line);
+    if text.is_empty() || label(line).is_some() {
+        return LineEffects::empty(!text.is_empty());
+    }
+    let split = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (mnemonic, argument) = text.split_at(split);
+    let Some(opcode) = Opcode::from_mnemonic(mnemonic) else {
+        let mut unknown = LineEffects::unknown();
+        // A contract trap never falls through to its diagnostic data bytes.
+        if mnemonic == "brk" && argument.trim().is_empty() {
+            unknown.flow = Flow::Return;
+        }
+        return unknown;
+    };
+    let argument: String = argument
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let Some((operand, index_reads, memory_barrier)) = operand(opcode, &argument) else {
+        return LineEffects::unknown();
+    };
+    let effects = Instruction { opcode, operand }.effects();
+    let global_write = opcode == Opcode::Sta
+        && line
+            .split_once(';')
+            .is_some_and(|(_, comment)| comment.trim() == "cc8b:global-store")
+        && global_store_operand(&argument);
+    let reads = if opcode == Opcode::Jsr {
+        // SP is read by JSR itself even if the callee has no register inputs.
+        call_inputs
+            .get(&argument)
+            .copied()
+            .map_or(StateSet::ALL, |inputs| inputs | StateSet::SP)
+    } else {
+        effects.reads | index_reads
+    };
+    LineEffects {
+        opcode: Some(opcode),
+        operand: argument,
+        reads,
+        writes: effects.writes,
+        memory: effects.memory,
+        flow: effects.flow,
+        known: true,
+        barrier: memory_barrier && !global_write || effects.flow != Flow::Next,
+        global_write,
+        isolated_call: false,
+    }
+}
+
+/// Analyze one emitted function. `call_inputs` contains exact emitted JSR
+/// operands and every CPU-state input required by that ABI (helper carry/flags
+/// included). Missing callees conservatively observe and clobber all state.
+/// This initial analysis has no evidence of callee register preservation.
+///
+/// `return_live` is the function's ABI output, e.g. A or A|X. It is seeded at
+/// each RTS and at an unfinished fragment's fallthrough end. Switch dispatch
+/// edges are keyed by their immediately preceding label; intervening blank
+/// lines and comments do not hide it. Missing/ambiguous edges observe ALL.
+pub(super) fn analyze(
+    lines: &[String],
+    indirect_edges: &BTreeMap<String, Vec<String>>,
+    call_inputs: &BTreeMap<String, StateSet>,
+    return_live: StateSet,
+) -> Analysis {
+    analyze_with_calls(
+        lines,
+        indirect_edges,
+        call_inputs,
+        &BTreeMap::new(),
+        return_live,
+    )
+}
+
+pub(super) fn analyze_with_calls(
+    lines: &[String],
+    indirect_edges: &BTreeMap<String, Vec<String>>,
+    call_inputs: &BTreeMap<String, StateSet>,
+    summaries: &BTreeMap<String, CallSummary>,
+    return_live: StateSet,
+) -> Analysis {
+    let n = lines.len();
+    let mut effects: Vec<_> = lines
+        .iter()
+        .map(|line| line_effects(line, call_inputs))
+        .collect();
+    let mut labels = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = label(line) {
+            if labels.insert(name, index).is_some() {
+                ambiguous.insert(name);
+            }
+        }
+    }
+    let target = |name: &str| {
+        (!ambiguous.contains(name))
+            .then(|| labels.get(name).copied())
+            .flatten()
+    };
+    let mut successors = vec![Vec::new(); n];
+    let mut external = vec![StateSet::EMPTY; n];
+    for index in 0..n {
+        let effect = &mut effects[index];
+        if effect.flow == Flow::Call && call_inputs.contains_key(&effect.operand) {
+            if let Some(summary) = summaries.get(&effect.operand) {
+                let clobbered =
+                    (StateSet::A | StateSet::X | StateSet::Y).without(summary.preserved);
+                effect.writes = effect
+                    .writes
+                    .without(StateSet::A | StateSet::X | StateSet::Y)
+                    | clobbered;
+                effect.isolated_call = summary.isolated;
+            }
+        }
+        let effect = &effects[index];
+        let mut targets = Vec::new();
+        let mut unresolved = false;
+        match effect.flow {
+            Flow::Return => {
+                external[index] = if effect.known {
+                    return_live
+                } else {
+                    StateSet::ALL
+                };
+            }
+            Flow::Jump if effect.operand.starts_with('(') => {
+                let site = (0..index).rev().find(|&i| !code(&lines[i]).is_empty());
+                let listed = site
+                    .and_then(|i| label(&lines[i]))
+                    .and_then(|name| indirect_edges.get(name));
+                if let Some(listed) = listed.filter(|targets| !targets.is_empty()) {
+                    for name in listed {
+                        if let Some(next) = target(name) {
+                            targets.push(next);
+                        } else {
+                            unresolved = true;
+                        }
+                    }
+                } else {
+                    unresolved = true;
+                }
+            }
+            Flow::Jump | Flow::Branch => {
+                if let Some(next) = target(&effect.operand) {
+                    targets.push(next);
+                } else {
+                    unresolved = true;
+                }
+                if effect.flow == Flow::Branch {
+                    if index + 1 < n {
+                        targets.push(index + 1);
+                    } else {
+                        external[index] |= return_live;
+                    }
+                }
+            }
+            Flow::Next | Flow::Call => {
+                if index + 1 < n {
+                    targets.push(index + 1);
+                } else {
+                    external[index] = return_live;
+                }
+            }
+        }
+        if unresolved {
+            external[index] = StateSet::ALL;
+            effects[index].known = false;
+            effects[index].barrier = true;
+        }
+        if !effects[index].known {
+            // An unrecognized line may transfer control outside this graph.
+            // Preserve fallthrough when present, but never call another
+            // register dead merely because that unknown edge is unlisted.
+            external[index] = StateSet::ALL;
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        successors[index] = targets;
+    }
+    let mut live_in = vec![StateSet::EMPTY; n];
+    let mut live_out = live_in.clone();
+    loop {
+        let mut changed = false;
+        for index in (0..n).rev() {
+            let mut out = external[index];
+            for &next in &successors[index] {
+                out |= live_in[next];
+            }
+            let incoming = effects[index].reads | out.without(effects[index].writes);
+            if incoming != live_in[index] || out != live_out[index] {
+                live_in[index] = incoming;
+                live_out[index] = out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Analysis {
+        effects,
+        successors,
+        live_in,
+        live_out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::State;
+
+    fn run(source: &str, returns: StateSet) -> Analysis {
+        analyze(
+            &source.lines().map(str::to_owned).collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            returns,
+        )
+    }
+
+    #[test]
+    fn only_exact_compiler_global_store_markers_preserve_private_memory() {
+        for target in [
+            "(__eb_src),y",
+            "(__eb_dst),y",
+            "__eb_obj_data+2,y",
+            "__eb_obj_data-1+2,x",
+        ] {
+            let source = format!("sta {target} ; cc8b:global-store");
+            let effects = &run(&source, StateSet::EMPTY).effects[0];
+            assert!(
+                effects.known && effects.global_write && !effects.barrier,
+                "{source}"
+            );
+            assert_eq!(effects.memory, MemoryEffect::Unknown);
+            assert!(effects.reads.contains(State::A));
+            assert!(effects.reads.contains(if target.ends_with(",x") {
+                State::X
+            } else {
+                State::Y
+            }));
+            assert_eq!(effects.writes, StateSet::EMPTY);
+        }
+        for source in [
+            "sta (__eb_dst),y",
+            "sta (__eb_dst),y ; prefix cc8b:global-store",
+            "sta (__eb_dst),y ; cc8b:global-store extra",
+            "sta (__eb_dst),y ; cc8b:global-store;",
+            "sta ($40),y ; cc8b:global-store",
+            "sta (user_pointer),y ; cc8b:global-store",
+            "sta $8000,y ; cc8b:global-store",
+            "sta $8000 ; cc8b:global-store",
+            "sta __eb_frames+8,y ; cc8b:global-store",
+            "sta __eb_obj_data ; cc8b:global-store",
+            "sta __eb_obj_data+,y ; cc8b:global-store",
+            "sta __eb_obj_data+999999999999999999999,y ; cc8b:global-store",
+            "lda (__eb_dst),y ; cc8b:global-store",
+            "inc __eb_obj_data,x ; cc8b:global-store",
+            "jsr unknown ; cc8b:global-store",
+            "label: ; cc8b:global-store",
+        ] {
+            assert!(
+                !run(source, StateSet::EMPTY).effects[0].global_write,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_labels_and_blank_lines_preserve_source_indices() {
+        let result = run(
+            "; comment\nentry: ; label\n\n lda #1 ; data\n rts",
+            StateSet::A,
+        );
+        assert_eq!(result.effects.len(), 5);
+        for index in 0..3 {
+            assert!(result.effects[index].known);
+            assert_eq!(result.effects[index].reads, StateSet::EMPTY);
+            assert_eq!(result.effects[index].writes, StateSet::EMPTY);
+        }
+        assert!(!result.effects[0].barrier);
+        assert!(result.effects[1].barrier);
+        assert!(!result.effects[2].barrier);
+        assert_eq!(result.successors[2], vec![3]);
+    }
+
+    #[test]
+    fn word_return_keeps_a_and_x_live_at_rts() {
+        let result = run("lda #4\nldx #9\nrts", StateSet::A | StateSet::X);
+        assert_eq!(result.live_out[2], StateSet::A | StateSet::X);
+        assert_eq!(result.live_in[2], StateSet::A | StateSet::X | StateSet::SP);
+        assert!(result.live_out[0].contains(State::A));
+        assert!(!result.live_in[0].contains(State::A));
+        assert!(!result.live_in[0].contains(State::X));
+    }
+
+    #[test]
+    fn separate_flags_follow_their_actual_consumers() {
+        let result = run(
+            "cmp #4\nsta __eb_frames+8\nbcc carry\nbeq zero\ncarry:\nrts\nzero:\nrts",
+            StateSet::EMPTY,
+        );
+        assert!(result.live_out[1].contains(State::C));
+        assert!(result.live_out[1].contains(State::Z));
+        assert!(!result.live_out[1].contains(State::N));
+        assert!(!result.live_out[1].contains(State::V));
+        assert_eq!(result.effects[1].writes, StateSet::EMPTY);
+    }
+
+    #[test]
+    fn tied_accumulator_and_carry_survive_unrelated_register_work() {
+        let result = run("adc #1\ntax\nldy #2\nadc #0\nrts", StateSet::A);
+        assert!(result.effects[0].reads.contains(State::A));
+        assert!(result.effects[0].reads.contains(State::C));
+        assert!(result.effects[0].reads.contains(State::D));
+        assert!(result.live_out[1].contains(State::A));
+        assert!(result.live_out[1].contains(State::C));
+        assert!(!result.effects[1].writes.contains(State::C));
+        assert!(result.effects[1].writes.contains(State::N));
+        assert!(result.effects[1].writes.contains(State::Z));
+    }
+
+    #[test]
+    fn diamond_unions_register_demands_from_both_paths() {
+        let result = run(
+            "beq left\ntxa\njmp done\nleft:\ntya\ndone:\nrts",
+            StateSet::A,
+        );
+        assert_eq!(result.successors[0], vec![1, 3]);
+        assert!(result.live_in[0].contains(State::X));
+        assert!(result.live_in[0].contains(State::Y));
+        assert!(result.live_in[0].contains(State::Z));
+        assert!(!result.live_in[0].contains(State::A));
+    }
+
+    #[test]
+    fn loop_fixed_point_keeps_values_live_on_backedges() {
+        let result = run("loop:\nsta result\ndex\nbne loop\nrts", StateSet::EMPTY);
+        assert_eq!(result.successors[3], vec![0, 4]);
+        assert!(result.live_out[3].contains(State::A));
+        assert!(result.live_out[3].contains(State::X));
+        assert!(result.live_in[0].contains(State::A));
+        assert!(result.live_in[0].contains(State::X));
+    }
+
+    #[test]
+    fn abi_call_inputs_are_live_and_all_outputs_are_clobbered() {
+        let lines = ["jsr __eb_fn_byte", "txa", "rts"].map(str::to_owned);
+        let inputs = BTreeMap::from([("__eb_fn_byte".into(), StateSet::A)]);
+        let result = analyze(&lines, &BTreeMap::new(), &inputs, StateSet::A);
+        assert_eq!(result.effects[0].reads, StateSet::A | StateSet::SP);
+        assert_eq!(result.effects[0].writes, StateSet::ALL);
+        assert!(result.live_out[0].contains(State::X));
+        assert!(!result.live_in[0].contains(State::X));
+        assert!(result.effects[0].barrier);
+        assert_eq!(result.successors[0], vec![1]);
+    }
+
+    #[test]
+    fn helper_flag_inputs_and_unknown_calls_are_conservative() {
+        let lines = ["jsr __eb_helper", "jsr unknown", "rts"].map(str::to_owned);
+        let inputs = BTreeMap::from([("__eb_helper".into(), StateSet::C | StateSet::Y)]);
+        let result = analyze(&lines, &BTreeMap::new(), &inputs, StateSet::EMPTY);
+        assert_eq!(
+            result.effects[0].reads,
+            StateSet::C | StateSet::Y | StateSet::SP
+        );
+        assert_eq!(result.effects[1].reads, StateSet::ALL);
+        assert_eq!(result.live_in[1], StateSet::ALL);
+    }
+
+    #[test]
+    fn indexed_addressing_reads_the_selected_index_register() {
+        for (source, register) in [
+            ("lda table,x", State::X),
+            ("sta table,y", State::Y),
+            ("lda (pointer),y", State::Y),
+            ("sta (pointer,x)", State::X),
+            ("ldx table, y", State::Y),
+            ("ldy table, x", State::X),
+        ] {
+            let result = run(source, StateSet::EMPTY);
+            assert!(result.effects[0].known, "{source}");
+            assert!(result.effects[0].reads.contains(register), "{source}");
+            assert_eq!(result.effects[0].memory, MemoryEffect::Unknown);
+        }
+    }
+
+    #[test]
+    fn accumulator_shifts_and_memory_shifts_have_distinct_effects() {
+        let result = run("rol a\nror\nrol temp\nrts", StateSet::EMPTY);
+        for index in 0..2 {
+            assert!(result.effects[index].reads.contains(State::A));
+            assert!(result.effects[index].writes.contains(State::A));
+        }
+        assert!(!result.effects[2].reads.contains(State::A));
+        assert!(!result.effects[2].writes.contains(State::A));
+        assert!(result.effects[2].reads.contains(State::C));
+    }
+
+    #[test]
+    fn indirect_switch_successors_include_every_case() {
+        let source =
+            "dispatch:\n; retained comment\n\njmp (__eb_dst)\nleft:\ntxa\nrts\nright:\ntya\nrts";
+        let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+        let edges = BTreeMap::from([(
+            "dispatch".into(),
+            vec!["left".into(), "right".into(), "left".into()],
+        )]);
+        let result = analyze(&lines, &edges, &BTreeMap::new(), StateSet::A);
+        assert_eq!(result.successors[3], vec![4, 7]);
+        assert!(result.effects[3].known);
+        assert!(result.live_in[3].contains(State::X));
+        assert!(result.live_in[3].contains(State::Y));
+    }
+
+    #[test]
+    fn unknown_or_partial_switch_targets_observe_all_state() {
+        let lines = ["dispatch:", "jmp (__eb_dst)", "left:", "rts"].map(str::to_owned);
+        for edges in [
+            BTreeMap::new(),
+            BTreeMap::from([("dispatch".into(), vec!["left".into(), "missing".into()])]),
+        ] {
+            let result = analyze(&lines, &edges, &BTreeMap::new(), StateSet::EMPTY);
+            assert!(!result.effects[1].known);
+            assert_eq!(result.live_out[1], StateSet::ALL);
+            assert_eq!(result.live_in[1], StateSet::ALL);
+        }
+    }
+
+    #[test]
+    fn missing_and_duplicate_direct_labels_fail_closed() {
+        for source in [
+            "jmp missing",
+            "beq missing",
+            "jmp target\ntarget:\nnop\ntarget:\nrts",
+        ] {
+            let result = run(source, StateSet::EMPTY);
+            assert!(!result.effects[0].known, "{source}");
+            assert_eq!(result.live_out[0], StateSet::ALL, "{source}");
+            assert_eq!(result.live_in[0], StateSet::ALL, "{source}");
+        }
+    }
+
+    #[test]
+    fn unknown_instructions_directives_and_malformed_operands_fail_closed() {
+        for source in [
+            "phx",
+            ".byte $11",
+            "lda (pointer",
+            "sta #4",
+            "tax garbage",
+            "lda a,b,c",
+            "entry: lda #1",
+        ] {
+            let result = run(source, StateSet::EMPTY);
+            assert!(!result.effects[0].known, "{source}");
+            assert!(result.effects[0].barrier, "{source}");
+            assert_eq!(result.effects[0].reads, StateSet::ALL, "{source}");
+            assert_eq!(result.effects[0].writes, StateSet::ALL, "{source}");
+            assert_eq!(result.live_out[0], StateSet::ALL, "{source}");
+        }
+    }
+
+    #[test]
+    fn address_escapes_and_indirect_accesses_are_memory_barriers() {
+        for source in [
+            "lda #<(__eb_frames+4)",
+            "lda #>example__value4",
+            "lda (__eb_src),y",
+            "sta (__eb_dst),y",
+        ] {
+            let result = run(source, StateSet::EMPTY);
+            assert!(result.effects[0].known, "{source}");
+            assert!(result.effects[0].barrier, "{source}");
+        }
+        assert!(!run("lda #<table", StateSet::EMPTY).effects[0].barrier);
+    }
+
+    #[test]
+    fn trap_has_no_fallthrough_and_conservatively_observes_state() {
+        let result = run("brk\n.byte 1\nlda #0", StateSet::EMPTY);
+        assert!(result.successors[0].is_empty());
+        assert_eq!(result.effects[0].flow, Flow::Return);
+        assert_eq!(result.live_in[0], StateSet::ALL);
+    }
+
+    #[test]
+    fn empty_input_and_fragment_end_have_defined_results() {
+        let result = analyze(&[], &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
+        assert!(result.live_in.is_empty());
+        let result = run("nop", StateSet::X);
+        assert_eq!(result.live_in[0], StateSet::X);
+        assert_eq!(result.live_out[0], StateSet::X);
+    }
+
+    #[test]
+    fn effects_match_shared_machine_model_for_every_supported_opcode() {
+        use Opcode::*;
+        let instructions = [
+            (Lda, "#1"),
+            (Ldx, "#1"),
+            (Ldy, "#1"),
+            (Sta, "cell"),
+            (Stx, "cell"),
+            (Sty, "cell"),
+            (Adc, "#1"),
+            (Sbc, "#1"),
+            (And, "#1"),
+            (Ora, "#1"),
+            (Eor, "#1"),
+            (Cmp, "#1"),
+            (Cpx, "#1"),
+            (Cpy, "#1"),
+            (Bit, "cell"),
+            (Asl, "a"),
+            (Lsr, "a"),
+            (Rol, "a"),
+            (Ror, "a"),
+            (Inc, "cell"),
+            (Dec, "cell"),
+            (Clc, ""),
+            (Sec, ""),
+            (Cld, ""),
+            (Sed, ""),
+            (Clv, ""),
+            (Cli, ""),
+            (Sei, ""),
+            (Tax, ""),
+            (Txa, ""),
+            (Tay, ""),
+            (Tya, ""),
+            (Inx, ""),
+            (Dex, ""),
+            (Iny, ""),
+            (Dey, ""),
+            (Bcc, "target"),
+            (Bcs, "target"),
+            (Beq, "target"),
+            (Bne, "target"),
+            (Bmi, "target"),
+            (Bpl, "target"),
+            (Bvc, "target"),
+            (Bvs, "target"),
+            (Jmp, "target"),
+            (Jsr, "target"),
+            (Rts, ""),
+            (Nop, ""),
+            (Pha, ""),
+            (Pla, ""),
+            (Php, ""),
+            (Plp, ""),
+        ];
+        for (opcode, argument) in instructions {
+            let line = format!("{} {argument}", opcode.mnemonic());
+            let actual = line_effects(&line, &BTreeMap::new());
+            let (operand, _, _) = operand(opcode, argument).unwrap();
+            let expected = Instruction { opcode, operand }.effects();
+            assert!(actual.known, "{line}");
+            assert_eq!(actual.reads, expected.reads, "{line}");
+            assert_eq!(actual.writes, expected.writes, "{line}");
+            assert_eq!(actual.flow, expected.flow, "{line}");
+        }
+    }
+}

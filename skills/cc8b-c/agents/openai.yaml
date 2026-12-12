@@ -1,0 +1,4 @@
+interface:
+  display_name: "Write portable C for cc8b"
+  short_description: "Translate and tune C against original 8-bit assembly"
+  default_prompt: "Use $cc8b-c to translate a routine into portable C and compare the generated code with its original CPU listing."

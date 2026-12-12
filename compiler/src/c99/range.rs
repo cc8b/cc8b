@@ -1,0 +1,1866 @@
+//! Flow-sensitive scalar facts for the native, memory-aware IR.
+//!
+//! Values are mutable, so facts belong to a program point. Predicate recipes
+//! are invalidated whenever an operand is overwritten; memory refinements are
+//! attached only to still-current loads and stores. Checks always see the state
+//! before their own refinement. Loop joins widen instead of trusting the first trip.
+use super::ir::*;
+use super::verify::{destination, escaped_values};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+fn scalar(ty: ValueType) -> bool {
+    matches!(ty.size, 1 | 2 | 4)
+}
+fn mask(ty: ValueType) -> u32 {
+    match ty.size {
+        1 => 255,
+        2 => 65535,
+        _ => u32::MAX,
+    }
+}
+fn limits(ty: ValueType) -> (i64, i64) {
+    if ty.signed && scalar(ty) {
+        let sign = 1i64 << (ty.size * 8 - 1);
+        (-sign, sign - 1)
+    } else {
+        (0, i64::from(mask(ty)))
+    }
+}
+fn numeric(bits: u32, ty: ValueType) -> i64 {
+    let value = i64::from(bits & mask(ty));
+    if ty.signed && value & (1i64 << (ty.size * 8 - 1)) != 0 {
+        value - (1i64 << (ty.size * 8))
+    } else {
+        value
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fact {
+    lo: i64,
+    hi: i64,
+    zero: u32,
+    one: u32,
+}
+impl Fact {
+    fn full(ty: ValueType) -> Self {
+        let (lo, hi) = limits(ty);
+        Self {
+            lo,
+            hi,
+            zero: 0,
+            one: 0,
+        }
+    }
+    fn bounded(lo: i64, hi: i64, ty: ValueType) -> Self {
+        let (min, max) = limits(ty);
+        if lo < min || hi > max || lo > hi {
+            return Self::full(ty);
+        }
+        let mut result = Self {
+            lo,
+            hi,
+            zero: 0,
+            one: 0,
+        };
+        // Numeric ordering and bit-pattern ordering agree except across zero
+        // for signed integers. A common prefix gives additional known bits.
+        if lo >= 0 || hi < 0 {
+            let a = lo as u32 & mask(ty);
+            let b = hi as u32 & mask(ty);
+            let differing = a ^ b;
+            let low = if differing == 0 {
+                0
+            } else {
+                u32::MAX >> differing.leading_zeros()
+            };
+            result.one = a & !low;
+            result.zero = !a & !low & mask(ty);
+        }
+        result
+    }
+    fn exact(bits: u32, ty: ValueType) -> Self {
+        let value = numeric(bits, ty);
+        Self::bounded(value, value, ty)
+    }
+    fn constant(self) -> Option<i64> {
+        (self.lo == self.hi).then_some(self.lo)
+    }
+    fn truth(self) -> Option<bool> {
+        if self.lo == 0 && self.hi == 0 {
+            Some(false)
+        } else if self.lo > 0 || self.hi < 0 || self.one != 0 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+    fn from_bits(zero: u32, one: u32, ty: ValueType) -> Self {
+        let zero = zero & mask(ty);
+        let one = one & mask(ty);
+        let sign = 1u32 << (ty.size.min(4) * 8 - 1);
+        let (lo, hi) = if !ty.signed || zero & sign != 0 {
+            (i64::from(one), i64::from(mask(ty) & !zero))
+        } else if one & sign != 0 {
+            (numeric(one, ty), numeric(mask(ty) & !zero, ty))
+        } else {
+            limits(ty)
+        };
+        Self { lo, hi, zero, one }
+    }
+    fn intersect(self, other: Self, ty: ValueType) -> Option<Self> {
+        let zero = self.zero | other.zero;
+        let one = self.one | other.one;
+        if zero & one != 0 {
+            return None;
+        }
+        let bits = Self::from_bits(zero, one, ty);
+        let lo = self.lo.max(other.lo).max(bits.lo);
+        let hi = self.hi.min(other.hi).min(bits.hi);
+        if lo > hi {
+            return None;
+        }
+        let bounds = Self::bounded(lo, hi, ty);
+        Some(Self {
+            lo,
+            hi,
+            zero: zero | bounds.zero,
+            one: one | bounds.one,
+        })
+    }
+    fn join(self, other: Self, ty: ValueType, widen: bool) -> Self {
+        let (min, max) = limits(ty);
+        Self {
+            lo: if widen && other.lo < self.lo {
+                min
+            } else {
+                self.lo.min(other.lo)
+            },
+            hi: if widen && other.hi > self.hi {
+                max
+            } else {
+                self.hi.max(other.hi)
+            },
+            zero: self.zero & other.zero,
+            one: self.one & other.one,
+        }
+    }
+}
+
+fn cast(value: Fact, from: ValueType, to: ValueType, boolean: bool) -> Fact {
+    if boolean {
+        return value
+            .truth()
+            .map_or(Fact::bounded(0, 1, to), |v| Fact::exact(u32::from(v), to));
+    }
+    if let Some(value) = value.constant() {
+        return Fact::exact(value as u32, to);
+    }
+    let modulus = 1i64 << (to.size * 8);
+    let mut result = Fact::full(to);
+    // A cast is a numeric identity if its entire source range fits. Otherwise
+    // retain an interval only when modular truncation has a single segment.
+    let (min, max) = limits(to);
+    if value.lo >= min && value.hi <= max {
+        result = Fact::bounded(value.lo, value.hi, to);
+    } else if value.lo.div_euclid(modulus) == value.hi.div_euclid(modulus) {
+        let lo = numeric(value.lo as u32, to);
+        let hi = numeric(value.hi as u32, to);
+        if lo <= hi {
+            result = Fact::bounded(lo, hi, to);
+        }
+    }
+    let retained = mask(from) & mask(to);
+    let mut zero = value.zero & retained;
+    let mut one = value.one & retained;
+    if to.size > from.size {
+        if !from.signed || value.lo >= 0 {
+            zero |= mask(to) & !mask(from);
+        } else if value.hi < 0 {
+            one |= mask(to) & !mask(from);
+        }
+    }
+    result
+        .intersect(Fact::from_bits(zero, one, to), to)
+        .unwrap_or(Fact::full(to))
+}
+
+fn comparison(op: Binary, a: Fact, b: Fact) -> Option<bool> {
+    use Binary::*;
+    let unequal = a.hi < b.lo || b.hi < a.lo || a.one & b.zero != 0 || b.one & a.zero != 0;
+    match op {
+        Eq if unequal => Some(false),
+        Ne if unequal => Some(true),
+        Eq if a.constant().is_some() && a.constant() == b.constant() => Some(true),
+        Ne if a.constant().is_some() && a.constant() == b.constant() => Some(false),
+        Lt if a.hi < b.lo => Some(true),
+        Lt if a.lo >= b.hi => Some(false),
+        Le if a.hi <= b.lo => Some(true),
+        Le if a.lo > b.hi => Some(false),
+        Gt => comparison(Lt, b, a),
+        Ge => comparison(Le, b, a),
+        _ => None,
+    }
+}
+fn is_comparison(op: Binary) -> bool {
+    matches!(
+        op,
+        Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
+    )
+}
+fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fact {
+    use Binary::*;
+    if is_comparison(op) {
+        return comparison(op, a, b).map_or(Fact::bounded(0, 1, result), |v| {
+            Fact::exact(u32::from(v), result)
+        });
+    }
+    let bounded = |lo: i128, hi: i128| {
+        let (min, max) = limits(ty);
+        if lo < i128::from(min) || hi > i128::from(max) {
+            Fact::full(ty)
+        } else {
+            Fact::bounded(lo as i64, hi as i64, ty)
+        }
+    };
+    match op {
+        Add => bounded(
+            i128::from(a.lo) + i128::from(b.lo),
+            i128::from(a.hi) + i128::from(b.hi),
+        ),
+        Sub => bounded(
+            i128::from(a.lo) - i128::from(b.hi),
+            i128::from(a.hi) - i128::from(b.lo),
+        ),
+        Mul => {
+            let products = [
+                i128::from(a.lo) * i128::from(b.lo),
+                i128::from(a.lo) * i128::from(b.hi),
+                i128::from(a.hi) * i128::from(b.lo),
+                i128::from(a.hi) * i128::from(b.hi),
+            ];
+            bounded(
+                *products.iter().min().unwrap(),
+                *products.iter().max().unwrap(),
+            )
+        }
+        And => Fact::from_bits(a.zero | b.zero, a.one & b.one, ty),
+        Or => Fact::from_bits(a.zero & b.zero, a.one | b.one, ty),
+        Xor => Fact::from_bits(
+            (a.zero & b.zero) | (a.one & b.one),
+            (a.zero & b.one) | (a.one & b.zero),
+            ty,
+        ),
+        Div if b.lo > 0 || b.hi < 0 => {
+            let quotients = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
+            bounded(
+                i128::from(*quotients.iter().min().unwrap()),
+                i128::from(*quotients.iter().max().unwrap()),
+            )
+        }
+        Mod if b.lo > 0 || b.hi < 0 => {
+            if let (Some(a), Some(b)) = (a.constant(), b.constant()) {
+                return Fact::exact((a % b) as u32, ty);
+            }
+            let maximum = b.lo.abs().max(b.hi.abs()) - 1;
+            Fact::bounded(
+                if a.lo >= 0 { 0 } else { a.lo.max(-maximum) },
+                if a.hi <= 0 { 0 } else { a.hi.min(maximum) },
+                ty,
+            )
+        }
+        Shl if a.lo >= 0 && b.lo >= 0 && b.hi < i64::from(ty.size * 8) => {
+            bounded(i128::from(a.lo) << b.lo, i128::from(a.hi) << b.hi)
+        }
+        Shr if b.lo >= 0 && b.hi < i64::from(ty.size * 8) => {
+            let values = [a.lo >> b.lo, a.lo >> b.hi, a.hi >> b.lo, a.hi >> b.hi];
+            Fact::bounded(
+                *values.iter().min().unwrap(),
+                *values.iter().max().unwrap(),
+                ty,
+            )
+        }
+        _ => Fact::full(ty),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Object {
+    Local(LocalId),
+    Global(String),
+    Value(ValueId),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Pointer {
+    object: Object,
+    offset: u16,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Cell {
+    pointer: Pointer,
+    size: u16,
+    signed: bool,
+}
+impl Cell {
+    fn ty(&self) -> ValueType {
+        ValueType {
+            size: self.size,
+            signed: self.signed,
+        }
+    }
+    fn overlaps(&self, other: &Self) -> bool {
+        self.pointer.object == other.pointer.object
+            && u32::from(self.pointer.offset)
+                < u32::from(other.pointer.offset) + u32::from(other.size)
+            && u32::from(other.pointer.offset)
+                < u32::from(self.pointer.offset) + u32::from(self.size)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Expr {
+    Alias(ValueId),
+    Cast(ValueId),
+    Truth(ValueId),
+    Not(ValueId),
+    Mask(ValueId, u32),
+    Compare(Binary, ValueId, ValueId),
+}
+impl Expr {
+    fn dependencies(&self) -> Vec<ValueId> {
+        match self {
+            Self::Compare(_, a, b) => vec![*a, *b],
+            Self::Alias(v) | Self::Cast(v) | Self::Truth(v) | Self::Not(v) | Self::Mask(v, _) => {
+                vec![*v]
+            }
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct State {
+    facts: Vec<Fact>,
+    expressions: Vec<Option<Expr>>,
+    pointers: Vec<Option<Pointer>>,
+    loads: Vec<Option<Cell>>,
+    cells: HashMap<Cell, Fact>,
+    // A cell still contains this value's current bits. Keep this separately
+    // from load origins: one computed value may have been stored in many cells.
+    stored_values: HashMap<Cell, ValueId>,
+    alive: bool,
+}
+impl State {
+    fn full(f: &Function) -> Self {
+        let n = f.values.len();
+        Self {
+            facts: f.values.iter().map(|&ty| Fact::full(ty)).collect(),
+            expressions: vec![None; n],
+            pointers: vec![None; n],
+            loads: vec![None; n],
+            cells: HashMap::new(),
+            stored_values: HashMap::new(),
+            alive: true,
+        }
+    }
+    fn join(&mut self, other: &Self, f: &Function, widen: bool) -> bool {
+        let old = self.clone();
+        for v in 0..self.facts.len() {
+            self.facts[v] = self.facts[v].join(other.facts[v], f.values[v], widen);
+            if self.expressions[v] != other.expressions[v] {
+                self.expressions[v] = None;
+            }
+            if self.pointers[v] != other.pointers[v] {
+                self.pointers[v] = None;
+            }
+            if self.loads[v] != other.loads[v] {
+                self.loads[v] = None;
+            }
+        }
+        self.cells.retain(|cell, fact| {
+            if let Some(other) = other.cells.get(cell) {
+                *fact = fact.join(*other, cell.ty(), widen);
+                true
+            } else {
+                false
+            }
+        });
+        self.stored_values
+            .retain(|cell, value| other.stored_values.get(cell) == Some(value));
+        *self != old
+    }
+    fn overwrite(
+        &mut self,
+        value: ValueId,
+        fact: Fact,
+        expression: Option<Expr>,
+        pointer: Option<Pointer>,
+        load: Option<Cell>,
+    ) {
+        // Keep old scalar snapshots, but forget recipes that refer to a value
+        // whose current contents have changed (also through an alias chain).
+        let mut stale: HashSet<_> = [value].into_iter().collect();
+        loop {
+            let mut changed = false;
+            for (id, expression) in self.expressions.iter().enumerate() {
+                if expression
+                    .as_ref()
+                    .is_some_and(|e| e.dependencies().iter().any(|v| stale.contains(v)))
+                {
+                    changed |= stale.insert(id);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for id in &stale {
+            self.expressions[*id] = None;
+        }
+        self.stored_values.retain(|_, source| *source != value);
+        self.facts[value] = fact;
+        self.expressions[value] = expression.filter(|e| !e.dependencies().contains(&value));
+        self.pointers[value] = pointer;
+        self.loads[value] = load;
+    }
+    fn clobber(&mut self, cell: Option<&Cell>, escaped: &HashSet<ValueId>, f: &Function) {
+        if let Some(cell) = cell {
+            self.cells.retain(|other, _| !cell.overlaps(other));
+            self.stored_values.retain(|other, _| !cell.overlaps(other));
+            for load in &mut self.loads {
+                if load.as_ref().is_some_and(|other| cell.overlaps(other)) {
+                    *load = None;
+                }
+            }
+        } else {
+            self.cells.clear();
+            self.stored_values.clear();
+            self.loads.fill(None);
+        }
+        // A pointer may designate temporary backing storage. Initial support
+        // deliberately gives up all addressed-temp facts on a memory write.
+        for &value in escaped {
+            self.overwrite(value, Fact::full(f.values[value]), None, None, None);
+        }
+    }
+    fn truth(&self, value: ValueId) -> Option<bool> {
+        if let Some(Expr::Compare(op, a, b)) = &self.expressions[value] {
+            comparison(*op, self.facts[*a], self.facts[*b]).or_else(|| self.facts[value].truth())
+        } else {
+            self.facts[value].truth()
+        }
+    }
+}
+
+struct Context<'a> {
+    function: &'a Function,
+    objects: &'a HashMap<String, u16>,
+    escaped: HashSet<ValueId>,
+}
+impl Context<'_> {
+    fn cell(&self, state: &State, address: ValueId, ty: ValueType) -> Option<Cell> {
+        if !scalar(ty) {
+            return None;
+        }
+        let pointer = state.pointers[address].clone()?;
+        let size = match &pointer.object {
+            Object::Local(id) => self.function.locals[*id].size,
+            Object::Global(name) => *self.objects.get(name)?,
+            Object::Value(_) => return None,
+        };
+        (u32::from(pointer.offset) + u32::from(ty.size) <= u32::from(size)).then_some(Cell {
+            pointer,
+            size: ty.size,
+            signed: ty.signed,
+        })
+    }
+    fn refine_value(&self, state: &mut State, value: ValueId, fact: Fact, depth: usize) {
+        if !state.alive || depth > 32 {
+            return;
+        }
+        let ty = self.function.values[value];
+        let Some(fact) = state.facts[value].intersect(fact, ty) else {
+            state.alive = false;
+            return;
+        };
+        state.facts[value] = fact;
+        if let Some(cell) = state.loads[value].clone() {
+            state.cells.insert(cell, fact);
+        }
+        for (cell, &source) in &state.stored_values {
+            if source == value {
+                state.cells.insert(cell.clone(), fact);
+            }
+        }
+        match state.expressions[value].clone() {
+            Some(Expr::Alias(source)) => {
+                let from = self.function.values[source];
+                self.refine_value(state, source, cast(fact, ty, from, false), depth + 1);
+            }
+            Some(Expr::Cast(source)) => {
+                let original = state.facts[source];
+                let (min, max) = limits(ty);
+                // Only invert a cast that is known to preserve numeric values.
+                if original.lo >= min && original.hi <= max {
+                    self.refine_value(
+                        state,
+                        source,
+                        Fact::bounded(fact.lo, fact.hi, self.function.values[source]),
+                        depth + 1,
+                    );
+                }
+            }
+            Some(Expr::Mask(source, mask)) if fact.constant().is_some() => {
+                let bits = fact.lo as u32;
+                if bits & !mask != 0 {
+                    state.alive = false;
+                    return;
+                }
+                let constraint =
+                    Fact::from_bits(mask & !bits, mask & bits, self.function.values[source]);
+                self.refine_value(state, source, constraint, depth + 1);
+            }
+            _ => {}
+        }
+    }
+    fn refine(&self, state: &mut State, condition: ValueId, truth: bool, depth: usize) {
+        if !state.alive || depth > 32 {
+            return;
+        }
+        if state.truth(condition).is_some_and(|value| value != truth) {
+            state.alive = false;
+            return;
+        }
+        let recipe = state.expressions[condition].clone();
+        match recipe {
+            Some(Expr::Not(value)) => self.refine(state, value, !truth, depth + 1),
+            Some(Expr::Truth(value)) => self.refine(state, value, truth, depth + 1),
+            Some(Expr::Alias(value)) => self.refine(state, value, truth, depth + 1),
+            Some(Expr::Compare(mut op, mut lhs, mut rhs)) => {
+                use Binary::*;
+                if !truth {
+                    op = match op {
+                        Eq => Ne,
+                        Ne => Eq,
+                        Lt => Ge,
+                        Le => Gt,
+                        Gt => Le,
+                        Ge => Lt,
+                        _ => unreachable!(),
+                    };
+                }
+                if matches!(op, Gt | Ge) {
+                    op = if op == Gt { Lt } else { Le };
+                    std::mem::swap(&mut lhs, &mut rhs);
+                }
+                let a = state.facts[lhs];
+                let b = state.facts[rhs];
+                let aty = self.function.values[lhs];
+                let bty = self.function.values[rhs];
+                let (amin, amax) = limits(aty);
+                let (bmin, bmax) = limits(bty);
+                let mut left = None;
+                let mut right = None;
+                match op {
+                    Eq => {
+                        left = Some(b);
+                        right = Some(a);
+                    }
+                    Lt => {
+                        left = Some(Fact::bounded(amin, b.hi.saturating_sub(1).min(amax), aty));
+                        right = Some(Fact::bounded(a.lo.saturating_add(1).max(bmin), bmax, bty));
+                    }
+                    Le => {
+                        left = Some(Fact::bounded(amin, b.hi.min(amax), aty));
+                        right = Some(Fact::bounded(a.lo.max(bmin), bmax, bty));
+                    }
+                    Ne => {
+                        if let Some(value) = b.constant() {
+                            if a.lo == value {
+                                left = Some(Fact::bounded(a.lo + 1, a.hi, aty));
+                            } else if a.hi == value {
+                                left = Some(Fact::bounded(a.lo, a.hi - 1, aty));
+                            }
+                            // A single masked bit being nonzero is also exact.
+                            if value == 0 {
+                                if let Some(Expr::Mask(source, mask)) =
+                                    state.expressions[lhs].clone()
+                                {
+                                    if mask.is_power_of_two() {
+                                        self.refine_value(
+                                            state,
+                                            source,
+                                            Fact::from_bits(0, mask, self.function.values[source]),
+                                            depth + 1,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(value) = a.constant() {
+                            if b.lo == value {
+                                right = Some(Fact::bounded(b.lo + 1, b.hi, bty));
+                            } else if b.hi == value {
+                                right = Some(Fact::bounded(b.lo, b.hi - 1, bty));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(fact) = left {
+                    self.refine_value(state, lhs, fact, depth + 1);
+                }
+                if let Some(fact) = right {
+                    self.refine_value(state, rhs, fact, depth + 1);
+                }
+            }
+            _ => {
+                let ty = self.function.values[condition];
+                let value = state.facts[condition];
+                if !truth {
+                    self.refine_value(state, condition, Fact::exact(0, ty), depth + 1);
+                } else if value.lo == 0 {
+                    self.refine_value(state, condition, Fact::bounded(1, value.hi, ty), depth + 1);
+                } else if value.hi == 0 {
+                    self.refine_value(state, condition, Fact::bounded(value.lo, -1, ty), depth + 1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Observation {
+    reachable: bool,
+    condition: Option<bool>,
+    result: Option<Fact>,
+    operands: Option<(Fact, Fact)>,
+}
+
+impl Context<'_> {
+    fn transfer(&self, state: &mut State, inst: &Inst) -> Observation {
+        let mut seen = Observation {
+            reachable: state.alive,
+            ..Observation::default()
+        };
+        if !state.alive {
+            return seen;
+        }
+        let types = &self.function.values;
+        let mut fact = destination(inst).map(|dst| Fact::full(types[dst]));
+        let mut expression = None;
+        let mut pointer = None;
+        let mut load = None;
+        match inst {
+            Inst::Const { dst, value } if scalar(types[*dst]) => {
+                fact = Some(Fact::exact(*value, types[*dst]))
+            }
+            Inst::Address { address, .. } => {
+                pointer = Some(Pointer {
+                    object: match address {
+                        Address::Global(name) => Object::Global(name.clone()),
+                        Address::Local(id) => Object::Local(*id),
+                        Address::Value(id) => Object::Value(*id),
+                    },
+                    offset: 0,
+                })
+            }
+            Inst::Copy { dst, src } if scalar(types[*dst]) => {
+                fact = Some(cast(state.facts[*src], types[*src], types[*dst], false));
+                expression = Some(Expr::Alias(*src));
+                pointer = state.pointers[*src].clone();
+            }
+            Inst::Cast { dst, src, boolean } => {
+                fact = Some(cast(state.facts[*src], types[*src], types[*dst], *boolean));
+                expression = Some(if *boolean {
+                    Expr::Truth(*src)
+                } else {
+                    Expr::Cast(*src)
+                });
+                if !boolean && types[*dst].size == 2 && types[*src].size == 2 {
+                    pointer = state.pointers[*src].clone();
+                }
+            }
+            Inst::Load {
+                dst,
+                address,
+                volatile,
+            } => {
+                if *volatile {
+                    state.clobber(None, &self.escaped, self.function);
+                } else if let Some(cell) = self.cell(state, *address, types[*dst]) {
+                    let value = *state
+                        .cells
+                        .entry(cell.clone())
+                        .or_insert(Fact::full(types[*dst]));
+                    fact = Some(value);
+                    load = Some(cell);
+                }
+            }
+            Inst::Store {
+                address,
+                src,
+                volatile,
+            } => {
+                let value = state.facts[*src];
+                let cell = if *volatile {
+                    None
+                } else {
+                    self.cell(state, *address, types[*src])
+                };
+                state.clobber(cell.as_ref(), &self.escaped, self.function);
+                if let Some(cell) = cell {
+                    // clobber may overwrite addressed temporary backing
+                    // storage, including src itself. Do not relate that new
+                    // value to the snapshot written by this instruction.
+                    if !self.escaped.contains(src) {
+                        state.stored_values.insert(cell.clone(), *src);
+                    }
+                    state.cells.insert(cell, value);
+                }
+            }
+            Inst::Unary { dst, op, src } => {
+                let value = state.facts[*src];
+                fact = Some(match op {
+                    Unary::Neg => Fact::bounded(-value.hi, -value.lo, types[*dst]),
+                    Unary::Not => Fact::from_bits(value.one, value.zero, types[*dst]),
+                    Unary::LogicalNot => {
+                        expression = Some(Expr::Not(*src));
+                        value.truth().map_or(Fact::bounded(0, 1, types[*dst]), |v| {
+                            Fact::exact(u32::from(!v), types[*dst])
+                        })
+                    }
+                });
+            }
+            Inst::Rotate { dst, src, left } => {
+                fact = Some(state.facts[*src].constant().map_or(
+                    Fact::full(types[*dst]),
+                    |value| {
+                        Fact::exact(
+                            super::opt::rotate_value(value as u32, types[*src], *left),
+                            types[*dst],
+                        )
+                    },
+                ));
+            }
+            Inst::WideningMul { lhs, rhs, .. } => {
+                let a = state.facts[*lhs];
+                let b = state.facts[*rhs];
+                seen.operands = Some((a, b));
+                fact = Some(Fact::bounded(a.lo * b.lo, a.hi * b.hi, ValueType::WORD));
+            }
+            Inst::BcdAdd {
+                dst,
+                lhs,
+                rhs,
+                bytes,
+            } => {
+                let a = state.facts[*lhs];
+                let b = state.facts[*rhs];
+                fact = Some(match (a.constant(), b.constant()) {
+                    (Some(a), Some(b)) => {
+                        Fact::exact(super::opt::bcd_add(a as u32, b as u32, *bytes), types[*dst])
+                    }
+                    _ => Fact::bounded(
+                        0,
+                        if *bytes == 3 {
+                            0xffffff
+                        } else {
+                            i64::from(mask(types[*dst]))
+                        },
+                        types[*dst],
+                    ),
+                });
+            }
+            Inst::Binary { dst, op, lhs, rhs } => {
+                let a = state.facts[*lhs];
+                let b = state.facts[*rhs];
+                seen.operands = Some((a, b));
+                fact = Some(binary(*op, a, b, types[*lhs], types[*dst]));
+                if is_comparison(*op) {
+                    expression = Some(Expr::Compare(*op, *lhs, *rhs));
+                } else if *op == Binary::And {
+                    expression = b
+                        .constant()
+                        .map(|mask| Expr::Mask(*lhs, mask as u32 & super::range::mask(types[*lhs])))
+                        .or_else(|| {
+                            a.constant().map(|mask| {
+                                Expr::Mask(*rhs, mask as u32 & super::range::mask(types[*rhs]))
+                            })
+                        });
+                }
+                if matches!(op, Binary::Add | Binary::Sub) {
+                    if let (Some(base), Some(offset)) = (&state.pointers[*lhs], b.constant()) {
+                        let mut base = base.clone();
+                        base.offset = if *op == Binary::Add {
+                            base.offset.wrapping_add(offset as u16)
+                        } else {
+                            base.offset.wrapping_sub(offset as u16)
+                        };
+                        pointer = Some(base);
+                    } else if *op == Binary::Add {
+                        if let (Some(base), Some(offset)) = (&state.pointers[*rhs], a.constant()) {
+                            let mut base = base.clone();
+                            base.offset = base.offset.wrapping_add(offset as u16);
+                            pointer = Some(base);
+                        }
+                    }
+                }
+            }
+            Inst::Call { .. } | Inst::Fill { .. } => {
+                state.clobber(None, &self.escaped, self.function)
+            }
+            Inst::Contract {
+                kind, condition, ..
+            } => {
+                seen.condition = state.truth(*condition);
+                // An unproved obligation never supplies the fact needed to
+                // discharge itself or a later obligation.
+                if *kind != ContractKind::Prove || seen.condition == Some(true) {
+                    self.refine(state, *condition, true, 0);
+                }
+            }
+            Inst::Guard { condition, .. } => {
+                seen.condition = state.truth(*condition);
+                self.refine(state, *condition, true, 0);
+            }
+            Inst::Branch { condition, .. } => seen.condition = state.truth(*condition),
+            Inst::Trap { .. } => state.alive = false,
+            _ => {}
+        }
+        if let Some(dst) = destination(inst) {
+            let fact = fact.unwrap_or(Fact::full(types[dst]));
+            seen.result = Some(fact);
+            state.overwrite(dst, fact, expression, pointer, load);
+        }
+        seen
+    }
+}
+
+struct Block {
+    start: usize,
+    end: usize,
+    edges: Vec<(usize, Option<(ValueId, bool)>)>,
+}
+
+fn blocks(function: &Function) -> Result<Vec<Block>, String> {
+    let code = &function.instructions;
+    if code.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut starts = vec![0];
+    for (index, inst) in code.iter().enumerate() {
+        if matches!(inst, Inst::Label(_)) {
+            starts.push(index);
+        }
+        if index + 1 < code.len()
+            && matches!(
+                inst,
+                Inst::Branch { .. } | Inst::Jump(_) | Inst::Return(_) | Inst::Trap { .. }
+            )
+        {
+            starts.push(index + 1);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let labels: HashMap<_, _> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(block, &index)| {
+            if let Inst::Label(label) = code[index] {
+                Some((label, block))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let target = |label: &Label| {
+        labels.get(label).copied().ok_or_else(|| {
+            format!(
+                "{}: range analysis found missing label {label}",
+                function.name
+            )
+        })
+    };
+    let mut result = Vec::new();
+    for (id, &start) in starts.iter().enumerate() {
+        let end = starts.get(id + 1).copied().unwrap_or(code.len());
+        let edges = match &code[end - 1] {
+            Inst::Jump(label) => vec![(target(label)?, None)],
+            Inst::Branch { condition, yes, no } => vec![
+                (target(yes)?, Some((*condition, true))),
+                (target(no)?, Some((*condition, false))),
+            ],
+            Inst::Return(_) | Inst::Trap { .. } => vec![],
+            _ if id + 1 < starts.len() => vec![(id + 1, None)],
+            _ => vec![],
+        };
+        result.push(Block { start, end, edges });
+    }
+    Ok(result)
+}
+
+fn analyze(
+    function: &Function,
+    objects: &HashMap<String, u16>,
+) -> Result<Vec<Observation>, String> {
+    let blocks = blocks(function)?;
+    let mut result = vec![Observation::default(); function.instructions.len()];
+    if blocks.is_empty() {
+        return Ok(result);
+    }
+    let context = Context {
+        function,
+        objects,
+        escaped: escaped_values(function),
+    };
+    let mut entries = vec![None; blocks.len()];
+    entries[0] = Some(State::full(function));
+    let mut changes = vec![0usize; blocks.len()];
+    let mut pending = VecDeque::from([0]);
+    let mut queued: HashSet<_> = [0].into_iter().collect();
+    let mut steps = 0;
+    while let Some(id) = pending.pop_front() {
+        queued.remove(&id);
+        steps += 1;
+        // A failed budget is a refusal to optimize/prove, never a partially
+        // converged loop fact. Widening normally reaches stability much sooner.
+        if steps > blocks.len().saturating_mul(512) {
+            return Err(format!(
+                "{}: scalar range analysis exceeded its bounded effort",
+                function.name
+            ));
+        }
+        let block = &blocks[id];
+        let mut state = entries[id].as_ref().unwrap().clone();
+        for inst in &function.instructions[block.start..block.end] {
+            context.transfer(&mut state, inst);
+        }
+        if !state.alive {
+            continue;
+        }
+        for &(target, edge) in &block.edges {
+            let mut next = state.clone();
+            if let Some((condition, truth)) = edge {
+                context.refine(&mut next, condition, truth, 0);
+            }
+            if !next.alive {
+                continue;
+            }
+            let changed = if let Some(entry) = &mut entries[target] {
+                entry.join(&next, function, changes[target] >= 8)
+            } else {
+                entries[target] = Some(next);
+                true
+            };
+            if changed {
+                changes[target] += 1;
+                if queued.insert(target) {
+                    pending.push_back(target);
+                }
+            }
+        }
+    }
+    // Only converged entries authorize transformations and contract decisions.
+    for (block, entry) in blocks.iter().zip(entries) {
+        if let Some(mut state) = entry {
+            for (index, inst) in function
+                .instructions
+                .iter()
+                .enumerate()
+                .take(block.end)
+                .skip(block.start)
+            {
+                result[index] = context.transfer(&mut state, inst);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Converged nonnegative operand maxima at each binary instruction. These are
+/// program-point facts, not properties of a mutable ValueId: backend clients
+/// must keep the captured operand unchanged until its delayed use. Unreachable
+/// instructions, negative ranges and analysis failures authorize no narrowing.
+pub(crate) fn unsigned_operand_maxima(
+    function: &Function,
+    program: &Program,
+) -> Result<Vec<[Option<u32>; 2]>, String> {
+    let objects = program
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.name.clone(), u16::try_from(object.data.len()).ok()?)))
+        .collect();
+    Ok(analyze(function, &objects)?
+        .into_iter()
+        .map(|observation| {
+            if !observation.reachable {
+                return [None, None];
+            }
+            let Some((left, right)) = observation.operands else {
+                return [None, None];
+            };
+            [left, right].map(|fact| {
+                (fact.lo >= 0)
+                    .then(|| u32::try_from(fact.hi).ok())
+                    .flatten()
+            })
+        })
+        .collect())
+}
+
+fn cast_operand(
+    function: &mut Function,
+    code: &mut Vec<Inst>,
+    src: ValueId,
+    ty: ValueType,
+) -> ValueId {
+    if function.values[src] == ty {
+        return src;
+    }
+    let dst = function.values.len();
+    function.values.push(ty);
+    code.push(Inst::Cast {
+        dst,
+        src,
+        boolean: false,
+    });
+    dst
+}
+
+fn unsigned_width(maximum: i64) -> u16 {
+    if maximum <= 255 {
+        1
+    } else if maximum <= 65535 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Optimize using converged facts. Contracts remain present until `resolve`,
+/// so debug guards cannot accidentally be discharged by their own refinements.
+pub fn optimize(program: &mut Program) -> Result<bool, String> {
+    let objects = program
+        .objects
+        .iter()
+        .map(|o| (o.name.clone(), o.data.len() as u16))
+        .collect();
+    let mut changed = false;
+    for function in &mut program.functions {
+        let observations = analyze(function, &objects)?;
+        let old = std::mem::take(&mut function.instructions);
+        let mut code = Vec::with_capacity(old.len());
+        for (inst, seen) in old.into_iter().zip(observations) {
+            if !seen.reachable {
+                code.push(inst);
+                continue;
+            }
+            // These operations are pure; loads, stores and calls retain all of
+            // their memory effects even when their scalar range is a singleton.
+            if matches!(
+                inst,
+                Inst::Copy { .. }
+                    | Inst::Cast { .. }
+                    | Inst::Unary { .. }
+                    | Inst::Rotate { .. }
+                    | Inst::Binary { .. }
+                    | Inst::WideningMul { .. }
+                    | Inst::BcdAdd { .. }
+            ) {
+                if let (Some(dst), Some(value)) =
+                    (destination(&inst), seen.result.and_then(Fact::constant))
+                {
+                    code.push(Inst::Const {
+                        dst,
+                        value: value as u32 & mask(function.values[dst]),
+                    });
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Inst::Branch { yes, no, .. } = inst {
+                if let Some(truth) = seen.condition {
+                    code.push(Inst::Jump(if truth { yes } else { no }));
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Inst::Binary { dst, op, lhs, rhs } = inst {
+                let (a, b) = seen.operands.unwrap();
+                let old_ty = function.values[lhs];
+                // Preserve the full product independently of the promoted C
+                // operand width. These are facts at this exact instruction,
+                // after CFG joins/alias invalidation, not immutable-ID guesses.
+                // Existing constant-power lowering is smaller and faster.
+                let power = |value: Fact| {
+                    value
+                        .constant()
+                        .is_some_and(|n| n >= 0 && (n == 0 || (n as u64).is_power_of_two()))
+                };
+                if op == Binary::Mul
+                    && old_ty.size >= 2
+                    && a.lo >= 0
+                    && a.hi <= 255
+                    && b.lo >= 0
+                    && b.hi <= 255
+                    && !power(a)
+                    && !power(b)
+                {
+                    let lhs = cast_operand(function, &mut code, lhs, ValueType::BYTE);
+                    let rhs = cast_operand(function, &mut code, rhs, ValueType::BYTE);
+                    if function.values[dst] == ValueType::WORD {
+                        code.push(Inst::WideningMul { dst, lhs, rhs });
+                    } else {
+                        let result = function.values.len();
+                        function.values.push(ValueType::WORD);
+                        code.push(Inst::WideningMul {
+                            dst: result,
+                            lhs,
+                            rhs,
+                        });
+                        code.push(Inst::Cast {
+                            dst,
+                            src: result,
+                            boolean: false,
+                        });
+                    }
+                    changed = true;
+                    continue;
+                }
+
+                // Full nonnegative operand bounds justify unsigned byte/word
+                // arithmetic. Low-result demand alone cannot justify division
+                // or right shift, since the discarded input bytes matter.
+                if a.lo >= 0 && b.lo >= 0 {
+                    let mut maximum = a.hi.max(b.hi);
+                    let allowed = if is_comparison(op) {
+                        true
+                    } else if matches!(op, Binary::Div | Binary::Mod) {
+                        b.lo > 0
+                    } else if op == Binary::Shr {
+                        b.hi < i64::from(old_ty.size * 8)
+                    } else if matches!(
+                        op,
+                        Binary::Add
+                            | Binary::Sub
+                            | Binary::Mul
+                            | Binary::And
+                            | Binary::Or
+                            | Binary::Xor
+                            | Binary::Shl
+                    ) {
+                        let result = seen.result.unwrap();
+                        maximum = maximum.max(result.hi);
+                        result.lo >= 0 && (op != Binary::Shl || b.hi < i64::from(old_ty.size * 8))
+                    } else {
+                        false
+                    };
+                    let mut size = unsigned_width(maximum);
+                    if matches!(op, Binary::Shl | Binary::Shr) {
+                        while size < 4 && b.hi >= i64::from(size * 8) {
+                            size *= 2;
+                        }
+                    }
+                    let ty = ValueType {
+                        size,
+                        signed: false,
+                    };
+                    if allowed && size <= old_ty.size && ty != old_ty {
+                        let lhs = cast_operand(function, &mut code, lhs, ty);
+                        let rhs = cast_operand(function, &mut code, rhs, ty);
+                        if is_comparison(op) || function.values[dst] == ty {
+                            code.push(Inst::Binary { dst, op, lhs, rhs });
+                        } else {
+                            let result = function.values.len();
+                            function.values.push(ty);
+                            code.push(Inst::Binary {
+                                dst: result,
+                                op,
+                                lhs,
+                                rhs,
+                            });
+                            code.push(Inst::Cast {
+                                dst,
+                                src: result,
+                                boolean: false,
+                            });
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+                code.push(Inst::Binary { dst, op, lhs, rhs });
+            } else {
+                code.push(inst);
+            }
+        }
+        function.instructions = code;
+    }
+    Ok(changed)
+}
+
+/// Resolve proof obligations after all range-dependent transformations. A
+/// runtime Assert always checks an unknown predicate; Assume checks only in
+/// debug mode. Guards are effects and fail without returning to computation.
+pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), String> {
+    let objects = program
+        .objects
+        .iter()
+        .map(|o| (o.name.clone(), o.data.len() as u16))
+        .collect();
+    for function in &mut program.functions {
+        if !function
+            .instructions
+            .iter()
+            .any(|inst| matches!(inst, Inst::Contract { .. }))
+        {
+            continue;
+        }
+        let observations = analyze(function, &objects)?;
+        let mut code = Vec::new();
+        for (inst, seen) in std::mem::take(&mut function.instructions)
+            .into_iter()
+            .zip(observations)
+        {
+            if let Inst::Contract {
+                kind,
+                condition,
+                site,
+            } = inst
+            {
+                if !seen.reachable {
+                    continue;
+                }
+                match (kind, seen.condition) {
+                    (ContractKind::Assume | ContractKind::Prove, Some(false)) => {
+                        return Err(format!(
+                            "{}: contract site {site} is provably false",
+                            function.name
+                        ))
+                    }
+                    (ContractKind::Prove, None) => {
+                        return Err(format!(
+                            "{}: could not prove contract site {site} within the bounded analysis",
+                            function.name
+                        ))
+                    }
+                    (_, Some(true)) => {}
+                    (ContractKind::Assert, Some(false)) => code.push(Inst::Trap { site }),
+                    (ContractKind::Assert, None) => code.push(Inst::Guard { condition, site }),
+                    (ContractKind::Assume, None) if debug_contracts => {
+                        code.push(Inst::Guard { condition, site })
+                    }
+                    _ => {}
+                }
+            } else {
+                code.push(inst);
+            }
+        }
+        function.instructions = code;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains(fact: Fact, value: i64, ty: ValueType) {
+        let bits = value as u32 & mask(ty);
+        assert!(
+            fact.lo <= value
+                && value <= fact.hi
+                && bits & fact.zero == 0
+                && bits & fact.one == fact.one,
+            "{value} ({bits:#x}) absent from {fact:?}, type={ty:?}"
+        );
+    }
+
+    fn oracle(op: Binary, a: i64, b: i64, ty: ValueType) -> Option<i64> {
+        use Binary::*;
+        let (min, max) = limits(ty);
+        let result = match op {
+            Eq => return Some(i64::from(a == b)),
+            Ne => return Some(i64::from(a != b)),
+            Lt => return Some(i64::from(a < b)),
+            Le => return Some(i64::from(a <= b)),
+            Gt => return Some(i64::from(a > b)),
+            Ge => return Some(i64::from(a >= b)),
+            Add => i128::from(a) + i128::from(b),
+            Sub => i128::from(a) - i128::from(b),
+            Mul => i128::from(a) * i128::from(b),
+            Div | Mod => {
+                if b == 0 || ty.signed && a == min && b == -1 {
+                    return None;
+                }
+                i128::from(if op == Div { a / b } else { a % b })
+            }
+            And => return Some(numeric(a as u32 & b as u32, ty)),
+            Or => return Some(numeric(a as u32 | b as u32, ty)),
+            Xor => return Some(numeric(a as u32 ^ b as u32, ty)),
+            Shl | Shr => {
+                if b < 0 || b >= i64::from(ty.size * 8) || op == Shl && ty.signed && a < 0 {
+                    return None;
+                }
+                if op == Shr {
+                    return Some(a >> b);
+                }
+                i128::from(a) << b
+            }
+        };
+        if ty.signed && (result < i128::from(min) || result > i128::from(max)) {
+            None
+        } else {
+            Some(numeric(result as u32, ty))
+        }
+    }
+
+    #[test]
+    fn every_byte_interval_and_known_prefix_contains_every_member() {
+        for signed in [false, true] {
+            let ty = ValueType { size: 1, signed };
+            let (min, max) = limits(ty);
+            for lo in min..=max {
+                for hi in lo..=max {
+                    let fact = Fact::bounded(lo, hi, ty);
+                    for value in lo..=hi {
+                        contains(fact, value, ty);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_comparison_and_shift_facts_cover_all_byte_pairs() {
+        use Binary::*;
+        for signed in [false, true] {
+            let ty = ValueType { size: 1, signed };
+            let (min, max) = limits(ty);
+            for a in min..=max {
+                let af = Fact::bounded(a.div_euclid(8) * 8, a.div_euclid(8) * 8 + 7, ty);
+                for b in min..=max {
+                    let bf = Fact::bounded(b.div_euclid(8) * 8, b.div_euclid(8) * 8 + 7, ty);
+                    for op in [
+                        Add, Sub, Mul, Div, Mod, And, Or, Xor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge,
+                    ] {
+                        if let Some(expected) = oracle(op, a, b, ty) {
+                            let result = if is_comparison(op) {
+                                ValueType::BYTE
+                            } else {
+                                ty
+                            };
+                            let fact = binary(op, af, bf, ty, result);
+                            contains(fact, expected, result);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn casts_masks_and_wide_boundary_arithmetic_remain_conservative() {
+        use Binary::*;
+        for size in [1, 2, 4] {
+            for signed in [false, true] {
+                let ty = ValueType { size, signed };
+                let (min, max) = limits(ty);
+                let mut values = vec![min, min + 1, max - 1, max, 0, 1];
+                for center in [
+                    127, 128, 255, 256, 32767, 32768, 65535, 65536, 2147483647, 2147483648,
+                ] {
+                    for value in center - 2..=center + 2 {
+                        if (min..=max).contains(&value) {
+                            values.push(value);
+                        }
+                        if (min..=max).contains(&-value) {
+                            values.push(-value);
+                        }
+                    }
+                }
+                for &a in &values {
+                    let fact = Fact::bounded((a - 7).max(min), (a + 7).min(max), ty);
+                    for target_size in [1, 2, 4] {
+                        for target_signed in [false, true] {
+                            let target = ValueType {
+                                size: target_size,
+                                signed: target_signed,
+                            };
+                            for value in fact.lo..=fact.hi {
+                                contains(
+                                    cast(fact, ty, target, false),
+                                    numeric(value as u32, target),
+                                    target,
+                                );
+                                contains(
+                                    cast(fact, ty, target, true),
+                                    i64::from(value != 0),
+                                    target,
+                                );
+                            }
+                        }
+                    }
+                    for &b in &values {
+                        let other = Fact::bounded((b - 3).max(min), (b + 3).min(max), ty);
+                        for op in [Add, Sub, Mul, Div, Mod, And, Or, Xor, Shl, Shr] {
+                            if let Some(expected) = oracle(op, a, b, ty) {
+                                contains(binary(op, fact, other, ty, ty), expected, ty);
+                            }
+                        }
+                    }
+                }
+                // Complementary masks constrain unsigned ranges without
+                // incorrectly making a signed value nonnegative.
+                for bits in [0, 1, 127, 128, 255, 256, 32768, 65535, u32::MAX] {
+                    let bits = bits & mask(ty);
+                    let fact = Fact::from_bits(!bits & mask(ty), bits, ty);
+                    contains(fact, numeric(bits, ty), ty);
+                }
+            }
+        }
+    }
+
+    fn parse(source: &str) -> Program {
+        let source = super::super::preprocess::preprocess(source, &[]).unwrap();
+        super::super::frontend::parse(&source, &[]).unwrap()
+    }
+
+    #[test]
+    fn branch_clamps_and_masks_prove_without_assumptions_even_unoptimized() {
+        let mut program = parse(
+            r#"
+#include <stdint.h>
+#include <eightbit_contracts.h>
+uint16_t clamp(int16_t value) {
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    EIGHTBIT_PROVE(value >= 0 && value <= 255);
+    return (uint16_t)value / 8u;
+}
+uint16_t masked(uint16_t value) {
+    value &= 127u;
+    EIGHTBIT_PROVE(value < 128u);
+    return value;
+}
+"#,
+        );
+        resolve(&mut program, false).unwrap();
+        assert!(!program
+            .functions
+            .iter()
+            .flat_map(|f| &f.instructions)
+            .any(|inst| matches!(inst, Inst::Guard { .. } | Inst::Contract { .. })));
+    }
+
+    #[test]
+    fn a_saved_comparison_does_not_constrain_a_reassigned_mutable_temp() {
+        let ty = ValueType::WORD;
+        let function = Function {
+            name: "mutable".into(),
+            params: vec![0],
+            return_type: Some(ty),
+            locals: vec![Local {
+                name: "x".into(),
+                size: 2,
+                alignment: 1,
+                volatile: false,
+            }],
+            values: vec![ty, ty, ty, ValueType::BYTE, ty],
+            instructions: vec![
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Local(0),
+                },
+                Inst::Load {
+                    dst: 1,
+                    address: 0,
+                    volatile: false,
+                },
+                Inst::Const { dst: 2, value: 8 },
+                Inst::Binary {
+                    dst: 3,
+                    op: Binary::Lt,
+                    lhs: 1,
+                    rhs: 2,
+                },
+                Inst::Const { dst: 1, value: 300 },
+                Inst::Contract {
+                    kind: ContractKind::Assume,
+                    condition: 3,
+                    site: 1,
+                },
+                Inst::Binary {
+                    dst: 4,
+                    op: Binary::Div,
+                    lhs: 1,
+                    rhs: 2,
+                },
+                Inst::Return(Some(4)),
+            ],
+        };
+        let seen = analyze(&function, &HashMap::new()).unwrap();
+        assert_eq!(seen[5].condition, None);
+        assert_eq!(seen[6].result.unwrap().constant(), Some(37));
+    }
+
+    #[test]
+    fn calls_stores_and_loop_backedges_do_not_inherit_stale_contract_facts() {
+        for body in [
+            "EIGHTBIT_ASSUME(value < 8u); value = 300; EIGHTBIT_PROVE(value < 8u);",
+            "uint16_t *p = &value; EIGHTBIT_ASSUME(value < 8u); *p = 300; EIGHTBIT_PROVE(value < 8u);",
+            "EIGHTBIT_ASSUME(value < 8u); change(&value); EIGHTBIT_PROVE(value < 8u);",
+            "uint16_t i=0; while (i < value) { ++i; } EIGHTBIT_PROVE(i < 8u);",
+        ] {
+            let source = format!("#include <stdint.h>\n#include <eightbit_contracts.h>\nvoid change(uint16_t *p) {{ *p=300; }} uint16_t test(uint16_t value) {{ {body} return value; }}");
+            let mut program = parse(&source);
+            assert!(resolve(&mut program, false).is_err(), "accepted stale proof: {body}");
+        }
+    }
+
+    // The optimizer forwards the first reload into the comparison, but a
+    // subsequent block still reloads the local. This is the difficulty-profile
+    // shape that used to lose the successful check's 0..20 bound.
+    fn stored_profile(before_check: Vec<Inst>, after_check: Vec<Inst>) -> Function {
+        let byte = ValueType::BYTE;
+        let word = ValueType::WORD;
+        let mut instructions = vec![
+            Inst::Const { dst: 2, value: 127 },
+            Inst::Binary {
+                dst: 1,
+                op: Binary::And,
+                lhs: 0,
+                rhs: 2,
+            },
+            Inst::Address {
+                dst: 3,
+                address: Address::Local(0),
+            },
+            Inst::Address {
+                dst: 9,
+                address: Address::Local(1),
+            },
+            Inst::Store {
+                address: 3,
+                src: 1,
+                volatile: false,
+            },
+        ];
+        instructions.extend(before_check);
+        instructions.extend([
+            Inst::Const { dst: 4, value: 21 },
+            Inst::Binary {
+                dst: 5,
+                op: Binary::Lt,
+                lhs: 1,
+                rhs: 4,
+            },
+            Inst::Branch {
+                condition: 5,
+                yes: 0,
+                no: 1,
+            },
+            Inst::Label(0),
+        ]);
+        instructions.extend(after_check);
+        instructions.extend([
+            Inst::Load {
+                dst: 6,
+                address: 3,
+                volatile: false,
+            },
+            Inst::Return(Some(6)),
+            Inst::Label(1),
+            Inst::Return(Some(0)),
+        ]);
+        Function {
+            name: "stored_profile".into(),
+            params: vec![],
+            return_type: Some(byte),
+            locals: ["profile", "other"]
+                .map(|name| Local {
+                    name: name.into(),
+                    size: 2,
+                    alignment: 1,
+                    volatile: false,
+                })
+                .into(),
+            // Uninitialized abstract values 0, 7 and 8 stand for arbitrary
+            // inputs: a byte, an unknown pointer, and a word respectively.
+            values: vec![byte, byte, byte, word, byte, byte, byte, word, word, word],
+            instructions,
+        }
+    }
+
+    fn profile_reload(function: &Function) -> Fact {
+        let observations = analyze(function, &HashMap::new()).unwrap();
+        let index = function
+            .instructions
+            .iter()
+            .position(|inst| matches!(inst, Inst::Load { dst: 6, .. }))
+            .unwrap();
+        observations[index].result.unwrap()
+    }
+
+    #[test]
+    fn checked_stored_values_refine_later_reloads_and_survive_disjoint_writes() {
+        for before_check in [
+            vec![],
+            vec![Inst::Store {
+                address: 9,
+                src: 0,
+                volatile: false,
+            }],
+            // A second copy must not disconnect the first stored cell.
+            vec![Inst::Store {
+                address: 9,
+                src: 1,
+                volatile: false,
+            }],
+        ] {
+            let fact = profile_reload(&stored_profile(before_check, vec![]));
+            assert_eq!((fact.lo, fact.hi), (0, 20));
+        }
+    }
+
+    #[test]
+    fn stored_value_relations_do_not_survive_mutation_or_memory_effects() {
+        let effects = [
+            Inst::Store {
+                address: 3,
+                src: 0,
+                volatile: false,
+            },
+            // A word write overlaps the byte even though the cells differ.
+            Inst::Store {
+                address: 3,
+                src: 8,
+                volatile: false,
+            },
+            Inst::Store {
+                address: 7,
+                src: 0,
+                volatile: false,
+            },
+            Inst::Store {
+                address: 9,
+                src: 0,
+                volatile: true,
+            },
+            Inst::Load {
+                dst: 2,
+                address: 9,
+                volatile: true,
+            },
+            Inst::Call {
+                dst: None,
+                function: "unknown".into(),
+                args: vec![3],
+            },
+        ];
+        for effect in effects {
+            // Exercise both invalidation of the equality before the branch
+            // and invalidation of the resulting memory fact after the branch.
+            for before in [true, false] {
+                let (a, b) = if before {
+                    (vec![effect.clone()], vec![])
+                } else {
+                    (vec![], vec![effect.clone()])
+                };
+                let fact = profile_reload(&stored_profile(a, b));
+                assert_eq!((fact.lo, fact.hi), (0, 255), "{effect:?}, before={before}");
+            }
+        }
+        let function = stored_profile(vec![Inst::Const { dst: 1, value: 0 }], vec![]);
+        assert_eq!(
+            profile_reload(&function).hi,
+            127,
+            "checking a replaced temporary cannot refine its old stored snapshot"
+        );
+    }
+
+    #[test]
+    fn stored_value_relations_intersect_at_joins_and_widen_on_backedges() {
+        let mut function = stored_profile(vec![], vec![]);
+        // One incoming path stores a different value before the checked block.
+        // The other still stores value1; the join must drop that equality.
+        function.instructions.splice(
+            5..5,
+            [
+                Inst::Branch {
+                    condition: 0,
+                    yes: 2,
+                    no: 3,
+                },
+                Inst::Label(2),
+                Inst::Store {
+                    address: 3,
+                    src: 0,
+                    volatile: false,
+                },
+                Inst::Jump(3),
+                Inst::Label(3),
+            ],
+        );
+        assert_eq!(profile_reload(&function).hi, 255);
+
+        let mut function = stored_profile(vec![], vec![]);
+        // A later loop trip may replace the profile before rechecking the
+        // original computed value. First-iteration equality is insufficient.
+        function.instructions.insert(5, Inst::Label(2));
+        let index = function
+            .instructions
+            .iter()
+            .position(|inst| matches!(inst, Inst::Return(Some(6))))
+            .unwrap();
+        function.instructions.splice(
+            index..=index,
+            [
+                Inst::Store {
+                    address: 3,
+                    src: 0,
+                    volatile: false,
+                },
+                Inst::Branch {
+                    condition: 0,
+                    yes: 2,
+                    no: 1,
+                },
+            ],
+        );
+        assert_eq!(profile_reload(&function).hi, 255);
+    }
+
+    #[test]
+    fn addressed_source_values_cannot_supply_a_post_store_equality() {
+        let mut function = stored_profile(vec![], vec![]);
+        function.instructions.insert(
+            0,
+            Inst::Address {
+                dst: 7,
+                address: Address::Value(1),
+            },
+        );
+        // Every memory write invalidates addressed-temp facts. In particular,
+        // value1 may itself have changed while its old snapshot was stored.
+        assert_eq!(profile_reload(&function).hi, 127);
+    }
+
+    #[test]
+    fn widening_multiply_uses_byte_inputs_without_losing_the_word_product() {
+        let source = r#"
+#include <stdint.h>
+uint16_t product(uint8_t x, uint8_t y) { return (uint16_t)x * y; }
+uint16_t square(uint8_t x) { return (uint16_t)x * x; }
+uint32_t wide_result(uint8_t x, uint8_t y) { return (uint32_t)x * y; }
+uint16_t masked(uint16_t x, uint16_t y) { return (x & 255u) * (y & 255u); }
+uint16_t clamped(int16_t x, uint8_t y) {
+    if (x < 0) x = 0;
+    if (x > 255) x = 255;
+    return (uint16_t)x * y;
+}
+"#;
+        let program = super::super::compile(source, &[], &[], true).unwrap();
+        for function in &program.functions {
+            let products: Vec<_> = function
+                .instructions
+                .iter()
+                .filter_map(|inst| {
+                    if let Inst::WideningMul { dst, lhs, rhs } = inst {
+                        Some((*dst, *lhs, *rhs))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                products.len(),
+                1,
+                "{}: {:?}",
+                function.name,
+                function.instructions
+            );
+            for (dst, lhs, rhs) in products {
+                assert_eq!(function.values[dst], ValueType::WORD);
+                assert_eq!(function.values[lhs], ValueType::BYTE);
+                assert_eq!(function.values[rhs], ValueType::BYTE);
+            }
+            let seen = analyze(function, &HashMap::new()).unwrap();
+            let (index, _) = function
+                .instructions
+                .iter()
+                .enumerate()
+                .find(|(_, inst)| matches!(inst, Inst::WideningMul { .. }))
+                .unwrap();
+            assert_eq!(seen[index].result.unwrap().hi, 65025);
+        }
+        let raw = super::super::compile(source, &[], &[], false).unwrap();
+        assert!(!raw
+            .functions
+            .iter()
+            .flat_map(|f| &f.instructions)
+            .any(|inst| matches!(inst, Inst::WideningMul { .. })));
+    }
+
+    #[test]
+    fn widening_multiply_rejects_unknown_high_bytes_and_signed_negatives() {
+        let source = r#"
+#include <stdint.h>
+uint16_t words(uint16_t x, uint16_t y) { return x * y; }
+int16_t signed_bytes(int8_t x, int8_t y) { return x * y; }
+uint16_t joined(uint16_t x, uint8_t y, uint8_t choose) {
+    if (choose) x &= 255u;
+    return x * y;
+}
+uint16_t carried(uint16_t x, uint8_t y, uint8_t count) {
+    x &= 255u;
+    while (count) { x += 256u; --count; }
+    return x * y;
+}
+uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
+"#;
+        let program = super::super::compile(source, &[], &[], true).unwrap();
+        for function in &program.functions {
+            assert!(
+                !function
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst, Inst::WideningMul { .. })),
+                "{}: {:?}",
+                function.name,
+                function.instructions
+            );
+        }
+    }
+
+    #[test]
+    fn widening_product_transfer_covers_every_byte_pair_and_interval() {
+        // Feed the actual IR transfer, not a duplicate product-specific rule.
+        let function = Function {
+            name: "facts".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: Some(ValueType::WORD),
+            values: vec![ValueType::BYTE, ValueType::BYTE, ValueType::WORD],
+            instructions: vec![Inst::WideningMul {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            }],
+        };
+        let objects = HashMap::new();
+        let context = Context {
+            function: &function,
+            objects: &objects,
+            escaped: HashSet::new(),
+        };
+        let mut state = State::full(&function);
+        for a in 0..=255 {
+            for b in 0..=255 {
+                state.facts[0] = Fact::bounded((a - 7).max(0), (a + 7).min(255), ValueType::BYTE);
+                state.facts[1] = Fact::bounded((b - 7).max(0), (b + 7).min(255), ValueType::BYTE);
+                let seen = context.transfer(&mut state, &function.instructions[0]);
+                contains(seen.result.unwrap(), a * b, ValueType::WORD);
+            }
+        }
+    }
+}

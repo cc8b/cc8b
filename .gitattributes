@@ -1,0 +1,2 @@
+# Unified diffs need literal spaces before context lines, even on blank lines.
+tools/x16_compat/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

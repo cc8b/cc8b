@@ -1,0 +1,367 @@
+//! Callee summaries describe selected native bodies, including every exit.
+//! Compare live caller snapshots, public memory order, hosts and hand kernels.
+#[path = "../src/z80/backend/machine.rs"]
+mod machine;
+#[path = "z80_ir_support/mod.rs"]
+mod support;
+#[path = "z80_support/mod.rs"]
+mod z80_support;
+use eightbit_c::{c99, z80};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use support::{hosts, Native};
+use z80_support::Cpu;
+
+fn registers(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).into()).collect()
+}
+fn all_registers() -> BTreeSet<String> {
+    registers(&["a", "b", "c", "d", "e", "h", "l", "ix"])
+}
+fn preserved(source: &str, options: &machine::MachineOptions) -> BTreeSet<String> {
+    all_registers()
+        .difference(&machine::clobbered_registers(source, options))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn summaries_count_pair_halves_conditional_exits_tail_calls_and_index_registers() {
+    for (source, written) in [
+        ("entry:\nret\n", vec![]),
+        ("entry:\nld a,7\nret\n", vec!["a"]),
+        ("entry:\nld c,7\nret\n", vec!["c"]),
+        ("entry:\nld bc,257\nret\n", vec!["b", "c"]),
+        ("entry:\ninc de\nret\n", vec!["d", "e"]),
+        ("entry:\nex de,hl\nret\n", vec!["d", "e", "h", "l"]),
+        ("entry:\nld ix,0x9000\nret\n", vec!["ix"]),
+        ("entry:\nld a,(ix+1)\nret\n", vec!["a"]),
+        ("entry:\nld (hl),c\ninc (hl)\nret\n", vec![]),
+        ("entry:\nldir\nret\n", vec!["b", "c", "d", "e", "h", "l"]),
+        ("entry:\nor a\nret z\nld b,99\nret\n", vec!["b"]),
+        ("entry:\npush bc\nld b,7\npop bc\nret\n", vec!["b", "c"]),
+    ] {
+        assert_eq!(
+            machine::clobbered_registers(source, &Default::default()),
+            registers(&written),
+            "{source}"
+        );
+    }
+    let mut options = machine::MachineOptions::default();
+    options
+        .call_preserved
+        .insert("leaf".into(), preserved("leaf:\nld c,5\nret\n", &options));
+    for source in [
+        "entry:\ncall leaf\nret\n",
+        "entry:\ncall z,leaf\nret\n",
+        "entry:\njp leaf\n",
+        "entry:\njp nz,leaf\nret\n",
+    ] {
+        assert_eq!(
+            machine::clobbered_registers(source, &options),
+            registers(&["c"]),
+            "{source}"
+        );
+    }
+    let middle = "middle:\ncall leaf\ninc h\nret\n";
+    options
+        .call_preserved
+        .insert("middle".into(), preserved(middle, &options));
+    assert_eq!(
+        machine::clobbered_registers("entry:\ncall middle\nret\n", &options),
+        registers(&["c", "h"])
+    );
+}
+
+#[test]
+fn unknown_effects_and_incomplete_dispatches_never_claim_preservation() {
+    for source in [
+        "entry:\ncall unknown\nret\n",
+        "entry:\njp unknown\n",
+        "entry:\njp (hl)\n",
+        "entry:\njp (hl) ; cc8b targets: target,missing\ntarget:\nret\n",
+        "entry:\njp (hl) ; cc8b targets: \n",
+        "entry:\nexx\nret\n",
+        "entry:\nex af,af'\nret\n",
+        "entry:\nld iy,0x9000\nret\n",
+        "entry:\nunknown_opcode\nret\n",
+    ] {
+        assert_eq!(
+            machine::clobbered_registers(source, &Default::default()),
+            all_registers(),
+            "{source}"
+        );
+    }
+    let source =
+        "entry:\njp (hl) ; cc8b targets: left,right\nleft:\nld b,1\nret\nright:\nld e,2\nret\n";
+    assert_eq!(
+        machine::clobbered_registers(source, &Default::default()),
+        registers(&["b", "e"])
+    );
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct Assembly(PathBuf);
+impl Assembly {
+    fn new() -> Self {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/z80-call-asm-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        Self(directory)
+    }
+    fn build(&self, name: &str, body: &str, callee: &str) -> (Cpu, usize) {
+        let path = self.0.join(format!("{name}.asm"));
+        fs::write(&path, format!("INPUT EQU 0x9000\nOUTPUT EQU 0x9010\nPORT EQU 0x9020\nGLOBAL EQU 0x9030\ntemp EQU 0x1000\nalias EQU 0x1000\nword EQU 0x1010\nORG 0x4000\n{body}\n{callee}")).unwrap();
+        let binary = path.with_extension("bin");
+        let output = Command::new(std::env::var_os("CC8B_PASMO").unwrap_or_else(|| "pasmo".into()))
+            .arg("--bin")
+            .arg(&path)
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&binary).unwrap();
+        let mut cpu = Cpu::new(&bytes, 0x4000);
+        cpu.allow_memory(0x1000, 0x100);
+        cpu.allow_memory(0x9000, 0x100);
+        cpu.trace(0x9000, 0x100);
+        (cpu, bytes.len())
+    }
+}
+impl Drop for Assembly {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+fn options(callee: &str, enabled: bool) -> machine::MachineOptions {
+    let mut options = machine::MachineOptions {
+        cfg_registers: true,
+        instruction_combine: true,
+        address_retention: true,
+        spill_promotion: true,
+        spill_webs: true,
+        word_promotion: true,
+        isolated_frame: true,
+        ..Default::default()
+    };
+    options
+        .calls
+        .insert("helper".into(), machine::CallAbi::default());
+    if enabled {
+        options
+            .call_preserved
+            .insert("helper".into(), preserved(callee, &options));
+    }
+    options
+}
+fn clean(source: &str, options: &machine::MachineOptions, pinned: &BTreeSet<String>) -> String {
+    machine::clean_with_options(
+        source,
+        &BTreeMap::from([
+            ("temp".into(), (0x1000, 1)),
+            ("alias".into(), (0x1000, 1)),
+            ("word".into(), (0x1010, 2)),
+        ]),
+        pinned,
+        options,
+    )
+}
+fn run(cpu: &mut Cpu, input: u16) {
+    cpu.memory[0x9000..0x9100].fill(0xa5);
+    cpu.memory[0x9000..0x9002].copy_from_slice(&input.to_le_bytes());
+    cpu.memory[0x9002] = (input as u8) ^ ((input >> 8) as u8);
+    cpu.call(0x4000).unwrap();
+}
+fn equal(left: &Cpu, right: &Cpu) {
+    assert_eq!(&left.memory[0x9010..0x9040], &right.memory[0x9010..0x9040]);
+    assert_eq!(left.accesses, right.accesses, "ordered public bus accesses");
+}
+
+#[test]
+fn byte_snapshots_cross_calls_using_a_preserved_half_but_words_need_both_halves() {
+    let fixture = Assembly::new();
+    let helper = "helper:\nld a,(INPUT+2)\nld b,a\nld d,a\nld e,a\nld h,a\nld l,a\nld ix,0x1234\nld (PORT),a\nret\n";
+    assert_eq!(preserved(helper, &Default::default()), registers(&["c"]));
+    for (source, byte) in [
+        (
+            "entry:\nld a,(INPUT)\nld (temp),a\ncall helper\nld a,(alias)\nld (OUTPUT),a\nret\n",
+            true,
+        ),
+        (
+            "entry:\nld hl,(INPUT)\nld (word),hl\ncall helper\nld hl,(word)\nld (OUTPUT),hl\nret\n",
+            false,
+        ),
+    ] {
+        let before = clean(source, &options(helper, false), &BTreeSet::new());
+        let after = clean(source, &options(helper, true), &BTreeSet::new());
+        let (mut raw, _) = fixture.build("raw", source, helper);
+        let (mut old, old_size) = fixture.build("old", &before, helper);
+        let (mut new, new_size) = fixture.build("new", &after, helper);
+        assert_eq!(new_size < old_size, byte, "{after}");
+        for input in 0..=65535u16 {
+            for cpu in [&mut raw, &mut old, &mut new] {
+                run(cpu, input);
+            }
+            equal(&raw, &old);
+            equal(&raw, &new);
+        }
+    }
+}
+
+#[test]
+fn complete_bc_de_and_hl_pairs_retain_word_snapshots_across_native_calls() {
+    let fixture = Assembly::new();
+    let source =
+        "entry:\nld hl,(INPUT)\nld (word),hl\ncall helper\nld hl,(word)\nld (OUTPUT),hl\nret\n";
+    for pair in [["b", "c"], ["d", "e"], ["h", "l"]] {
+        let mut helper = "helper:\nld a,(INPUT+2)\n".to_string();
+        for register in ["b", "c", "d", "e", "h", "l"] {
+            if !pair.contains(&register) {
+                helper.push_str(&format!("ld {register},a\n"));
+            }
+        }
+        helper.push_str("ld ix,0x1234\nld (PORT),a\nret\n");
+        assert_eq!(preserved(&helper, &Default::default()), registers(&pair));
+        let before = clean(source, &options(&helper, false), &BTreeSet::new());
+        let after = clean(source, &options(&helper, true), &BTreeSet::new());
+        let (mut old, old_size) = fixture.build("old", &before, &helper);
+        let (mut new, new_size) = fixture.build("new", &after, &helper);
+        let register = pair.concat();
+        let hand =
+            format!("entry:\nld {register},(INPUT)\ncall helper\nld (OUTPUT),{register}\nret\n");
+        let (mut reference, reference_size) = fixture.build("hand", &hand, &helper);
+        assert!(new_size < old_size, "pair{pair:?}: {after}");
+        if register == "hl" {
+            assert_eq!(new_size, reference_size, "{after}");
+        }
+        for input in 0..=65535u16 {
+            run(&mut old, input);
+            run(&mut new, input);
+            run(&mut reference, input);
+            equal(&old, &new);
+            equal(&reference, &new);
+        }
+    }
+}
+
+#[test]
+fn surviving_registers_do_not_forward_memory_or_flags_across_the_call() {
+    let fixture = Assembly::new();
+    for (source, helper, arguments) in [
+        ("entry:\nld bc,(INPUT)\nld a,(GLOBAL)\nld (OUTPUT),a\ncall helper\nld a,(GLOBAL)\nld (OUTPUT+1),a\nret\n", "helper:\nld (GLOBAL),bc\nret\n", vec!["b", "c"]),
+        ("entry:\nld a,(INPUT)\nor a\ncall helper\nadc a,0\nld (OUTPUT),a\npush af\npop hl\nld (OUTPUT+1),hl\nret\n", "helper:\nscf\nret\n", vec!["a"]),
+        ("entry:\nld ix,INPUT\ncall helper\nld a,(ix+0)\nld (OUTPUT),a\nret\n", "helper:\nld a,(INPUT+2)\nld (PORT),a\nret\n", vec![]),
+    ] {
+        let mut enabled = options(helper, true);
+        enabled.calls.get_mut("helper").unwrap().argument_registers = registers(&arguments);
+        let after = clean(source, &enabled, &BTreeSet::new());
+        let (mut raw, _) = fixture.build("raw", source, helper);
+        let (mut new, _) = fixture.build("new", &after, helper);
+        for input in 0..=65535u16 { run(&mut raw, input); run(&mut new, input); equal(&raw, &new); }
+    }
+}
+
+#[test]
+fn aliased_private_memory_is_not_protected_by_register_preservation() {
+    let fixture = Assembly::new();
+    let source =
+        "entry:\nld a,(INPUT)\nld (temp),a\ncall helper\nld a,(alias)\nld (OUTPUT),a\nret\n";
+    let helper = "helper:\nld a,(INPUT+2)\nld (temp),a\nret\n";
+    for pinned in [false, true] {
+        let mut enabled = options(helper, true);
+        enabled.isolated_frame = pinned;
+        let pins = if pinned {
+            registers(&["temp"])
+        } else {
+            BTreeSet::new()
+        };
+        let after = clean(source, &enabled, &pins);
+        let (mut raw, _) = fixture.build("raw", source, helper);
+        let (mut new, _) = fixture.build("new", &after, helper);
+        for input in 0..=65535u16 {
+            run(&mut raw, input);
+            run(&mut new, input);
+            equal(&raw, &new);
+        }
+    }
+}
+
+const SOURCE: &str = r#"
+#include <stdint.h>
+volatile uint8_t port;
+uint8_t counter;
+static uint8_t leaf(uint8_t x){port=x;counter=(uint8_t)(counter+1u);return (uint8_t)(x+1u);}
+static uint8_t relay(uint8_t x){return leaf(x);}
+static uint16_t worker(uint16_t x,uint8_t twice){
+ uint16_t saved=(uint16_t)(x^0x5a5au);uint8_t old=counter;
+ uint8_t y=relay((uint8_t)x);
+ if(twice!=0u)y=relay((uint8_t)(y+7u));
+ return (uint16_t)(saved+(uint16_t)y+(uint16_t)old+(uint16_t)counter);
+}
+uint16_t entry(uint16_t x,uint8_t twice){counter=(uint8_t)(x>>8);return worker(x,twice);}
+"#;
+
+#[test]
+fn selected_nested_callees_preserve_live_words_and_match_gcc_clang_and_reference() {
+    let p = c99::compile(SOURCE, &[], &["entry".into()], false).unwrap();
+    let mut old = Native::program(
+        &p,
+        z80::backend::EmitOptions {
+            call_preservation: false,
+            ..Default::default()
+        },
+    );
+    let mut new = Native::program(
+        &p,
+        z80::backend::EmitOptions {
+            call_preservation: true,
+            ..Default::default()
+        },
+    );
+    assert!(new.code <= old.code);
+    for native in [&mut old, &mut new] {
+        native.cpu.trace(native.labels["port"], 1);
+        native.cpu.trace(native.labels["counter"], 1);
+    }
+    let mut expected = Vec::new();
+    for x in 0..=65535u32 {
+        for twice in [0u32, 1] {
+            let count = (x >> 8) as u8;
+            let first = (x as u8).wrapping_add(1);
+            let (y, port) = if twice == 0 {
+                (first, x as u8)
+            } else {
+                (first.wrapping_add(8), first.wrapping_add(7))
+            };
+            let next = count.wrapping_add(if twice == 0 { 1 } else { 2 });
+            let result = ((x as u16) ^ 0x5a5a)
+                .wrapping_add(u16::from(y))
+                .wrapping_add(u16::from(count))
+                .wrapping_add(u16::from(next));
+            for native in [&mut old, &mut new] {
+                assert_eq!(native.call("entry", &[x, twice]), u32::from(result));
+                assert_eq!(native.data("counter", 1), [next]);
+                assert_eq!(native.data("port", 1), [port]);
+            }
+            assert_eq!(old.cpu.accesses, new.cpu.accesses, "C public bus order");
+            expected.extend_from_slice(&result.to_le_bytes());
+            expected.extend_from_slice(&[next, port]);
+        }
+    }
+    hosts(&format!("{SOURCE}\n#include <stdio.h>\nint main(void){{uint32_t x;uint8_t t;for(x=0;x<65536u;++x)for(t=0;t<2u;++t){{uint16_t r=entry((uint16_t)x,t);putchar((uint8_t)r);putchar((uint8_t)(r>>8));putchar(counter);putchar(port);}}return 0;}}"), &expected);
+}

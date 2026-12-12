@@ -1,0 +1,671 @@
+//! Small, straight-line helpers can cost more to call than to execute on an
+//! eight-bit CPU. Clone their storage as well as their instructions: parameters
+//! are C value snapshots, not aliases for expressions in the caller.
+use super::*;
+
+const MAX_BODY: usize = 24;
+const MAX_LOCAL_BYTES: usize = 32;
+const MAX_FUNCTION_GROWTH: usize = 128;
+const MAX_PROGRAM_GROWTH: usize = 2048;
+
+fn candidate(function: &Function) -> bool {
+    let Some((Inst::Return(_), body)) = function.instructions.split_last() else {
+        return false;
+    };
+    if body.len() > MAX_BODY
+        || function
+            .locals
+            .iter()
+            .map(|l| usize::from(l.size))
+            .sum::<usize>()
+            > MAX_LOCAL_BYTES
+    {
+        return false;
+    }
+    // This first inliner deliberately excludes control flow and unresolved
+    // contracts. It also avoids duplicating arithmetic runtime kernels. A tiny
+    // IR multiply can expand into a large machine-code loop.
+    if body.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Call { .. }
+                | Inst::Return(_)
+                | Inst::Label(_)
+                | Inst::Jump(_)
+                | Inst::Branch { .. }
+                | Inst::Contract { .. }
+                | Inst::Guard { .. }
+                | Inst::Trap { .. }
+                | Inst::Fill { .. }
+                | Inst::WideningMul { .. }
+                | Inst::BcdAdd { .. }
+                | Inst::Binary {
+                    op: Binary::Mul | Binary::Div | Binary::Mod,
+                    ..
+                }
+                | Inst::Address {
+                    address: Address::Value(_),
+                    ..
+                }
+        )
+    }) {
+        return false;
+    }
+    // An address observable outside the call could expose a different object
+    // identity after cloning. Address-taken value temporaries are excluded
+    // above; ordinary private parameter/aggregate locals remain eligible.
+    escaping_locals(function).0.is_empty()
+}
+
+fn cheap_to_duplicate(function: &Function) -> bool {
+    let (_, origins) = escaping_locals(function);
+    let width = |v: ValueId| usize::from(function.values[v].size);
+    // Count byte work, not just IR nodes: a four-byte add or compare is much
+    // larger than its byte counterpart. Private parameter/local traffic and
+    // their address arithmetic usually disappear after forwarding; external
+    // memory effects do not. This is a conservative target-independent
+    // heuristic, not an assertion of machine-code profitability.
+    let cost: usize = function
+        .instructions
+        .iter()
+        .map(|inst| match inst {
+            Inst::Load { dst, address, .. } if origins[*address].is_empty() => width(*dst),
+            Inst::Store { address, src, .. } if origins[*address].is_empty() => width(*src),
+            Inst::Binary { dst, lhs, .. } if origins[*dst].is_empty() => width(*lhs),
+            Inst::Unary { src, .. } => width(*src),
+            Inst::Rotate { src, left, .. } => {
+                width(*src) * usize::from((*left % 8).min(8 - *left % 8).max(1))
+            }
+            Inst::Cast { dst, src, .. } => width(*dst).abs_diff(width(*src)),
+            _ => 0,
+        })
+        .sum();
+    let argument_bytes: usize = function
+        .params
+        .iter()
+        .map(|p| usize::from(function.locals[*p].size))
+        .sum();
+    cost <= argument_bytes + function.return_type.map_or(0, |t| usize::from(t.size)) + 2
+}
+
+fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Option<ValueId>) {
+    let local_base = caller.locals.len();
+    let value_base = caller.values.len();
+    caller
+        .locals
+        .extend(callee.locals.iter().cloned().map(|mut local| {
+            local.name = format!("{}__inline{value_base}_{}", callee.name, local.name);
+            local
+        }));
+    caller.values.extend_from_slice(&callee.values);
+
+    // Argument expressions have already run. Copy each value once into fresh
+    // parameter storage, including aggregate arguments and mutable parameters.
+    for (&parameter, &argument) in callee.params.iter().zip(args) {
+        let address = caller.values.len();
+        caller.values.push(ValueType::WORD);
+        caller.instructions.push(Inst::Address {
+            dst: address,
+            address: Address::Local(parameter + local_base),
+        });
+        caller.instructions.push(Inst::Store {
+            address,
+            src: argument,
+            volatile: callee.locals[parameter].volatile,
+        });
+    }
+    for instruction in &callee.instructions {
+        let mut instruction = instruction.clone();
+        match &mut instruction {
+            Inst::Const { dst, .. } => *dst += value_base,
+            Inst::Address { dst, address } => {
+                *dst += value_base;
+                match address {
+                    Address::Local(local) => *local += local_base,
+                    Address::Value(value) => *value += value_base,
+                    Address::Global(_) => {}
+                }
+            }
+            Inst::Copy { dst, src }
+            | Inst::Cast { dst, src, .. }
+            | Inst::Unary { dst, src, .. }
+            | Inst::Rotate { dst, src, .. } => {
+                *dst += value_base;
+                *src += value_base;
+            }
+            Inst::Load { dst, address, .. } => {
+                *dst += value_base;
+                *address += value_base;
+            }
+            Inst::Store { address, src, .. } => {
+                *address += value_base;
+                *src += value_base;
+            }
+            Inst::Binary { dst, lhs, rhs, .. } => {
+                *dst += value_base;
+                *lhs += value_base;
+                *rhs += value_base;
+            }
+            Inst::Return(value) => {
+                if let (Some(dst), Some(src)) = (result, *value) {
+                    caller.instructions.push(Inst::Copy {
+                        dst,
+                        src: src + value_base,
+                    });
+                }
+                continue;
+            }
+            _ => unreachable!("ineligible instruction passed to leaf expansion"),
+        }
+        caller.instructions.push(instruction);
+    }
+}
+
+/// One deterministic round. The caller runs simplification before another
+/// round, so newly exposed constants and copies affect the next decision.
+pub(super) fn inline(program: &mut Program) -> bool {
+    let mut calls = HashMap::<&str, usize>::new();
+    for function in &program.functions {
+        for inst in &function.instructions {
+            if let Inst::Call { function, .. } = inst {
+                *calls.entry(function).or_default() += 1;
+            }
+        }
+    }
+    let candidates: HashMap<_, _> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            let disappears = !program.roots.is_empty() && !program.roots.contains(&f.name);
+            candidate(f)
+                && ((disappears && calls.get(f.name.as_str()) == Some(&1)) || cheap_to_duplicate(f))
+        })
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    let mut changed = false;
+    let mut program_growth = 0;
+    for caller in &mut program.functions {
+        let mut growth = 0;
+        let instructions = std::mem::take(&mut caller.instructions);
+        for inst in instructions {
+            if let Inst::Call {
+                dst,
+                function,
+                args,
+            } = &inst
+            {
+                if let Some(callee) = candidates.get(function) {
+                    let extra =
+                        (callee.instructions.len() + callee.params.len() * 2).saturating_sub(1);
+                    if growth + extra <= MAX_FUNCTION_GROWTH
+                        && program_growth + extra <= MAX_PROGRAM_GROWTH
+                    {
+                        expand(caller, callee, args, *dst);
+                        growth += extra;
+                        program_growth += extra;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            caller.instructions.push(inst);
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(source: &str) -> Program {
+        let source = super::super::super::preprocess::preprocess(source, &[]).unwrap();
+        {
+            let mut p = super::super::super::frontend::parse(&source, &["entry".into()]).unwrap();
+            simplify(&mut p).unwrap();
+            p
+        }
+    }
+
+    #[test]
+    fn constants_cross_calls_and_nonroots_are_shaken() {
+        let mut program = parsed("#include <stdint.h>\nuint8_t sum(uint8_t a,uint8_t b){return (uint8_t)(a+b);} uint8_t entry(void){return sum(250,9);}");
+        optimize(&mut program).unwrap();
+        assert_eq!(program.functions.len(), 1);
+        assert!(
+            matches!(
+                program.functions[0].instructions.as_slice(),
+                [Inst::Const { value: 3, .. }, Inst::Return(_)]
+            ),
+            "{:?}",
+            program.functions[0].instructions
+        );
+    }
+
+    #[test]
+    fn roots_remain_callable_and_repeated_calls_get_distinct_locals() {
+        let mut program = parsed("#include <stdint.h>\nuint8_t bump(uint8_t x){++x;return x;} uint8_t entry(uint8_t x){return (uint8_t)(bump(x)+bump(x));}");
+        program.roots.push("bump".into());
+        assert!(inline(&mut program));
+        verify(&program).unwrap();
+        let entry = program
+            .functions
+            .iter()
+            .find(|f| f.name == "entry")
+            .unwrap();
+        let names: HashSet<_> = entry.locals.iter().map(|l| &l.name).collect();
+        assert_eq!(names.len(), entry.locals.len());
+        assert!(!entry
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Call { .. })));
+        optimize(&mut program).unwrap();
+        assert_eq!(program.functions.len(), 2);
+    }
+
+    #[test]
+    fn control_contracts_expensive_arithmetic_and_escaping_addresses_stay_calls() {
+        for body in [
+            "if(x)return 1;return 2;",
+            "while(x){--x;}return x;",
+            "return (uint8_t)(x*x);",
+            "/*@ assert(x < 4); @*/ return x;",
+            "uint8_t y=x; return (uint8_t)(uint16_t)&y;",
+        ] {
+            let program = parsed(&format!("#include <stdint.h>\nuint8_t helper(uint8_t x){{{body}}}uint8_t entry(uint8_t x){{return helper(x);}}"));
+            let f = program
+                .functions
+                .iter()
+                .find(|f| f.name == "helper")
+                .unwrap();
+            assert!(!candidate(f), "{body}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn expansion_is_bounded_even_with_many_call_sites() {
+        let calls = "x=bump(x);".repeat(100);
+        let mut program = parsed(&format!("#include <stdint.h>\nuint8_t bump(uint8_t x){{return (uint8_t)(x+1);}}uint8_t entry(uint8_t x){{{calls}return x;}}"));
+        let before = program.functions.last().unwrap().instructions.len();
+        assert!(inline(&mut program));
+        let after = program.functions.last().unwrap();
+        assert!(after.instructions.len() <= before + MAX_FUNCTION_GROWTH);
+        assert!(after
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Call { .. })));
+        verify(&program).unwrap();
+    }
+
+    #[test]
+    fn shared_wide_work_stays_out_of_line_but_single_use_can_disappear() {
+        let source = "#include <stdint.h>\nuint32_t clock; void delay(uint32_t *p,uint16_t n){*p=clock+n;} void entry(uint32_t *p){delay(p,1);delay(p+1,2);}";
+        let mut program = parsed(source);
+        assert!(!inline(&mut program));
+        let mut single = parsed(&source.replace("delay(p+1,2);", ""));
+        assert!(inline(&mut single));
+        simplify(&mut single).unwrap();
+        assert_eq!(single.functions.len(), 1);
+        let mut exported = parsed(&source.replace("delay(p+1,2);", ""));
+        exported.roots.push("delay".into());
+        assert!(!inline(&mut exported));
+    }
+
+    #[test]
+    fn mutable_value_ids_are_fresh_for_each_call() {
+        let leaf = Function {
+            name: "leaf".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: Some(ValueType::BYTE),
+            values: vec![ValueType::BYTE; 2],
+            instructions: vec![
+                Inst::Const { dst: 0, value: 1 },
+                Inst::Copy { dst: 1, src: 0 },
+                Inst::Const { dst: 0, value: 3 },
+                Inst::Binary {
+                    dst: 1,
+                    op: Binary::Add,
+                    lhs: 1,
+                    rhs: 0,
+                },
+                Inst::Return(Some(1)),
+            ],
+        };
+        let entry = Function {
+            name: "entry".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: Some(ValueType::BYTE),
+            values: vec![ValueType::BYTE; 3],
+            instructions: vec![
+                Inst::Const { dst: 0, value: 9 },
+                Inst::Call {
+                    dst: Some(1),
+                    function: "leaf".into(),
+                    args: vec![],
+                },
+                Inst::Binary {
+                    dst: 2,
+                    op: Binary::Add,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                Inst::Return(Some(2)),
+            ],
+        };
+        let mut program = Program {
+            functions: vec![leaf, entry],
+            roots: vec!["entry".into()],
+            ..Program::default()
+        };
+        verify(&program).unwrap();
+        assert!(inline(&mut program));
+        optimize(&mut program).unwrap();
+        assert!(matches!(
+            program.functions[0].instructions.as_slice(),
+            [Inst::Const { value: 13, .. }, Inst::Return(_)]
+        ));
+    }
+
+    #[test]
+    fn dead_store_origins_are_not_definite_addresses() {
+        // A mutable address can name both a private object and external data.
+        // The may-alias origin set must never authorize deleting that store.
+        let mut function = Function {
+            name: "entry".into(),
+            params: vec![],
+            return_type: Some(ValueType::BYTE),
+            locals: vec![Local {
+                name: "unread".into(),
+                size: 1,
+                alignment: 1,
+                volatile: false,
+            }],
+            values: vec![ValueType::WORD, ValueType::BYTE],
+            instructions: vec![
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Local(0),
+                },
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Global("data".into()),
+                },
+                Inst::Const { dst: 1, value: 42 },
+                Inst::Store {
+                    address: 0,
+                    src: 1,
+                    volatile: false,
+                },
+                Inst::Return(Some(1)),
+            ],
+        };
+        remove_unread_local_stores(&mut function);
+        assert!(function
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Store { .. })));
+        function.instructions.remove(1);
+        remove_unread_local_stores(&mut function);
+        assert!(!function
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Store { .. })));
+    }
+
+    fn increment_leaf() -> Function {
+        Function {
+            name: "leaf".into(),
+            params: vec![0],
+            locals: vec![Local {
+                name: "argument".into(),
+                size: 1,
+                alignment: 1,
+                volatile: false,
+            }],
+            return_type: Some(ValueType::BYTE),
+            values: vec![ValueType::WORD, ValueType::BYTE, ValueType::BYTE],
+            instructions: vec![
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Local(0),
+                },
+                Inst::Load {
+                    dst: 1,
+                    address: 0,
+                    volatile: false,
+                },
+                Inst::Const { dst: 2, value: 1 },
+                Inst::Binary {
+                    dst: 1,
+                    op: Binary::Add,
+                    lhs: 1,
+                    rhs: 2,
+                },
+                Inst::Return(Some(1)),
+            ],
+        }
+    }
+
+    #[test]
+    fn program_growth_is_bounded_across_many_callers() {
+        let mut program = Program {
+            functions: vec![increment_leaf()],
+            ..Program::default()
+        };
+        for index in 0..20 {
+            let name = format!("entry{index}");
+            let mut instructions = vec![Inst::Const { dst: 0, value: 7 }];
+            instructions.extend((0..100).map(|_| Inst::Call {
+                dst: Some(0),
+                function: "leaf".into(),
+                args: vec![0],
+            }));
+            instructions.push(Inst::Return(Some(0)));
+            program.roots.push(name.clone());
+            program.functions.push(Function {
+                name,
+                params: vec![],
+                locals: vec![],
+                return_type: Some(ValueType::BYTE),
+                values: vec![ValueType::BYTE],
+                instructions,
+            });
+        }
+        verify(&program).unwrap();
+        let before: Vec<_> = program
+            .functions
+            .iter()
+            .map(|f| f.instructions.len())
+            .collect();
+        assert!(inline(&mut program));
+        verify(&program).unwrap();
+        let growth: usize = program
+            .functions
+            .iter()
+            .zip(before)
+            .map(|(f, before)| {
+                let growth = f.instructions.len() - before;
+                assert!(growth <= MAX_FUNCTION_GROWTH);
+                growth
+            })
+            .sum();
+        assert!(growth <= MAX_PROGRAM_GROWTH);
+        // More than sixteen callers could each consume the per-function cap:
+        // this run must reach the separate whole-program cap, not merely stop
+        // because every individual caller ran out of space.
+        assert!(growth > MAX_PROGRAM_GROWTH - MAX_FUNCTION_GROWTH);
+        assert!(program.functions.iter().any(|f| {
+            f.instructions
+                .iter()
+                .any(|i| matches!(i, Inst::Call { .. }))
+        }));
+    }
+
+    #[test]
+    fn result_can_reuse_an_argument_value_id() {
+        let entry = Function {
+            name: "entry".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: Some(ValueType::BYTE),
+            values: vec![ValueType::BYTE],
+            instructions: vec![
+                Inst::Const { dst: 0, value: 9 },
+                Inst::Call {
+                    dst: Some(0),
+                    function: "leaf".into(),
+                    args: vec![0],
+                },
+                Inst::Return(Some(0)),
+            ],
+        };
+        let mut program = Program {
+            functions: vec![increment_leaf(), entry],
+            roots: vec!["entry".into()],
+            ..Program::default()
+        };
+        optimize(&mut program).unwrap();
+        assert_eq!(program.functions.len(), 1);
+        assert!(matches!(
+            program.functions[0].instructions.as_slice(),
+            [Inst::Const { value: 10, .. }, Inst::Return(_)]
+        ));
+    }
+
+    #[test]
+    fn indirect_argument_mutation_does_not_replace_its_parameter_snapshot() {
+        let leaf = Function {
+            name: "leaf".into(),
+            params: vec![0, 1],
+            locals: vec![
+                Local {
+                    name: "snapshot".into(),
+                    size: 1,
+                    alignment: 1,
+                    volatile: false,
+                },
+                Local {
+                    name: "pointer".into(),
+                    size: 2,
+                    alignment: 1,
+                    volatile: false,
+                },
+            ],
+            return_type: Some(ValueType::BYTE),
+            values: vec![
+                ValueType::WORD,
+                ValueType::WORD,
+                ValueType::WORD,
+                ValueType::BYTE,
+                ValueType::BYTE,
+            ],
+            instructions: vec![
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Local(0),
+                },
+                Inst::Address {
+                    dst: 1,
+                    address: Address::Local(1),
+                },
+                Inst::Load {
+                    dst: 2,
+                    address: 1,
+                    volatile: false,
+                },
+                Inst::Const { dst: 3, value: 99 },
+                Inst::Store {
+                    address: 2,
+                    src: 3,
+                    volatile: false,
+                },
+                Inst::Load {
+                    dst: 4,
+                    address: 0,
+                    volatile: false,
+                },
+                Inst::Return(Some(4)),
+            ],
+        };
+        let entry = Function {
+            name: "entry".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: Some(ValueType::BYTE),
+            values: vec![ValueType::BYTE, ValueType::WORD, ValueType::BYTE],
+            instructions: vec![
+                Inst::Const { dst: 0, value: 7 },
+                Inst::Address {
+                    dst: 1,
+                    address: Address::Value(0),
+                },
+                Inst::Call {
+                    dst: Some(2),
+                    function: "leaf".into(),
+                    args: vec![0, 1],
+                },
+                Inst::Return(Some(2)),
+            ],
+        };
+        let mut program = Program {
+            functions: vec![leaf, entry],
+            roots: vec!["entry".into()],
+            ..Program::default()
+        };
+        optimize(&mut program).unwrap();
+        assert_eq!(program.functions.len(), 1);
+        let instructions = &program.functions[0].instructions;
+        assert!(!instructions.iter().any(|i| matches!(i, Inst::Call { .. })));
+        let (pointer, argument) = instructions
+            .iter()
+            .find_map(|i| match i {
+                Inst::Address {
+                    dst,
+                    address: Address::Value(value),
+                } => Some((*dst, *value)),
+                _ => None,
+            })
+            .unwrap();
+        let local_addresses: HashMap<_, _> = instructions
+            .iter()
+            .filter_map(|i| match i {
+                Inst::Address {
+                    dst,
+                    address: Address::Local(local),
+                } => Some((*dst, *local)),
+                _ => None,
+            })
+            .collect();
+        let (snapshot_at, snapshot_local) = instructions
+            .iter()
+            .enumerate()
+            .find_map(|(position, i)| match i {
+                Inst::Store { address, src, .. } if *src == argument => {
+                    local_addresses.get(address).map(|local| (position, *local))
+                }
+                _ => None,
+            })
+            .expect("argument must be copied before it can change through its address");
+        let mutation_at = instructions
+            .iter()
+            .position(|i| matches!(i, Inst::Store { address, .. } if *address == pointer))
+            .unwrap();
+        let Some(Inst::Return(Some(result))) = instructions.last() else {
+            panic!("missing returned parameter snapshot");
+        };
+        let (read_at, read_local) = instructions
+            .iter()
+            .enumerate()
+            .find_map(|(position, i)| match i {
+                Inst::Load { dst, address, .. } if dst == result => {
+                    local_addresses.get(address).map(|local| (position, *local))
+                }
+                _ => None,
+            })
+            .expect("return must read the saved parameter, not its mutated argument");
+        assert_eq!(snapshot_local, read_local);
+        assert!(snapshot_at < mutation_at && mutation_at < read_at);
+    }
+}

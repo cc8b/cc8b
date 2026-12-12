@@ -1,0 +1,429 @@
+//! Compare fully cleaned switch candidates under one frame and calling convention.
+//! The complete dispatch tables are charged to their function, even though the
+//! 6502 linker keeps them in RODATA. Only the selected candidate contributes
+//! machine edges, helper dependencies and optimization statistics.
+use super::*;
+
+pub(super) struct Candidate {
+    pub text: String,
+    pub switches: switch::Output,
+    pub helpers: BTreeSet<String>,
+}
+
+pub(super) fn emit(
+    program: &Program,
+    f: &Function,
+    frame: &Frame,
+    writes: &[bool],
+    call_inputs: &BTreeMap<String, crate::machine::StateSet>,
+    options: EmitOptions,
+    switch_tables: bool,
+) -> Result<Candidate, String> {
+    let mut out = String::new();
+    let mut helpers = BTreeSet::new();
+    let mut e = Emitter {
+        program,
+        function: f,
+        frame,
+        text: String::new(),
+        serial: 0,
+        helpers: &mut helpers,
+        pointers: [None, None],
+        global_writes: writes,
+        global_write: false,
+    };
+    let switches = e.function(options.aggregate_copy, switch_tables)?;
+    // Ordinary global accesses need explicit provenance: their symbol
+    // alone cannot distinguish an ordinary read from a volatile cast.
+    let annotated = register_globals::annotate(&e.text, f);
+    let mut text = peephole::optimize(&annotated, f, frame, &switches.edges);
+    if options.register_allocation {
+        let private = register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
+        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let mut live = register_liveness::analyze(
+            &lines,
+            &switches.edges,
+            call_inputs,
+            abi::return_live(program, f),
+        );
+        let pointers = pointer_flow::optimize(&lines, &private, &live, program, f, frame);
+        if pointers.stats.stores_removed != 0 {
+            let stats = pointers.stats;
+            writeln!(out,
+                "; pointer-flow {}: {} stores and {} loads removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.stores_removed, stats.loads_removed,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&pointers.lines.join("\n"), f, frame, &switches.edges);
+            lines = text.lines().map(str::to_owned).collect();
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
+        let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
+        if retained.stats.loads_removed != 0 || retained.stats.stores_removed != 0 {
+            let stats = retained.stats;
+            writeln!(out,
+                "; register-flow {}: {} loads and {} stores removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.loads_removed, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&retained.lines.join("\n"), f, frame, &switches.edges);
+            lines = text.lines().map(str::to_owned).collect();
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
+        let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
+        if promoted.stats.bytes_promoted != 0 {
+            let stats = promoted.stats;
+            writeln!(out,
+                "; register-promotion {}: {} bytes in X/Y, {} instructions replaced, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.bytes_promoted, stats.instructions_replaced,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&promoted.lines.join("\n"), f, frame, &switches.edges);
+            lines = text.lines().map(str::to_owned).collect();
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
+        let selected = register_select::optimize(&lines, &private, &live, program, f, frame);
+        if selected.stats.commuted_operations != 0 {
+            let stats = selected.stats;
+            writeln!(out,
+                "; register-selection {}: {} commuted operations, {} loads removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.commuted_operations, stats.loads_removed,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&selected.lines.join("\n"), f, frame, &switches.edges);
+            lines = text.lines().map(str::to_owned).collect();
+            // Selection and cleanup change both line indices and physical
+            // register uses. Never allocate using the earlier graph.
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
+        let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
+        if allocated.stats.allocated_ranges != 0 {
+            let stats = allocated.stats;
+            writeln!(out,
+                "; register-allocation {}: {} ranges, {} stores removed, {} loads replaced, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.allocated_ranges, stats.stores_removed,
+                stats.loads_replaced, stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&allocated.lines.join("\n"), f, frame, &switches.edges);
+        }
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let live = register_liveness::analyze(
+            &lines,
+            &switches.edges,
+            call_inputs,
+            abi::return_live(program, f),
+        );
+        let constants = register_constants::optimize(&lines, &live);
+        if constants.stats.bytes_saved != 0 {
+            let stats = constants.stats;
+            writeln!(out,
+                "; register-constants {}: {} loads removed, {} transfers, {} steps, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.loads_removed, stats.transfers, stats.steps,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&constants.lines.join("\n"), f, frame, &switches.edges);
+        }
+        // Removing an unused result can make its producers dead. Rebuild
+        // the actual machine CFG after each round; keep this bounded even
+        // for very large input functions. Observable accesses stay put.
+        for _ in 0..4 {
+            let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+            let live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+            let dead = register_dead::optimize(&lines, &live);
+            if dead.stats.instructions_removed == 0 {
+                break;
+            }
+            writeln!(out,
+                "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, dead.stats.instructions_removed,
+                dead.stats.bytes_saved, dead.stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&dead.lines.join("\n"), f, frame, &switches.edges);
+        }
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let live = register_liveness::analyze(
+            &lines,
+            &switches.edges,
+            call_inputs,
+            abi::return_live(program, f),
+        );
+        let globals = register_globals::optimize(&lines, &live, program, f, frame);
+        if globals.stats.loads_removed != 0 {
+            let stats = globals.stats;
+            writeln!(out,
+                "; register-globals {}: {} loads removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.loads_removed, stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&globals.lines.join("\n"), f, frame, &switches.edges);
+        }
+    }
+    // The trusted store annotation is consumed by machine analysis only.
+    // Remove it before outlining so it neither inhibits matching nor
+    // becomes part of instruction/relocation spelling.
+    out.push_str(
+        &text
+            .replace(" ; cc8b:global-store", "")
+            .replace(" ; cc8b:ordinary-global-load", "")
+            .replace(" ; cc8b:ordinary-global-store", ""),
+    );
+    Ok(Candidate {
+        text: out,
+        switches,
+        helpers,
+    })
+}
+
+impl Candidate {
+    /// Fail closed if an unfamiliar emitter form cannot be sized. Instruction
+    /// sizing follows native address-mode rules; table directives
+    /// are counted separately, rather than treated as executable instructions.
+    pub fn bytes(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for line in self.text.lines() {
+            let code = line.split(';').next()?.trim();
+            if code.is_empty() || code.ends_with(':') {
+                continue;
+            }
+            total += instruction_bytes(code)?;
+        }
+        for line in self.switches.tables.lines() {
+            let code = line.trim();
+            if code.is_empty() || code.ends_with(':') || code.starts_with(".segment ") {
+                continue;
+            }
+            total += code.strip_prefix(".byte ")?.split(',').count();
+        }
+        Some(total)
+    }
+}
+
+/// Size the native addressing mode, including ca65's zero-page selection.
+/// Absolute,Y accumulator operations have no zero-page encoding; only LDX/STX
+/// can use zero-page,Y. Counting those as two bytes would bias the table trial.
+fn instruction_bytes(code: &str) -> Option<usize> {
+    let (op, operand) = code
+        .split_once(char::is_whitespace)
+        .map_or((code, ""), |(op, operand)| (op, operand.trim()));
+    if !matches!(
+        op,
+        "lda"
+            | "ldx"
+            | "ldy"
+            | "sta"
+            | "stx"
+            | "sty"
+            | "adc"
+            | "sbc"
+            | "and"
+            | "ora"
+            | "eor"
+            | "cmp"
+            | "cpx"
+            | "cpy"
+            | "bit"
+            | "inc"
+            | "dec"
+            | "asl"
+            | "lsr"
+            | "rol"
+            | "ror"
+            | "tax"
+            | "tay"
+            | "txa"
+            | "tya"
+            | "tsx"
+            | "txs"
+            | "inx"
+            | "iny"
+            | "dex"
+            | "dey"
+            | "clc"
+            | "sec"
+            | "cld"
+            | "sed"
+            | "cli"
+            | "sei"
+            | "clv"
+            | "pha"
+            | "php"
+            | "pla"
+            | "plp"
+            | "nop"
+            | "brk"
+            | "rts"
+            | "rti"
+            | "jmp"
+            | "jsr"
+            | "beq"
+            | "bne"
+            | "bcc"
+            | "bcs"
+            | "bmi"
+            | "bpl"
+            | "bvc"
+            | "bvs"
+    ) {
+        return None;
+    }
+    if matches!(op, "jmp" | "jsr") {
+        return Some(3);
+    }
+    if matches!(
+        op,
+        "beq" | "bne" | "bcc" | "bcs" | "bmi" | "bpl" | "bvc" | "bvs"
+    ) {
+        return Some(2);
+    }
+    if operand.is_empty() || operand == "a" && matches!(op, "asl" | "lsr" | "rol" | "ror") {
+        return Some(1);
+    }
+    if operand.starts_with('#') || operand.starts_with('(') {
+        return Some(2);
+    }
+    let (base, index) = operand
+        .strip_suffix(",x")
+        .map(|base| (base, "x"))
+        .or_else(|| operand.strip_suffix(",y").map(|base| (base, "y")))
+        .unwrap_or((operand, ""));
+    let (symbol, offset) = outline::expression(base)?;
+    let zp = match symbol.as_deref() {
+        None => (0..256).contains(&offset),
+        // These are the emitter's bounded scratch objects. Large offsets are
+        // not emitted and are deliberately rejected, rather than assuming an
+        // arbitrary target adapter's zero-page base.
+        Some(
+            "__eb_a" | "__eb_b" | "__eb_r" | "__eb_src" | "__eb_dst" | "__eb_len" | "__eb_tmp"
+            | "__eb_sign",
+        ) => {
+            if !(0..4).contains(&offset) {
+                return None;
+            }
+            true
+        }
+        Some(_) => false,
+    };
+    if index == "y" {
+        return match op {
+            "ldx" | "stx" if zp => Some(2),
+            "lda" | "sta" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp" | "ldx" => Some(3),
+            _ => None,
+        };
+    }
+    if index == "x"
+        && !matches!(
+            op,
+            "lda"
+                | "ldy"
+                | "sta"
+                | "sty"
+                | "adc"
+                | "sbc"
+                | "and"
+                | "ora"
+                | "eor"
+                | "cmp"
+                | "inc"
+                | "dec"
+                | "asl"
+                | "lsr"
+                | "rol"
+                | "ror"
+        )
+    {
+        return None;
+    }
+    Some(if zp { 2 } else { 3 })
+}
+
+/// Mirror the flat linker's CODE/RODATA placement without invoking an external
+/// assembler during C emission. The ROM starts on a 256-byte boundary. Object
+/// alignments fit in a byte, so their power-of-two boundaries divide that base.
+/// Other syntax fails closed; no code/data payload is silently omitted.
+pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
+    let mut segment = "";
+    let (mut code_size, mut rodata_size, mut rodata_align) = (0usize, 0usize, 1usize);
+    for line in text.lines() {
+        let line = line.split(';').next()?.trim();
+        if let Some(name) = line.strip_prefix(".segment ") {
+            segment = name;
+            continue;
+        }
+        if !matches!(segment, "\"CODE\"" | "\"RODATA\"") {
+            continue;
+        }
+        if line.is_empty() || line.ends_with(':') || line.starts_with(".export ") {
+            continue;
+        }
+        if segment == "\"CODE\"" {
+            code_size += instruction_bytes(line)?;
+            continue;
+        }
+        if let Some(n) = line.strip_prefix(".align ") {
+            let n = n.parse::<usize>().ok()?;
+            if !n.is_power_of_two() || n > 256 {
+                return None;
+            }
+            rodata_size = rodata_size.next_multiple_of(n);
+            rodata_align = rodata_align.max(n);
+        } else if let Some(values) = line.strip_prefix(".byte ") {
+            rodata_size += values.split(',').count();
+        } else if let Some(values) = line.strip_prefix(".word ") {
+            rodata_size += 2 * values.split(',').count();
+        } else {
+            return None;
+        }
+    }
+    Some((
+        code_size,
+        code_size.next_multiple_of(rodata_align) + rodata_size,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instruction_bytes;
+    #[test]
+    fn indexed_numeric_and_scratch_modes_use_native_widths() {
+        for address in ["128", "$80", "$0080+0", "127+1", "__eb_a"] {
+            for op in ["lda", "sta", "adc", "sbc", "and", "ora", "eor", "cmp"] {
+                assert_eq!(instruction_bytes(&format!("{op} {address},y")), Some(3));
+                assert_eq!(instruction_bytes(&format!("{op} {address},x")), Some(2));
+            }
+            for op in ["ldx", "stx"] {
+                assert_eq!(instruction_bytes(&format!("{op} {address},y")), Some(2));
+            }
+        }
+        assert_eq!(instruction_bytes("lda 256,x"), Some(3));
+        assert_eq!(instruction_bytes("lda $00ff+1"), Some(3));
+        assert_eq!(instruction_bytes("lda $0100-1"), Some(2));
+        assert_eq!(instruction_bytes("lda __eb_a+256"), None);
+        assert_eq!(instruction_bytes("ldx 256,y"), Some(3));
+        assert_eq!(instruction_bytes("lda (__eb_src),y"), Some(2));
+        assert_eq!(instruction_bytes("jmp (__eb_dst)"), Some(3));
+        assert_eq!(instruction_bytes("asl 128,y"), None);
+    }
+}

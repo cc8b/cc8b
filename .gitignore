@@ -1,0 +1,23 @@
+# Local build products, archived experiments, and editor files
+/build/
+/attic/
+/emulator
+.vscode/
+.cursor/
+dev_logs/
+**/target/
+.DS_Store
+__pycache__/
+*.py[cod]
+*.o
+*.log
+*.prg
+*.bin
+
+# Program archives, disassembly and listing indexes are generated locally.
+*.zip
+*.rom
+*.lst
+
+# Optional independent checkout. Never stage a nested repository or its files.
+/ports

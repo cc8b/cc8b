@@ -1,0 +1,4 @@
+interface:
+  display_name: "Port to Commander X16"
+  short_description: "Port cc8b C to the X16 and verify native PRG builds"
+  default_prompt: "Use $port-x16 to assess this program, check the C against the original CPU, and verify a native Commander X16 port."

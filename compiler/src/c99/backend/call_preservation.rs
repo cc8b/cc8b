@@ -1,0 +1,208 @@
+//! Selected native bodies determine which CPU bytes a caller may keep.
+//! Work in reverse activation order, so every summary describes the callee
+//! that will actually ship, including its own new register allocations.
+//! Later outlining only moves unchanged instruction sequences into leaves
+//! and replaces JSR/RTS pairs by equivalent tail jumps.
+use super::*;
+use crate::machine::{Flow, MemoryEffect, StateSet};
+use register_alloc::{Facts, Location};
+use register_liveness::{Analysis, CallSummary};
+
+fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
+    let mut preserved = StateSet::A | StateSet::X | StateSet::Y;
+    let mut isolated = true;
+    for effect in &live.effects {
+        // Count even writes on alternative exits and instructions following
+        // conditional branches. Missing targets or syntax invalidate all facts.
+        if !effect.known {
+            return CallSummary::default();
+        }
+        preserved = preserved.without(effect.writes);
+        isolated &= if effect.flow == Flow::Call {
+            effect.isolated_call
+        } else if matches!(
+            effect.memory,
+            MemoryEffect::None | MemoryEffect::Stack { .. }
+        ) {
+            true
+        } else {
+            match facts.location(
+                &effect.operand,
+                register_alloc::memory_writes(effect.opcode),
+            ) {
+                Some(Location::Frame(byte)) => byte >= base,
+                Some(Location::Other) => true,
+                None => false,
+            }
+        };
+    }
+    CallSummary {
+        preserved,
+        isolated,
+    }
+}
+
+pub(super) fn optimize(
+    program: &Program,
+    frames: &[Frame],
+    order: &[usize],
+    inputs: &BTreeMap<String, StateSet>,
+    bodies: &mut [selection::Candidate],
+) -> bool {
+    let mut changed = false;
+    let mut summaries = BTreeMap::new();
+    for &id in order.iter().rev() {
+        let f = &program.functions[id];
+        let frame = &frames[id];
+        let body = &mut bodies[id];
+        let name = format!("__eb_fn_{}", f.name);
+        let Some(start) = body.text.find(&format!("{name}:\n")) else {
+            continue;
+        };
+        let analyze = |lines: &[String]| {
+            register_liveness::analyze_with_calls(
+                lines,
+                &body.switches.edges,
+                inputs,
+                &summaries,
+                abi::return_live(program, f),
+            )
+        };
+        let original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
+        let mut live = analyze(&original);
+        if live
+            .effects
+            .iter()
+            .any(|e| e.flow == Flow::Call && e.writes != StateSet::ALL)
+        {
+            let private =
+                register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
+            let mut lines = original.clone();
+            // Recompute liveness after every rewrite. No memory value or
+            // flag relation crosses a call. Private snapshot allocation also
+            // needs independent evidence of a disjoint activation.
+            let update = |next: Vec<String>, live: &mut Analysis, lines: &mut Vec<String>| {
+                let text = peephole::optimize(&next.join("\n"), f, frame, &body.switches.edges);
+                *lines = text.lines().map(str::to_owned).collect();
+                *live = analyze(lines);
+            };
+            let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
+            if promoted.stats.bytes_promoted != 0 {
+                update(promoted.lines, &mut live, &mut lines);
+            }
+            let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
+            if allocated.stats.allocated_ranges != 0 {
+                update(allocated.lines, &mut live, &mut lines);
+            }
+            let constants = register_constants::optimize(&lines, &live);
+            if constants.stats.bytes_saved != 0 {
+                update(constants.lines, &mut live, &mut lines);
+            }
+            if lines != original {
+                let before = body.bytes();
+                let previous = body.text.split_off(start);
+                body.text.push_str(&lines.join("\n"));
+                body.text.push('\n');
+                match (before, body.bytes()) {
+                    (Some(old), Some(new)) if new < old => {
+                        body.text.insert_str(
+                            start,
+                            &format!(
+                                "; call-preservation {}: {} bytes saved before outlining\n",
+                                f.name,
+                                old - new
+                            ),
+                        );
+                        changed = true;
+                    }
+                    _ => {
+                        body.text.truncate(start);
+                        body.text.push_str(&previous);
+                        live = analyze(&original);
+                    }
+                }
+            }
+        }
+        let summary = summarize(&live, &Facts::new(program, f, frame), frame.base);
+        summaries.insert(name, summary);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analysis(source: &str, calls: &BTreeMap<String, CallSummary>) -> Analysis {
+        register_liveness::analyze_with_calls(
+            &source.lines().map(str::to_owned).collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            &BTreeMap::from([("leaf".into(), StateSet::A | StateSet::D)]),
+            calls,
+            StateSet::A,
+        )
+    }
+
+    fn summary(source: &str, calls: &BTreeMap<String, CallSummary>) -> CallSummary {
+        let p = crate::c99::compile("void entry(void){}", &[], &["entry".into()], false).unwrap();
+        let frame = Frame {
+            base: 8,
+            size: 4,
+            ..Frame::default()
+        };
+        summarize(
+            &analysis(source, calls),
+            &Facts::new(&p, &p.functions[0], &frame),
+            frame.base,
+        )
+    }
+
+    #[test]
+    fn alternative_exits_nested_calls_and_abi_reads_constrain_live_registers() {
+        let leaf = summary("bne other\nrts\nother:\niny\nrts", &BTreeMap::new());
+        assert_eq!(leaf.preserved, StateSet::A | StateSet::X);
+        assert!(leaf.isolated);
+        let calls = BTreeMap::from([("leaf".into(), leaf)]);
+        let middle = summary("jsr leaf\nlda #5\nrts", &calls);
+        assert_eq!(middle.preserved, StateSet::X);
+        assert!(middle.isolated);
+        let live = analysis("jsr leaf\ntxa\nrts", &calls);
+        assert_eq!(
+            live.live_in[0],
+            StateSet::A | StateSet::X | StateSet::SP | StateSet::D
+        );
+        assert!(live.effects[0].barrier);
+        assert_eq!(live.effects[0].memory, MemoryEffect::Unknown);
+        assert_eq!(
+            live.effects[0].writes,
+            StateSet::ALL.without(StateSet::A | StateSet::X)
+        );
+    }
+
+    #[test]
+    fn unknown_control_or_helpers_and_possible_ancestor_aliases_fail_closed() {
+        for source in [
+            "jsr helper\nrts",
+            "jmp missing",
+            "jmp (__eb_dst)",
+            ".byte $99\nrts",
+        ] {
+            let effects = summary(source, &BTreeMap::new());
+            assert_eq!(effects.preserved, StateSet::EMPTY, "{source}");
+            assert!(!effects.isolated, "{source}");
+        }
+        for source in [
+            "sta (__eb_dst),y",
+            "sta $0200",
+            "sta __eb_frames+7",
+            "lda __eb_frames+12",
+        ] {
+            let effects = summary(&format!("{source}\nrts"), &BTreeMap::new());
+            assert!(effects.preserved.intersects(StateSet::X), "{source}");
+            assert!(!effects.isolated, "{source}");
+            let outer = summary("jsr leaf\nrts", &BTreeMap::from([("leaf".into(), effects)]));
+            assert!(!outer.isolated);
+        }
+        assert!(summary("sta __eb_frames+8\nrts", &BTreeMap::new()).isolated);
+    }
+}

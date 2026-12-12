@@ -1,0 +1,2700 @@
+//! Native Z80 lowering for the memory-aware C IR.
+//!
+//! The initial ABI uses static argument/result records and an overlaid acyclic
+//! call-frame arena. Ordinary C snapshots are explicit; no CPU interpreter or
+//! executable source ROM is emitted. Assembly uses documented Z80 instructions.
+use crate::c99::{ir::*, verify};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+#[path = "backend/abi.rs"]
+mod abi;
+#[path = "backend/cast.rs"]
+mod cast;
+#[path = "backend/layout.rs"]
+mod layout;
+#[path = "backend/machine.rs"]
+mod machine;
+#[path = "backend/private.rs"]
+mod private;
+#[path = "backend/rotate.rs"]
+mod rotate;
+#[path = "backend/switch.rs"]
+mod switch;
+use layout::{Frame, Known};
+
+fn expression(name: &str, offset: i16) -> String {
+    if offset == 0 {
+        name.into()
+    } else {
+        format!("{name}{offset:+}")
+    }
+}
+fn plus(name: &str, byte: usize) -> String {
+    if byte == 0 {
+        name.into()
+    } else {
+        format!("{name}+{byte}")
+    }
+}
+fn object_data(out: &mut String, object: &Object, program: &Program) {
+    let reloc: BTreeMap<_, _> = object
+        .relocations
+        .iter()
+        .map(|r| (usize::from(r.offset), r))
+        .collect();
+    let mut at = 0;
+    while at < object.data.len() {
+        if let Some(r) = reloc.get(&at) {
+            writeln!(
+                out,
+                "    dw {}",
+                expression(&layout::global(program, &r.symbol), r.addend)
+            )
+            .unwrap();
+            at += 2;
+        } else {
+            let start = at;
+            at += 1;
+            while at < object.data.len() && at - start < 16 && !reloc.contains_key(&at) {
+                at += 1;
+            }
+            writeln!(
+                out,
+                "    db {}",
+                object.data[start..at]
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Emit complete Pasmo assembly with explicit image and RAM boundary symbols.
+/// The linker separates the appended initialized-RAM image from ROM bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct EmitOptions {
+    pub register_abi: bool,
+    pub cfg_registers: bool,
+    pub private_locals: bool,
+    pub register_arithmetic: bool,
+    pub instruction_combine: bool,
+    pub copy_coalescing: bool,
+    pub address_retention: bool,
+    pub memory_updates: bool,
+    pub rotate_fusion: bool,
+    pub branch_fusion: bool,
+    pub global_reuse: bool,
+    pub variable_shifts: bool,
+    pub expression_reuse: bool,
+    pub aggregate_isolation: bool,
+    pub spill_promotion: bool,
+    pub spill_webs: bool,
+    pub indexed_addressing: bool,
+    pub indexed_trials: bool,
+    pub switch_tables: bool,
+    pub aggregate_returns: bool,
+    pub word_promotion: bool,
+    pub flag_reuse: bool,
+    pub call_preservation: bool,
+}
+impl Default for EmitOptions {
+    fn default() -> Self {
+        Self::for_optimization(true)
+    }
+}
+
+impl EmitOptions {
+    /// Common O0/O1 presets for the compiler driver and interactive tools.
+    /// O0 still runs required storage allocation and local cleanup.
+    pub fn for_optimization(enabled: bool) -> Self {
+        Self {
+            register_abi: enabled,
+            cfg_registers: enabled,
+            private_locals: enabled,
+            register_arithmetic: enabled,
+            instruction_combine: enabled,
+            copy_coalescing: enabled,
+            address_retention: enabled,
+            memory_updates: enabled,
+            rotate_fusion: enabled,
+            branch_fusion: enabled,
+            global_reuse: enabled,
+            variable_shifts: enabled,
+            expression_reuse: enabled,
+            aggregate_isolation: enabled,
+            spill_promotion: enabled,
+            spill_webs: enabled,
+            indexed_addressing: enabled,
+            indexed_trials: enabled,
+            switch_tables: enabled,
+            aggregate_returns: enabled,
+            word_promotion: enabled,
+            flag_reuse: enabled,
+            call_preservation: enabled,
+        }
+    }
+}
+
+pub fn emit(program: &Program) -> Result<String, String> {
+    emit_with_options(program, EmitOptions::default())
+}
+
+pub fn emit_with_options(program: &Program, options: EmitOptions) -> Result<String, String> {
+    Ok(emit_with_layout(program, options)?.assembly)
+}
+
+/// Keep the winning layout so tools can report the actual selected frames.
+pub fn emit_with_layout(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    verify::verify(program)?;
+    if options.switch_tables
+        && program.functions.iter().any(|function| {
+            function
+                .instructions
+                .iter()
+                .filter(|inst| matches!(inst, Inst::Binary { op: Binary::Eq, .. }))
+                .count()
+                >= 8
+        })
+    {
+        let mut baseline_options = options;
+        baseline_options.switch_tables = false;
+        let baseline = emit_abi_selected(program, baseline_options)?;
+        let candidate = emit_abi_selected(program, options)?;
+        if matches!((candidate.cost(), baseline.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+        {
+            return Ok(candidate);
+        }
+        return Ok(baseline);
+    }
+    emit_abi_selected(program, options)
+}
+
+fn emit_abi_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    if options.aggregate_returns
+        && options.register_abi
+        && program.functions.iter().any(|function| {
+            function
+                .return_type
+                .is_some_and(|ty| matches!(ty.size, 3 | 5 | 6 | 7))
+                && abi::private_function(program, function)
+        })
+    {
+        let mut baseline_options = options;
+        baseline_options.aggregate_returns = false;
+        let baseline = emit_layout_selected(program, baseline_options)?;
+        let candidate = emit_layout_selected(program, options)?;
+        if matches!((candidate.cost(), baseline.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+        {
+            return Ok(candidate);
+        }
+        return Ok(baseline);
+    }
+    emit_layout_selected(program, options)
+}
+
+fn emit_layout_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    if options.aggregate_isolation
+        && program
+            .functions
+            .iter()
+            .any(|function| function.values.iter().any(|ty| ty.size > 4))
+    {
+        // Separating bulk buffers can improve scalar allocation, but different
+        // frame offsets can also change native instruction selection. Compare
+        // complete emitted images, including all other enabled optimizations.
+        let mut baseline_options = options;
+        baseline_options.aggregate_isolation = false;
+        let baseline = emit_selected(program, baseline_options)?;
+        let candidate = emit_selected(program, options)?;
+        if matches!((candidate.cost(), baseline.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+        {
+            return Ok(candidate);
+        }
+        return Ok(baseline);
+    }
+    emit_selected(program, options)
+}
+
+fn emit_selected(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    let mut selected = program.clone();
+    let mut emitted = emit_native(&selected, options)?;
+    // Select each pass against the previously accepted program. Rejection of
+    // expression reuse must not discard profitable global-load reuse.
+    for (enabled, optimize) in [
+        (
+            options.global_reuse,
+            super::globals::optimize as fn(&Program) -> Program,
+        ),
+        (
+            options.expression_reuse,
+            super::cse::optimize as fn(&Program) -> Program,
+        ),
+    ] {
+        if enabled {
+            let candidate = optimize(&selected);
+            let operations = |program: &Program| {
+                program
+                    .functions
+                    .iter()
+                    .flat_map(|f| &f.instructions)
+                    .filter(|inst| !matches!(inst, Inst::Copy { .. }))
+                    .count()
+            };
+            if operations(&candidate) < operations(&selected) {
+                verify::verify(&candidate)?;
+                (selected, emitted) = select_rewrites(selected, candidate, emitted, options)?;
+            }
+        }
+    }
+    Ok(emitted)
+}
+
+/// Keep rewrites only when their final native code and shared RAM do not grow.
+/// A long-lived captured value can increase register pressure, so judging IR
+/// instruction count alone would make a nominal optimization grow the binary.
+fn select_rewrites(
+    original: Program,
+    mut optimized: Program,
+    baseline: NativeOutput,
+    options: EmitOptions,
+) -> Result<(Program, NativeOutput), String> {
+    let Some(old_sizes) = baseline.function_code_sizes() else {
+        return Ok((original, baseline));
+    };
+    // Revert growing functions independently, then relower to account for
+    // shared helper and overlaid frame interactions.
+    for _ in 0..3 {
+        let candidate = emit_native(&optimized, options)?;
+        let Some(new_sizes) = candidate.function_code_sizes() else {
+            return Ok((original, baseline));
+        };
+        let mut reverted = false;
+        for (function, old) in optimized.functions.iter_mut().zip(&original.functions) {
+            let grows = new_sizes
+                .get(&function.name)
+                .zip(old_sizes.get(&function.name))
+                .is_none_or(|(new, old)| new > old);
+            if grows {
+                *function = old.clone();
+                reverted = true;
+            }
+        }
+        if reverted {
+            continue;
+        }
+        // Disjoint call paths share the arena: a larger individual frame may
+        // cost no resident RAM. Prune it only when the complete arena grows.
+        let ram_grows = match (candidate.cost(), baseline.cost()) {
+            (Some((_, ram)), Some((_, old_ram))) => ram > old_ram,
+            _ => return Ok((original, baseline)),
+        };
+        if ram_grows {
+            for (function, old) in optimized.functions.iter_mut().zip(&original.functions) {
+                if candidate
+                    .frames
+                    .get(&function.name)
+                    .zip(baseline.frames.get(&function.name))
+                    .is_none_or(|(new, old)| new > old)
+                {
+                    *function = old.clone();
+                    reverted = true;
+                }
+            }
+            if reverted {
+                continue;
+            }
+        }
+        if matches!((candidate.cost(), baseline.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+        {
+            return Ok((optimized, candidate));
+        }
+        break;
+    }
+    Ok((original, baseline))
+}
+
+/// Pasmo source and static storage selected for this particular program.
+pub struct NativeOutput {
+    pub assembly: String,
+    /// Disjoint call paths can share frame storage. Do not sum these sizes.
+    pub frames: BTreeMap<String, usize>,
+    /// Initialized and zero-filled storage, including frames but excluding stack.
+    pub ram_bytes: usize,
+}
+
+impl NativeOutput {
+    fn code(&self) -> Option<&str> {
+        Some(
+            self.assembly
+                .split_once("__cc8b_code_start:\n")?
+                .1
+                .split_once("__cc8b_code_end:\n")?
+                .0,
+        )
+    }
+
+    /// Includes switch tables, arithmetic helpers and contract traps.
+    pub fn code_bytes(&self) -> Option<usize> {
+        machine::encoded_bytes(self.code()?)
+    }
+
+    fn cost(&self) -> Option<(usize, usize)> {
+        Some((self.code_bytes()?, self.ram_bytes))
+    }
+
+    /// Charge each table to its owner. Shared helpers belong only to CODE.
+    pub fn function_code_sizes(&self) -> Option<BTreeMap<String, usize>> {
+        let code = self.code()?;
+        let mut functions = BTreeMap::<String, String>::new();
+        let mut current = None;
+        for line in code.lines() {
+            if let Some(name) = line
+                .strip_prefix("__eb_fn_")
+                .and_then(|label| label.strip_suffix(':'))
+            {
+                current = Some(name.to_owned());
+            } else if let Some(name) = line
+                .strip_prefix("__eb_z80_switch_table_")
+                .and_then(|label| label.strip_suffix(':'))
+                .and_then(|label| label.rsplit_once('_'))
+                .map(|(function, _)| function)
+            {
+                // Tables live after the function bodies but remain part of their
+                // owning function's native cost, including IR rewrite selection.
+                current = Some(name.to_owned());
+            } else if (line.starts_with("__eb_z80_") || line.starts_with("__eb_contract_fail:"))
+                && line.ends_with(':')
+            {
+                // Shared arithmetic/trap bodies are charged by the whole-image
+                // guard, never accidentally appended to the final C function.
+                current = None;
+            }
+            if let Some(name) = &current {
+                let body = functions.entry(name.clone()).or_default();
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        functions
+            .into_iter()
+            .map(|(name, code)| Some((name, machine::encoded_bytes(&code)?)))
+            .collect()
+    }
+}
+
+fn emit_native(program: &Program, options: EmitOptions) -> Result<NativeOutput, String> {
+    let coalesced = options
+        .copy_coalescing
+        .then(|| super::copy::optimize(program));
+    let program = coalesced.as_ref().unwrap_or(program);
+    verify::verify(program)?;
+    let forward_copies = if options.copy_coalescing {
+        super::copy::forward_plans(program)
+    } else {
+        BTreeMap::new()
+    };
+    let bounded_writes = if options.address_retention || options.spill_promotion {
+        super::copy::bounded_writes(program)
+    } else {
+        BTreeSet::new()
+    };
+    let abis = abi::plan_with_aggregates(program, options.register_abi, options.aggregate_returns);
+    let stack = layout::stack_required(program)?;
+    let mut frames = layout::frames_with_aggregate_isolation(program, options.aggregate_isolation)?;
+    let mut out=String::from("; Generated by cc8b: native Z80, byte/word/32-bit C; static nonrecursive ABI.\n; All registers and flags are caller-clobbered. Initialize DATA and BSS before entry.\n");
+    writeln!(
+        out,
+        "__cc8b_stack_required equ {stack}\n__cc8b_stack_caller_allowance equ 16"
+    )
+    .unwrap();
+    let mut ram = 0x200usize;
+    let data_origin = ram;
+    let initialized: Vec<_> = program
+        .objects
+        .iter()
+        .filter(|o| !o.read_only && (o.data.iter().any(|&b| b != 0) || !o.relocations.is_empty()))
+        .collect();
+    for o in &initialized {
+        ram = layout::align(ram, usize::from(o.alignment));
+        writeln!(out, "{} equ {ram}", layout::global(program, &o.name)).unwrap();
+        ram += o.data.len();
+    }
+    let data_end = ram;
+    let bss_origin = ram;
+    for o in program
+        .objects
+        .iter()
+        .filter(|o| !o.read_only && o.data.iter().all(|&b| b == 0) && o.relocations.is_empty())
+    {
+        ram = layout::align(ram, usize::from(o.alignment));
+        writeln!(out, "{} equ {ram}", layout::global(program, &o.name)).unwrap();
+        ram += o.data.len();
+    }
+    ram = layout::align(ram, layout::arena_alignment(program));
+    let arena = ram;
+    let mut arena_size = 0;
+    for (f, frame) in program.functions.iter().zip(&mut frames) {
+        frame.base += arena;
+        arena_size = arena_size.max(frame.base - arena + frame.size);
+        for (id, &at) in frame.locals.iter().enumerate() {
+            writeln!(out, "{} equ {}", layout::local(f, id), frame.base + at).unwrap();
+        }
+        for (id, at) in frame.values.iter().enumerate() {
+            if let Some(at) = at {
+                writeln!(out, "{} equ {}", layout::value(f, id), frame.base + at).unwrap();
+            }
+        }
+        for (i, &local) in f.params.iter().enumerate() {
+            writeln!(
+                out,
+                "__eb_arg_{}_{i} equ {}",
+                f.name,
+                frame.base + frame.locals[local]
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            "__eb_result_{} equ {}",
+            f.name,
+            frame.base + frame.result
+        )
+        .unwrap();
+    }
+    ram += arena_size;
+    let math = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.instructions)
+        .any(|i| {
+            matches!(
+                i,
+                Inst::WideningMul { .. }
+                    | Inst::Binary {
+                        op: Binary::Mul | Binary::Div | Binary::Mod,
+                        ..
+                    }
+            )
+        });
+    if math {
+        for name in ["__eb_math_l", "__eb_math_r", "__eb_math_q"] {
+            writeln!(out, "{name} equ {ram}").unwrap();
+            ram += 4;
+        }
+        for name in ["__eb_math_sign_q", "__eb_math_sign_r"] {
+            writeln!(out, "{name} equ {ram}").unwrap();
+            ram += 1;
+        }
+    }
+    let traps = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.instructions)
+        .any(|i| matches!(i, Inst::Guard { .. } | Inst::Trap { .. }));
+    if traps {
+        writeln!(out, "__eb_contract_site equ {ram}").unwrap();
+        ram += 2;
+    }
+    if ram >= 0xff00 {
+        return Err(format!(
+            "Z80 static RAM layout does not fit: {} bytes",
+            ram - 0x200
+        ));
+    }
+    let origin = layout::align(ram, 256);
+    writeln!(out,"__cc8b_ram_origin equ 512\n__cc8b_ram_end equ {ram}\n__cc8b_data_origin equ {data_origin}\n__cc8b_data_end equ {data_end}\n__cc8b_bss_origin equ {bss_origin}\n__cc8b_bss_end equ {ram}\n    org {origin}\n__cc8b_code_start:").unwrap();
+    let names: HashMap<_, _> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let mut needed = BTreeSet::new();
+    let mut dispatch_tables = String::new();
+    // A caller may use only facts from each callee's final selected body.
+    // Emit in dependency order but keep the original binary layout below.
+    let (graph, order) = layout::call_order(program)?;
+    let mut preserved = vec![BTreeSet::new(); program.functions.len()];
+    let mut bodies = vec![(String::new(), String::new()); program.functions.len()];
+    for id in order {
+        let f = &program.functions[id];
+        let mut private_values: BTreeMap<String, (usize, usize)> = frames[id]
+            .values
+            .iter()
+            .enumerate()
+            .filter_map(|(value, slot)| {
+                slot.map(|at| {
+                    (
+                        layout::value(f, value),
+                        (frames[id].base + at, usize::from(f.values[value].size)),
+                    )
+                })
+            })
+            .collect();
+        let safe_locals = private::locals(f, &frames[id], abi::private_function(program, f));
+        for &local in &abis[id].private_parameters {
+            // An unbounded local-derived read can also observe neighboring
+            // parameter records. Apply the same proof to the older ABI pass.
+            if !safe_locals.contains(&local) {
+                continue;
+            }
+            private_values.insert(
+                layout::local(f, local),
+                (
+                    frames[id].base + frames[id].locals[local],
+                    usize::from(f.locals[local].size),
+                ),
+            );
+        }
+        if options.private_locals {
+            for local in safe_locals {
+                private_values.insert(
+                    layout::local(f, local),
+                    (
+                        frames[id].base + frames[id].locals[local],
+                        usize::from(f.locals[local].size),
+                    ),
+                );
+            }
+        }
+        let pinned = verify::escaped_values(f)
+            .into_iter()
+            .map(|value| layout::value(f, value))
+            .collect();
+        let machine_options = machine::MachineOptions {
+            cfg_registers: options.cfg_registers,
+            instruction_combine: options.instruction_combine,
+            address_retention: options.address_retention,
+            memory_updates: options.memory_updates,
+            branch_fusion: options.branch_fusion,
+            spill_promotion: options.spill_promotion,
+            spill_webs: options.spill_webs,
+            indexed_addressing: options.indexed_addressing,
+            indexed_trials: options.indexed_trials,
+            word_promotion: options.word_promotion,
+            flag_reuse: options.flag_reuse,
+            isolated_frame: abi::private_function(program, f)
+                && private::isolated(f, &frames[id])
+                && bounded_writes.contains(&f.name),
+            return_registers: abis[id].return_registers(),
+            calls: graph[id]
+                .iter()
+                .map(|&callee| {
+                    (
+                        format!("__eb_fn_{}", program.functions[callee].name),
+                        machine::CallAbi {
+                            argument_registers: abis[callee].argument_registers(),
+                        },
+                    )
+                })
+                .collect(),
+            call_preserved: graph[id]
+                .iter()
+                .copied()
+                .filter(|&callee| !preserved[callee].is_empty())
+                .map(|callee| {
+                    (
+                        format!("__eb_fn_{}", program.functions[callee].name),
+                        preserved[callee].clone(),
+                    )
+                })
+                .collect(),
+        };
+        // Compare fully cleaned bodies under the same frame layout and ABI.
+        // Table dispatch clobbers HL/DE: a shorter dispatch can still lose once
+        // the arms have to reload a value formerly kept live in those pairs.
+        // Each candidate owns its helper set so rejected lowering cannot pull
+        // an otherwise unused arithmetic routine into the final image.
+        let emit_function = |switch_tables| -> Result<_, String> {
+            let mut helpers = BTreeSet::new();
+            let mut e = Emitter {
+                out: String::new(),
+                function: f,
+                frame: &frames[id],
+                program,
+                frames: &frames,
+                names: &names,
+                labels: 0,
+                helpers: &mut helpers,
+                abis: &abis,
+                abi: &abis[id],
+                register_abi: options.register_abi,
+                cfg_registers: options.cfg_registers,
+                register_arithmetic: options.register_arithmetic,
+                rotate_fusion: options.rotate_fusion,
+                variable_shifts: options.variable_shifts,
+                switch_tables,
+                forward_copies: forward_copies.get(&f.name),
+            };
+            let tables = e.function()?;
+            let body =
+                machine::clean_with_options(&e.out, &private_values, &pinned, &machine_options);
+            Ok((body, tables, helpers))
+        };
+        let candidate = emit_function(options.switch_tables)?;
+        let selected = if candidate.1.is_empty() {
+            candidate
+        } else {
+            let baseline = emit_function(false)?;
+            let candidate_bytes = machine::encoded_bytes(&candidate.0).and_then(|body| {
+                machine::encoded_bytes(&candidate.1).and_then(|tables| body.checked_add(tables))
+            });
+            if matches!((candidate_bytes, machine::encoded_bytes(&baseline.0)),
+                (Some(new), Some(old)) if new < old)
+            {
+                candidate
+            } else {
+                baseline
+            }
+        };
+        if options.call_preservation && options.cfg_registers {
+            let writes = machine::clobbered_registers(&selected.0, &machine_options);
+            preserved[id] = machine::PHYSICAL
+                .into_iter()
+                .filter(|&r| !writes.contains(r))
+                .map(str::to_owned)
+                .collect();
+        }
+        bodies[id] = (selected.0, selected.1);
+        needed.extend(selected.2);
+    }
+    for (body, tables) in bodies {
+        out.push_str(&body);
+        dispatch_tables.push_str(&tables);
+    }
+    emit_helpers(&mut out, &needed, options.register_arithmetic);
+    if traps {
+        out.push_str("__eb_contract_fail:\n    halt\n    jp __eb_contract_fail\n");
+    }
+    out.push_str(&dispatch_tables);
+    out.push_str("__cc8b_code_end:\n__cc8b_rodata_start:\n");
+    for o in program.objects.iter().filter(|o| o.read_only) {
+        if o.alignment > 1 {
+            writeln!(out, "    defs (0-$) & {},0", o.alignment - 1).unwrap();
+        }
+        writeln!(out, "{}:", layout::global(program, &o.name)).unwrap();
+        object_data(&mut out, o, program);
+    }
+    out.push_str("__cc8b_rodata_end:\n__cc8b_data_image_start:\n");
+    let mut pos = data_origin;
+    for o in initialized {
+        let next = layout::align(pos, usize::from(o.alignment));
+        if next > pos {
+            writeln!(out, "    defs {},0", next - pos).unwrap();
+        }
+        object_data(&mut out, o, program);
+        pos = next + o.data.len();
+    }
+    out.push_str("__cc8b_data_image_end:\n");
+    Ok(NativeOutput {
+        assembly: out,
+        ram_bytes: ram - data_origin,
+        frames: program
+            .functions
+            .iter()
+            .zip(&frames)
+            .map(|(function, frame)| (function.name.clone(), frame.size))
+            .collect(),
+    })
+}
+
+struct Emitter<'a> {
+    out: String,
+    function: &'a Function,
+    frame: &'a Frame,
+    program: &'a Program,
+    frames: &'a [Frame],
+    names: &'a HashMap<&'a str, usize>,
+    labels: usize,
+    helpers: &'a mut BTreeSet<(char, u16, bool)>,
+    abis: &'a [abi::FunctionAbi],
+    abi: &'a abi::FunctionAbi,
+    register_abi: bool,
+    cfg_registers: bool,
+    register_arithmetic: bool,
+    rotate_fusion: bool,
+    variable_shifts: bool,
+    switch_tables: bool,
+    forward_copies: Option<&'a super::copy::Plan>,
+}
+impl Emitter<'_> {
+    fn line(&mut self, op: &str, arg: impl AsRef<str>) {
+        writeln!(self.out, "    {op} {}", arg.as_ref()).unwrap();
+    }
+    fn label(&mut self, label: &str) {
+        writeln!(self.out, "{label}:").unwrap();
+    }
+    fn fresh(&mut self) -> String {
+        self.labels += 1;
+        format!("__eb_label_{}_z{}", self.function.name, self.labels)
+    }
+    fn block(&self, n: usize) -> String {
+        format!("__eb_label_{}_b{n}", self.function.name)
+    }
+    fn size(&self, v: usize) -> usize {
+        usize::from(self.function.values[v].size)
+    }
+    fn slot(&self, v: usize, byte: usize) -> String {
+        plus(&layout::value(self.function, v), byte)
+    }
+    fn immediate(&self, v: usize, byte: usize) -> Option<String> {
+        match &self.frame.known[v] {
+            Some(Known::Constant(n)) => Some(if byte < 4 {
+                ((n >> (byte * 8)) & 255).to_string()
+            } else {
+                "0".into()
+            }),
+            Some(Known::Address(name, offset)) => Some(if byte == 0 {
+                format!("LOW ({})", expression(name, *offset))
+            } else if byte == 1 {
+                format!("HIGH ({})", expression(name, *offset))
+            } else {
+                "0".into()
+            }),
+            None => None,
+        }
+    }
+    fn load_a(&mut self, v: usize, byte: usize) {
+        if let Some(value) = self.immediate(v, byte) {
+            self.line("ld", format!("a,{value}"));
+        } else {
+            self.line("ld", format!("a,({})", self.slot(v, byte)));
+        }
+    }
+    fn store_a(&mut self, v: usize, byte: usize) {
+        self.line("ld", format!("({}),a", self.slot(v, byte)));
+    }
+    fn load_pair(&mut self, v: usize, pair: &str) {
+        self.load_pair_at(v, pair, 0);
+    }
+    fn load_pair_at(&mut self, v: usize, pair: &str, byte: usize) {
+        match &self.frame.known[v] {
+            Some(Known::Constant(n)) => {
+                self.line("ld", format!("{pair},{}", (n >> (byte * 8)) & 65535))
+            }
+            Some(Known::Address(name, offset)) => self.line(
+                "ld",
+                format!(
+                    "{pair},{}",
+                    if byte == 0 {
+                        expression(name, *offset)
+                    } else {
+                        "0".into()
+                    }
+                ),
+            ),
+            None => self.line("ld", format!("{pair},({})", self.slot(v, byte))),
+        }
+    }
+    fn direct(&self, v: usize) -> Option<String> {
+        match &self.frame.known[v] {
+            Some(Known::Constant(n)) => Some((n & 65535).to_string()),
+            Some(Known::Address(name, offset)) => Some(expression(name, *offset)),
+            None => None,
+        }
+    }
+    fn value_to_memory(&mut self, v: usize, address: &str, size: usize) {
+        if size == 4 && address.starts_with(&self.slot(v, 0)) {
+            // Address-taken snapshots may overlap a destination. Capture both
+            // words before publishing either one in that exceptional case.
+            self.load_pair_at(v, "de", 0);
+            self.load_pair_at(v, "bc", 2);
+            self.line("ld", format!("({address}),de"));
+            self.line("ld", format!("({}),bc", plus(address, 2)));
+        } else if size == 2 || size == 4 {
+            for byte in (0..size).step_by(2) {
+                self.load_pair_at(v, "hl", byte);
+                self.line("ld", format!("({}),hl", plus(address, byte)));
+            }
+        } else if size > 4 && self.frame.known[v].is_none() {
+            self.line("ld", format!("hl,{}", self.slot(v, 0)));
+            self.line("ld", format!("de,{address}"));
+            self.line("ld", format!("bc,{size}"));
+            self.line("ldir", "");
+        } else {
+            for byte in 0..size {
+                self.load_a(v, byte);
+                self.line("ld", format!("({}),a", plus(address, byte)));
+            }
+        }
+    }
+    fn zero(&mut self, dst: usize) {
+        self.line("xor", "a");
+        for byte in 0..self.size(dst) {
+            self.store_a(dst, byte);
+        }
+    }
+    fn copy(&mut self, dst: usize, src: usize) {
+        if dst != src {
+            self.value_to_memory(src, &self.slot(dst, 0), self.size(dst));
+        }
+    }
+    fn test(&mut self, value: usize) {
+        if self.size(value) == 1 {
+            self.load_a(value, 0);
+            self.line("or", "a");
+        } else {
+            self.load_pair(value, "hl");
+            self.line("ld", "a,h");
+            self.line("or", "l");
+            if self.size(value) == 4 {
+                self.load_pair_at(value, "hl", 2);
+                self.line("or", "h");
+                self.line("or", "l");
+            }
+        }
+    }
+    fn boolean(&mut self, dst: usize) {
+        self.store_a(dst, 0);
+        if self.size(dst) > 1 {
+            self.line("ld", "a,0");
+            for byte in 1..self.size(dst) {
+                self.store_a(dst, byte);
+            }
+        }
+    }
+    fn normalize(&mut self, dst: usize, src: usize, invert: bool) {
+        self.test(src);
+        let end = self.fresh();
+        self.line("ld", format!("a,{}", u8::from(invert)));
+        self.line("jp", format!("z,{end}"));
+        self.line("ld", format!("a,{}", u8::from(!invert)));
+        self.label(&end);
+        self.boolean(dst);
+    }
+    fn load(&mut self, dst: usize, address: usize) {
+        let size = self.size(dst);
+        if let Some(address) = self.direct(address) {
+            if self.register_arithmetic && size == 4 {
+                // A DWORD load is one complete snapshot. Capture its low and
+                // high words before any destination write, including aliases.
+                self.line("ld", format!("hl,({address})"));
+                self.line("ld", format!("de,({})", plus(&address, 2)));
+                self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+                self.line("ld", format!("({}),de", self.slot(dst, 2)));
+            } else if size == 4 && address.starts_with(&self.slot(dst, 0)) {
+                self.line("ld", format!("de,({address})"));
+                self.line("ld", format!("bc,({})", plus(&address, 2)));
+                self.line("ld", format!("({}),de", self.slot(dst, 0)));
+                self.line("ld", format!("({}),bc", self.slot(dst, 2)));
+            } else if size == 2 || size == 4 {
+                for byte in (0..size).step_by(2) {
+                    self.line("ld", format!("hl,({})", plus(&address, byte)));
+                    self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+                }
+            } else if size > 4 {
+                self.line("ld", format!("hl,{address}"));
+                self.line("ld", format!("de,{}", self.slot(dst, 0)));
+                self.line("ld", format!("bc,{size}"));
+                self.line("ldir", "");
+            } else {
+                for byte in 0..size {
+                    self.line("ld", format!("a,({})", plus(&address, byte)));
+                    self.store_a(dst, byte);
+                }
+            }
+        } else {
+            self.load_pair(address, "hl");
+            if size > 4 {
+                self.line("ld", format!("de,{}", self.slot(dst, 0)));
+                self.line("ld", format!("bc,{size}"));
+                self.line("ldir", "");
+            } else if size == 2 || size == 4 {
+                for (byte, reg) in ["e", "d", "c", "b"].iter().take(size).enumerate() {
+                    self.line("ld", format!("{reg},(hl)"));
+                    if byte + 1 < size {
+                        self.line("inc", "hl");
+                    }
+                }
+                self.line("ld", format!("({}),de", self.slot(dst, 0)));
+                if size == 4 {
+                    self.line("ld", format!("({}),bc", self.slot(dst, 2)));
+                }
+            } else {
+                for byte in 0..size {
+                    self.line("ld", "a,(hl)");
+                    self.store_a(dst, byte);
+                    if byte + 1 < size {
+                        self.line("inc", "hl");
+                    }
+                }
+            }
+        }
+    }
+    fn store(&mut self, address: usize, src: usize) {
+        let size = self.size(src);
+        if let Some(address) = self.direct(address) {
+            self.value_to_memory(src, &address, size);
+        } else if size > 4 {
+            self.load_pair(address, "de");
+            self.line("ld", format!("hl,{}", self.slot(src, 0)));
+            self.line("ld", format!("bc,{size}"));
+            self.line("ldir", "");
+        } else if size == 2 || size == 4 {
+            self.load_pair(address, "hl");
+            self.load_pair(src, "de");
+            if size == 4 {
+                self.load_pair_at(src, "bc", 2);
+            }
+            for (byte, reg) in ["e", "d", "c", "b"].iter().take(size).enumerate() {
+                self.line("ld", format!("(hl),{reg}"));
+                if byte + 1 < size {
+                    self.line("inc", "hl");
+                }
+            }
+        } else {
+            self.load_pair(address, "hl");
+            for byte in 0..size {
+                self.load_a(src, byte);
+                self.line("ld", "(hl),a");
+                if byte + 1 < size {
+                    self.line("inc", "hl");
+                }
+            }
+        }
+    }
+    fn arithmetic(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize) {
+        let size = self.size(dst);
+        let mut lhs = lhs;
+        let mut rhs = rhs;
+        if matches!(op, Binary::Add | Binary::And | Binary::Or | Binary::Xor)
+            && self.frame.known[lhs].is_some()
+            && self.frame.known[rhs].is_none()
+        {
+            std::mem::swap(&mut lhs, &mut rhs);
+        }
+        if let Some(Known::Constant(n)) = self.frame.known[rhs] {
+            let mask = if size == 4 {
+                u32::MAX
+            } else {
+                (1u32 << (size * 8)) - 1
+            };
+            if n == 0 {
+                if op == Binary::And {
+                    self.zero(dst);
+                    return;
+                }
+                if matches!(op, Binary::Add | Binary::Sub | Binary::Or | Binary::Xor) {
+                    self.copy(dst, lhs);
+                    return;
+                }
+            }
+            if n == mask && op == Binary::And {
+                self.copy(dst, lhs);
+                return;
+            }
+            if n == mask && op == Binary::Or {
+                self.line("ld", "a,255");
+                for byte in 0..size {
+                    self.store_a(dst, byte);
+                }
+                return;
+            }
+            if size == 2 && matches!(op, Binary::Add | Binary::Sub) {
+                let delta = if op == Binary::Add {
+                    n as i16
+                } else {
+                    (n as i16).wrapping_neg()
+                };
+                if (-3..=3).contains(&delta) {
+                    self.load_pair(lhs, "hl");
+                    for _ in 0..delta.unsigned_abs() {
+                        self.line(if delta > 0 { "inc" } else { "dec" }, "hl");
+                    }
+                    self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+                    return;
+                }
+            }
+        }
+        if matches!(size, 2 | 4) && matches!(op, Binary::Add | Binary::Sub) {
+            for byte in (0..size).step_by(2) {
+                self.load_pair_at(lhs, "hl", byte);
+                self.load_pair_at(rhs, "de", byte);
+                if op == Binary::Add {
+                    self.line(if byte == 0 { "add" } else { "adc" }, "hl,de");
+                } else {
+                    if byte == 0 {
+                        self.line("or", "a");
+                    }
+                    self.line("sbc", "hl,de");
+                }
+                self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+            }
+            return;
+        }
+        for byte in 0..size {
+            if let Some(Known::Constant(n)) = self.frame.known[rhs] {
+                let n = (n >> (byte * 8)) & 255;
+                if (op == Binary::And && n == 0) || (op == Binary::Or && n == 255) {
+                    self.line("ld", format!("a,{n}"));
+                    self.store_a(dst, byte);
+                    continue;
+                }
+                if (op == Binary::And && n == 255)
+                    || (matches!(op, Binary::Or | Binary::Xor) && n == 0)
+                {
+                    self.load_a(lhs, byte);
+                    self.store_a(dst, byte);
+                    continue;
+                }
+                if op == Binary::Xor && n == 255 {
+                    self.load_a(lhs, byte);
+                    self.line("cpl", "");
+                    self.store_a(dst, byte);
+                    continue;
+                }
+            }
+            let rhs_operand = if let Some(value) = self.immediate(rhs, byte) {
+                value
+            } else {
+                self.load_a(rhs, byte);
+                self.line("ld", "c,a");
+                "c".into()
+            };
+            self.load_a(lhs, byte);
+            match op {
+                Binary::Add => self.line(
+                    if byte == 0 { "add" } else { "adc" },
+                    format!("a,{rhs_operand}"),
+                ),
+                Binary::Sub => {
+                    if byte == 0 {
+                        self.line("sub", rhs_operand)
+                    } else {
+                        self.line("sbc", format!("a,{rhs_operand}"))
+                    }
+                }
+                Binary::And => self.line("and", rhs_operand),
+                Binary::Or => self.line("or", rhs_operand),
+                Binary::Xor => self.line("xor", rhs_operand),
+                _ => unreachable!(),
+            }
+            self.store_a(dst, byte);
+        }
+    }
+    fn compare(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize) {
+        if matches!(op, Binary::Eq | Binary::Ne) {
+            let other = if self.frame.known[lhs] == Some(Known::Constant(0)) {
+                Some(rhs)
+            } else if self.frame.known[rhs] == Some(Known::Constant(0)) {
+                Some(lhs)
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                self.normalize(dst, other, op == Binary::Eq);
+                return;
+            }
+        }
+        let yes = self.fresh();
+        let no = self.fresh();
+        let end = self.fresh();
+        let size = self.size(lhs);
+        let less = if matches!(op, Binary::Lt | Binary::Le | Binary::Ne) {
+            &yes
+        } else {
+            &no
+        };
+        let greater = if matches!(op, Binary::Gt | Binary::Ge | Binary::Ne) {
+            &yes
+        } else {
+            &no
+        };
+        if size == 2 {
+            self.load_pair(lhs, "hl");
+            self.load_pair(rhs, "de");
+            if self.function.values[lhs].signed {
+                self.line("ld", "a,h");
+                self.line("xor", "128");
+                self.line("ld", "h,a");
+                self.line("ld", "a,d");
+                self.line("xor", "128");
+                self.line("ld", "d,a");
+            }
+            self.line("or", "a");
+            self.line("sbc", "hl,de");
+            self.line("jp", format!("c,{less}"));
+            self.line("jp", format!("nz,{greater}"));
+        } else {
+            for byte in (0..size).rev() {
+                self.load_a(rhs, byte);
+                if byte + 1 == size && self.function.values[lhs].signed {
+                    self.line("xor", "128");
+                }
+                self.line("ld", "c,a");
+                self.load_a(lhs, byte);
+                if byte + 1 == size && self.function.values[lhs].signed {
+                    self.line("xor", "128");
+                }
+                self.line("cp", "c");
+                self.line("jp", format!("c,{less}"));
+                self.line("jp", format!("nz,{greater}"));
+            }
+        }
+        self.line(
+            "jp",
+            if matches!(op, Binary::Eq | Binary::Le | Binary::Ge) {
+                &yes
+            } else {
+                &no
+            },
+        );
+        self.label(&yes);
+        self.line("ld", "a,1");
+        self.line("jp", &end);
+        self.label(&no);
+        self.line("xor", "a");
+        self.label(&end);
+        self.boolean(dst);
+    }
+    fn compare_branch(&mut self, op: Binary, lhs: usize, rhs: usize, yes: &str, no: &str) {
+        if matches!(op, Binary::Eq | Binary::Ne) {
+            let other = if self.frame.known[lhs] == Some(Known::Constant(0)) {
+                Some(rhs)
+            } else if self.frame.known[rhs] == Some(Known::Constant(0)) {
+                Some(lhs)
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                self.test(other);
+                self.line(
+                    "jp",
+                    format!("{},{yes}", if op == Binary::Eq { "z" } else { "nz" }),
+                );
+                self.line("jp", no);
+                return;
+            }
+        }
+        let less = if matches!(op, Binary::Lt | Binary::Le | Binary::Ne) {
+            yes
+        } else {
+            no
+        };
+        let greater = if matches!(op, Binary::Gt | Binary::Ge | Binary::Ne) {
+            yes
+        } else {
+            no
+        };
+        let equal = if matches!(op, Binary::Eq | Binary::Le | Binary::Ge) {
+            yes
+        } else {
+            no
+        };
+        let size = self.size(lhs);
+        if size == 2 {
+            self.load_pair(lhs, "hl");
+            self.load_pair(rhs, "de");
+            if self.function.values[lhs].signed && !matches!(op, Binary::Eq | Binary::Ne) {
+                self.line("ld", "a,h");
+                self.line("xor", "128");
+                self.line("ld", "h,a");
+                self.line("ld", "a,d");
+                self.line("xor", "128");
+                self.line("ld", "d,a");
+            }
+            self.line("or", "a");
+            self.line("sbc", "hl,de");
+            match op {
+                Binary::Eq | Binary::Ne => {
+                    self.line("jp", format!("nz,{less}"));
+                    self.line("jp", equal);
+                }
+                Binary::Lt | Binary::Ge => {
+                    self.line("jp", format!("c,{less}"));
+                    self.line("jp", equal);
+                }
+                _ => {
+                    self.line("jp", format!("c,{less}"));
+                    self.line("jp", format!("nz,{greater}"));
+                    self.line("jp", equal);
+                }
+            }
+        } else {
+            for byte in (0..size).rev() {
+                self.load_a(rhs, byte);
+                if byte + 1 == size
+                    && self.function.values[lhs].signed
+                    && !matches!(op, Binary::Eq | Binary::Ne)
+                {
+                    self.line("xor", "128");
+                }
+                self.line("ld", "c,a");
+                self.load_a(lhs, byte);
+                if byte + 1 == size
+                    && self.function.values[lhs].signed
+                    && !matches!(op, Binary::Eq | Binary::Ne)
+                {
+                    self.line("xor", "128");
+                }
+                self.line("cp", "c");
+                if !matches!(op, Binary::Eq | Binary::Ne) {
+                    self.line("jp", format!("c,{less}"));
+                }
+                self.line("jp", format!("nz,{greater}"));
+            }
+            self.line("jp", equal);
+        }
+    }
+    /// Constant counts split into a byte permutation and at most seven bit
+    /// steps. Copy direction preserves snapshots even when dst == src.
+    fn constant_shift(&mut self, dst: usize, src: usize, count: u32, left: bool) {
+        let size = self.size(dst);
+        if count >= (size * 8) as u32 {
+            self.zero(dst);
+            return;
+        }
+        if self.register_arithmetic && count != 0 {
+            if !left && count >= (size as u32 - 1) * 8 {
+                self.high_byte_shift(dst, src, count as usize % 8);
+                return;
+            }
+            if size == 4 {
+                self.register_word_shift(dst, src, count as usize, left);
+                return;
+            }
+        }
+        let bytes = count as usize / 8;
+        let bits = count as usize % 8;
+        if bytes == 0 {
+            self.copy(dst, src);
+        } else if left {
+            for byte in (bytes..size).rev() {
+                self.load_a(src, byte - bytes);
+                self.store_a(dst, byte);
+            }
+            self.line("xor", "a");
+            for byte in 0..bytes {
+                self.store_a(dst, byte);
+            }
+        } else {
+            for byte in 0..size - bytes {
+                self.load_a(src, byte + bytes);
+                self.store_a(dst, byte);
+            }
+            if self.function.values[src].signed {
+                self.load_a(src, size - 1);
+                self.line("add", "a,a");
+                self.line("sbc", "a,a");
+            } else {
+                self.line("xor", "a");
+            }
+            for byte in size - bytes..size {
+                self.store_a(dst, byte);
+            }
+        }
+        if bits == 0 {
+            return;
+        }
+        let signed = self.function.values[src].signed;
+        if size == 1 {
+            self.load_a(dst, 0);
+            if left || bits <= 4 {
+                for _ in 0..bits {
+                    self.line(
+                        if left {
+                            "add"
+                        } else if signed {
+                            "sra"
+                        } else {
+                            "srl"
+                        },
+                        if left { "a,a" } else { "a" },
+                    );
+                }
+            } else {
+                let repeat = self.fresh();
+                self.line("ld", format!("b,{bits}"));
+                self.label(&repeat);
+                self.line(if signed { "sra" } else { "srl" }, "a");
+                self.line("dec", "b");
+                self.line("jp", format!("nz,{repeat}"));
+            }
+            self.store_a(dst, 0);
+        } else if size == 2 {
+            self.load_pair(dst, "hl");
+            if left || bits <= 2 {
+                for _ in 0..bits {
+                    if left {
+                        self.line("add", "hl,hl");
+                    } else {
+                        self.line(if signed { "sra" } else { "srl" }, "h");
+                        self.line("rr", "l");
+                    }
+                }
+            } else {
+                let repeat = self.fresh();
+                self.line("ld", format!("b,{bits}"));
+                self.label(&repeat);
+                self.line(if signed { "sra" } else { "srl" }, "h");
+                self.line("rr", "l");
+                self.line("dec", "b");
+                self.line("jp", format!("nz,{repeat}"));
+            }
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        } else {
+            let repeat = self.fresh();
+            if bits > 1 {
+                self.line("ld", format!("b,{bits}"));
+                self.label(&repeat);
+            }
+            self.shift_step(dst, left, signed);
+            if bits > 1 {
+                self.line("dec", "b");
+                self.line("jp", format!("nz,{repeat}"));
+            }
+        }
+    }
+    /// Once a constant right shift discards all lower source bytes, only the
+    /// original high byte is demanded. In particular x>>31 is a one-bit
+    /// extraction, not a seven-iteration shift of a four-byte temporary.
+    fn high_byte_shift(&mut self, dst: usize, src: usize, count: usize) {
+        let size = self.size(dst);
+        let signed = self.function.values[src].signed;
+        self.load_a(src, size - 1);
+        if signed && count == 7 {
+            self.line("add", "a,a");
+            self.line("sbc", "a,a");
+        } else if !signed && count >= 2 {
+            let forward = count > 4;
+            for _ in 0..if forward { 8 - count } else { count } {
+                self.line(if forward { "rlca" } else { "rrca" }, "");
+            }
+            self.line("and", (255u16 >> count).to_string());
+        } else {
+            for _ in 0..count {
+                self.line(if signed { "sra" } else { "srl" }, "a");
+            }
+        }
+        self.store_a(dst, 0);
+        if size > 1 {
+            if signed && count != 7 {
+                self.line("add", "a,a");
+                self.line("sbc", "a,a");
+            } else if !signed {
+                self.line("xor", "a");
+            }
+            for byte in 1..size {
+                self.store_a(dst, byte);
+            }
+        }
+    }
+    /// Capture a complete DWORD in DE:HL before publishing any destination
+    /// byte. Register permutations therefore also support dst == src.
+    fn register_word_shift(&mut self, dst: usize, src: usize, count: usize, left: bool) {
+        self.load_pair(src, "hl");
+        self.load_pair_at(src, "de", 2);
+        let bytes = count / 8;
+        let bits = count % 8;
+        let signed = self.function.values[src].signed;
+        let registers = ["l", "h", "e", "d"];
+        if !left && signed && bytes != 0 {
+            self.line("ld", "a,d");
+            self.line("add", "a,a");
+            self.line("sbc", "a,a");
+        }
+        if left {
+            for byte in (bytes..4).rev() {
+                if bytes != 0 {
+                    self.line(
+                        "ld",
+                        format!("{},{}", registers[byte], registers[byte - bytes]),
+                    );
+                }
+            }
+            if bytes >= 2 {
+                self.line("ld", "hl,0");
+                if bytes == 3 {
+                    self.line("ld", "e,0");
+                }
+            } else if bytes == 1 {
+                self.line("ld", "l,0");
+            }
+        } else {
+            for byte in 0..4 - bytes {
+                if bytes != 0 {
+                    self.line(
+                        "ld",
+                        format!("{},{}", registers[byte], registers[byte + bytes]),
+                    );
+                }
+            }
+            if signed {
+                for &register in &registers[4 - bytes..] {
+                    self.line("ld", format!("{register},a"));
+                }
+            } else if bytes >= 2 {
+                self.line("ld", "de,0");
+                if bytes == 3 {
+                    self.line("ld", "h,0");
+                }
+            } else if bytes == 1 {
+                self.line("ld", "d,0");
+            }
+        }
+        let repeat = self.fresh();
+        if bits > 1 {
+            self.line("ld", format!("b,{bits}"));
+            self.label(&repeat);
+        }
+        if bits != 0 {
+            if left {
+                self.line("add", "hl,hl");
+                self.line("rl", "e");
+                self.line("rl", "d");
+            } else {
+                self.line(if signed { "sra" } else { "srl" }, "d");
+                self.line("rr", "e");
+                self.line("rr", "h");
+                self.line("rr", "l");
+            }
+        }
+        if bits > 1 {
+            self.line("djnz", &repeat);
+        }
+        self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        self.line("ld", format!("({}),de", self.slot(dst, 2)));
+    }
+    fn shift_step(&mut self, dst: usize, left: bool, signed: bool) {
+        let size = self.size(dst);
+        self.line(
+            "ld",
+            format!("hl,{}", self.slot(dst, if left { 0 } else { size - 1 })),
+        );
+        for step in 0..size {
+            self.line(
+                if left {
+                    if step == 0 {
+                        "sla"
+                    } else {
+                        "rl"
+                    }
+                } else if step == 0 {
+                    if signed {
+                        "sra"
+                    } else {
+                        "srl"
+                    }
+                } else {
+                    "rr"
+                },
+                "(hl)",
+            );
+            if step + 1 < size {
+                self.line(if left { "inc" } else { "dec" }, "hl");
+            }
+        }
+    }
+    fn shift(&mut self, dst: usize, src: usize, count: usize, left: bool) {
+        if let Some(Known::Constant(count)) = self.frame.known[count] {
+            self.constant_shift(dst, src, count, left);
+            return;
+        }
+        if self.variable_shifts && matches!(self.size(dst), 1 | 2 | 4) {
+            self.register_variable_shift(dst, src, count, left);
+            return;
+        }
+        let end = self.fresh();
+        let zero = self.fresh();
+        let repeat = self.fresh();
+        for byte in 1..self.size(count) {
+            self.load_a(count, byte);
+            self.line("or", "a");
+            self.line("jp", format!("nz,{zero}"));
+        }
+        self.load_a(count, 0);
+        self.line("cp", (self.size(dst) * 8).to_string());
+        self.line("jp", format!("nc,{zero}"));
+        self.line("ld", "b,a");
+        // Capture count before the destination is written: the memory-aware IR
+        // permits a mutable destination to also be an operand.
+        self.copy(dst, src);
+        self.line("ld", "a,b");
+        self.line("or", "a");
+        self.line("jp", format!("z,{end}"));
+        self.label(&repeat);
+        self.shift_step(dst, left, self.function.values[src].signed);
+        self.line("dec", "b");
+        self.line("jp", format!("nz,{repeat}"));
+        self.line("jp", &end);
+        self.label(&zero);
+        self.zero(dst);
+        self.label(&end);
+    }
+    /// Keep runtime shifts in registers. Besides avoiding a RAM access on each
+    /// step, this avoids materializing a temporary's address, which otherwise
+    /// pins every overlaid value occupying those physical bytes in the function.
+    fn register_variable_shift(&mut self, dst: usize, src: usize, count: usize, left: bool) {
+        let size = self.size(dst);
+        let zero = self.fresh();
+        let repeat = self.fresh();
+        let publish = self.fresh();
+        for byte in 1..self.size(count) {
+            self.load_a(count, byte);
+            self.line("or", "a");
+            self.line("jp", format!("nz,{zero}"));
+        }
+        self.load_a(count, 0);
+        self.line("cp", (size * 8).to_string());
+        self.line("jp", format!("nc,{zero}"));
+        self.line("ld", "b,a");
+        // Count and the complete source are captured before publication; the
+        // destination can be either operand or overlap an addressed snapshot.
+        if size == 1 {
+            self.load_a(src, 0);
+            self.line("ld", "c,a");
+        } else {
+            self.load_pair(src, "hl");
+            if size == 4 {
+                self.load_pair_at(src, "de", 2);
+            }
+        }
+        self.line("ld", "a,b");
+        self.line("or", "a");
+        self.line("jp", format!("z,{publish}"));
+        self.label(&repeat);
+        let signed = self.function.values[src].signed;
+        if size == 1 {
+            self.line(
+                if left {
+                    "sla"
+                } else if signed {
+                    "sra"
+                } else {
+                    "srl"
+                },
+                "c",
+            );
+        } else if left {
+            self.line("add", "hl,hl");
+            if size == 4 {
+                self.line("rl", "e");
+                self.line("rl", "d");
+            }
+        } else {
+            let high = if size == 4 { "d" } else { "h" };
+            self.line(if signed { "sra" } else { "srl" }, high);
+            if size == 4 {
+                self.line("rr", "e");
+                self.line("rr", "h");
+            }
+            self.line("rr", "l");
+        }
+        self.line("djnz", repeat);
+        self.line("jp", &publish);
+        self.label(&zero);
+        // Match the IR's total shift semantics, including signed right shift:
+        // counts outside the operand width produce zero, not sign fill.
+        if size == 1 {
+            self.line("ld", "c,0");
+        } else {
+            self.line("ld", "hl,0");
+            if size == 4 {
+                self.line("ld", "de,0");
+            }
+        }
+        self.label(&publish);
+        if size == 1 {
+            self.line("ld", "a,c");
+            self.store_a(dst, 0);
+        } else {
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+            if size == 4 {
+                self.line("ld", format!("({}),de", self.slot(dst, 2)));
+            }
+        }
+    }
+    fn rotate(&mut self, dst: usize, src: usize, left: u8) {
+        let size = self.size(dst);
+        if self.register_arithmetic && size == 4 {
+            self.register_word_rotate(dst, src, left);
+            return;
+        }
+        let width = size * 8;
+        let forward = usize::from(left) <= width / 2;
+        let count = if forward {
+            usize::from(left)
+        } else {
+            width - usize::from(left)
+        };
+        if size == 1 {
+            self.load_a(src, 0);
+            for _ in 0..count {
+                self.line(if forward { "rlca" } else { "rrca" }, "");
+            }
+            self.store_a(dst, 0);
+            return;
+        }
+        let bytes = count / 8;
+        let bits = count % 8;
+        if bytes == 0 {
+            self.copy(dst, src);
+        } else if size == 2 {
+            self.load_pair(src, "hl");
+            self.line("ld", "a,h");
+            self.line("ld", "h,l");
+            self.line("ld", "l,a");
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        } else {
+            let bytes = if forward { bytes } else { size - bytes };
+            self.load_pair(src, "hl");
+            self.load_pair_at(src, "de", 2);
+            if bytes == 2 {
+                self.line("ld", format!("({}),de", self.slot(dst, 0)));
+                self.line("ld", format!("({}),hl", self.slot(dst, 2)));
+            } else {
+                // Preserve all four source bytes in pairs before permuting;
+                // the destination may be the source's own mutable snapshot.
+                if bytes == 1 {
+                    self.line("ld", "c,d");
+                    self.line("ld", "b,l");
+                    self.line("ld", "d,e");
+                    self.line("ld", "e,h");
+                } else {
+                    self.line("ld", "c,h");
+                    self.line("ld", "b,e");
+                    self.line("ld", "e,d");
+                    self.line("ld", "d,l");
+                }
+                self.line("ld", format!("({}),bc", self.slot(dst, 0)));
+                self.line("ld", format!("({}),de", self.slot(dst, 2)));
+            }
+        }
+        if bits == 0 {
+            return;
+        }
+        if size == 2 {
+            self.load_pair(dst, "hl");
+            let repeat = self.fresh();
+            if bits > 2 {
+                self.line("ld", format!("b,{bits}"));
+                self.label(&repeat);
+            }
+            for _ in 0..if bits > 2 { 1 } else { bits } {
+                self.line("ld", if forward { "a,h" } else { "a,l" });
+                self.line(if forward { "rlca" } else { "rrca" }, "");
+                self.line(
+                    if forward { "rl" } else { "rr" },
+                    if forward { "l" } else { "h" },
+                );
+                self.line(
+                    if forward { "rl" } else { "rr" },
+                    if forward { "h" } else { "l" },
+                );
+            }
+            if bits > 2 {
+                self.line("dec", "b");
+                self.line("jp", format!("nz,{repeat}"));
+            }
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        } else {
+            let repeat = self.fresh();
+            if bits > 1 {
+                self.line("ld", format!("b,{bits}"));
+                self.label(&repeat);
+            }
+            self.load_a(dst, if forward { size - 1 } else { 0 });
+            self.line(if forward { "rlca" } else { "rrca" }, "");
+            self.line(
+                "ld",
+                format!("hl,{}", self.slot(dst, if forward { 0 } else { size - 1 })),
+            );
+            for byte in 0..size {
+                self.line(if forward { "rl" } else { "rr" }, "(hl)");
+                if byte + 1 < size {
+                    self.line(if forward { "inc" } else { "dec" }, "hl");
+                }
+            }
+            if bits > 1 {
+                self.line("dec", "b");
+                self.line("jp", format!("nz,{repeat}"));
+            }
+        }
+    }
+    fn register_word_rotate(&mut self, dst: usize, src: usize, left: u8) {
+        self.load_pair(src, "hl");
+        self.load_pair_at(src, "de", 2);
+        let forward = left <= 16;
+        let count = usize::from(if forward { left } else { 32 - left });
+        match count / 8 {
+            1 if forward => {
+                for operands in ["a,d", "d,e", "e,h", "h,l", "l,a"] {
+                    self.line("ld", operands);
+                }
+            }
+            1 => {
+                for operands in ["a,l", "l,h", "h,e", "e,d", "d,a"] {
+                    self.line("ld", operands);
+                }
+            }
+            2 => self.line("ex", "de,hl"),
+            _ => {}
+        }
+        let bits = count % 8;
+        let repeat = self.fresh();
+        if bits > 1 {
+            self.line("ld", format!("b,{bits}"));
+            self.label(&repeat);
+        }
+        if bits != 0 {
+            self.line("ld", if forward { "a,d" } else { "a,l" });
+            self.line(if forward { "rlca" } else { "rrca" }, "");
+            if forward {
+                self.line("adc", "hl,hl");
+                self.line("rl", "e");
+                self.line("rl", "d");
+            } else {
+                for register in ["d", "e", "h", "l"] {
+                    self.line("rr", register);
+                }
+            }
+        }
+        if bits > 1 {
+            self.line("djnz", &repeat);
+        }
+        self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        self.line("ld", format!("({}),de", self.slot(dst, 2)));
+    }
+    fn constant_multiply(&mut self, dst: usize, src: usize, constant: u32, widen: bool) -> bool {
+        let size = self.size(dst);
+        if constant == 0 {
+            self.zero(dst);
+            return true;
+        }
+        if constant == 1 {
+            if widen {
+                self.cast(dst, src, false);
+            } else {
+                self.copy(dst, src);
+            }
+            return true;
+        }
+        if constant.is_power_of_two() {
+            if widen {
+                self.cast(dst, src, false);
+                self.constant_shift(dst, dst, constant.trailing_zeros(), true);
+            } else {
+                self.constant_shift(dst, src, constant.trailing_zeros(), true);
+            }
+            return true;
+        }
+        if size > 2 {
+            return false;
+        }
+        // Binary addition chains keep the original multiplicand in C/DE and
+        // accumulate in A/HL. Constant strides never call software multiply.
+        if size == 1 {
+            self.load_a(src, 0);
+            self.line("ld", "c,a");
+        } else {
+            if widen {
+                self.load_a(src, 0);
+                self.line("ld", "l,a");
+                self.line("ld", "h,0");
+            } else {
+                self.load_pair(src, "hl");
+            }
+            self.line("ld", "d,h");
+            self.line("ld", "e,l");
+        }
+        for bit in (0..31 - constant.leading_zeros()).rev() {
+            self.line("add", if size == 1 { "a,a" } else { "hl,hl" });
+            if constant & (1 << bit) != 0 {
+                self.line("add", if size == 1 { "a,c" } else { "hl,de" });
+            }
+        }
+        if size == 1 {
+            self.store_a(dst, 0);
+        } else {
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+        }
+        true
+    }
+    fn math(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize, widen: bool) {
+        if op == Binary::Mul {
+            let constant = if let Some(Known::Constant(n)) = self.frame.known[rhs] {
+                Some((lhs, n))
+            } else if let Some(Known::Constant(n)) = self.frame.known[lhs] {
+                Some((rhs, n))
+            } else {
+                None
+            };
+            if let Some((src, n)) = constant {
+                if self.constant_multiply(dst, src, n, widen) {
+                    return;
+                }
+            }
+        }
+        if self.register_arithmetic && op == Binary::Mul && (widen || self.size(dst) == 1) {
+            // All inputs are snapshots. Capture the multiplicand before A,
+            // then let the shared eight-step routine return the exact product.
+            self.load_a(rhs, 0);
+            self.line("ld", "e,a");
+            self.line("ld", "d,0");
+            self.load_a(lhs, 0);
+            self.helpers.insert(('w', 2, false));
+            self.line("call", "__eb_z80_w2u");
+            if widen {
+                self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+            } else {
+                self.line("ld", "a,l");
+                self.store_a(dst, 0);
+            }
+            return;
+        }
+        let size = if widen { 2 } else { self.size(dst) };
+        for (v, name) in [(lhs, "__eb_math_l"), (rhs, "__eb_math_r")] {
+            if !widen {
+                self.value_to_memory(v, name, size);
+            } else {
+                self.load_a(v, 0);
+                self.line("ld", format!("({name}),a"));
+                self.line("xor", "a");
+                self.line("ld", format!("({name}+1),a"));
+            }
+        }
+        let signed = !widen && self.function.values[lhs].signed && op != Binary::Mul;
+        let kind = if widen {
+            'w'
+        } else if op == Binary::Mul {
+            'm'
+        } else {
+            'd'
+        };
+        self.helpers.insert((kind, size as u16, signed));
+        self.line(
+            "call",
+            format!("__eb_z80_{kind}{size}{}", if signed { "s" } else { "u" }),
+        );
+        let name = if op == Binary::Mul || op == Binary::Mod {
+            "__eb_math_q"
+        } else {
+            "__eb_math_l"
+        };
+        if size == 2 || size == 4 {
+            for byte in (0..size).step_by(2) {
+                self.line("ld", format!("hl,({})", plus(name, byte)));
+                self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+            }
+        } else {
+            self.line("ld", format!("a,({name})"));
+            self.store_a(dst, 0);
+        }
+    }
+    fn trap(&mut self, site: u32) -> Result<(), String> {
+        if site == 0 || site > 65535 {
+            return Err("Z80 contract site does not fit a nonzero word".into());
+        }
+        self.line("ld", format!("hl,{site}"));
+        self.line("ld", "(__eb_contract_site),hl");
+        self.line("jp", "__eb_contract_fail");
+        Ok(())
+    }
+    fn pair_register(low: &str, high: &str) -> Option<&'static str> {
+        match (low, high) {
+            ("l", "h") => Some("hl"),
+            ("e", "d") => Some("de"),
+            ("c", "b") => Some("bc"),
+            _ => None,
+        }
+    }
+    fn receive_arguments(&mut self) {
+        // A captures first because the remaining byte registers use A when
+        // publishing non-pair parameter objects. Pair stores preserve it.
+        let parts = self.abi.arguments.clone();
+        for &(parameter, byte, reg) in parts.iter().filter(|part| part.2 == "a") {
+            let local = layout::local(self.function, self.function.params[parameter]);
+            self.line("ld", format!("({}),{reg}", plus(&local, byte)));
+        }
+        let mut at = 0;
+        while at < parts.len() {
+            let (parameter, byte, reg) = parts[at];
+            if reg == "a" {
+                at += 1;
+                continue;
+            }
+            let pair = parts
+                .get(at + 1)
+                .and_then(|&(next_parameter, next_byte, next_reg)| {
+                    (next_parameter == parameter && next_byte == byte + 1)
+                        .then(|| Self::pair_register(reg, next_reg))
+                        .flatten()
+                });
+            let local = layout::local(self.function, self.function.params[parameter]);
+            if let Some(pair) = pair {
+                self.line("ld", format!("({}),{pair}", plus(&local, byte)));
+                at += 2;
+            } else {
+                self.line("ld", format!("a,{reg}"));
+                self.line("ld", format!("({}),a", plus(&local, byte)));
+                at += 1;
+            }
+        }
+    }
+    fn pass_arguments(&mut self, id: usize, args: &[usize]) {
+        let callee = &self.program.functions[id];
+        let abi = &self.abis[id];
+        for (parameter, &src) in args.iter().enumerate() {
+            if !abi.in_registers(parameter) {
+                let address = (self.frames[id].base
+                    + self.frames[id].locals[callee.params[parameter]])
+                    .to_string();
+                self.value_to_memory(
+                    src,
+                    &address,
+                    usize::from(callee.locals[callee.params[parameter]].size),
+                );
+            }
+        }
+        let parts = abi.arguments.clone();
+        let mut at = 0;
+        while at < parts.len() {
+            let (parameter, byte, reg) = parts[at];
+            if reg == "a" {
+                at += 1;
+                continue;
+            }
+            let pair = parts
+                .get(at + 1)
+                .and_then(|&(next_parameter, next_byte, next_reg)| {
+                    (next_parameter == parameter && next_byte == byte + 1)
+                        .then(|| Self::pair_register(reg, next_reg))
+                        .flatten()
+                });
+            if let Some(pair) = pair {
+                self.load_pair_at(args[parameter], pair, byte);
+                at += 2;
+            } else {
+                self.load_a(args[parameter], byte);
+                self.line("ld", format!("{reg},a"));
+                at += 1;
+            }
+        }
+        for &(parameter, byte, _) in parts.iter().filter(|part| part.2 == "a") {
+            self.load_a(args[parameter], byte);
+        }
+    }
+    /// A small aggregate uses complete pairs, with its odd trailing byte in
+    /// A. Ordered direct accesses avoid both return-buffer LDIR copies while
+    /// retaining the original byte order for volatile aggregate memory.
+    fn aggregate_result_memory(&mut self, address: &str, size: u16, load: bool) {
+        for (word, pair) in ["hl", "de", "bc"]
+            .into_iter()
+            .take(usize::from(size / 2))
+            .enumerate()
+        {
+            let memory = format!("({})", plus(address, word * 2));
+            self.line(
+                "ld",
+                if load {
+                    format!("{pair},{memory}")
+                } else {
+                    format!("{memory},{pair}")
+                },
+            );
+        }
+        if size & 1 != 0 {
+            let memory = format!("({})", plus(address, usize::from(size - 1)));
+            self.line(
+                "ld",
+                if load {
+                    format!("a,{memory}")
+                } else {
+                    format!("{memory},a")
+                },
+            );
+        }
+    }
+
+    fn capture_result(&mut self, id: usize, dst: usize) {
+        match self.abis[id].result {
+            Some(1) => self.store_a(dst, 0),
+            Some(2) => self.line("ld", format!("({}),hl", self.slot(dst, 0))),
+            Some(4) => {
+                self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+                self.line("ld", format!("({}),de", self.slot(dst, 2)));
+            }
+            Some(size @ (3 | 5 | 6 | 7)) => {
+                for (word, pair) in ["hl", "de", "bc"]
+                    .into_iter()
+                    .take(usize::from(size / 2))
+                    .enumerate()
+                {
+                    self.line("ld", format!("({}),{pair}", self.slot(dst, word * 2)));
+                }
+                if size & 1 != 0 {
+                    self.store_a(dst, usize::from(size - 1));
+                }
+            }
+            _ => {
+                let address = format!("__eb_result_{}", self.program.functions[id].name);
+                let size = self.size(dst);
+                if size > 4 {
+                    self.line("ld", format!("hl,{address}"));
+                    self.line("ld", format!("de,{}", self.slot(dst, 0)));
+                    self.line("ld", format!("bc,{size}"));
+                    self.line("ldir", "");
+                } else if size == 2 || size == 4 {
+                    for byte in (0..size).step_by(2) {
+                        self.line("ld", format!("hl,({})", plus(&address, byte)));
+                        self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+                    }
+                } else {
+                    for byte in 0..size {
+                        self.line("ld", format!("a,({})", plus(&address, byte)));
+                        self.store_a(dst, byte);
+                    }
+                }
+            }
+        }
+    }
+    fn function(&mut self) -> Result<String, String> {
+        let rotation_plan = if self.rotate_fusion {
+            rotate::plan(self.program, self.function, self.frame)
+        } else {
+            rotate::Plan::default()
+        };
+        self.label(&format!("__eb_fn_{}", self.function.name));
+        self.receive_arguments();
+        let escaped = verify::escaped_values(self.function);
+        let mut uses = vec![0usize; self.function.values.len()];
+        for inst in &self.function.instructions {
+            for value in verify::uses(inst) {
+                uses[value] += 1;
+            }
+        }
+        let switches = if self.switch_tables {
+            switch::plans(self.function, &self.frame.known, &uses)
+        } else {
+            BTreeMap::new()
+        };
+        let omitted: BTreeSet<_> = switches
+            .values()
+            .flat_map(|plan| plan.omitted.iter().copied())
+            .collect();
+        let mut switch_output = switch::Output::default();
+        let mut skip_until = 0;
+        let mut skip = None;
+        for (at, inst) in self.function.instructions.iter().enumerate() {
+            if skip == Some(at) || at < skip_until || omitted.contains(&at) {
+                continue;
+            }
+            if let Some(plan) = switches.get(&at) {
+                self.switch_dispatch(plan, &mut switch_output);
+                skip_until = plan.end + 1;
+                continue;
+            }
+            if self.fused_rotation(at, &rotation_plan) {
+                continue;
+            }
+            if let Some(plan) = self.forward_copies {
+                if let Some(copy) = plan.copies.get(&at) {
+                    // The plan proves the original consecutive byte read/write
+                    // order, including forward overlap and 16-bit wrap. Keep
+                    // that order with LDIR rather than an aggregate snapshot.
+                    self.load_pair(copy.source, "hl");
+                    self.load_pair(copy.destination, "de");
+                    self.line("ld", format!("bc,{}", copy.bytes));
+                    self.line("ldir", "");
+                    continue;
+                }
+                if plan.skip.contains(&at) {
+                    continue;
+                }
+            }
+            if let Inst::Load { dst, address, .. } = inst {
+                let size = self.size(*dst) as u16;
+                if matches!(size, 3 | 5 | 6 | 7)
+                    && self.abi.result == Some(size)
+                    && uses[*dst] == 1
+                    && !escaped.contains(dst)
+                {
+                    let next = (at + 1..self.function.instructions.len()).find(|&i| {
+                        verify::destination(&self.function.instructions[i])
+                            .is_none_or(|v| self.frame.known[v].is_none())
+                    });
+                    if let Some(next) = next.filter(|&next|
+                        matches!(self.function.instructions[next], Inst::Return(Some(value)) if value == *dst)) {
+                        if let Some(address) = self.direct(*address) {
+                            self.aggregate_result_memory(&address, size, true);
+                            self.line("ret", "");
+                            skip = Some(next);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Inst::Binary { dst, op, lhs, rhs } = inst {
+                if uses[*dst] == 1
+                    && !escaped.contains(dst)
+                    && matches!(
+                        op,
+                        Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
+                    )
+                {
+                    let next = (at + 1..self.function.instructions.len()).find(|&i| {
+                        verify::destination(&self.function.instructions[i])
+                            .is_none_or(|v| self.frame.known[v].is_none())
+                    });
+                    if let Some(next) = next {
+                        if let Inst::Branch { condition, yes, no } =
+                            &self.function.instructions[next]
+                        {
+                            if condition == dst {
+                                self.compare_branch(
+                                    *op,
+                                    *lhs,
+                                    *rhs,
+                                    &self.block(*yes),
+                                    &self.block(*no),
+                                );
+                                skip = Some(next);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if verify::destination(inst).is_some_and(|dst| self.frame.known[dst].is_some()) {
+                continue;
+            }
+            match inst {
+                Inst::Const { dst, value } => {
+                    if *value == 0 {
+                        self.zero(*dst);
+                    } else {
+                        for byte in 0..self.size(*dst) {
+                            self.line("ld", format!("a,{}", (value >> (byte * 8)) & 255));
+                            self.store_a(*dst, byte);
+                        }
+                    }
+                }
+                Inst::Address { dst, address } => {
+                    let name = match address {
+                        Address::Global(name) => layout::global(self.program, name),
+                        Address::Local(id) => layout::local(self.function, *id),
+                        Address::Value(id) => layout::value(self.function, *id),
+                    };
+                    self.line("ld", format!("hl,{name}"));
+                    self.line("ld", format!("({}),hl", self.slot(*dst, 0)));
+                }
+                Inst::Copy { dst, src } => self.copy(*dst, *src),
+                Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
+                Inst::Load { dst, address, .. } => self.load(*dst, *address),
+                Inst::Store { address, src, .. } => self.store(*address, *src),
+                Inst::Fill {
+                    address,
+                    value,
+                    count,
+                } => {
+                    self.load_a(*value, 0);
+                    self.line("ld", "d,a");
+                    self.load_pair(*address, "hl");
+                    self.load_pair(*count, "bc");
+                    let done = self.fresh();
+                    let repeat = self.fresh();
+                    self.line("ld", "a,b");
+                    self.line("or", "c");
+                    self.line("jp", format!("z,{done}"));
+                    self.label(&repeat);
+                    self.line("ld", "(hl),d");
+                    self.line("inc", "hl");
+                    self.line("dec", "bc");
+                    self.line("ld", "a,b");
+                    self.line("or", "c");
+                    self.line("jp", format!("nz,{repeat}"));
+                    self.label(&done);
+                }
+                Inst::Unary { dst, op, src } => match op {
+                    Unary::LogicalNot => self.normalize(*dst, *src, true),
+                    Unary::Not => {
+                        for byte in 0..self.size(*dst) {
+                            self.load_a(*src, byte);
+                            self.line("cpl", "");
+                            self.store_a(*dst, byte);
+                        }
+                    }
+                    Unary::Neg => {
+                        for byte in 0..self.size(*dst) {
+                            self.load_a(*src, byte);
+                            self.line("ld", "c,a");
+                            if byte == 0 {
+                                self.line("xor", "a");
+                            } else {
+                                self.line("ld", "a,0");
+                            }
+                            self.line("sbc", "a,c");
+                            self.store_a(*dst, byte);
+                        }
+                    }
+                },
+                Inst::Binary { dst, op, lhs, rhs } => match op {
+                    Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor => {
+                        self.arithmetic(*dst, *op, *lhs, *rhs)
+                    }
+                    Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                        self.compare(*dst, *op, *lhs, *rhs)
+                    }
+                    Binary::Shl | Binary::Shr => self.shift(*dst, *lhs, *rhs, *op == Binary::Shl),
+                    Binary::Mul | Binary::Div | Binary::Mod => {
+                        self.math(*dst, *op, *lhs, *rhs, false)
+                    }
+                },
+                Inst::Rotate { dst, src, left } => self.rotate(*dst, *src, *left),
+                Inst::WideningMul { dst, lhs, rhs } => {
+                    self.math(*dst, Binary::Mul, *lhs, *rhs, true)
+                }
+                Inst::BcdAdd {
+                    dst,
+                    lhs,
+                    rhs,
+                    bytes,
+                } => {
+                    for byte in 0..usize::from(*bytes) {
+                        self.load_a(*rhs, byte);
+                        self.line("ld", "c,a");
+                        self.load_a(*lhs, byte);
+                        self.line(if byte == 0 { "add" } else { "adc" }, "a,c");
+                        self.line("daa", "");
+                        self.store_a(*dst, byte);
+                    }
+                    if self.size(*dst) > usize::from(*bytes) {
+                        self.line("ld", "a,0");
+                        for byte in usize::from(*bytes)..self.size(*dst) {
+                            self.store_a(*dst, byte);
+                        }
+                    }
+                }
+                Inst::Label(id) => self.label(&self.block(*id)),
+                Inst::Jump(id) => self.line("jp", self.block(*id)),
+                Inst::Branch { condition, yes, no } => {
+                    self.test(*condition);
+                    self.line("jp", format!("nz,{}", self.block(*yes)));
+                    self.line("jp", self.block(*no));
+                }
+                Inst::Contract { .. } => return Err("unresolved Z80 source contract".into()),
+                Inst::Guard { condition, site } => {
+                    self.test(*condition);
+                    let pass = self.fresh();
+                    self.line("jp", format!("nz,{pass}"));
+                    self.trap(*site)?;
+                    self.label(&pass);
+                }
+                Inst::Trap { site } => self.trap(*site)?,
+                Inst::Call {
+                    dst,
+                    function,
+                    args,
+                } => {
+                    let id = self.names[function.as_str()];
+                    self.pass_arguments(id, args);
+                    let next = (at + 1..self.function.instructions.len()).find(|&i| {
+                        verify::destination(&self.function.instructions[i])
+                            .is_none_or(|v| self.frame.known[v].is_none())
+                    });
+                    let tail = self.register_abi
+                        && next.is_some_and(|next| match &self.function.instructions[next] {
+                            Inst::Return(None) => dst.is_none(),
+                            Inst::Return(Some(value)) => {
+                                dst == &Some(*value)
+                                    && !escaped.contains(value)
+                                    && self.abi.result.is_some()
+                                    && self.abi.result == self.abis[id].result
+                            }
+                            _ => false,
+                        });
+                    if tail {
+                        self.line("jp", format!("__eb_fn_{function}"));
+                        skip = next;
+                    } else {
+                        self.line("call", format!("__eb_fn_{function}"));
+                        if let Some(dst) = dst {
+                            let size = self.size(*dst) as u16;
+                            let direct_store =
+                                next.and_then(|next| match self.function.instructions[next] {
+                                    Inst::Store { address, src, .. }
+                                        if src == *dst
+                                            && uses[*dst] == 1
+                                            && !escaped.contains(dst)
+                                            && matches!(size, 3 | 5 | 6 | 7)
+                                            && self.abis[id].result == Some(size) =>
+                                    {
+                                        self.direct(address).map(|address| (next, address))
+                                    }
+                                    _ => None,
+                                });
+                            if let Some((next, address)) = direct_store {
+                                self.aggregate_result_memory(&address, size, false);
+                                skip = Some(next);
+                            } else {
+                                self.capture_result(id, *dst);
+                            }
+                        }
+                    }
+                }
+                Inst::Return(value) => {
+                    if let Some(src) = value {
+                        match self.abi.result {
+                            Some(1) => self.load_a(*src, 0),
+                            Some(2) => self.load_pair(*src, "hl"),
+                            Some(4) => {
+                                self.load_pair(*src, "hl");
+                                self.load_pair_at(*src, "de", 2);
+                            }
+                            Some(size @ (3 | 5 | 6 | 7)) => {
+                                for (word, pair) in ["hl", "de", "bc"]
+                                    .into_iter()
+                                    .take(usize::from(size / 2))
+                                    .enumerate()
+                                {
+                                    self.load_pair_at(*src, pair, word * 2);
+                                }
+                                if size & 1 != 0 {
+                                    self.load_a(*src, usize::from(size - 1));
+                                }
+                            }
+                            _ if self.cfg_registers && self.size(*src) == 4 => {
+                                // Capture the complete result before its public
+                                // memory publication. This preserves both pair
+                                // facts across the alias barrier of that store.
+                                self.load_pair(*src, "hl");
+                                self.load_pair_at(*src, "de", 2);
+                                let result = format!("__eb_result_{}", self.function.name);
+                                self.line("ld", format!("({result}),hl"));
+                                self.line("ld", format!("({result}+2),de"));
+                            }
+                            _ => self.value_to_memory(
+                                *src,
+                                &format!("__eb_result_{}", self.function.name),
+                                self.size(*src),
+                            ),
+                        }
+                    }
+                    self.line("ret", "");
+                }
+            }
+        }
+        Ok(switch_output.tables)
+    }
+}
+
+/// Small shared bounded arithmetic routines. Scratch belongs to the compiler;
+/// no C call occurs while these operands are live. All loops have 8/16/32 steps.
+fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register_arithmetic: bool) {
+    fn line(out: &mut String, op: &str, arg: impl AsRef<str>) {
+        writeln!(out, "    {op} {}", arg.as_ref()).unwrap();
+    }
+    fn label(out: &mut String, name: &str) {
+        writeln!(out, "{name}:").unwrap();
+    }
+    fn negate(out: &mut String, name: &str, size: usize) {
+        for byte in 0..size {
+            line(out, "ld", format!("a,({})", plus(name, byte)));
+            line(out, "ld", "c,a");
+            if byte == 0 {
+                line(out, "xor", "a");
+            } else {
+                line(out, "ld", "a,0");
+            }
+            line(out, "sbc", "a,c");
+            line(out, "ld", format!("({}),a", plus(name, byte)));
+        }
+    }
+    for &(kind, width, signed) in needed {
+        let size = usize::from(width);
+        let name = format!("__eb_z80_{kind}{size}{}", if signed { "s" } else { "u" });
+        label(out, &name);
+        if register_arithmetic && kind == 'w' {
+            // A * zero-extended DE -> HL. The high byte initially holds the
+            // multiplier; each ADD shifts out its next bit while accumulating
+            // the product below it. No RAM scratch or extra stack is needed.
+            line(out, "ld", "h,a");
+            line(out, "ld", "l,0");
+            line(out, "ld", "b,8");
+            let repeat = format!("{name}_repeat");
+            let skip = format!("{name}_skip");
+            label(out, &repeat);
+            line(out, "add", "hl,hl");
+            line(out, "jr", format!("nc,{skip}"));
+            line(out, "add", "hl,de");
+            label(out, &skip);
+            line(out, "djnz", &repeat);
+            line(out, "ret", "");
+            continue;
+        }
+        if signed {
+            line(out, "ld", format!("a,(__eb_math_l+{})", size - 1));
+            line(out, "and", "128");
+            line(out, "ld", "(__eb_math_sign_q),a");
+            line(out, "ld", "(__eb_math_sign_r),a");
+            let left = format!("{name}_left");
+            line(out, "jp", format!("z,{left}"));
+            negate(out, "__eb_math_l", size);
+            label(out, &left);
+            line(out, "ld", format!("a,(__eb_math_r+{})", size - 1));
+            line(out, "and", "128");
+            let right = format!("{name}_right");
+            line(out, "jp", format!("z,{right}"));
+            line(out, "ld", "a,(__eb_math_sign_q)");
+            line(out, "xor", "128");
+            line(out, "ld", "(__eb_math_sign_q),a");
+            negate(out, "__eb_math_r", size);
+            label(out, &right);
+        }
+        line(out, "xor", "a");
+        for byte in 0..size {
+            line(out, "ld", format!("({}),a", plus("__eb_math_q", byte)));
+        }
+        line(
+            out,
+            "ld",
+            format!("b,{}", if kind == 'w' { 8 } else { size * 8 }),
+        );
+        let repeat = format!("{name}_repeat");
+        label(out, &repeat);
+        if kind == 'm' || kind == 'w' {
+            line(out, "ld", format!("hl,__eb_math_r+{}", size - 1));
+            for byte in 0..size {
+                line(out, if byte == 0 { "srl" } else { "rr" }, "(hl)");
+                if byte + 1 < size {
+                    line(out, "dec", "hl");
+                }
+            }
+            let skip = format!("{name}_skip");
+            line(out, "jp", format!("nc,{skip}"));
+            for byte in 0..size {
+                line(out, "ld", format!("a,({})", plus("__eb_math_l", byte)));
+                line(out, "ld", "c,a");
+                line(out, "ld", format!("a,({})", plus("__eb_math_q", byte)));
+                line(out, if byte == 0 { "add" } else { "adc" }, "a,c");
+                line(out, "ld", format!("({}),a", plus("__eb_math_q", byte)));
+            }
+            label(out, &skip);
+            line(out, "ld", "hl,__eb_math_l");
+            for byte in 0..size {
+                line(out, if byte == 0 { "sla" } else { "rl" }, "(hl)");
+                if byte + 1 < size {
+                    line(out, "inc", "hl");
+                }
+            }
+        } else {
+            // The quotient shares the shifted dividend. The carry out of the
+            // remainder is an extra bit: if set, subtraction is mandatory even
+            // when the truncated remainder compares less than the divisor.
+            line(out, "ld", "hl,__eb_math_l");
+            for byte in 0..size {
+                line(out, if byte == 0 { "sla" } else { "rl" }, "(hl)");
+                if byte + 1 < size {
+                    line(out, "inc", "hl");
+                }
+            }
+            line(out, "ld", "hl,__eb_math_q");
+            for byte in 0..size {
+                line(out, "rl", "(hl)");
+                if byte + 1 < size {
+                    line(out, "inc", "hl");
+                }
+            }
+            let subtract = format!("{name}_subtract");
+            let skip = format!("{name}_skip");
+            line(out, "jp", format!("c,{subtract}"));
+            for byte in (0..size).rev() {
+                line(out, "ld", format!("a,({})", plus("__eb_math_r", byte)));
+                line(out, "ld", "c,a");
+                line(out, "ld", format!("a,({})", plus("__eb_math_q", byte)));
+                line(out, "cp", "c");
+                line(out, "jp", format!("c,{skip}"));
+                line(out, "jp", format!("nz,{subtract}"));
+            }
+            label(out, &subtract);
+            for byte in 0..size {
+                line(out, "ld", format!("a,({})", plus("__eb_math_r", byte)));
+                line(out, "ld", "c,a");
+                line(out, "ld", format!("a,({})", plus("__eb_math_q", byte)));
+                if byte == 0 {
+                    line(out, "sub", "c");
+                } else {
+                    line(out, "sbc", "a,c");
+                }
+                line(out, "ld", format!("({}),a", plus("__eb_math_q", byte)));
+            }
+            line(out, "ld", "hl,__eb_math_l");
+            line(out, "inc", "(hl)");
+            label(out, &skip);
+        }
+        line(out, "dec", "b");
+        line(out, "jp", format!("nz,{repeat}"));
+        if signed {
+            for (value, flag, suffix) in [
+                ("__eb_math_l", "__eb_math_sign_q", "quotient"),
+                ("__eb_math_q", "__eb_math_sign_r", "remainder"),
+            ] {
+                line(out, "ld", format!("a,({flag})"));
+                line(out, "or", "a");
+                let done = format!("{name}_{suffix}");
+                line(out, "jp", format!("z,{done}"));
+                negate(out, value, size);
+                label(out, &done);
+            }
+        }
+        line(out, "ret", "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cleanup(source: &str) -> String {
+        machine::clean(
+            source,
+            &[
+                ("__eb_value_f_0".into(), (1024, 2)),
+                ("__eb_value_f_1".into(), (1025, 2)),
+            ]
+            .into_iter()
+            .collect(),
+            &BTreeSet::new(),
+        )
+    }
+
+    #[test]
+    fn private_snapshot_forwarding_removes_only_redundant_roundtrips() {
+        let source="    ld a,7\n    ld (__eb_value_f_0),a\n    ld a,(__eb_value_f_0)\n    ld (__eb_obj_output),a\n";
+        assert_eq!(cleanup(source), "    ld a,7\n    ld (__eb_obj_output),a\n");
+        let source="    ld hl,123\n    ld (__eb_value_f_0),hl\n    ld hl,(__eb_value_f_0)\n    ld (__eb_obj_output),hl\n";
+        assert_eq!(
+            cleanup(source),
+            "    ld hl,123\n    ld (__eb_obj_output),hl\n"
+        );
+    }
+
+    #[test]
+    fn user_volatile_names_do_not_make_them_compiler_temporaries() {
+        let source="    ld a,7\n    ld (__eb_obj_status_value1),a\n    ld a,(__eb_obj_status_value1)\n    ld a,(__eb_obj_status_value1)\n";
+        assert_eq!(cleanup(source), source);
+    }
+
+    #[test]
+    fn aliases_control_flow_and_unknown_instructions_invalidate_facts() {
+        for barrier in [
+            "ld (hl),b",
+            "ld (__eb_value_f_1),a",
+            "call __eb_fn_other",
+            "join:",
+            "ex de,hl",
+        ] {
+            let source=format!("    ld hl,123\n    ld (__eb_value_f_0),hl\n    {barrier}\n    ld hl,(__eb_value_f_0)\n    ld (__eb_obj_output),hl\n    ld de,__eb_value_f_1\n");
+            assert!(
+                cleanup(&source).contains("ld hl,(__eb_value_f_0)"),
+                "{barrier}"
+            );
+        }
+    }
+
+    #[test]
+    fn addressed_private_snapshot_keeps_its_store() {
+        let source="    ld a,7\n    ld (__eb_value_f_0),a\n    ld hl,__eb_value_f_0\n    call __eb_fn_read\n";
+        assert_eq!(cleanup(source), source);
+    }
+
+    #[test]
+    fn escaped_comparison_result_is_written_before_branching() {
+        let p = Program {
+            functions: vec![Function {
+                name: "f".into(),
+                params: vec![],
+                return_type: Some(ValueType::WORD),
+                locals: vec![],
+                values: vec![ValueType::WORD; 5],
+                instructions: vec![
+                    Inst::Const { dst: 0, value: 3 },
+                    Inst::Const { dst: 1, value: 4 },
+                    Inst::Address {
+                        dst: 3,
+                        address: Address::Value(2),
+                    },
+                    Inst::Binary {
+                        dst: 2,
+                        op: Binary::Lt,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Inst::Branch {
+                        condition: 2,
+                        yes: 0,
+                        no: 1,
+                    },
+                    Inst::Label(0),
+                    Inst::Jump(1),
+                    Inst::Label(1),
+                    Inst::Load {
+                        dst: 4,
+                        address: 3,
+                        volatile: false,
+                    },
+                    Inst::Return(Some(4)),
+                ],
+            }],
+            roots: vec!["f".into()],
+            ..Program::default()
+        };
+        let assembly = emit(&p).unwrap();
+        assert!(assembly.contains("ld (__eb_value_f_2),a"));
+        assert!(assembly.contains("ld hl,(__eb_value_f_2)"));
+    }
+
+    #[test]
+    fn nonzero_constant_pointer_offsets_are_immediate_addresses() {
+        let p = Program {
+            objects: vec![Object {
+                name: "table".into(),
+                data: vec![0; 8],
+                relocations: vec![],
+                read_only: false,
+                alignment: 1,
+            }],
+            functions: vec![Function {
+                name: "f".into(),
+                params: vec![],
+                return_type: Some(ValueType::WORD),
+                locals: vec![],
+                values: vec![ValueType::WORD; 3],
+                instructions: vec![
+                    Inst::Address {
+                        dst: 0,
+                        address: Address::Global("table".into()),
+                    },
+                    Inst::Const { dst: 1, value: 3 },
+                    Inst::Binary {
+                        dst: 2,
+                        op: Binary::Add,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Inst::Return(Some(2)),
+                ],
+            }],
+            roots: vec!["f".into()],
+        };
+        let assembly = emit(&p).unwrap();
+        assert!(assembly.contains("ld hl,__eb_obj_table+3"));
+        assert!(!assembly.contains("ld hl,(__eb_obj_table+3)"));
+    }
+
+    #[test]
+    fn readonly_alignment_is_explicit_and_padding_remains_in_rom() {
+        let mut p=crate::c99::compile("#include <stdint.h>\nconst uint8_t table[2]={1,2}; uint8_t f(void) { return table[0]; }",&[],&["f".into()],false).unwrap();
+        p.objects[0].alignment = 16;
+        assert!(emit(&p)
+            .unwrap()
+            .contains("defs (0-$) & 15,0\n__eb_obj_table:"));
+    }
+}

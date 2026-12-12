@@ -1,0 +1,101 @@
+---
+name: port-x16
+description: Assess whether a program will run well on Commander X16, then plan, build or verify a native port using an optimized cc8b C core, VERA graphics, audio, input and a standalone PRG. Use for X16 feasibility, a hardware or desktop conversion, or a requested comparison with another target.
+---
+
+# Port a program to Commander X16
+
+Start with the user's intended fidelity, source and target. For a feasibility
+question, give a recommendation and the evidence for it. For implementation,
+continue into a working, tested slice where the available sources permit it.
+An existing project's conventions take priority over this example layout.
+
+## Decide what will run well
+
+Read [Target fit](references/target-fit.md) before committing to an approach.
+Identify the busiest credible scene and the functions that must run every
+tick. State what is measured, what is an estimate and what is still unknown.
+Check the actual machine revision, screen mode and peripherals. When comparing
+another platform, build a separate budget using that platform's own instruction
+costs, memory map, display contention and sound hardware.
+
+Give a short recommendation early. If a hard limit or measured sustained cost
+makes the requested experience unlikely, explain the limiting number gently.
+Suggest the smallest useful benchmark, a better target, or a concrete compromise
+and its visible cost. Respect an informed choice to proceed. Keep the original
+requirements intact until the user selects a tradeoff. Continue work that is
+useful under either choice. A missing measurement is a reason to measure.
+
+## Translate and verify the shared C
+
+For a cc8b implementation or review, follow the [cc8b C skill](../cc8b-c/SKILL.md).
+Keep the rules in one readable `.c` file with `<stdint.h>` and byte-sized
+locals. Keep library calls outside the core. Access a known file-scope
+instance directly. Avoid passing a state pointer through every function or
+using a struct pointer where a byte index or a direct field suffices.
+Keep frequently accessed globals under 256 bytes and check the smaller
+zero-page allocation actually available on the X16.
+
+Use `/*@ prove(...); @*/` first, then `/*@ assert(...); @*/` if the bound
+requires a runtime check. Use `<eightbit_contracts.h>` for checked host and
+whole-program builds. Test caller guarantees before trusting an assumption.
+
+Split substantial assembly translations among subagents by independent
+routine groups. Use [parallel translation and exhaustive tests](../cc8b-c/references/verification.md)
+to establish the shared state, test every bounded input domain against
+the original, and run each increment before integration. One integrator
+owns the shared file. Report partial coverage explicitly.
+
+[Recompile for the source CPU](../cc8b-c/references/source-comparison.md)
+when supported. A Z80 listing is the comparison point for a Z80 original,
+even when the delivery target is the X16. Investigate gaps in the C and
+compiler there. Compile the same core with `--target 6502 --whole-program`
+and measure the complete X16 build on its own hardware budget.
+
+## Build one complete interaction
+
+- Inventory the existing source, asset rights and formats, fixed tick, input
+  polarity, video geometry and sound events. Use provided materials. For a
+  source port, begin at its existing update and render boundaries. For a
+  supplied program image, retain the program map and a reproducible reference.
+  Separate code from data and allow intentional overlapping control paths.
+- Preserve observable behavior, even timing-dependent quirks the user cares
+  about. Keep fixed-width state, deterministic input, a testable update and
+  compact presentation data separate from hardware access. Implement one
+  input-to-screen interaction plus its reset and exit path early.
+- Allocate the loader and resident CPU regions, stack, zero page, banks,
+  video RAM, audio buffers and interrupt scratch explicitly. Verify load-time
+  and run-time overlaps separately. Check a bank switch with an interrupt in
+  the middle. Keep interrupts out of non-reentrant code.
+- Measure rendering traffic, worst sprite row, audio deadlines, input latency
+  and tick backlog together. Compare deterministic snapshots with the reference.
+  Exercise the slowest scene with sound on. Boot the final release from an
+  isolated directory and test exit, controls and a second start. Distinguish
+  emulator evidence from physical hardware tests.
+
+## Locate tools and application sources separately
+
+When installed by symlink, resolve these links from the physical skill
+directory. Identify a cc8b checkout by `compiler/Cargo.toml` and
+`tools/x16_port_budget.py`. Run the [compiler and budget examples](../../docs/x16/README.md)
+from that root. The tools work independently of application sources and the emulator.
+For binary analysis, see [da8b and as8b](../../docs/tools/DA8B.md).
+
+Find the application in its own project or, if present, the
+[independent ports checkout](../../docs/README.md#optional-ports). Inspect its
+build scripts, symbols and tests before choosing commands. For a new project,
+keep the portable C core next to its tests and place the X16 adapter under
+`x16/`. Build the core with host compilers and cc8b when available. Derive
+assembly offsets from the target layout. A flat compiler image still needs
+X16 startup, hardware integration and packaging to boot as a PRG.
+
+Consult the relevant [video](../../docs/x16/VIDEO.md),
+[runtime](../../docs/x16/RUNTIME.md) or [verification](../../docs/x16/MCP.md)
+section. Recalculate the worked example's addresses, bank assignments and
+timing for the actual application. Budget frequently accessed state separately from
+available zero page. Package only the target code and required assets.
+
+If the checkout is unavailable, use the project's own build tools, measured
+memory map and the hardware references in Target fit. For an implementation,
+report the artifact, reproducible commands, supported controls, tested
+scenes, remaining work and any assumptions that affect accuracy.

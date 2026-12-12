@@ -1,0 +1,526 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0b4196..b666e75 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -192,6 +192,14 @@ set(X16_SOURCES
+     src/joystick.c
+     src/rendertext.c
+     src/keyboard.c
++    src/mcp/mcp_server.cpp
++    src/mcp/keyboard_processor.cpp
++    src/asm_logging.cpp
++    src/log.c
++    src/logging.c
++    src/x16_buffer.c
++    src/utils.c
++    src/screen_capture.c
+     src/icon.c
+     src/timing.c
+     src/wav_recorder.c
+diff --git a/src/main.c b/src/main.c
+index efa94eb..af33020 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -44,6 +44,10 @@
+ #include "cartridge.h"
+ #include "midi.h"
+ #include "git_rev.h"
++#include "mcp/mcp_server.h"
++#include "keyboard.h"
++#include "logging.h"
++#include "asm_logging.h"
+ 
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+@@ -150,12 +154,38 @@ SDL_RWops *prg_file;
+ bool prg_finished_loading;
+ int prg_override_start = -1;
+ bool run_after_load = false;
++char *prg_path = NULL;  // Global variable for logging system access
+ 
+ char *nvram_path = NULL;
+ 
+ bool pwr_long_press=false;
+ bool is_gen2 = false;
+ 
++// MCP Server configuration
++bool mcp_enabled = false;
++int mcp_port = 8080;
++bool mcp_debug = false;
++
++// Logging configuration
++char *log_file_path = NULL;
++char *log_level_str = NULL;
++
++// Emulator pause state
++static bool emulator_paused = false;
++
++// Pause/unpause functions for MCP server
++bool emulator_is_paused(void) {
++	return emulator_paused;
++}
++
++void emulator_pause(void) {
++	emulator_paused = true;
++}
++
++void emulator_unpause(void) {
++	emulator_paused = false;
++}
++
+ #ifdef TRACE
+ #include "rom_labels.h"
+ #include "rom_lst.h"
+@@ -331,6 +361,10 @@ machine_reset()
+ 	i2c_reset_state();
+ 	ieee_init();
+ 	memory_reset();
++
++	// Reset assembly logging system on NMI reset
++	asm_logging_reset();
++
+ 	vera_spi_init();
+ 	via1_init();
+ 	if (has_via2) {
+@@ -551,6 +585,10 @@ usage()
+ 	printf("\tPrint instruction trace. Optionally, a trigger address\n");
+ 	printf("\tcan be specified.\n");
+ #endif
++	printf("-mcp [<port>] [debug]\n");
++	printf("\tEnable embedded MCP (Model Context Protocol) server.\n");
++	printf("\tOptional port number (default: 8080, range: 1024-65535).\n");
++	printf("\tAdd 'debug' for verbose MCP server logging.\n");
+ 	printf("-version\n");
+ 	printf("\tPrint additional version information of the emulator and ROM.\n");
+ 	printf("\n");
+@@ -603,7 +641,6 @@ main(int argc, char **argv)
+ 	char rom_path_data[PATH_MAX];
+ 
+ 	char *rom_path = rom_path_data;
+-	char *prg_path = NULL;
+ 	char *bas_path = NULL;
+ 	char *sf2_path = NULL;
+ 	char *sdcard_path = NULL;
+@@ -677,7 +714,7 @@ main(int argc, char **argv)
+ 			if (!argc || argv[0][0] == '-') {
+ 				usage();
+ 			}
+-			prg_path = argv[0];
++			prg_path = strdup(argv[0]);  // Create persistent copy for logging system
+ 			argc--;
+ 			argv++;
+ 		} else if (!strcmp(argv[0], "-midicard")) {
+@@ -1145,6 +1182,44 @@ main(int argc, char **argv)
+ 			argc--;
+ 			argv++;
+ 			warn_rockwell = false;
++		} else if (!strcmp(argv[0], "-mcp")) {
++			argc--;
++			argv++;
++			mcp_enabled = true;
++			if (argc && argv[0][0] != '-') {
++				// Parse port number
++				mcp_port = (int)strtol(argv[0], NULL, 10);
++				if (mcp_port < 1024 || mcp_port > 65535) {
++					printf("-mcp port must be in the range of 1024-65535.\n");
++					exit(1);
++				}
++				argc--;
++				argv++;
++				// Check for debug flag
++				if (argc && !strcmp(argv[0], "debug")) {
++					mcp_debug = true;
++					argc--;
++					argv++;
++				}
++			}
++		} else if (!strcmp(argv[0], "-log-file")) {
++			argc--;
++			argv++;
++			if (!argc || argv[0][0] == '-') {
++				usage();
++			}
++			log_file_path = argv[0];
++			argc--;
++			argv++;
++		} else if (!strcmp(argv[0], "-log-level")) {
++			argc--;
++			argv++;
++			if (!argc || argv[0][0] == '-') {
++				usage();
++			}
++			log_level_str = argv[0];
++			argc--;
++			argv++;
+ 		} else {
+ 			usage();
+ 		}
+@@ -1276,6 +1351,9 @@ main(int argc, char **argv)
+ 
+ 	memory_init();
+ 
++	// Initialize assembly logging system
++	asm_logging_init();
++
+ 	joystick_init();
+ 
+ 	rtc_init(set_system_time);
+@@ -1284,6 +1362,50 @@ main(int argc, char **argv)
+ 
+ 	timing_init();
+ 
++	// Initialize logging system
++	printf("X16 Emulator starting with logging enabled\n");
++
++	// Log current working directory for debugging
++	char cwd[PATH_MAX];
++	if (getcwd(cwd, sizeof(cwd)) != NULL) {
++		printf("X16 Emulator current working directory: %s\n", cwd);
++	} else {
++		printf("X16 Emulator: Failed to get current working directory\n");
++	}
++
++	// Use command line log file path or default
++	const char *log_file = log_file_path ? log_file_path : "logs/x16emu_log.txt";
++	x16_logging_set_file(log_file);
++
++	// Set log level if specified
++	if (log_level_str) {
++		x16_log_level_t level = x16_parse_log_level(log_level_str);
++		x16_logging_set_level(level);
++		X16_LOG_INFO("Logging system initialized with file: %s, level: %s", log_file, log_level_str);
++		X16_LOG_INFO("X16 Emulator current working directory: %s", cwd);
++	} else {
++		X16_LOG_INFO("Logging system initialized with file: %s, default level", log_file);
++		X16_LOG_INFO("X16 Emulator current working directory: %s", cwd);
++	}
++
++	// Initialize MCP server if enabled
++	if (mcp_enabled) {
++		if (mcp_server_init(mcp_port, mcp_debug)) {
++			if (mcp_server_start()) {
++				if (mcp_debug) {
++					printf("MCP Server: Successfully started on port %d\n", mcp_port);
++				}
++				X16_LOG_INFO("MCP Server started on port %d", mcp_port);
++			} else {
++				printf("MCP Server: Failed to start on port %d\n", mcp_port);
++				X16_LOG_ERROR("MCP Server failed to start on port %d", mcp_port);
++			}
++		} else {
++			printf("MCP Server: Failed to initialize\n");
++			X16_LOG_ERROR("MCP Server failed to initialize");
++		}
++	}
++
+ 	instruction_counter = 0;
+ 
+ #ifdef __EMSCRIPTEN__
+@@ -1299,6 +1421,11 @@ main(int argc, char **argv)
+ }
+ 
+ void main_shutdown() {
++	// Cleanup MCP server if it was enabled
++	if (mcp_enabled) {
++		mcp_server_cleanup();
++	}
++
+ 	if (!headless){
+ 		wav_recorder_shutdown();
+ 		audio_close();
+@@ -1585,6 +1712,13 @@ emulator_loop(void *param)
+ {
+ 	uint32_t old_clockticks6502 = clockticks6502;
+ 	for (;;) {
++		// Check if emulator is paused
++		if (emulator_paused) {
++			// Sleep briefly to avoid busy waiting
++			SDL_Delay(10);
++			continue;
++		}
++
+ 		if (smc_requested_reset) machine_reset();
+ 
+ 		if (testbench && regs.pc == 0xfffd){
+@@ -1740,6 +1874,9 @@ emulator_loop(void *param)
+ 
+ 		midi_serial_step(clocks);
+ 
++		// Process MCP keyboard queue with timing
++		keyboard_process_mcp_queue();
++
+ 		if (!headless && new_frame) {
+ 			if (nvram_dirty && nvram_path) {
+ 				SDL_RWops *f = SDL_RWFromFile(nvram_path, "wb");
+diff --git a/src/video.c b/src/video.c
+index ebbf0fa..9d29dcd 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -22,11 +22,15 @@
+ #include "sdcard.h"
+ #include "i2c.h"
+ #include "audio.h"
++#include "logging.h"
++#include "utils.h"
+ 
+ #include <stdbool.h>
+ #include <limits.h>
+ #include <stdint.h>
+ #include <time.h>
++#include <sys/time.h>
++#include <unistd.h>
+ 
+ #ifdef __EMSCRIPTEN__
+ #include "emscripten.h"
+@@ -195,6 +199,7 @@ int frame_count = 0;
+ static uint8_t framebuffer[SCREEN_WIDTH * SCREEN_HEIGHT * 4];
+ #ifndef __EMSCRIPTEN__
+ static uint8_t png_buffer[SCREEN_WIDTH * SCREEN_HEIGHT * 3];
++static char last_screenshot_filename[PATH_MAX] = {0};
+ #endif
+ 
+ static GifWriter gif_writer;
+@@ -557,14 +562,54 @@ struct video_sprite_properties
+ };
+ 
+ #ifndef __EMSCRIPTEN__
+-static void
+-screenshot(void)
++
++bool
++video_take_screenshot(void)
+ {
+-	char path[PATH_MAX];
+-	const time_t now = time(NULL);
+-	strftime(path, PATH_MAX, "x16emu-%Y-%m-%d-%H-%M-%S.png", localtime(&now));
++	char base_path[PATH_MAX];
++	char full_dir_path[PATH_MAX];
++	char date_dir[PATH_MAX];
++	char filename[PATH_MAX];
++	char full_path[PATH_MAX];
++
++	// Get SDL base path (where the executable is located)
++	char* sdl_base_path = SDL_GetBasePath();
++	if (!sdl_base_path) {
++		log_error("video_take_screenshot: Failed to get SDL base path");
++		return false;
++	}
++
++	// Copy and clean up the base path
++	strncpy(base_path, sdl_base_path, PATH_MAX - 1);
++	base_path[PATH_MAX - 1] = '\0';
++	SDL_free(sdl_base_path);
++
++	// Get current time with milliseconds
++	struct timeval tv;
++	gettimeofday(&tv, NULL);
++	const time_t now = tv.tv_sec;
++	const int milliseconds = tv.tv_usec / 1000;
++	struct tm *tm_info = localtime(&now);
+ 
+-	memset(png_buffer, 0, SCREEN_WIDTH * SCREEN_HEIGHT * 3);
++	// Create date-based directory path as absolute path using SDL base path
++	strftime(date_dir, PATH_MAX, "resources/screenshots/%Y-%m-%d", tm_info);
++
++	// Create full directory path using absolute base path
++	snprintf(full_dir_path, PATH_MAX, "%s%s", base_path, date_dir);
++
++	// Create the directory structure if it doesn't exist
++	if (create_directory_recursive(full_dir_path) != 0) {
++		log_error("video_take_screenshot: Failed to create directory: %s", full_dir_path);
++		return false;
++	}
++
++	// Create filename with milliseconds
++	char base_filename[PATH_MAX];
++	strftime(base_filename, PATH_MAX, "x16emu-%Y-%m-%d-%H-%M-%S", tm_info);
++	snprintf(filename, PATH_MAX, "%s-%03d.png", base_filename, milliseconds);
++
++	// Create full absolute path for screenshot file
++	snprintf(full_path, PATH_MAX, "%s/%s", full_dir_path, filename);
+ 
+ 	// The framebuffer stores pixels in BRGA but we want RGB:
+ 	for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT; i++) {
+@@ -573,12 +618,36 @@ screenshot(void)
+ 		png_buffer[(i*3)+2] = framebuffer[(i*4)+0];
+ 	}
+ 
+-	if (stbi_write_png(path, SCREEN_WIDTH, SCREEN_HEIGHT, 3, png_buffer, SCREEN_WIDTH*3)) {
+-		printf("Wrote screenshot to %s\n", path);
++	log_info("video_take_screenshot: About to call stbi_write_png with absolute path: %s", full_path);
++
++	int write_result = stbi_write_png(full_path, SCREEN_WIDTH, SCREEN_HEIGHT, 3, png_buffer, SCREEN_WIDTH*3);
++	log_info("video_take_screenshot: stbi_write_png returned: %d", write_result);
++
++	if (write_result) {
++		printf("Wrote screenshot to %s\n", full_path);
++
++		// Store the relative filename for later retrieval (for MCP resource URIs)
++		char date_str[32];
++		strftime(date_str, sizeof(date_str), "%Y-%m-%d", tm_info);
++		snprintf(last_screenshot_filename, PATH_MAX, "%s/%s", date_str, filename);
++
++		log_info("video_take_screenshot: Success - relative filename: %s", last_screenshot_filename);
++		return true;
+ 	} else {
+-		printf("WARNING: Couldn't write screenshot to %s\n", path);
++		log_error("video_take_screenshot: stbi_write_png failed for absolute path: %s", full_path);
++		return false;
++	}
++}
++
++const char*
++get_last_screenshot_filename(void)
++{
++	if (last_screenshot_filename[0] == '\0') {
++		return NULL;
+ 	}
++	return last_screenshot_filename;
+ }
++
+ #endif
+ 
+ struct video_sprite_properties sprite_properties[128];
+@@ -838,6 +907,75 @@ render_layer_line_text(uint8_t layer, uint16_t y)
+ 	}
+ }
+ 
++bool
++capture_text_buffer(uint8_t *buffer, size_t buf_size, int32_t layer, uint32_t *out_width, uint32_t *out_height, int32_t *out_layer)
++{
++	// Find active text layer
++	*out_layer = layer;
++	if (*out_layer < 0){
++		for (int l = 0; l < 2; l++) {
++			if (layer_properties[l].text_mode) {
++				layer = *out_layer = l;
++				break;
++			}
++		}
++	}
++
++	if (layer == -1) {
++		log_error("capture_text_buffer: No text layer active");
++		return false;
++	}
++
++	X16_LOG_INFO("capture_text_buffer: Capturing text buffer for layer %d", layer);
++
++	X16_LOG_INFO("capture_text_buffer: Layer %d properties: color_depth=%d, map_base=0x%04x, tile_base=0x%04x, text_mode=%d, text_mode_256c=%d, tile_mode=%d, bitmap_mode=%d",
++		layer,
++		layer_properties[layer].color_depth,
++		layer_properties[layer].map_base,
++		layer_properties[layer].tile_base,
++		layer_properties[layer].text_mode,
++		layer_properties[layer].text_mode_256c,
++		layer_properties[layer].tile_mode,
++		layer_properties[layer].bitmap_mode);
++
++	// Process only the active text layer
++	const struct video_layer_properties *props = &layer_properties[layer];
++
++	// Calculate screen dimensions based on character size
++	uint32_t char_width = 1 << props->tilew_log2;
++	uint32_t width = *out_width = SCREEN_WIDTH / char_width;
++	uint32_t char_height = 1 << props->tileh_log2;
++	uint32_t height = *out_height = SCREEN_HEIGHT / char_height;
++
++	X16_LOG_INFO("capture_text_buffer: Calculated dimensions: %dx%d characters (char size: %dx%d pixels)",
++		*out_width, *out_height, char_width, char_height);
++
++	uint32_t required_size = (*out_width) * (*out_height) * 2;
++	X16_LOG_INFO("capture_text_buffer: Required buffer size: %u, provided: %zu", required_size, buf_size);
++
++	if (buf_size < required_size) {
++		log_error("capture_text_buffer: Buffer size is too small - need %u, got %zu", required_size, buf_size);
++		return false;
++	}
++
++	uint32_t text_line_stride = 1 << props->mapw_log2;
++	X16_LOG_INFO("capture_text_buffer: Text line stride: %u", text_line_stride);
++
++	uint8_t *out_buffer = buffer;
++	uint8_t *text_buffer = video_ram + props->map_base;
++
++	for (uint32_t y = 0; y < height; ++y) {
++		for (uint32_t x = 0; x < width * 2; x += 2) {
++			*(out_buffer++) = text_buffer[x];     // Character
++			*(out_buffer++) = text_buffer[x + 1]; // Color attributes
++		}
++		text_buffer += text_line_stride * 2; // Move to the next line (stride is in characters, multiply by 2 for bytes)
++	}
++
++	X16_LOG_INFO("capture_text_buffer: Successfully captured %dx%d text buffer", *out_width, *out_height);
++	return true;
++}
++
+ static void
+ render_layer_line_tile(uint8_t layer, uint16_t y)
+ {
+@@ -1419,7 +1557,16 @@ video_update()
+ 					consumed = true;
+ #ifndef __EMSCRIPTEN__
+ 				} else if (event.key.keysym.sym == SDLK_p) {
+-					screenshot();
++					if (video_take_screenshot()) {
++						const char* filename = get_last_screenshot_filename();
++						if (filename) {
++							printf("Screenshot saved: %s\n", filename);
++						} else {
++							printf("Screenshot taken but filename unavailable\n");
++						}
++					} else {
++						printf("Failed to take screenshot\n");
++					}
+ 					consumed = true;
+ #endif
+ 				}
+diff --git a/src/mcp/mcp_server.cpp b/src/mcp/mcp_server.cpp
+--- a/src/mcp/mcp_server.cpp
++++ b/src/mcp/mcp_server.cpp
+@@ -30,4 +30,5 @@
+ #include "../debugger.h"
+ #include "../memory.h"
++#include "../cpu/registers.h"
+ #include "../disasm.h"
+ }
+@@ -229,19 +230,4 @@
+     // Note: write6502 is the standard write function
+ }
+-
+-// CPU register structure (from registers.h)
+-struct regs {
+-    union { uint16_t c; struct { uint8_t a, b; }; };
+-    union { uint16_t x; struct { uint8_t xl, xh; }; };
+-    union { uint16_t y; struct { uint8_t yl, yh; }; };
+-    uint16_t dp;
+-    uint16_t sp;
+-    uint8_t db;
+-    uint16_t pc;
+-    uint8_t k;
+-    uint8_t status;
+-    uint8_t e;
+-    bool is65c816;
+-};
+ 
+ // Global MCP server state
+@@ -692,8 +678,8 @@
+             
+             // Read key VERA registers (using debug mode to avoid side effects)
+-            uint8_t vera_ctrl = video_read(0x00, true);  // VERA_CTRL
+-            uint8_t vera_ien = video_read(0x01, true);   // VERA_IEN
+-            uint8_t vera_isr = video_read(0x02, true);   // VERA_ISR
+-            uint8_t vera_dc_video = video_read(0x05, true); // DC_VIDEO
++            uint8_t vera_ctrl = video_read(0x05, true);  // VERA_CTRL
++            uint8_t vera_ien = video_read(0x06, true);   // VERA_IEN
++            uint8_t vera_isr = video_read(0x07, true);   // VERA_ISR
++            uint8_t vera_dc_video = video_get_dc_value(0); // DC_VIDEO
+             
+             char vera_ctrl_str[8], vera_ien_str[8], vera_isr_str[8], vera_dc_video_str[8];
+@@ -805,5 +791,5 @@
+     
+     // Send keyboard input to the emulator
+-    server.Post("/keyboard", [](const httplib::Request& req, httplib::Response& res) {
++    server.Post("/(keyboard|api/keyboard/type)", [](const httplib::Request& req, httplib::Response& res) {
+         if (g_mcp_state.config.debug_mode) {
+             printf("MCP Server: Keyboard command received\n");

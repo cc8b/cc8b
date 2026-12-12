@@ -1,0 +1,939 @@
+//! Bounded global destinations at private, constant-address call sites.
+//! This proves only that a store cannot change the compiler's pointer backing
+//! cells or zero-page pointers. It never treats two user pointers as disjoint.
+use super::*;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Window {
+    before: u16,
+    after: u16,
+}
+impl Window {
+    fn shifted(self, offset: i64) -> Option<Self> {
+        let before = i64::from(self.before) + offset;
+        let after = i64::from(self.after) - offset;
+        Some(Self {
+            before: u16::try_from(before).ok()?,
+            after: u16::try_from(after).ok()?,
+        })
+    }
+    fn union(self, other: Self) -> Self {
+        Self {
+            before: self.before.min(other.before),
+            after: self.after.min(other.after),
+        }
+    }
+    /// A dynamic displacement can be anywhere between zero and its bound.
+    /// Keep the guaranteed space on *both* sides for subsequent field offsets.
+    fn displaced(self, maximum: u32, subtract: bool) -> Option<Self> {
+        let end = i64::from(maximum);
+        Some(self.union(self.shifted(if subtract { -end } else { end })?))
+    }
+}
+
+fn global(program: &Program, known: &Option<Known>) -> Option<Window> {
+    let Some(Known::Address(name, offset)) = known else {
+        return None;
+    };
+    let object = program
+        .objects
+        .iter()
+        .find(|object| !object.read_only && *name == global_symbol(program, &object.name))?;
+    let offset = usize::try_from(*offset).ok()?;
+    Some(Window {
+        before: u16::try_from(offset).ok()?,
+        after: u16::try_from(object.data.len().checked_sub(offset)?).ok()?,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct State {
+    parameters: Vec<bool>,
+    values: Vec<Option<Window>>,
+}
+impl State {
+    fn clobber(&mut self) {
+        self.parameters.fill(false);
+        self.values.fill(None);
+    }
+    fn join(&mut self, other: &Self, widen: bool) -> bool {
+        let old = self.clone();
+        for (ours, theirs) in self.parameters.iter_mut().zip(&other.parameters) {
+            *ours &= *theirs;
+        }
+        for (ours, theirs) in self.values.iter_mut().zip(&other.values) {
+            *ours = match (*ours, *theirs) {
+                (Some(a), Some(b)) if !widen || a == b => Some(a.union(b)),
+                _ => None,
+            };
+        }
+        *self != old
+    }
+}
+
+struct Context<'a> {
+    program: &'a Program,
+    function: &'a Function,
+    frame: &'a Frame,
+    inputs: &'a [Option<Window>],
+}
+
+/// A summary is contextual: a helper writing through its pointer argument is
+/// safe only for this caller's complete allocated-global window. Cache only
+/// completed proofs, and reject recursive dependencies instead of assuming a
+/// fixed point. No summary describes returned pointers or disjoint globals.
+struct CallSummaries<'a> {
+    program: &'a Program,
+    frames: &'a [Frame],
+    names: HashMap<&'a str, usize>,
+    eligible: Vec<Vec<bool>>,
+    cache: HashMap<(usize, Vec<Option<Window>>), bool>,
+    active: BTreeSet<usize>,
+}
+
+impl CallSummaries<'_> {
+    fn preserves(&mut self, function: &str, mut inputs: Vec<Option<Window>>) -> bool {
+        let Some(&id) = self.names.get(function) else {
+            return false;
+        };
+        if inputs.len() != self.eligible[id].len() || self.active.contains(&id) {
+            return false;
+        }
+        for (input, eligible) in inputs.iter_mut().zip(&self.eligible[id]) {
+            if !eligible {
+                *input = None;
+            }
+        }
+        let key = (id, inputs.clone());
+        if let Some(&answer) = self.cache.get(&key) {
+            return answer;
+        }
+        // Bound contextual expansion independently of the per-function CFG
+        // worklist. Exhaustion loses an optimization, never a clobber.
+        if self.active.len() >= 32 || self.cache.len() + self.active.len() >= 4096 {
+            return false;
+        }
+        self.active.insert(id);
+        let context = Context {
+            program: self.program,
+            function: &self.program.functions[id],
+            frame: &self.frames[id],
+            inputs: &inputs,
+        };
+        let answer = function_plan(context, self).preserves;
+        self.active.remove(&id);
+        self.cache.insert(key, answer);
+        answer
+    }
+}
+
+struct Plan {
+    stores: Vec<bool>,
+    preserves: bool,
+}
+
+impl Context<'_> {
+    fn value(&self, state: &State, id: ValueId) -> Option<Window> {
+        global(self.program, &self.frame.known[id]).or(state.values[id])
+    }
+    fn local(&self, address: ValueId, width: u16) -> Option<usize> {
+        let Some(Known::Address(name, offset)) = &self.frame.known[address] else {
+            return None;
+        };
+        let end = usize::try_from(*offset)
+            .ok()?
+            .checked_add(usize::from(width))?;
+        self.function
+            .locals
+            .iter()
+            .enumerate()
+            .find_map(|(id, local)| {
+                (!local.volatile
+                    && *name == local_symbol(self.function, id)
+                    && end <= usize::from(local.size))
+                .then_some(id)
+            })
+    }
+    fn transfer(
+        &self,
+        state: &mut State,
+        at: usize,
+        inst: &Inst,
+        summaries: &mut CallSummaries<'_>,
+    ) -> (bool, bool) {
+        let mut result = None;
+        let mut safe_store = false;
+        let mut preserves = true;
+        match inst {
+            Inst::Address { dst, .. } => result = global(self.program, &self.frame.known[*dst]),
+            Inst::Copy { src, .. }
+            | Inst::Cast {
+                src,
+                boolean: false,
+                ..
+            } => {
+                if self.function.values[*src].size == 2 {
+                    result = self.value(state, *src);
+                }
+            }
+            Inst::Binary { op, lhs, rhs, .. } if matches!(op, Binary::Add | Binary::Sub) => {
+                if let Some(Known::Constant(offset)) = self.frame.known[*rhs] {
+                    let offset =
+                        i64::from(offset & 65535) * if *op == Binary::Sub { -1 } else { 1 };
+                    result = self
+                        .value(state, *lhs)
+                        .and_then(|window| window.shifted(offset));
+                } else if let (Binary::Add, Some(Known::Constant(offset))) =
+                    (op, &self.frame.known[*lhs])
+                {
+                    result = self
+                        .value(state, *rhs)
+                        .and_then(|window| window.shifted(i64::from(offset & 65535)));
+                } else {
+                    // The range analysis already bounds Mul and WideningMul
+                    // without target overflow. Consume the bound at this use,
+                    // never at an earlier definition of a mutable IR value.
+                    if let Some(&[left, right]) = self.frame.operand_maxima.get(at) {
+                        result = self
+                            .value(state, *lhs)
+                            .and_then(|window| window.displaced(right?, *op == Binary::Sub));
+                        if result.is_none() && *op == Binary::Add {
+                            result = self
+                                .value(state, *rhs)
+                                .and_then(|window| window.displaced(left?, false));
+                        }
+                    }
+                }
+            }
+            Inst::Load {
+                dst,
+                address,
+                volatile: false,
+            } => {
+                if self.function.values[*dst].size == 2 {
+                    if let Some(local) = self.local(*address, 2) {
+                        if self.function.locals[local].size == 2 {
+                            if let Some(parameter) =
+                                self.function.params.iter().position(|&p| p == local)
+                            {
+                                if state.parameters[parameter] {
+                                    result = self.inputs[parameter];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Inst::Store {
+                address,
+                src,
+                volatile: false,
+            } => {
+                let width = self.function.values[*src].size;
+                safe_store = self
+                    .value(state, *address)
+                    .is_some_and(|window| width <= window.after);
+                if !safe_store && self.local(*address, width).is_none() {
+                    state.clobber();
+                    preserves = false;
+                }
+            }
+            Inst::Call { function, args, .. } => {
+                let inputs = args.iter().map(|&arg| self.value(state, arg)).collect();
+                preserves = summaries.preserves(function, inputs);
+                if !preserves {
+                    state.clobber();
+                }
+            }
+            Inst::Fill { .. }
+            | Inst::Load { volatile: true, .. }
+            | Inst::Store { volatile: true, .. } => {
+                state.clobber();
+                preserves = false;
+            }
+            _ => {}
+        }
+        if let Some(dst) = destination(inst) {
+            state.values[dst] = if self.function.values[dst].size == 2 {
+                result
+            } else {
+                None
+            };
+        }
+        (safe_store, preserves)
+    }
+}
+
+fn function_plan(context: Context<'_>, summaries: &mut CallSummaries<'_>) -> Plan {
+    let f = context.function;
+    let n = f.instructions.len();
+    let mut plan = vec![false; n];
+    if n == 0 {
+        return Plan {
+            stores: plan,
+            preserves: true,
+        };
+    }
+    let labels: HashMap<_, _> = f
+        .instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, inst)| {
+            if let Inst::Label(label) = inst {
+                Some((*label, i))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut entries = vec![None; n];
+    entries[0] = Some(State {
+        parameters: context.inputs.iter().map(Option::is_some).collect(),
+        values: vec![None; f.values.len()],
+    });
+    let mut pending = VecDeque::from([0]);
+    let mut queued = vec![false; n];
+    queued[0] = true;
+    let mut changes = vec![0; n];
+    let mut steps = 0;
+    while let Some(at) = pending.pop_front() {
+        queued[at] = false;
+        steps += 1;
+        if steps > n.saturating_mul(128) {
+            return Plan {
+                stores: plan,
+                preserves: false,
+            };
+        }
+        let mut state = entries[at].as_ref().unwrap().clone();
+        context.transfer(&mut state, at, &f.instructions[at], summaries);
+        let successors = match &f.instructions[at] {
+            Inst::Jump(label) => vec![labels[label]],
+            Inst::Branch { yes, no, .. } => vec![labels[yes], labels[no]],
+            Inst::Return(_) | Inst::Trap { .. } => vec![],
+            _ if at + 1 < n => vec![at + 1],
+            _ => vec![],
+        };
+        for next in successors {
+            let changed = if let Some(entry) = &mut entries[next] {
+                entry.join(&state, changes[next] >= 8)
+            } else {
+                entries[next] = Some(state.clone());
+                true
+            };
+            if changed {
+                changes[next] += 1;
+                if !queued[next] {
+                    queued[next] = true;
+                    pending.push_back(next);
+                }
+            }
+        }
+    }
+    let mut preserves = true;
+    for (at, entry) in entries.into_iter().enumerate() {
+        if let Some(mut state) = entry {
+            let (store, retained) =
+                context.transfer(&mut state, at, &f.instructions[at], summaries);
+            plan[at] = store;
+            preserves &= retained;
+        }
+    }
+    Plan {
+        stores: plan,
+        preserves,
+    }
+}
+
+fn eligible_parameters(program: &Program, f: &Function) -> Vec<bool> {
+    let (escaped, origins) = super::super::opt::escaping_locals(f);
+    f.params
+        .iter()
+        .map(|&local| {
+            abi::private_function(program, f) && f.locals[local].size == 2
+            && !f.locals[local].volatile && !escaped.contains(&local)
+            && !f.instructions.iter().any(|inst| {
+                matches!(inst, Inst::Store { address, .. } if origins[*address].contains(&local))
+            })
+        })
+        .collect()
+}
+
+pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
+    let mut inputs: Vec<Vec<Option<Window>>> = program
+        .functions
+        .iter()
+        .map(|f| vec![None; f.params.len()])
+        .collect();
+    let mut seen: Vec<Vec<bool>> = program
+        .functions
+        .iter()
+        .map(|f| vec![false; f.params.len()])
+        .collect();
+    let names: HashMap<_, _> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(id, f)| (f.name.as_str(), id))
+        .collect();
+    for (caller, frame) in program.functions.iter().zip(frames) {
+        for inst in &caller.instructions {
+            let Inst::Call { function, args, .. } = inst else {
+                continue;
+            };
+            let Some(&id) = names.get(function.as_str()) else {
+                continue;
+            };
+            for (parameter, arg) in args.iter().enumerate() {
+                let candidate = global(program, &frame.known[*arg]);
+                inputs[id][parameter] = if seen[id][parameter] {
+                    inputs[id][parameter]
+                        .zip(candidate)
+                        .map(|(a, b)| a.union(b))
+                } else {
+                    candidate
+                };
+                seen[id][parameter] = true;
+            }
+        }
+    }
+    let eligible: Vec<_> = program
+        .functions
+        .iter()
+        .map(|f| eligible_parameters(program, f))
+        .collect();
+    for (parameters, eligibility) in inputs.iter_mut().zip(&eligible) {
+        for (parameter, &valid) in parameters.iter_mut().zip(eligibility) {
+            if !valid {
+                *parameter = None;
+            }
+        }
+    }
+    let mut summaries = CallSummaries {
+        program,
+        frames,
+        names,
+        eligible,
+        cache: HashMap::new(),
+        active: BTreeSet::new(),
+    };
+    program
+        .functions
+        .iter()
+        .zip(frames)
+        .zip(&inputs)
+        .map(|((function, frame), inputs)| {
+            function_plan(
+                Context {
+                    program,
+                    function,
+                    frame,
+                    inputs,
+                },
+                &mut summaries,
+            )
+            .stores
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(body: &str, calls: &str) -> Program {
+        let source = format!(
+            r#"
+#include <cc8b.h>
+uint8_t data[64], other[64];
+static void touch(uint8_t *p, uint8_t n) {{
+    if(n == 99u) p[0] = n;
+    {body}
+}}
+void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
+"#
+        );
+        crate::c99::compile(&source, &[], &["entry".into()], true).unwrap()
+    }
+    fn flags(program: &Program) -> Vec<bool> {
+        let frames = super::super::frames(program).unwrap();
+        let index = program
+            .functions
+            .iter()
+            .position(|f| f.name == "touch")
+            .unwrap();
+        let all = plans(program, &frames);
+        program.functions[index]
+            .instructions
+            .iter()
+            .zip(&all[index])
+            .filter_map(|(inst, flag)| matches!(inst, Inst::Store { .. }).then_some(*flag))
+            .collect()
+    }
+
+    fn with_helpers(helpers: &str, body: &str) -> Program {
+        let mut program = crate::c99::compile(
+            &format!(
+                r#"
+#include <cc8b.h>
+uint8_t data[64], other[64];
+{helpers}
+static void touch(uint8_t *p, uint8_t n) {{
+    p[0]=n;
+    {body}
+    p[2]=n;
+    p[3]=n;
+}}
+void entry(uint8_t n) {{ touch(data,n); touch(other,n); }}
+"#
+            ),
+            &[],
+            &["entry".into()],
+            false,
+        )
+        .unwrap();
+        // Keep real call boundaries while folding the raw frontend's constant
+        // byte-index scaling. Whole-program optimization would inline these
+        // deliberately tiny helpers and stop exercising call summaries.
+        for id in 0..program.functions.len() {
+            let known = known_values(&program.functions[id], &program);
+            for inst in &mut program.functions[id].instructions {
+                if let Inst::Binary {
+                    dst,
+                    op: Binary::Mul,
+                    lhs,
+                    rhs,
+                } = inst
+                {
+                    if let (Some(Known::Constant(a)), Some(Known::Constant(b))) =
+                        (&known[*lhs], &known[*rhs])
+                    {
+                        *inst = Inst::Const {
+                            dst: *dst,
+                            value: a.wrapping_mul(*b) & 65535,
+                        };
+                    }
+                }
+            }
+        }
+        program
+    }
+
+    fn summary_frames(program: &Program) -> Vec<Frame> {
+        // Test the summary's independent recursion rejection without invoking
+        // the native ABI's earlier recursive-layout rejection.
+        program
+            .functions
+            .iter()
+            .map(|f| frame(f, program).unwrap())
+            .collect()
+    }
+
+    fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummaries<'a> {
+        CallSummaries {
+            program,
+            frames,
+            names: program
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.name.as_str(), i))
+                .collect(),
+            eligible: program
+                .functions
+                .iter()
+                .map(|f| eligible_parameters(program, f))
+                .collect(),
+            cache: HashMap::new(),
+            active: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn contextual_calls_preserve_only_global_windows_not_global_identity() {
+        let helpers = r#"
+static void leaf(uint8_t *p,uint8_t *q,uint8_t n) {
+    uint16_t local=(uint16_t)n+1u;
+    p[0]=(uint8_t)local;
+    q[1]=(uint8_t)(q[0]+p[0]);
+}
+static void middle(uint8_t *p,uint8_t n) { leaf(p,p,n); }
+"#;
+        for body in [
+            "middle(p,n);",
+            "while(n!=0u){middle(p,n);p[1]=n;--n;}",
+            "if(n!=0u)middle(p,n);else leaf(other,p,n);",
+            "leaf(p,p+1u,n);leaf(other,p,n);",
+        ] {
+            let program = with_helpers(helpers, body);
+            let found = flags(&program);
+            assert_eq!(&found[found.len() - 2..], &[true, true], "{body}");
+        }
+        // Public/address-taken bodies with fixed destinations need no pointer
+        // facts at all. Their exact defined bodies can still be summarized.
+        let program = with_helpers("void leaf(void){data[0]=7u;}", "leaf();");
+        assert!(flags(&program).last().unwrap());
+    }
+
+    #[test]
+    fn contextual_calls_check_every_actual_window_and_complete_store_width() {
+        for (declaration, offset, fits) in [
+            ("p[1]=n;", 62, true),
+            ("p[1]=n;", 63, false),
+            ("*(uint16_t *)p=n;", 62, true),
+            ("*(uint16_t *)p=n;", 63, false),
+            ("*(uint32_t *)p=n;", 60, true),
+            ("*(uint32_t *)p=n;", 61, false),
+            ("p[65535u]=n;", 0, false),
+        ] {
+            let program = with_helpers(
+                &format!("static void leaf(uint8_t *p,uint8_t n){{{declaration}}}"),
+                &format!("leaf(p+{offset}u,n);"),
+            );
+            assert_eq!(
+                *flags(&program).last().unwrap(),
+                fits,
+                "{declaration} + {offset}"
+            );
+        }
+        for body in [
+            "leaf(data,n);leaf((uint8_t *)0x8000u,n);",
+            "leaf(data,n);if(n!=0u)leaf((uint8_t *)0x8000u,n);",
+            "leaf(data,n);uint8_t local[4];leaf(local,n);",
+            "leaf(data,n);leaf(data+64u,n);",
+            "leaf(data,n);leaf(data-1u,n);",
+            "leaf(data,n);leaf(data+65535u,n);",
+        ] {
+            let program = with_helpers("static void leaf(uint8_t *p,uint8_t n){p[0]=n;}", body);
+            assert!(!flags(&program).last().unwrap(), "{body}");
+        }
+    }
+
+    #[test]
+    fn transitive_unknown_volatile_mutable_and_escaped_effects_fail_closed() {
+        for effect in [
+            "*((uint8_t *)0x8000u)=n;",
+            "*((volatile uint8_t *)p)=n;",
+            "(void)*((volatile uint8_t *)p);",
+            "if(n!=0u)*((uint8_t *)0x8000u)=n;",
+            "while(n!=0u){*((uint8_t *)0x8000u)=n;--n;}",
+            "p+=n;p[0]=n;",
+            "uint8_t **alias=&p;*alias=other;p[0]=n;",
+        ] {
+            let program = with_helpers(
+                &format!(
+                    r#"
+static void leaf(uint8_t *p,uint8_t n){{{effect}}}
+static void middle(uint8_t *p,uint8_t n){{leaf(p,n);}}
+"#
+                ),
+                "if(n!=0u)middle(p,n);",
+            );
+            assert!(!flags(&program).last().unwrap(), "{effect}");
+        }
+        let mut program = with_helpers(
+            "static void leaf(uint8_t *p,uint8_t n){p[0]=n;}",
+            "leaf(p,n);",
+        );
+        program.objects[0].relocations.push(Relocation {
+            offset: 0,
+            symbol: "leaf".into(),
+            addend: 0,
+        });
+        assert!(!flags(&program).last().unwrap());
+
+        let program = with_helpers(
+            "static uint8_t *leaf(uint8_t n){data[0]=n;return data;}",
+            "uint8_t *q=leaf(n);q[0]=n;",
+        );
+        assert!(
+            !flags(&program).last().unwrap(),
+            "returned pointer is not a summary fact"
+        );
+        let program = with_helpers("static void leaf(uint8_t **p){*p=other;}", "leaf(&p);");
+        assert!(
+            !flags(&program).last().unwrap(),
+            "caller parameter storage escapes"
+        );
+
+        // A value temporary is also part of the active caller's frame. Passing
+        // its address must not acquire the window of the pointer stored there.
+        let mut program = with_helpers(
+            "static void leaf(uint8_t *p,uint8_t n){p[0]=n;}",
+            "leaf(p,n);",
+        );
+        let touch = program
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "touch")
+            .unwrap();
+        let at = touch
+            .instructions
+            .iter()
+            .position(|inst| matches!(inst, Inst::Call { .. }))
+            .unwrap();
+        let Inst::Call { args, .. } = &mut touch.instructions[at] else {
+            unreachable!()
+        };
+        let value = args[0];
+        let address = touch.values.len();
+        args[0] = address;
+        touch.values.push(ValueType::WORD);
+        touch.instructions.insert(
+            at,
+            Inst::Address {
+                dst: address,
+                address: Address::Value(value),
+            },
+        );
+        assert!(
+            !flags(&program).last().unwrap(),
+            "caller value storage escapes"
+        );
+    }
+
+    #[test]
+    fn summaries_reject_unknown_functions_recursion_and_exhausted_budgets() {
+        let program = with_helpers("static void leaf(void){}", "leaf();");
+        let frames = summary_frames(&program);
+        let mut summaries = call_summaries(&program, &frames);
+        assert!(summaries.preserves("leaf", vec![]));
+        assert!(!summaries.preserves("external", vec![]));
+        summaries.cache.clear();
+        for id in 0..4096 {
+            summaries.cache.insert((id + 100, vec![]), false);
+        }
+        assert!(!summaries.preserves("leaf", vec![]));
+
+        for body in ["leaf(p,n);", "if(n!=0u)leaf(p,(uint8_t)(n-1u));"] {
+            let program = with_helpers(
+                &format!("static void leaf(uint8_t *p,uint8_t n){{{body}}}"),
+                "leaf(p,n);",
+            );
+            let frames = summary_frames(&program);
+            let mut summaries = call_summaries(&program, &frames);
+            assert!(!summaries.preserves(
+                "leaf",
+                vec![
+                    Some(Window {
+                        before: 0,
+                        after: 64
+                    }),
+                    None
+                ]
+            ));
+        }
+        let mut helpers = String::new();
+        for id in (0..34).rev() {
+            let body = if id == 33 {
+                String::new()
+            } else {
+                format!("leaf{}();", id + 1)
+            };
+            helpers.push_str(&format!("static void leaf{id}(void){{{body}}}\n"));
+        }
+        let program = with_helpers(&helpers, "leaf0();");
+        let frames = summary_frames(&program);
+        let mut summaries = call_summaries(&program, &frames);
+        assert!(!summaries.preserves("leaf0", vec![]));
+        assert!(summaries.preserves("leaf33", vec![]));
+    }
+
+    #[test]
+    fn scaled_global_windows_cover_the_complete_product_and_store_width() {
+        for expression in ["(uint16_t)n * 2u", "(uint16_t)n << 1", "2u * (uint16_t)n"] {
+            for (extent, expected) in [(535, false), (536, true)] {
+                let source = format!(
+                    "#include <stdint.h>\nuint8_t data[{extent}];\n\
+                     void entry(uint8_t n){{ data[24u + ({expression}) + 1u]=n; }}"
+                );
+                let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
+                let frames = super::super::frames(&program).unwrap();
+                let stores = plans(&program, &frames);
+                assert_eq!(stores[0].iter().any(|&safe| safe), expected, "{source}");
+            }
+        }
+        let window = Window {
+            before: 4,
+            after: 512,
+        };
+        assert_eq!(
+            window.displaced(510, false),
+            Some(Window {
+                before: 4,
+                after: 2
+            })
+        );
+        assert_eq!(
+            window.displaced(4, true),
+            Some(Window {
+                before: 0,
+                after: 512
+            })
+        );
+        assert_eq!(window.displaced(5, true), None);
+        assert_eq!(window.displaced(65535, false), None);
+    }
+
+    #[test]
+    fn dynamic_products_need_bounded_factors_and_no_negative_or_wrapping_offset() {
+        for (index, expected) in [
+            ("(uint16_t)(n & 15u) * (uint16_t)(m & 15u)", true),
+            ("(uint16_t)n * (uint16_t)m", false),
+            ("(uint16_t)(int8_t)n * 2u", false),
+            ("(uint16_t)(n * 32768u)", false),
+        ] {
+            let source = format!(
+                "#include <stdint.h>\nuint8_t data[226];\n\
+                 void entry(uint8_t n,uint8_t m){{ data[{index}]=n; }}"
+            );
+            let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
+            let frames = super::super::frames(&program).unwrap();
+            let stores = plans(&program, &frames);
+            assert_eq!(stores[0].iter().any(|&safe| safe), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn every_call_must_supply_a_bounded_global_window() {
+        let body = "p[1]=1u; p[2]=2u; p[3]=3u;";
+        for calls in [
+            "touch(data,n);touch(data+20u,n);",
+            "touch(data,n);touch(other,n);",
+        ] {
+            assert!(flags(&compile(body, calls)).iter().filter(|&&v| v).count() >= 4);
+        }
+        for calls in [
+            "touch(data,n);touch(unknown,n);",
+            "touch(data,n);touch((uint8_t *)0x8000u,n);",
+            "uint8_t local[64];touch(data,n);touch(local,n);",
+            "touch(data,n);touch(data+64u,n);",
+            "touch(data,n);touch(data-1u,n);",
+            "touch(data,n);touch(data+65535u,n);",
+        ] {
+            assert!(flags(&compile(body, calls)).iter().all(|&v| !v), "{calls}");
+        }
+        let boundary = flags(&compile(body, "touch(data,n);touch(data+63u,n);"));
+        assert_eq!(
+            boundary.iter().filter(|&&v| v).count(),
+            1,
+            "only p[0] fits every call site's complete extent"
+        );
+    }
+
+    #[test]
+    fn public_and_address_escaped_functions_do_not_get_private_parameter_facts() {
+        for mode in 0..3 {
+            let mut program = compile("p[1]=1u;p[2]=2u;", "touch(data,n);touch(other,n);");
+            match mode {
+                0 => program.roots.push("touch".into()),
+                1 => program.objects[0].relocations.push(Relocation {
+                    offset: 0,
+                    symbol: "touch".into(),
+                    addend: 0,
+                }),
+                2 => {
+                    let f = program
+                        .functions
+                        .iter_mut()
+                        .find(|f| f.name == "entry")
+                        .unwrap();
+                    let dst = f.values.len();
+                    f.values.push(ValueType::WORD);
+                    f.instructions.insert(
+                        0,
+                        Inst::Address {
+                            dst,
+                            address: Address::Global("touch".into()),
+                        },
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(flags(&program).iter().all(|&v| !v), "mode{mode}");
+        }
+    }
+
+    #[test]
+    fn unknown_effects_kill_provenance_across_straight_lines_joins_and_loops() {
+        for effect in [
+            "*((uint8_t *)0x8000u)=n;",
+            "*((volatile uint8_t *)0x8000u)=n;",
+            "(void)*((volatile uint8_t *)0x8000u);",
+            "if(n!=0u) *((uint8_t *)0x8000u)=n;",
+            "while(n!=0u){*((uint8_t *)0x8000u)=n;--n;}",
+        ] {
+            let program = compile(
+                &format!("p[1]=1u;{effect}p[2]=2u;p[3]=3u;"),
+                "touch(data,n);touch(other,n);",
+            );
+            let found = flags(&program);
+            assert!(
+                found.iter().any(|&v| v),
+                "earlier safe stores survive: {effect}"
+            );
+            assert_eq!(&found[found.len() - 2..], &[false, false], "{effect}");
+        }
+        let mut program = compile("p[1]=1u;p[2]=2u;", "touch(data,n);touch(other,n);");
+        let f = program
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "touch")
+            .unwrap();
+        let at = f
+            .instructions
+            .iter()
+            .rposition(|i| matches!(i, Inst::Store { .. }))
+            .unwrap();
+        f.instructions.insert(
+            at,
+            Inst::Call {
+                dst: None,
+                function: "unknown_effect".into(),
+                args: vec![],
+            },
+        );
+        program.functions.push(Function {
+            name: "unknown_effect".into(),
+            params: vec![],
+            return_type: None,
+            locals: vec![],
+            values: vec![ValueType::WORD, ValueType::BYTE],
+            instructions: vec![
+                Inst::Const {
+                    dst: 0,
+                    value: 0x8000,
+                },
+                Inst::Load {
+                    dst: 1,
+                    address: 0,
+                    volatile: true,
+                },
+                Inst::Return(None),
+            ],
+        });
+        assert!(!flags(&program).last().unwrap());
+    }
+
+    #[test]
+    fn mutable_or_escaping_parameters_and_wrapped_extents_fail_closed() {
+        for body in [
+            "p+=n;p[1]=1u;p[2]=2u;",
+            "uint8_t **alias=&p;*alias=(uint8_t *)0x8000u;p[1]=1u;p[2]=2u;",
+            "p[65535u]=1u;",
+            "*((uint16_t *)(p+63u))=1u;",
+        ] {
+            let found = flags(&compile(body, "touch(data,n);touch(other,n);"));
+            assert!(!found.last().unwrap(), "{body}");
+        }
+        let mut program = compile("p[1]=1u;p[2]=2u;", "touch(data,n);touch(other,n);");
+        let f = program
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "touch")
+            .unwrap();
+        f.locals[f.params[0]].volatile = true;
+        assert!(flags(&program).iter().all(|&v| !v));
+    }
+}

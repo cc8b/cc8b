@@ -1,0 +1,425 @@
+//! Reassemble both views through the native CLI and independent external
+//! assemblers. This checks instruction encodings and printed operand syntax.
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(image: &[u8]) -> Self {
+        let dir = env::temp_dir().join(format!(
+            "da8b tests {} {}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("original.bin"), image).unwrap();
+        Self(dir)
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_da8b"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn check_tool(&self, cmd: &mut Command) {
+        let output = cmd
+            .current_dir(&self.0)
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+        assert!(
+            output.status.success(),
+            "{cmd:?}\n{}\n{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+    }
+
+    fn reassemble(&self, target: &str, origin: u16, source: &str, expected: &[u8]) {
+        fs::write(self.0.join("replay.asm"), source).unwrap();
+        // No target switch and no output argument. The first-line CPU header
+        // must be enough to reproduce the image with the native assembler.
+        self.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).arg("replay.asm"));
+        let binary = self.0.join("replay.bin");
+        assert_eq!(
+            fs::read(&binary).unwrap(),
+            expected,
+            "as8b {target}\n{source}"
+        );
+        fs::remove_file(&binary).unwrap();
+        if target == "z80" {
+            let pasmo = env::var_os("CC8B_PASMO").unwrap_or_else(|| "pasmo".into());
+            self.check_tool(Command::new(pasmo).args(["--bin", "replay.asm", "replay.bin"]));
+        } else {
+            let size = 65536 - usize::from(origin);
+            let config = format!(
+                "MEMORY {{ ROM: start = ${origin:04x}, size = ${size:x}; }}\n\
+                 SEGMENTS {{ CODE: load = ROM, type = ro; }}\n"
+            );
+            fs::write(self.0.join("link.cfg"), config).unwrap();
+            self.check_tool(Command::new("ca65").args(["replay.asm", "-o", "replay.o"]));
+            self.check_tool(Command::new("ld65").args([
+                "-C",
+                "link.cfg",
+                "replay.o",
+                "-o",
+                "replay.bin",
+            ]));
+        }
+        assert_eq!(fs::read(&binary).unwrap(), expected, "{target}\n{source}");
+        fs::remove_file(binary).unwrap();
+    }
+}
+
+#[test]
+fn explicit_target_overrides_the_header_and_bad_sources_leave_the_output_intact() {
+    let dir = Fixture::new(&[0]);
+    let input = dir.0.join("edited.asm");
+    fs::write(&input, "; CPU: z80\nlda #$ab ; $0000 00 00\nrts\n").unwrap();
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).args([
+        "--target",
+        "6502",
+        "edited.asm",
+    ]));
+    let output = dir.0.join("edited.bin");
+    for source in [
+        "nop\n",
+        "; CPU: z80\njp missing\n",
+        "; CPU: 6502\nlda #$100\n",
+    ] {
+        fs::write(&input, source).unwrap();
+        let failure = Command::new(env!("CARGO_BIN_EXE_as8b"))
+            .current_dir(&dir.0)
+            .arg("edited.asm")
+            .output()
+            .unwrap();
+        assert!(!failure.status.success());
+        assert_eq!(fs::read(&output).unwrap(), [0xa9, 0xab, 0x60]);
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn processor_registry_is_shared_and_never_falls_back_to_a_similar_chip() {
+    let dir = Fixture::new(&[0xc9]);
+    let assembler = env!("CARGO_BIN_EXE_as8b");
+    let list = dir.cli(&["--list-targets"]);
+    let other = Command::new(assembler)
+        .arg("--list-targets")
+        .output()
+        .unwrap();
+    assert!(list.status.success() && other.status.success());
+    assert_eq!(list.stdout, other.stdout);
+    assert!(text(&list.stdout).contains("z80\tavailable"));
+    for id in ["mc6809", "i8080", "8086", "MC68000"] {
+        let unsupported = dir.cli(&["--cpu", id, "original.bin"]);
+        assert!(!unsupported.status.success());
+        assert!(text(&unsupported.stderr).contains("not implemented"));
+        fs::write(dir.0.join("other.asm"), format!("; CPU: {id}\nret\n")).unwrap();
+        let unsupported = Command::new(assembler)
+            .current_dir(&dir.0)
+            .arg("other.asm")
+            .output()
+            .unwrap();
+        assert!(!unsupported.status.success());
+        assert!(text(&unsupported.stderr).contains("not implemented"));
+        assert!(!dir.0.join("other.bin").exists());
+    }
+}
+
+struct Listings {
+    annotated: String,
+    raw: String,
+    functions: String,
+    summary: String,
+}
+
+fn round_trip(target: &str, origin: u16, image: &[u8], hints: &[&str]) -> Listings {
+    let dir = Fixture::new(image);
+    let address = format!("0x{origin:04x}");
+    let mut args = vec!["--target", target, "--origin", &address, "original.bin"];
+    args.extend_from_slice(hints);
+
+    let mut annotated_args = args.clone();
+    annotated_args.extend(["--functions", "routines.tsv", "-o", "with comments.asm"]);
+    let output = dir.cli(&annotated_args);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
+    let annotated = fs::read_to_string(dir.0.join("with comments.asm")).unwrap();
+    let functions = fs::read_to_string(dir.0.join("routines.tsv")).unwrap();
+    dir.reassemble(target, origin, &annotated, image);
+
+    args.extend(["--raw", "--output", "-"]);
+    let plain = dir.cli(&args);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    assert_eq!(
+        text(&plain.stderr),
+        text(&output.stderr),
+        "raw changed reachability"
+    );
+    let raw = String::from_utf8(plain.stdout).unwrap();
+    for listing in [&raw, &annotated] {
+        assert_eq!(listing.lines().next().unwrap(), format!("; CPU: {target}"));
+    }
+    assert!(!raw.contains("; entry") && !raw.contains("sub_") && !raw.contains("loc_"));
+    dir.reassemble(target, origin, &raw, image);
+    assert_eq!(fs::read(dir.0.join("original.bin")).unwrap(), image);
+
+    Listings {
+        annotated,
+        raw,
+        functions,
+        summary: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+#[test]
+fn branch_into_an_operand_keeps_both_decodes_and_emits_each_byte_once() {
+    for (target, bytes, branch, long, short) in [
+        (
+            "z80",
+            [0x20, 1, 1, 0x3e, 0x42, 0xc9],
+            "jr nz,",
+            "ld bc,$423e",
+            "ld a,$42",
+        ),
+        (
+            "6502",
+            [0xd0, 1, 0xad, 0xa9, 0x44, 0x60],
+            "bne ",
+            "lda $44a9",
+            "lda #$44",
+        ),
+    ] {
+        let listing = round_trip(target, 0x4000, &bytes, &[]);
+        assert!(listing
+            .summary
+            .contains("4 instructions, 6/6 bytes reached, 2 shared bytes"));
+        assert!(listing.annotated.contains(&format!("{branch}loc_4003")));
+        assert!(listing.raw.contains(&format!("{branch}$4003")));
+        for source in [listing.annotated, listing.raw] {
+            assert!(
+                source.contains(&format!("$4002 overlap: {long}")),
+                "{source}"
+            );
+            assert!(
+                source.contains(&format!("$4003 overlap: {short}")),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pointers_calls_inline_operands_and_comments_reach_the_function_index() {
+    let bytes = [
+        0xcd, 0x10, 0x80, 0x3e, 0x42, // call and two inline operands
+        0xcd, 0x11, 0x80, 0, 0xc9, // non-returning call, unreachable NOP and RET
+        0x10, 0x80, 0x11, 0x80, 0x12, 0x80, // three pointers, last target only from table
+        0xc9, 0xc9, 0xc9,
+    ];
+    let listing = round_trip(
+        "z80",
+        0x8000,
+        &bytes,
+        &[
+            "--label",
+            "$8000=1start",
+            "--comment",
+            "32768=Reset",
+            "--comment",
+            "0x8010=callee",
+            "--table",
+            "$800a:3",
+            "--inline",
+            "$8010:2",
+            "--noreturn",
+            "$8011",
+            "--data",
+            "$8009:1",
+        ],
+    );
+    assert!(listing
+        .summary
+        .contains("5 instructions, 9/19 bytes reached"));
+    assert!(listing.annotated.contains("sub_1start_8000:"));
+    assert!(listing.annotated.contains("call sub_8010"));
+    assert!(listing.annotated.contains("dispatch[2] -> $8012"));
+    assert!(listing.raw.contains("call $8010"));
+    assert!(listing.raw.contains("db $3e,$42"));
+    for note in [
+        "Reset",
+        "callee",
+        "inline bytes",
+        "dispatch[",
+        "table slots",
+    ] {
+        assert!(listing.annotated.contains(note));
+        assert!(!listing.raw.contains(note));
+    }
+    assert_eq!(
+        listing.functions.lines().collect::<Vec<_>>(),
+        [
+            "address\tname\tentry\tcall_sites\ttable_slots\tcomment",
+            "$8000\t1start\ttrue\t\t\tReset",
+            "$8010\tsub_8010\tfalse\t$8000\t$800a\tcallee",
+            "$8011\tsub_8011\tfalse\t$8005\t$800c\t",
+            "$8012\tsub_8012\tfalse\t\t$800e\t",
+        ]
+    );
+}
+
+#[test]
+fn ca65_preserves_absolute_accesses_to_zero_page_and_interior_annotations() {
+    let image = [
+        0xa5, 0x44, 0xad, 0x44, 0x00, 0xbd, 0x44, 0x00, 0x20, 0x0c, 0x10, 0x60, 0xa9, 0x08, 0x60,
+    ];
+    let listing = round_trip("6502", 0x1000, &image, &["--comment", "$100d=bit mask"]);
+    assert!(listing.annotated.contains("jsr sub_100c"));
+    assert!(listing.annotated.contains("; bit mask"));
+    assert!(!listing.raw.contains("bit mask"));
+    for source in [listing.annotated, listing.raw] {
+        assert!(source.contains("lda $44"));
+        assert!(source.contains("lda a:$0044"));
+        assert!(source.contains("lda a:$0044,x"));
+        assert!(source.contains("lda #$08"));
+    }
+}
+
+#[test]
+fn relative_targets_wrap_at_either_end_of_the_address_space() {
+    for (target, branch, mnemonic) in [("z80", 0x18, "jr"), ("6502", 0xd0, "bne")] {
+        for (origin, displacement, to) in [(0, 0xfd, "$ffff"), (0xfffe, 0, "$0000")] {
+            let listing = round_trip(target, origin, &[branch, displacement], &[]);
+            assert!(listing.annotated.contains(&format!("org ${origin:04x}")));
+            assert!(listing
+                .raw
+                .contains(&format!("address wrap: {mnemonic} {to}")));
+        }
+    }
+}
+
+#[test]
+fn index_halves_require_opt_in_and_preserve_ordinary_h_in_memory_forms() {
+    let bytes = [
+        0xdd, 0x26, 0xa5, 0xfd, 0x2e, 0x3c, 0xdd, 0x65, 0xfd, 0x84, 0xdd, 0x66, 0x80, 0xfd, 0xcb,
+        0x7f, 0x7e, 0xc9,
+    ];
+    let strict = round_trip("z80", 0, &bytes, &[]);
+    assert!(strict.summary.contains("0/18 bytes reached"));
+    assert!(strict.raw.contains("db $dd,$26,$a5"));
+    assert!(!strict.raw.contains("ixh"));
+    let opted = round_trip("z80", 0, &bytes, &["--z80-index-halves"]);
+    assert!(opted.summary.contains("18/18 bytes reached"));
+    for op in [
+        "ld ixh,$a5",
+        "ld iyl,$3c",
+        "ld ixh,ixl",
+        "add a,iyh",
+        "ld h,(ix-$80)",
+        "bit 7,(iy+$7f)",
+    ] {
+        assert!(opted.raw.contains(op), "missing {op}");
+    }
+}
+
+#[test]
+fn blocked_operands_and_truncated_prefixes_stay_data_without_losing_other_entries() {
+    let listing = round_trip(
+        "z80",
+        0x200,
+        &[0x01, 0x22, 0x33, 0xc9, 0xdd, 0xcb, 1],
+        &[
+            "--data", "$202:1", "--entry", "$200", "--entry", "$203", "--entry", "$204",
+        ],
+    );
+    assert!(listing.summary.contains("1/7 bytes reached"));
+    assert!(listing.summary.contains("2 stopped paths"));
+    assert!(listing.raw.contains("db $01,$22,$33"));
+    assert!(listing.raw.contains("db $dd,$cb,$01"));
+    assert!(listing.functions.contains("$0203\t"));
+    assert!(!listing.functions.contains("$0200\t"));
+    assert!(!listing.functions.contains("$0204\t"));
+}
+
+#[test]
+fn bad_arguments_and_ranges_leave_existing_files_untouched() {
+    let dir = Fixture::new(&[0xc9, 0xc9]);
+    for name in ["out.asm", "out.tsv"] {
+        fs::write(dir.0.join(name), "keep").unwrap();
+    }
+    for (args, diagnostic) in [
+        (&["--target", "8080"][..], "target"),
+        (&["--origin", "65536"], "out of range"),
+        (&["--origin", "$ffff"], "16-bit"),
+        (&["--entry", "2"], "outside image"),
+        (&["--comment", "$2=outside"], "outside image"),
+        (&["--comment", "0=first\nsecond"], "annotation"),
+        (&["--label", "0=bad-name"], "label"),
+        (&["--table", "1:1"], "outside image"),
+        (&["--data", "1:2"], "outside image"),
+        (&["--inline", "0:0"], "count"),
+        (&["--target", "6502", "--z80-index-halves"], "requires"),
+        (&["-o", "original.bin"], "different files"),
+        (&["-o", "./original.bin"], "different files"),
+        (&["--functions", "original.bin"], "different files"),
+        (&["--functions", "out.asm"], "different files"),
+        (&["--unknown"], "unknown option"),
+        (&["--origin"], "needs a value"),
+    ] {
+        let mut cmd = vec![
+            "--target",
+            "z80",
+            "original.bin",
+            "-o",
+            "out.asm",
+            "--functions",
+            "out.tsv",
+        ];
+        cmd.extend_from_slice(args);
+        let result = dir.cli(&cmd);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            text(&result.stderr).contains(diagnostic),
+            "{args:?}: {}",
+            text(&result.stderr)
+        );
+        assert_eq!(fs::read(dir.0.join("original.bin")).unwrap(), [0xc9, 0xc9]);
+        for name in ["out.asm", "out.tsv"] {
+            assert_eq!(fs::read(dir.0.join(name)).unwrap(), b"keep");
+        }
+    }
+}
+
+#[test]
+fn all_6502_opcode_bytes_reassemble_via_both_assemblers() {
+    // Each entry is independent. RTI and BRK form a small absolute address or
+    // end the fallthrough of a one- or two-byte opcode. This exercises all
+    // documented forms, including absolute accesses below $0100.
+    let mut image = Vec::new();
+    let mut entries = Vec::new();
+    for op in 0..=255u8 {
+        entries.extend(["--entry".to_owned(), (0x8000 + image.len()).to_string()]);
+        image.extend([op, 0x40, 0x00, 0x40]);
+    }
+    let hints = entries.iter().map(String::as_str).collect::<Vec<_>>();
+    let listing = round_trip("6502", 0x8000, &image, &hints);
+    assert_eq!(listing.functions.lines().count(), 152);
+}

@@ -1,0 +1,568 @@
+//! Structural and control-flow checks for the memory-aware IR. Values are
+//! mutable temporaries, not SSA: a join may assign the same destination on
+//! several edges. Address-taken temporaries additionally behave as objects.
+use super::ir::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(crate) fn destination(inst: &Inst) -> Option<ValueId> {
+    match inst {
+        Inst::Const { dst, .. }
+        | Inst::Address { dst, .. }
+        | Inst::Copy { dst, .. }
+        | Inst::Cast { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::Unary { dst, .. }
+        | Inst::Rotate { dst, .. }
+        | Inst::Binary { dst, .. }
+        | Inst::WideningMul { dst, .. }
+        | Inst::BcdAdd { dst, .. } => Some(*dst),
+        Inst::Call { dst, .. } => *dst,
+        _ => None,
+    }
+}
+
+pub(crate) fn uses(inst: &Inst) -> Vec<ValueId> {
+    match inst {
+        Inst::Copy { src, .. }
+        | Inst::Cast { src, .. }
+        | Inst::Unary { src, .. }
+        | Inst::Rotate { src, .. } => vec![*src],
+        Inst::Load { address, .. } => vec![*address],
+        Inst::Store { address, src, .. } => vec![*address, *src],
+        Inst::Fill {
+            address,
+            value,
+            count,
+        } => vec![*address, *value, *count],
+        Inst::Binary { lhs, rhs, .. }
+        | Inst::WideningMul { lhs, rhs, .. }
+        | Inst::BcdAdd { lhs, rhs, .. } => vec![*lhs, *rhs],
+        Inst::Branch { condition, .. }
+        | Inst::Contract { condition, .. }
+        | Inst::Guard { condition, .. } => vec![*condition],
+        Inst::Call { args, .. } => args.clone(),
+        Inst::Return(Some(value)) => vec![*value],
+        // Taking an address does not read the object's contents.
+        _ => vec![],
+    }
+}
+
+pub(crate) fn escaped_values(function: &Function) -> HashSet<ValueId> {
+    function
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            Inst::Address {
+                address: Address::Value(value),
+                ..
+            } => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn successors(function: &Function) -> Result<Vec<Vec<usize>>, String> {
+    let mut labels = HashMap::new();
+    for (index, inst) in function.instructions.iter().enumerate() {
+        if let Inst::Label(label) = inst {
+            if labels.insert(*label, index).is_some() {
+                return Err(format!("{}: duplicate label {label}", function.name));
+            }
+        }
+    }
+    let target = |label: &Label| {
+        labels
+            .get(label)
+            .copied()
+            .ok_or_else(|| format!("{}: unknown label {label}", function.name))
+    };
+    function
+        .instructions
+        .iter()
+        .enumerate()
+        .map(|(index, inst)| {
+            Ok(match inst {
+                Inst::Jump(label) => vec![target(label)?],
+                Inst::Branch { yes, no, .. } => vec![target(yes)?, target(no)?],
+                Inst::Return(_) | Inst::Trap { .. } => vec![],
+                _ if index + 1 < function.instructions.len() => vec![index + 1],
+                _ => vec![],
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn reachable_indices(edges: &[Vec<usize>]) -> Vec<bool> {
+    let mut seen = vec![false; edges.len()];
+    let mut pending = VecDeque::new();
+    if !edges.is_empty() {
+        pending.push_back(0);
+    }
+    while let Some(index) = pending.pop_front() {
+        if seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        pending.extend(edges[index].iter().copied());
+    }
+    seen
+}
+
+fn valid_type(ty: ValueType) -> bool {
+    ty.size != 0 && (!ty.signed || matches!(ty.size, 1 | 2 | 4))
+}
+fn scalar(ty: ValueType) -> bool {
+    matches!(ty.size, 1 | 2 | 4)
+}
+fn alignment(value: u8) -> bool {
+    value != 0 && value.is_power_of_two()
+}
+
+pub fn verify(program: &Program) -> Result<(), String> {
+    let mut symbols = HashSet::new();
+    for name in program
+        .objects
+        .iter()
+        .map(|o| &o.name)
+        .chain(program.functions.iter().map(|f| &f.name))
+    {
+        if name.is_empty() || !symbols.insert(name.as_str()) {
+            return Err(format!("duplicate or empty symbol: {name}"));
+        }
+    }
+    let functions: HashMap<_, _> = program
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    for root in &program.roots {
+        if !functions.contains_key(root.as_str()) {
+            return Err(format!("unknown root function {root}"));
+        }
+    }
+    for object in &program.objects {
+        if object.data.is_empty()
+            || object.data.len() > usize::from(u16::MAX)
+            || !alignment(object.alignment)
+        {
+            return Err(format!("{}: invalid object size/alignment", object.name));
+        }
+        let mut bytes = HashSet::new();
+        for relocation in &object.relocations {
+            let offset = usize::from(relocation.offset);
+            if offset + 2 > object.data.len() || !symbols.contains(relocation.symbol.as_str()) {
+                return Err(format!(
+                    "{}: invalid 16-bit relocation at {offset} to {}",
+                    object.name, relocation.symbol
+                ));
+            }
+            if !bytes.insert(offset) || !bytes.insert(offset + 1) {
+                return Err(format!("{}: overlapping relocations", object.name));
+            }
+        }
+    }
+    for function in &program.functions {
+        let fail = |message: String| format!("{}: {message}", function.name);
+        if function.return_type.is_some_and(|ty| !valid_type(ty))
+            || function.values.iter().any(|ty| !valid_type(*ty))
+        {
+            return Err(fail("invalid value or result type".into()));
+        }
+        if function
+            .locals
+            .iter()
+            .any(|local| local.size == 0 || !alignment(local.alignment))
+        {
+            return Err(fail("invalid local size/alignment".into()));
+        }
+        let mut params = HashSet::new();
+        for param in &function.params {
+            if *param >= function.locals.len() || !params.insert(*param) {
+                return Err(fail(format!("invalid/duplicate parameter local {param}")));
+            }
+        }
+        for (index, inst) in function.instructions.iter().enumerate() {
+            let error = |text: &str| fail(format!("instruction {index}: {text}"));
+            for value in destination(inst).into_iter().chain(uses(inst)) {
+                if value >= function.values.len() {
+                    return Err(error("value index out of bounds"));
+                }
+            }
+            let ty = |value: ValueId| function.values[value];
+            match inst {
+                Inst::Const { dst, value } if !scalar(ty(*dst)) && *value != 0 => {
+                    return Err(error("aggregate constants must be zero fills"))
+                }
+                Inst::Address { dst, address } => {
+                    if ty(*dst) != ValueType::WORD {
+                        return Err(error("addresses must be unsigned 16-bit values"));
+                    }
+                    match address {
+                        Address::Global(name) if !symbols.contains(name.as_str()) => {
+                            return Err(error("unknown address symbol"))
+                        }
+                        Address::Local(local) if *local >= function.locals.len() => {
+                            return Err(error("local address index out of bounds"))
+                        }
+                        Address::Value(value) if *value >= function.values.len() => {
+                            return Err(error("temporary address index out of bounds"))
+                        }
+                        _ => {}
+                    }
+                }
+                Inst::Copy { dst, src } if ty(*dst).size != ty(*src).size => {
+                    return Err(error("copy sizes differ"))
+                }
+                Inst::Cast { dst, src, .. } if !scalar(ty(*dst)) || !scalar(ty(*src)) => {
+                    return Err(error("cast requires scalar values"))
+                }
+                Inst::Load { address, .. } | Inst::Store { address, .. }
+                    if ty(*address) != ValueType::WORD =>
+                {
+                    return Err(error("memory address must be unsigned 16-bit"))
+                }
+                Inst::Fill {
+                    address,
+                    value,
+                    count,
+                } => {
+                    if ty(*address) != ValueType::WORD
+                        || ty(*count) != ValueType::WORD
+                        || ty(*value) != ValueType::BYTE
+                    {
+                        return Err(error("fill requires a word address/count and byte value"));
+                    }
+                }
+                Inst::Unary { dst, op, src } => {
+                    if !scalar(ty(*dst))
+                        || !scalar(ty(*src))
+                        || (*op != Unary::LogicalNot && ty(*dst) != ty(*src))
+                    {
+                        return Err(error("invalid unary operand/result types"));
+                    }
+                }
+                Inst::Binary { dst, op, lhs, rhs } => {
+                    let compare = matches!(
+                        op,
+                        Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
+                    );
+                    let shift = matches!(op, Binary::Shl | Binary::Shr);
+                    if !scalar(ty(*dst))
+                        || !scalar(ty(*lhs))
+                        || !scalar(ty(*rhs))
+                        || (!shift && ty(*lhs) != ty(*rhs))
+                        || (!compare && ty(*dst) != ty(*lhs))
+                    {
+                        return Err(error("invalid binary operand/result types"));
+                    }
+                }
+                Inst::Rotate { dst, src, left } => {
+                    if !scalar(ty(*src))
+                        || ty(*src).signed
+                        || ty(*dst) != ty(*src)
+                        || *left == 0
+                        || u16::from(*left) >= ty(*src).size * 8
+                    {
+                        return Err(error("rotate requires equal unsigned scalar types and a nonzero count below their bit width"));
+                    }
+                }
+                Inst::WideningMul { dst, lhs, rhs } => {
+                    if ty(*dst) != ValueType::WORD
+                        || ty(*lhs) != ValueType::BYTE
+                        || ty(*rhs) != ValueType::BYTE
+                    {
+                        return Err(error(
+                            "widening multiply requires unsigned byte inputs and word result",
+                        ));
+                    }
+                }
+                Inst::BcdAdd {
+                    dst,
+                    lhs,
+                    rhs,
+                    bytes,
+                } => {
+                    let storage = match bytes {
+                        1 | 2 => u16::from(*bytes),
+                        3 | 4 => 4,
+                        _ => return Err(error("BCD width must be one through four bytes")),
+                    };
+                    let expected = ValueType {
+                        size: storage,
+                        signed: false,
+                    };
+                    if ty(*dst) != expected || ty(*lhs) != expected || ty(*rhs) != expected {
+                        return Err(error(
+                            "BCD operands/result must have the selected unsigned storage width",
+                        ));
+                    }
+                }
+                Inst::Branch { condition, .. }
+                | Inst::Contract { condition, .. }
+                | Inst::Guard { condition, .. }
+                    if !scalar(ty(*condition)) =>
+                {
+                    return Err(error("branch or contract condition must be scalar"))
+                }
+                Inst::Contract { site, .. } | Inst::Guard { site, .. } | Inst::Trap { site }
+                    if *site > u32::from(u16::MAX) =>
+                {
+                    return Err(error("contract site exceeds 16-bit diagnostic range"))
+                }
+                Inst::Call {
+                    dst,
+                    function: callee,
+                    args,
+                } => {
+                    let called = functions
+                        .get(callee.as_str())
+                        .ok_or_else(|| error("unknown called function"))?;
+                    if args.len() != called.params.len() {
+                        return Err(error("call argument count differs"));
+                    }
+                    for (arg, local) in args.iter().zip(&called.params) {
+                        let Some(local) = called.locals.get(*local) else {
+                            return Err(error("callee parameter local out of bounds"));
+                        };
+                        if ty(*arg).size != local.size {
+                            return Err(error("call argument size differs"));
+                        }
+                    }
+                    if let Some(dst) = dst {
+                        if called.return_type != Some(ty(*dst)) {
+                            return Err(error("call result type differs"));
+                        }
+                    }
+                }
+                Inst::Return(value) if value.map(ty) != function.return_type => {
+                    return Err(error("return type differs"))
+                }
+                _ => {}
+            }
+        }
+        let edges = successors(function)?;
+        let reached = reachable_indices(&edges);
+        if function.instructions.is_empty() {
+            return Err(fail("empty function body".into()));
+        }
+        for (index, inst) in function.instructions.iter().enumerate() {
+            if reached[index]
+                && edges[index].is_empty()
+                && !matches!(inst, Inst::Return(_) | Inst::Trap { .. })
+            {
+                return Err(fail(format!(
+                    "reachable fallthrough at instruction {index}"
+                )));
+            }
+        }
+        definite_assignment(function, &edges, &reached)?;
+    }
+    Ok(())
+}
+
+fn definite_assignment(
+    function: &Function,
+    edges: &[Vec<usize>],
+    reached: &[bool],
+) -> Result<(), String> {
+    let count = function.instructions.len();
+    let all: HashSet<_> = (0..function.values.len()).collect();
+    // Writes through an escaped temporary's address are ordinary memory
+    // effects. This pass cannot prove their byte coverage, so it checks direct
+    // temporary definitions only; C memory initialization remains the frontend's job.
+    let escaped = escaped_values(function);
+    let mut before = vec![all.clone(); count];
+    before[0] = escaped.clone();
+    let mut predecessors = vec![vec![]; count];
+    for (index, successors) in edges.iter().enumerate() {
+        if reached[index] {
+            for successor in successors {
+                predecessors[*successor].push(index);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for index in 0..count {
+            if !reached[index] {
+                continue;
+            }
+            let mut incoming = if index == 0 {
+                escaped.clone()
+            } else {
+                all.clone()
+            };
+            for predecessor in &predecessors[index] {
+                let mut outgoing = before[*predecessor].clone();
+                if let Some(dst) = destination(&function.instructions[*predecessor]) {
+                    outgoing.insert(dst);
+                }
+                incoming.retain(|value| outgoing.contains(value));
+            }
+            if incoming != before[index] {
+                before[index] = incoming;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (index, inst) in function.instructions.iter().enumerate() {
+        if reached[index] {
+            for value in uses(inst) {
+                if !before[index].contains(&value) {
+                    return Err(format!("{}: instruction {index} reads temporary {value} before definition on every path", function.name));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn program(instructions: Vec<Inst>) -> Program {
+        Program {
+            functions: vec![Function {
+                name: "f".into(),
+                params: vec![],
+                return_type: Some(ValueType::BYTE),
+                locals: vec![],
+                values: vec![ValueType::BYTE; 3],
+                instructions,
+            }],
+            roots: vec!["f".into()],
+            ..Program::default()
+        }
+    }
+    #[test]
+    fn mutable_join_is_valid_but_missing_edge_definition_is_not() {
+        let mut p = program(vec![
+            Inst::Const { dst: 0, value: 1 },
+            Inst::Branch {
+                condition: 0,
+                yes: 1,
+                no: 2,
+            },
+            Inst::Label(1),
+            Inst::Const { dst: 1, value: 4 },
+            Inst::Jump(3),
+            Inst::Label(2),
+            Inst::Const { dst: 1, value: 9 },
+            Inst::Label(3),
+            Inst::Return(Some(1)),
+        ]);
+        assert!(verify(&p).is_ok());
+        p.functions[0].instructions.remove(6);
+        assert!(verify(&p).unwrap_err().contains("before definition"));
+    }
+    #[test]
+    fn bad_width_label_and_pointer_are_errors() {
+        let mut p = program(vec![
+            Inst::Const { dst: 0, value: 1 },
+            Inst::Copy { dst: 1, src: 0 },
+            Inst::Return(Some(0)),
+        ]);
+        p.functions[0].values[1] = ValueType::WORD;
+        assert!(verify(&p).unwrap_err().contains("copy sizes"));
+        p.functions[0].instructions = vec![Inst::Jump(99)];
+        assert!(verify(&p).unwrap_err().contains("unknown label"));
+        p.functions[0].instructions = vec![
+            Inst::Const { dst: 0, value: 0 },
+            Inst::Load {
+                dst: 2,
+                address: 0,
+                volatile: false,
+            },
+            Inst::Return(Some(2)),
+        ];
+        assert!(verify(&p).unwrap_err().contains("unsigned 16-bit"));
+    }
+    #[test]
+    fn address_of_uninitialized_storage_does_not_read_it() {
+        let mut p = program(vec![
+            Inst::Address {
+                dst: 1,
+                address: Address::Value(0),
+            },
+            Inst::Const { dst: 2, value: 7 },
+            Inst::Store {
+                address: 1,
+                src: 2,
+                volatile: false,
+            },
+            Inst::Return(Some(0)),
+        ]);
+        p.functions[0].values[1] = ValueType::WORD;
+        assert!(verify(&p).is_ok());
+    }
+    #[test]
+    fn zero_aggregate_and_relocation_boundaries() {
+        let mut p = program(vec![
+            Inst::Const { dst: 0, value: 0 },
+            Inst::Return(Some(0)),
+        ]);
+        p.functions[0].values[0] = ValueType {
+            size: 7,
+            signed: false,
+        };
+        p.functions[0].return_type = Some(p.functions[0].values[0]);
+        p.objects.push(Object {
+            name: "ptr".into(),
+            data: vec![0, 0],
+            relocations: vec![Relocation {
+                offset: 0,
+                symbol: "f".into(),
+                addend: 0,
+            }],
+            read_only: true,
+            alignment: 1,
+        });
+        assert!(verify(&p).is_ok());
+        p.objects[0].relocations[0].offset = 1;
+        assert!(verify(&p).unwrap_err().contains("relocation"));
+    }
+
+    #[test]
+    fn widening_multiply_requires_exact_byte_to_word_types() {
+        let mut p = program(vec![
+            Inst::Const { dst: 0, value: 255 },
+            Inst::Const { dst: 1, value: 255 },
+            Inst::WideningMul {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Inst::Return(Some(2)),
+        ]);
+        p.functions[0].values[2] = ValueType::WORD;
+        p.functions[0].return_type = Some(ValueType::WORD);
+        verify(&p).unwrap();
+        for (id, ty) in [
+            (0, ValueType::WORD),
+            (
+                1,
+                ValueType {
+                    size: 1,
+                    signed: true,
+                },
+            ),
+            (2, ValueType::BYTE),
+            (
+                2,
+                ValueType {
+                    size: 2,
+                    signed: true,
+                },
+            ),
+        ] {
+            let mut bad = p.clone();
+            bad.functions[0].values[id] = ty;
+            assert!(verify(&bad).unwrap_err().contains("widening multiply"));
+        }
+        p.functions[0].instructions.remove(0);
+        assert!(verify(&p).unwrap_err().contains("before definition"));
+    }
+}

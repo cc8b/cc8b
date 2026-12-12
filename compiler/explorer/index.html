@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cc8b · Compiler Explorer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="cc8b compiler explorer"><span class="brand-mark" aria-hidden="true">8</span><span>cc8b<span class="brand-divider">/</span><span class="brand-section">compiler explorer</span></span></a>
+    <div class="environment"><span class="live-dot" aria-hidden="true"></span>LOCAL WORKBENCH<span class="target-label" id="target-label">NMOS 6502</span></div>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="page-title">
+      <div><p class="eyebrow">READ THE CODE. CHECK THE COST.</p><h1 id="page-title">Small C. Real assembly.</h1><p class="subtitle">Explore the compiler’s decisions, one function at a time.</p></div>
+      <div class="intro-actions"><button id="import-button" class="quiet-button">Open C file</button><button id="help-toggle" class="quiet-button" aria-expanded="false" aria-controls="help">Workbench notes <span aria-hidden="true">↗</span></button></div>
+      <input id="import-file" type="file" accept=".c,.h,text/plain" hidden>
+    </section>
+    <aside id="help" class="help" hidden>
+      <p>Choose a target to recompile the same C source for another CPU. The local Rust compiler produces an assembly listing. It never runs the generated program.</p>
+      <p id="help-6502"><strong>NMOS 6502</strong> uses the byte and word kernel compiler. Enter with the decimal flag clear. <strong>Best size</strong> ranks code bytes first. <strong>Fastest</strong> prefers known cycle counts. <strong>Generic</strong> disables competing instruction choices. Candidate numbers are local to each function, so select a single entry root to try one.</p>
+      <p id="help-z80" hidden><strong>Z80</strong> uses the whole-program compiler. The Pasmo listing opens at the code section. Scroll up to inspect the memory layout and down for constants. Copy and download include the full listing. Frames on separate call paths can share RAM.</p>
+      <p>Load <strong>Contract effects</strong> to compare the same program with and without assumptions, assertions and proofs. <strong>Checked division · Z80</strong> shows how checking a range can eliminate a larger division routine.</p>
+      <p>Blank <strong>Entry roots</strong> selects <code>main</code> when present, otherwise every definition. Separate multiple roots with commas. This browser saves your source and settings. Loading an example asks before replacing your work.</p>
+      <p><kbd>⌘ / Ctrl</kbd> + <kbd>Enter</kbd> compiles. <kbd>Tab</kbd> and <kbd>Shift</kbd> + <kbd>Tab</kbd> indent. <kbd>Esc</kbd> then <kbd>Tab</kbd> leaves the editor. Sources are limited to 64 KiB, 8,192 tokens, and 128 nesting levels.</p>
+    </aside>
+    <section class="controls" aria-label="Compiler options">
+      <label>Target<select id="target"><option value="6502">NMOS 6502</option><option value="z80">Z80</option></select></label>
+      <label>Optimization<select id="optimization"><option value="1">O1 · Optimized</option><option value="0">O0 · Unoptimized</option></select></label>
+      <label id="policy-label">Instruction selection<select id="policy"><option value="best">Best size</option><option value="fastest">Fastest</option><option value="generic">Generic baseline</option><option value="candidate">Specific candidate</option></select></label>
+      <label id="candidate-label" hidden>Candidate<input id="candidate" type="number" min="0" max="9999" value="0"></label>
+      <label class="roots-label">Entry roots<input id="roots" type="text" placeholder="All functions / main" spellcheck="false" autocomplete="off" aria-describedby="roots-hint"></label>
+      <span id="roots-hint" class="sr-only">Optional comma-separated C function names.</span>
+      <div class="toggles"><label class="checkbox"><input id="debug" type="checkbox">Debug contracts</label><label class="checkbox"><input id="baseline" type="checkbox" checked>Compare with O0</label></div>
+      <button id="compile" class="compile-button"><span id="compile-label">Compile</span><span class="shortcut" aria-hidden="true">⌘ ↵</span></button>
+    </section>
+    <div class="run-status" role="status" aria-live="polite"><span id="status-dot" class="status-dot idle"></span><span id="status">Loading examples…</span><span id="compile-time"></span></div>
+    <section class="contract-panel" id="contract-panel" aria-label="Contract comparison" hidden>
+      <div class="contract-row">
+        <div><h2>Contract effects</h2><p id="contract-counts"></p></div>
+        <div><strong id="contract-size"></strong><p id="contract-cost"></p><p id="shared-cost" hidden></p></div>
+        <button id="toggle-contracts" class="quiet-button" aria-controls="assembly" aria-pressed="false">View without contracts</button>
+      </div>
+      <details><summary>How to read this comparison</summary>
+        <p><b>Prove</b> requires a compile-time proof. If the compiler cannot establish the condition, check the logic and consider a runtime <b>assert</b>. A proven assertion needs no guard. <b>Assume</b> lets the compiler trust an input bound. Enable <b>Debug contracts</b> to check unproved assumptions.</p>
+        <p>Source counts include contract statements outside the chosen roots. Runtime guards count checks left in the selected program. One assertion can check several conditions. The alternate listing removes all three kinds of contracts at the same optimization level. It can change behavior. Use it for measurement only.</p>
+      </details>
+    </section>
+    <section class="workbench" aria-label="Source and generated assembly">
+      <article class="pane source-pane">
+        <header class="pane-header"><div class="pane-title"><span class="file-icon" aria-hidden="true">C</span><span id="source-name">byte_kernels.c</span></div><div class="pane-tools"><label class="sr-only" for="examples">Load an example</label><select id="examples" aria-label="Load an example"><option value="">Examples…</option></select><button id="download-source" class="icon-button" title="Download C source" aria-label="Download C source">↓</button></div></header>
+        <div class="editor-container"><pre id="source-lines" class="line-numbers" aria-hidden="true">1</pre><textarea id="source" aria-label="C source editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea></div>
+        <footer class="pane-footer"><span><span class="language-dot"></span>C · fixed-width types</span><span id="source-position">Ln 1, Col 1</span><span id="source-size">0 B</span></footer>
+      </article>
+      <article class="pane assembly-pane">
+        <header class="pane-header"><div class="pane-title"><span class="file-icon asm-icon" aria-hidden="true">S</span><span id="assembly-title">6502 assembly</span><span id="stale" class="stale" hidden>out of date</span></div><div class="pane-tools"><label class="sr-only" for="assembly-mode">Assembly version</label><select id="assembly-mode" aria-label="Assembly version"><option value="output">Selected output</option></select><button id="copy-assembly" class="icon-button" title="Copy assembly" aria-label="Copy assembly" disabled>⧉</button><button id="download-assembly" class="icon-button" title="Download assembly" aria-label="Download assembly" disabled>↓</button></div></header>
+        <div class="assembly-container" tabindex="0" aria-label="Generated assembly, scrollable"><pre id="assembly-lines" class="line-numbers" aria-hidden="true">1</pre><pre id="assembly" class="assembly-code"><code>Compile your C source to inspect the generated instructions.</code></pre></div>
+        <footer class="pane-footer"><span><span class="language-dot asm-dot"></span><span id="assembly-format">ca65 · little endian</span></span><span id="assembly-size">No output yet</span></footer>
+      </article>
+    </section>
+    <section id="diagnostics" class="diagnostics" hidden aria-labelledby="diagnostic-title"><div><h2 id="diagnostic-title">Compilation needs attention</h2><button id="jump-error" class="quiet-button" hidden>Go to source</button></div><pre id="diagnostic-message"></pre></section>
+    <section class="results" aria-labelledby="results-title">
+      <header class="results-header"><div><h2 id="results-title">Function costs</h2><p id="cost-summary">Final instruction bytes, static timing, and zero-page usage.</p></div><div class="totals" id="totals"><span>Compile to see measurements</span></div></header>
+      <div class="table-scroll"><table><thead><tr><th scope="col">Function</th><th scope="col" class="numeric">Code bytes</th><th scope="col" class="numeric contract-column" hidden>Without contracts</th><th scope="col" class="numeric contract-column" hidden>Effect of contracts</th><th scope="col" class="numeric baseline-column">O0 bytes</th><th scope="col" class="numeric baseline-column">Saved vs O0</th><th scope="col" class="numeric" id="cycles-heading">Cycles</th><th scope="col" class="numeric" id="storage-heading">Scratch</th><th scope="col" class="numeric">Arguments</th><th scope="col" id="selection-heading">Selected lowering</th></tr></thead><tbody id="function-stats"><tr><td colspan="8" class="empty-cell">Your compiled functions will appear here.</td></tr></tbody></table></div>
+      <p id="baseline-note" class="baseline-note" hidden></p>
+      <p class="cost-note" id="note-6502">Scratch measures private zero-page use from $40. Array data counts separately. Dynamic timing depends on execution.</p>
+      <p class="cost-note" id="note-z80" hidden>Function sizes include switch tables. Total code includes shared helpers and traps. Frames can overlap, so use static RAM for the total. Object bytes include constants and mutable globals. Mutable globals also count toward RAM.</p>
+    </section>
+  </main>
+  <footer class="page-footer"><span>cc8b <span id="version"></span><span class="footer-separator">/</span>Rust frontend → typed IR → <span id="pipeline-target">6502</span> → machine optimization</span><span>No external services. No generated code executed.</span></footer>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

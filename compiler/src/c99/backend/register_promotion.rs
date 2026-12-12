@@ -1,0 +1,522 @@
+//! Spill-free physical-byte promotion across the selected instruction CFG.
+//!
+//! A promoted byte has one X/Y home wherever its value is live, including loop
+//! backedges and joins with different reaching stores. The original RAM layout
+//! remains reserved. Only nonescaping scalar bytes accepted by register_flow
+//! participate; unknown memory observations keep their canonical RAM homes.
+use super::register_alloc::{Facts, Location};
+use super::register_liveness::{Analysis, LineEffects};
+use super::{Frame, Function, Program};
+use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_LINES: usize = 16_384;
+const MAX_CANDIDATES: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stats {
+    pub bytes_promoted: usize,
+    pub instructions_replaced: usize,
+    pub bytes_saved: usize,
+    /// Static savings, including entry loads; loops multiply their own costs.
+    pub cycles_saved: usize,
+}
+
+pub(super) struct Output {
+    pub lines: Vec<String>,
+    pub stats: Stats,
+}
+
+fn writes_memory(opcode: Option<Opcode>) -> bool {
+    matches!(
+        opcode,
+        Some(
+            Opcode::Sta
+                | Opcode::Stx
+                | Opcode::Sty
+                | Opcode::Inc
+                | Opcode::Dec
+                | Opcode::Asl
+                | Opcode::Lsr
+                | Opcode::Rol
+                | Opcode::Ror
+        )
+    )
+}
+
+/// An indexed absolute access cannot reach a private frame when its complete
+/// unsigned index domain lies inside an allocated global. Pointer accesses
+/// require the emitter's separate full-width global-store proof instead.
+fn disjoint(effect: &LineEffects, facts: &Facts) -> bool {
+    if effect.global_write {
+        return true;
+    }
+    let writes = writes_memory(effect.opcode);
+    if facts.location(&effect.operand, writes).is_some() {
+        return true;
+    }
+    let Some(base) = effect
+        .operand
+        .strip_suffix(",x")
+        .or_else(|| effect.operand.strip_suffix(",y"))
+    else {
+        return false;
+    };
+    matches!(facts.location(base, writes), Some(Location::Other))
+        && matches!(
+            facts.location(&format!("{base}+255"), writes),
+            Some(Location::Other)
+        )
+}
+
+fn observer(effect: &LineEffects, facts: &Facts) -> bool {
+    if effect.known && effect.isolated_call {
+        return false;
+    }
+    !effect.known
+        || effect.flow == Flow::Call
+        || effect.flow == Flow::Jump && effect.operand.starts_with('(')
+        || !matches!(
+            effect.memory,
+            MemoryEffect::None | MemoryEffect::Stack { .. }
+        ) && !disjoint(effect, facts)
+}
+
+/// Keep the simple, conservative straight-line flag proof at defining stores.
+/// A join can still be promoted when its store has dead N/Z. The separate CFG
+/// value pass has already removed its redundant loads before this stage runs.
+/// Function lowering obeys the binary-mode ABI; BCD uses a software helper.
+/// Native decimal lowering must add a D-sensitive proof here: NMOS ADC/SBC
+/// decimal N/Z need not describe the adjusted accumulator value.
+fn a_flags(analysis: &Analysis) -> Vec<bool> {
+    let mut known = false;
+    analysis
+        .effects
+        .iter()
+        .map(|effect| {
+            let before = known;
+            if !effect.known
+                || effect.flow != Flow::Next
+                || effect.opcode.is_none() && effect.barrier
+            {
+                known = false;
+            } else if effect.writes.intersects(StateSet::N | StateSet::Z) {
+                known = effect.writes.contains(State::A)
+                    || matches!(effect.opcode, Some(Opcode::Tax | Opcode::Tay));
+            } else if effect.writes.contains(State::A) {
+                known = false;
+            }
+            before
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Candidate {
+    references: Vec<usize>,
+    live_in: Vec<bool>,
+    live_out: Vec<bool>,
+    operand: String,
+    bytes_saved: usize,
+    cycles_saved: usize,
+}
+
+fn candidate(
+    byte: usize,
+    references: &[usize],
+    analysis: &Analysis,
+    locations: &[Option<Location>],
+    observers: &[bool],
+    flags: &[bool],
+    predecessors: &[Vec<usize>],
+) -> Option<Candidate> {
+    // Leave straight-line ranges to the existing accumulator selector and
+    // local allocator. Entry loads for such ranges can obstruct a cheaper
+    // commuted expression. This pass handles the edges they cannot cross.
+    let first = *references.first()?;
+    let last = *references.last()?;
+    if !analysis.effects[first..=last].iter().any(|effect| {
+        matches!(effect.flow, Flow::Branch | Flow::Jump)
+            || effect.opcode.is_none() && effect.barrier
+    }) {
+        return None;
+    }
+    if references.iter().any(|&at| {
+        let e = &analysis.effects[at];
+        !matches!(
+            e.opcode,
+            Some(Opcode::Lda | Opcode::Sta | Opcode::Inc | Opcode::Dec)
+        ) || e.opcode == Some(Opcode::Sta)
+            && !flags[at]
+            && analysis.live_out[at].intersects(StateSet::N | StateSet::Z)
+    }) {
+        return None;
+    }
+    let n = analysis.effects.len();
+    let mut used = vec![false; n];
+    let mut defined = vec![false; n];
+    for at in 0..n {
+        let same = locations[at] == Some(Location::Frame(byte));
+        let opcode = analysis.effects[at].opcode;
+        used[at] = same && opcode != Some(Opcode::Sta);
+        defined[at] = same && opcode != Some(Opcode::Lda);
+    }
+    let mut live_in = vec![false; n];
+    let mut live_out = live_in.clone();
+    let mut pending: VecDeque<_> = (0..n).rev().collect();
+    let mut queued = vec![true; n];
+    while let Some(at) = pending.pop_front() {
+        queued[at] = false;
+        let out = analysis.successors[at].iter().any(|&next| live_in[next]);
+        let input = used[at] || out && !defined[at];
+        live_out[at] = out;
+        if input != live_in[at] {
+            live_in[at] = input;
+            for &prior in &predecessors[at] {
+                if !queued[prior] {
+                    queued[prior] = true;
+                    pending.push_back(prior);
+                }
+            }
+        }
+    }
+    // An observer may change a live cell as well as clobber its physical home.
+    // A dead range alone is insufficient: an earlier promoted store can still
+    // be observed through an unknown address after the last ordinary C use.
+    // Track whether any removed write reaches each observer. There are no
+    // writebacks in this pass, so that may-dirty fact persists to function exit.
+    let mut dirty = vec![false; n];
+    let mut pending: VecDeque<_> = (0..n).collect();
+    let mut queued = vec![true; n];
+    while let Some(at) = pending.pop_front() {
+        queued[at] = false;
+        if dirty[at] || defined[at] {
+            for &next in &analysis.successors[at] {
+                if !dirty[next] {
+                    dirty[next] = true;
+                    if !queued[next] {
+                        queued[next] = true;
+                        pending.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    // This admits an observer before a fresh definition (or after a read-only
+    // range) without weakening the canonical-memory contract at that observer.
+    if observers
+        .iter()
+        .enumerate()
+        .any(|(at, &unknown)| unknown && (live_in[at] || live_out[at] || dirty[at]))
+    {
+        return None;
+    }
+    let entry = usize::from(live_in[0]);
+    if entry != 0 && analysis.live_in[0].intersects(StateSet::N | StateSet::Z) {
+        return None;
+    }
+    let bytes = references.len() * 2;
+    let cycles: usize = references
+        .iter()
+        .map(|&at| {
+            if matches!(analysis.effects[at].opcode, Some(Opcode::Inc | Opcode::Dec)) {
+                4
+            } else {
+                2
+            }
+        })
+        .sum();
+    if bytes <= entry * 3 || cycles < entry * 4 {
+        return None;
+    }
+    Some(Candidate {
+        references: references.to_vec(),
+        live_in,
+        live_out,
+        operand: format!("__eb_frames+{byte}"),
+        bytes_saved: bytes - entry * 3,
+        cycles_saved: cycles - entry * 4,
+    })
+}
+
+pub(super) fn optimize(
+    lines: &[String],
+    eligible: &BTreeSet<usize>,
+    analysis: &Analysis,
+    program: &Program,
+    function: &Function,
+    frame: &Frame,
+) -> Output {
+    let mut output = Output {
+        lines: lines.to_vec(),
+        stats: Stats::default(),
+    };
+    let n = lines.len();
+    if n == 0
+        || n > MAX_LINES
+        || analysis.effects.len() != n
+        || analysis.successors.len() != n
+        || analysis.live_in.len() != n
+        || analysis.live_out.len() != n
+        || analysis.successors.iter().flatten().any(|&next| next >= n)
+        || lines[0].trim() != format!("__eb_fn_{}:", function.name)
+        || analysis.effects.iter().any(|effect| !effect.known)
+    {
+        return output;
+    }
+    let facts = Facts::new(program, function, frame);
+    let locations: Vec<_> = analysis
+        .effects
+        .iter()
+        .map(|e| facts.location(&e.operand, writes_memory(e.opcode)))
+        .collect();
+    let observers: Vec<_> = analysis
+        .effects
+        .iter()
+        .map(|e| observer(e, &facts))
+        .collect();
+    let flags = a_flags(analysis);
+    let mut references: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, location) in locations.iter().enumerate() {
+        if let Some(Location::Frame(byte)) = location {
+            if eligible.contains(byte) {
+                references.entry(*byte).or_default().push(at);
+            }
+        }
+    }
+    let mut predecessors = vec![Vec::new(); n];
+    for (at, successors) in analysis.successors.iter().enumerate() {
+        for &next in successors {
+            predecessors[next].push(at);
+        }
+    }
+    let mut candidates: Vec<_> = references
+        .iter()
+        .take(MAX_CANDIDATES)
+        .filter_map(|(&byte, refs)| {
+            candidate(
+                byte,
+                refs,
+                analysis,
+                &locations,
+                &observers,
+                &flags,
+                &predecessors,
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|plan| (std::cmp::Reverse(plan.bytes_saved), plan.operand.clone()));
+    let mut reserved = vec![StateSet::EMPTY; n];
+    let mut entry_loads = Vec::new();
+    for plan in candidates {
+        let reference_set: BTreeSet<_> = plan.references.iter().copied().collect();
+        let active =
+            |at: usize| plan.live_in[at] || plan.live_out[at] || reference_set.contains(&at);
+        let Some(register) = [State::X, State::Y].into_iter().find(|&register| {
+            (0..n).all(|at| {
+                !active(at) || {
+                    let effect = &analysis.effects[at];
+                    !reserved[at].contains(register)
+                        && !effect.reads.contains(register)
+                        && !effect.writes.contains(register)
+                        && !analysis.live_in[at].contains(register)
+                        && !analysis.live_out[at].contains(register)
+                }
+            })
+        }) else {
+            continue;
+        };
+        for (at, occupied) in reserved.iter_mut().enumerate() {
+            if active(at) {
+                *occupied |= if register == State::X {
+                    StateSet::X
+                } else {
+                    StateSet::Y
+                };
+            }
+        }
+        let (load, from, to, inc, dec) = if register == State::X {
+            ("ldx", "txa", "tax", "inx", "dex")
+        } else {
+            ("ldy", "tya", "tay", "iny", "dey")
+        };
+        if plan.live_in[0] {
+            entry_loads.push(format!("    {load} {}", plan.operand));
+        }
+        for &at in &plan.references {
+            let opcode = match analysis.effects[at].opcode {
+                Some(Opcode::Lda) => from,
+                Some(Opcode::Sta) => to,
+                Some(Opcode::Inc) => inc,
+                Some(Opcode::Dec) => dec,
+                _ => unreachable!("candidate operations checked"),
+            };
+            output.lines[at] = format!("    {opcode}");
+        }
+        output.stats.bytes_promoted += 1;
+        output.stats.instructions_replaced += plan.references.len();
+        output.stats.bytes_saved += plan.bytes_saved;
+        output.stats.cycles_saved += plan.cycles_saved;
+    }
+    // Calls enter at the function label, so entry loads belong after that label.
+    output.lines.splice(1..1, entry_loads);
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{frame, register_liveness::analyze};
+    use super::*;
+    use crate::c99::ir::{Local, Object, ValueType};
+
+    fn run(body: &str, returns: StateSet) -> Output {
+        let function = Function {
+            name: "test".into(),
+            params: vec![0],
+            return_type: Some(ValueType::BYTE),
+            locals: (0..3)
+                .map(|id| Local {
+                    name: format!("v{id}"),
+                    size: 1,
+                    alignment: 1,
+                    volatile: false,
+                })
+                .collect(),
+            values: vec![],
+            instructions: vec![],
+        };
+        let program = Program {
+            functions: vec![function],
+            objects: vec![Object {
+                name: "data".into(),
+                data: vec![0; 256],
+                relocations: vec![],
+                read_only: false,
+                alignment: 1,
+            }],
+            ..Program::default()
+        };
+        let function = &program.functions[0];
+        let frame = frame(function, &program).unwrap();
+        let lines: Vec<_> = format!("__eb_fn_test:\n{body}")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
+        optimize(
+            &lines,
+            &BTreeSet::from([0, 1, 2]),
+            &analysis,
+            &program,
+            function,
+            &frame,
+        )
+    }
+
+    #[test]
+    fn one_physical_home_survives_loop_and_alias_spellings() {
+        let output = run("lda test__arg0\nsta test__local1\nloop:\nlda __eb_frames+1\nbeq end\ndec test__local1\njmp loop\nend:\nlda test__local1\nsta test__result\nrts", StateSet::A);
+        assert_eq!(output.stats.bytes_promoted, 1);
+        assert!(output.lines.iter().any(|line| line.trim() == "dex"));
+        assert!(output.lines.iter().any(|line| line.trim() == "tax"));
+        assert!(output
+            .lines
+            .iter()
+            .any(|line| line.trim() == "sta test__result"));
+    }
+
+    #[test]
+    fn incoming_value_load_is_after_entry_and_respects_live_x() {
+        let body = "stx test__result\nloop:\nlda test__arg0\nbeq end\ndec test__arg0\njmp loop\nend:\nlda test__arg0\nrts";
+        let output = run(body, StateSet::A);
+        assert_eq!(output.stats.bytes_promoted, 1);
+        assert_eq!(output.lines[1].trim(), "ldy __eb_frames+0");
+        assert!(output.lines.iter().any(|line| line.trim() == "dey"));
+        assert_eq!(run(body, StateSet::A | StateSet::Y).stats.bytes_promoted, 0);
+    }
+
+    #[test]
+    fn flags_unknown_memory_calls_and_memory_only_uses_keep_ram() {
+        for observer in [
+            "lda $1234",
+            "sta (__eb_dst),y",
+            "jsr unknown",
+            "adc test__local1",
+        ] {
+            let body = format!("lda #7\nsta test__local1\nloop:\n{observer}\ndec test__local1\nbne loop\nlda test__local1\nrts");
+            assert_eq!(
+                run(&body, StateSet::A).stats.bytes_promoted,
+                0,
+                "{observer}"
+            );
+        }
+        let flags = "lda #7\ncmp #9\nsta test__local1\nphp\nplp\njoin:\nlda test__local1\ndec test__local1\nrts";
+        assert_eq!(run(flags, StateSet::A).stats.bytes_promoted, 0);
+    }
+
+    #[test]
+    fn indexed_global_access_needs_full_bounds_and_its_index_register() {
+        let body = "lda #7\nsta test__local1\nloop:\nlda __eb_obj_data,x\nsta test__result\ndec test__local1\nbne loop\nlda test__local1\nrts";
+        let output = run(body, StateSet::A);
+        assert_eq!(output.stats.bytes_promoted, 1);
+        assert!(output.lines.iter().any(|line| line.trim() == "dey"));
+        assert_eq!(
+            run(
+                &body.replace("__eb_obj_data,x", "__eb_obj_data+1,x"),
+                StateSet::A
+            )
+            .stats
+            .bytes_promoted,
+            0
+        );
+    }
+
+    #[test]
+    fn simultaneous_homes_interfere_across_branches() {
+        let body = "lda #7\nsta test__local1\nlda #9\nsta test__local2\nloop:\ndec test__local1\ndec test__local2\nbne loop\nlda test__local1\nsta test__result\nlda test__local2\nrts";
+        let output = run(body, StateSet::A);
+        assert_eq!(output.stats.bytes_promoted, 2);
+        assert!(output.lines.iter().any(|line| line.trim() == "dex"));
+        assert!(output.lines.iter().any(|line| line.trim() == "dey"));
+    }
+
+    #[test]
+    fn observer_before_fresh_definition_does_not_block_later_loop() {
+        for observer in ["jsr unknown", "sta (__eb_dst),y", "lda $1234"] {
+            let body = format!("{observer}\nlda #7\nsta test__local1\nloop:\ndec test__local1\nbne loop\nlda test__local1\nrts");
+            let output = run(&body, StateSet::A);
+            assert_eq!(output.stats.bytes_promoted, 1, "{observer}");
+            assert!(output.lines.iter().any(|line| line.trim() == "dex"));
+        }
+    }
+
+    #[test]
+    fn observer_after_last_use_still_sees_every_reaching_write() {
+        for observer in ["jsr unknown", "lda $1234", "sta (__eb_dst),y"] {
+            let body = format!("lda #7\nsta test__local1\nloop:\ndec test__local1\nbne loop\nlda test__local1\nsta test__result\n{observer}\nrts");
+            assert_eq!(
+                run(&body, StateSet::A).stats.bytes_promoted,
+                0,
+                "{observer}"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_backedge_carries_dirty_memory_to_textually_earlier_observer() {
+        let body = "loop:\njsr unknown\nlda #7\nsta test__local1\ndec test__local1\nbne loop\nlda test__local1\nrts";
+        assert_eq!(run(body, StateSet::A).stats.bytes_promoted, 0);
+    }
+
+    #[test]
+    fn dirty_diamond_arm_cannot_hide_at_observer_join() {
+        let body = "beq skip\nlda #7\nsta test__local1\nloop:\ndec test__local1\nbne loop\nlda test__local1\nsta test__result\nskip:\njsr unknown\nrts";
+        assert_eq!(run(body, StateSet::A).stats.bytes_promoted, 0);
+    }
+
+    #[test]
+    fn observer_cannot_mutate_a_value_needed_before_its_next_definition() {
+        let body = "jsr unknown\nloop:\nlda test__arg0\nbeq end\ndec test__arg0\njmp loop\nend:\nlda test__arg0\nrts";
+        assert_eq!(run(body, StateSet::A).stats.bytes_promoted, 0);
+    }
+}

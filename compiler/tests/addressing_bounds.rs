@@ -1,0 +1,565 @@
+//! Bounded indexed addressing: native/host parity, alias fallbacks and page crossings.
+mod support;
+use eightbit_c::c99::{
+    self,
+    backend::EmitOptions,
+    ir::{Object, Program},
+};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use support::{Cpu, MemoryAccess};
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const BASE: usize = 0x9000;
+const EXTENT: usize = 1024;
+
+fn directory(kind: &str) -> PathBuf {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "addressing-bounds-{}-{}-{kind}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+fn run(command: &mut Command) -> Vec<u8> {
+    let r = command.output().unwrap();
+    assert!(
+        r.status.success(),
+        "{command:?}: {}\n{}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    r.stdout
+}
+fn field(s: &str, key: &str) -> usize {
+    s.lines()
+        .find_map(|s| {
+            s.trim()
+                .strip_prefix(&format!("\"{key}\": "))
+                .map(|s| s.trim_end_matches(',').parse().unwrap())
+        })
+        .unwrap()
+}
+struct Native {
+    cpu: Cpu,
+    symbols: HashMap<String, u16>,
+    program: Program,
+    assembly: String,
+    code: usize,
+}
+impl Native {
+    fn new(program: &Program, extra: &str) -> Self {
+        let assembly = c99::backend::emit_with_options(program, EmitOptions::default()).unwrap();
+        let linked = format!(
+            "{assembly}\n.segment \"CODE\"\n.export generated_end\ngenerated_end:\n{extra}"
+        );
+        let dir = directory("native");
+        let binary = dir.join("program.bin");
+        c99::link::build(&linked, &binary, &program.roots).unwrap();
+        let manifest = fs::read_to_string(binary.with_extension("json")).unwrap();
+        let origin = field(&manifest, "rom_origin");
+        let symbols: HashMap<String, u16> = fs::read_to_string(binary.with_extension("lbl"))
+            .unwrap()
+            .lines()
+            .filter_map(|s| {
+                let w: Vec<_> = s.split_whitespace().collect();
+                (w.len() == 3 && w[0] == "al").then(|| {
+                    (
+                        w[2].trim_start_matches('.').to_owned(),
+                        u16::from_str_radix(w[1], 16).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        let image = fs::read(binary).unwrap();
+        assert!(origin + image.len() < BASE);
+        let mut cpu = Cpu::new(&image, origin as u16);
+        let end = field(&manifest, "bss_origin") + field(&manifest, "bss_bytes");
+        cpu.allow_user_memory(0x200, end - 0x200).unwrap();
+        cpu.memory[0x200..end].fill(0);
+        let data = fs::read(dir.join("program.data.bin")).unwrap();
+        cpu.memory[0x200..0x200 + data.len()].copy_from_slice(&data);
+        cpu.allow_user_memory(BASE as u16, EXTENT).unwrap();
+        let code = usize::from(symbols["generated_end"]) - origin;
+        Self {
+            cpu,
+            symbols,
+            program: program.clone(),
+            assembly,
+            code,
+        }
+    }
+    fn call(&mut self, entry: &str, name: &str, args: &[u32]) -> u32 {
+        let function = self
+            .program
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        assert_eq!(function.params.len(), args.len());
+        for (index, (&value, &local)) in args.iter().zip(&function.params).enumerate() {
+            let at = usize::from(self.symbols[&format!("{name}__arg{index}")]);
+            let size = usize::from(function.locals[local].size);
+            self.cpu.memory[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+        }
+        self.cpu.call(self.symbols[entry], &[]).unwrap();
+        let width = function.return_type.map_or(0, |t| usize::from(t.size));
+        let at = usize::from(self.symbols[&format!("{name}__result")]);
+        let mut bytes = [0; 4];
+        bytes[..width].copy_from_slice(&self.cpu.memory[at..at + width]);
+        u32::from_le_bytes(bytes)
+    }
+}
+
+const SOURCE: &str = r#"
+#include <stdint.h>
+typedef struct { uint8_t low,high; } pair_t;
+pair_t input[6],output[6];
+volatile uint8_t watched;
+uint8_t other;
+uint8_t pair_copy(uint8_t index) { if(index>=6u)return 0u;output[index]=input[index];return 1u; }
+uint16_t sum(uint8_t count) {
+    uint8_t i; uint16_t result=0u;
+    if(count>6u)count=6u;
+    for(i=0u;i<count;++i) result=(uint16_t)(result+input[i].low+input[i].high);
+    return result;
+}
+uint8_t ordinary(uint8_t index) {if(index>=6u)return 0xffu;return input[index].low;}
+uint8_t observed(uint8_t index) {if(index>=6u)return 0xffu;return ((volatile uint8_t *)input)[(uint8_t)(index<<1)];}
+uint8_t mutable_index(uint8_t index,uint8_t replacement,uint8_t mode) {
+    uint8_t *where=mode!=0u?&index:&other;
+    if(index>=6u)return 0xffu;
+    *where=replacement;
+    return input[index].low;
+}
+uint8_t observed_index(void) {if(watched>=6u)return 0xffu;return input[watched].low;}
+"#;
+
+fn program(padding: usize) -> Program {
+    let mut program = c99::compile(SOURCE, &[], &[], true).unwrap();
+    program.objects.insert(
+        0,
+        Object {
+            name: "test_padding".into(),
+            data: vec![0; padding],
+            relocations: vec![],
+            read_only: false,
+            alignment: 1,
+        },
+    );
+    program
+}
+fn body<'a>(assembly: &'a str, name: &str) -> &'a str {
+    assembly
+        .split_once(&format!("__eb_fn_{name}:\n"))
+        .unwrap()
+        .1
+        .split("__eb_fn_")
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn guarded_pairs_and_counted_loop_match_hosts_across_native_pages() {
+    let mut expected = Vec::new();
+    for padding in [238usize, 250] {
+        let program = program(padding);
+        let mut native = Native::new(&program, "");
+        let input = usize::from(native.symbols["input"]);
+        let output = usize::from(native.symbols["output"]);
+        assert!(
+            [input & 255, output & 255].contains(&250),
+            "layout {input:04x}/{output:04x}"
+        );
+        assert!(body(&native.assembly, "ordinary").contains("__eb_obj_input+0+0,y"));
+        assert!(!body(&native.assembly, "observed").contains("__eb_obj_input+0+0,y"));
+        assert!(!body(&native.assembly, "mutable_index").contains("__eb_obj_input+0+0,y"));
+        assert!(!body(&native.assembly, "observed_index").contains("__eb_obj_input+0+0,y"));
+        for seed in 0u32..256 {
+            let initial: Vec<_> = (0..12u8)
+                .map(|i| i.wrapping_mul(37).wrapping_add(seed as u8))
+                .collect();
+            native.cpu.memory[input..input + 12].copy_from_slice(&initial);
+            for index in 0u32..256 {
+                native.cpu.memory[output..output + 12].fill(0xa5);
+                let valid = index < 6;
+                let mut bytes = vec![0xa5; 12];
+                if valid {
+                    let at = index as usize * 2;
+                    bytes[at..at + 2].copy_from_slice(&initial[at..at + 2]);
+                }
+                assert_eq!(
+                    native.call("pair_copy", "pair_copy", &[index]),
+                    u32::from(valid)
+                );
+                assert_eq!(&native.cpu.memory[output..output + 12], bytes);
+                let sum: u16 = initial[..index.min(6) as usize * 2]
+                    .iter()
+                    .map(|&b| u16::from(b))
+                    .sum();
+                assert_eq!(native.call("sum", "sum", &[index]), u32::from(sum));
+                if padding == 238 {
+                    expected.push(u8::from(valid));
+                    expected.extend(bytes);
+                    expected.extend(sum.to_le_bytes());
+                }
+            }
+            assert_eq!(&native.cpu.memory[input..input + 12], initial);
+        }
+        eprintln!(
+            "bounded addressing layout input=${input:04x} output=${output:04x}: {} CODE bytes",
+            native.code
+        );
+    }
+    for actual in hosts(&format!(
+        r#"{SOURCE}
+#include <stdio.h>
+int main(void) {{uint16_t seed,index,i,result;for(seed=0;seed<256u;++seed){{
+ for(i=0;i<6u;++i){{input[i].low=(uint8_t)(i*74u+seed);input[i].high=(uint8_t)(i*74u+37u+seed);}}
+ for(index=0;index<256u;++index){{for(i=0;i<6u;++i)output[i].low=output[i].high=0xa5u;
+ putchar(pair_copy((uint8_t)index));for(i=0;i<6u;++i){{putchar(output[i].low);putchar(output[i].high);}}
+ result=sum((uint8_t)index);putchar((uint8_t)result);putchar((uint8_t)(result>>8));}}
+}}return 0;}}
+"#
+    )) {
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn later_mutations_and_volatile_reloads_do_not_inherit_stale_guard_bounds() {
+    let program = program(250);
+    let mut native = Native::new(
+        &program,
+        include_str!("fixtures/addressing_bounds_handwritten_6502.s"),
+    );
+    native.cpu.trace_user_memory(true);
+    let input = usize::from(native.symbols["input"]);
+    let watched = native.symbols["watched"];
+    let mut expected = Vec::new();
+    for seed in [0u8, 1, 127, 255] {
+        for i in 0..12 {
+            native.cpu.memory[input + i] = (i as u8).wrapping_mul(37).wrapping_add(seed);
+        }
+        for index in 0u32..256 {
+            for replacement in 0u32..6 {
+                for mode in 0u32..2 {
+                    let at = if mode == 0 { index } else { replacement };
+                    let answer = if index < 6 {
+                        native.cpu.memory[input + at as usize * 2]
+                    } else {
+                        255
+                    };
+                    assert_eq!(
+                        native.call(
+                            "mutable_index",
+                            "mutable_index",
+                            &[index, replacement, mode]
+                        ),
+                        u32::from(answer)
+                    );
+                    expected.push(answer);
+                }
+            }
+            let answer = if index < 6 {
+                native.cpu.memory[input + index as usize * 2]
+            } else {
+                255
+            };
+            for name in ["ordinary", "observed"] {
+                assert_eq!(native.call(name, name, &[index]), u32::from(answer));
+            }
+            assert_eq!(
+                native.call("hand_ordinary", "ordinary", &[index]),
+                u32::from(answer)
+            );
+            native.cpu.memory[usize::from(watched)] = index as u8;
+            assert_eq!(
+                native.call("observed_index", "observed_index", &[]),
+                u32::from(answer)
+            );
+            let accesses: Vec<_> = native
+                .cpu
+                .memory_accesses()
+                .iter()
+                .copied()
+                .filter(|access| {
+                    let at = match access {
+                        MemoryAccess::Read { address, .. }
+                        | MemoryAccess::Write { address, .. } => usize::from(*address),
+                    };
+                    at == usize::from(watched) || (input..input + 12).contains(&at)
+                })
+                .collect();
+            let mut wanted = vec![MemoryAccess::Read {
+                address: watched,
+                value: index as u8,
+            }];
+            if index < 6 {
+                wanted.extend([
+                    MemoryAccess::Read {
+                        address: watched,
+                        value: index as u8,
+                    },
+                    MemoryAccess::Read {
+                        address: (input + index as usize * 2) as u16,
+                        value: answer,
+                    },
+                ]);
+            }
+            assert_eq!(accesses, wanted);
+        }
+    }
+    assert_eq!(
+        native.symbols["hand_ordinary_end"] - native.symbols["hand_ordinary"],
+        22
+    );
+    for actual in hosts(&format!(
+        r#"{SOURCE}
+#include <stdio.h>
+int main(void){{static const uint8_t seeds[4]={{0,1,127,255}};uint16_t index;uint8_t s,i,r,m;
+for(s=0;s<4u;++s){{for(i=0;i<6u;++i){{input[i].low=(uint8_t)(i*74u+seeds[s]);input[i].high=(uint8_t)(i*74u+37u+seeds[s]);}}
+for(index=0;index<256u;++index)for(r=0;r<6u;++r)for(m=0;m<2u;++m)putchar(mutable_index((uint8_t)index,r,m));}}
+return 0;}}
+"#
+    )) {
+        assert_eq!(actual, expected);
+    }
+}
+
+const AFFINE_SOURCE: &str = r#"
+uint8_t field_high(uint8_t index) {
+    if(index>=6u)return 0xffu;
+    return input[index].high;
+}
+uint8_t field_arithmetic(uint8_t index,uint8_t seed) {
+    pair_t *p; uint8_t value;
+    if(index>=6u)return 0xffu;
+    p=&input[index];value=(uint8_t)(seed*3u);
+    return (uint8_t)(p->high+value);
+}
+uint8_t field_reverse(uint8_t index) {
+    uint8_t *p;
+    if(index>=6u)return 0xffu;
+    p=(uint8_t *)input+((uint16_t)index<<1)+2u;
+    return *(p-1u);
+}
+uint8_t field_alias(uint8_t index,uint8_t value,uint8_t *alias,uint8_t mode) {
+    pair_t *p;
+    if(index>=6u)return 0xffu;
+    p=&input[index];if(mode!=0u)*alias=value;
+    return p->high;
+}
+uint8_t field_observed(uint8_t index) {
+    volatile pair_t *p;
+    if(index>=6u)return 0xffu;
+    p=&input[index];return (uint8_t)(p->low+p->high);
+}
+uint8_t field_index;
+uint8_t field_global(uint8_t replacement) {
+    uint8_t old=field_index;pair_t *p;
+    if(old>=6u)return 0xffu;
+    p=&input[old];field_index=replacement;
+    return p->high;
+}
+"#;
+
+#[test]
+fn affine_fields_match_handwritten_and_hosts_with_captured_indices_and_page_crossings() {
+    let source = format!("{SOURCE}\n{AFFINE_SOURCE}");
+    let mut expected = Vec::new();
+    for padding in [238usize, 250] {
+        let mut program = c99::compile(&source, &[], &[], true).unwrap();
+        program.objects.insert(
+            0,
+            Object {
+                name: "affine_padding".into(),
+                data: vec![0; padding],
+                relocations: vec![],
+                read_only: false,
+                alignment: 1,
+            },
+        );
+        let mut native = Native::new(
+            &program,
+            include_str!("fixtures/addressing_fields_handwritten_6502.s"),
+        );
+        let input = usize::from(native.symbols["input"]);
+        assert!(body(&native.assembly, "field_high").contains("__eb_obj_input+1+0,y"));
+        assert!(!body(&native.assembly, "field_alias").contains("__eb_obj_input+1+0,y"));
+        assert!(!body(&native.assembly, "field_observed").contains("__eb_obj_input+1+0,y"));
+        for seed in 0u32..256 {
+            for i in 0..12 {
+                native.cpu.memory[input + i] = (i as u8).wrapping_mul(37).wrapping_add(seed as u8);
+            }
+            for index in 0u32..256 {
+                let value = if index < 6 {
+                    native.cpu.memory[input + index as usize * 2 + 1]
+                } else {
+                    255
+                };
+                for name in ["field_high", "field_reverse"] {
+                    assert_eq!(native.call(name, name, &[index]), u32::from(value));
+                }
+                assert_eq!(
+                    native.call("hand_field_high", "field_high", &[index]),
+                    u32::from(value)
+                );
+                let arithmetic = if index < 6 {
+                    value.wrapping_add((seed as u8).wrapping_mul(3))
+                } else {
+                    255
+                };
+                assert_eq!(
+                    native.call("field_arithmetic", "field_arithmetic", &[index, seed]),
+                    u32::from(arithmetic)
+                );
+                if padding == 238 {
+                    expected.extend([value, value, arithmetic]);
+                }
+            }
+        }
+        for index in 0u32..8 {
+            for alias in 0..12 {
+                for mode in 0u32..2 {
+                    for value in [0u8, 1, 127, 255] {
+                        native.cpu.memory[input..input + 12].fill(42);
+                        let answer = if index >= 6 {
+                            255
+                        } else if mode != 0 && alias == index as usize * 2 + 1 {
+                            value
+                        } else {
+                            42
+                        };
+                        assert_eq!(
+                            native.call(
+                                "field_alias",
+                                "field_alias",
+                                &[index, u32::from(value), (input + alias) as u32, mode]
+                            ),
+                            u32::from(answer)
+                        );
+                        assert_eq!(
+                            native.cpu.memory[input + alias],
+                            if index < 6 && mode != 0 { value } else { 42 }
+                        );
+                    }
+                }
+            }
+        }
+        let captured = usize::from(native.symbols["field_index"]);
+        for index in 0u32..8 {
+            for replacement in 0u32..256 {
+                for i in 0..12 {
+                    native.cpu.memory[input + i] = (i as u8).wrapping_mul(17);
+                }
+                native.cpu.memory[captured] = index as u8;
+                let answer = if index < 6 {
+                    native.cpu.memory[input + index as usize * 2 + 1]
+                } else {
+                    255
+                };
+                assert_eq!(
+                    native.call("field_global", "field_global", &[replacement]),
+                    u32::from(answer)
+                );
+                assert_eq!(
+                    native.cpu.memory[captured],
+                    if index < 6 {
+                        replacement as u8
+                    } else {
+                        index as u8
+                    }
+                );
+                if padding == 238 {
+                    expected.extend([answer, native.cpu.memory[captured]]);
+                }
+            }
+        }
+        native.cpu.trace_user_memory(true);
+        for index in 0u32..8 {
+            native.cpu.memory[input..input + 12].fill(37);
+            assert_eq!(
+                native.call("field_observed", "field_observed", &[index]),
+                if index < 6 { 74 } else { 255 }
+            );
+            let reads: Vec<_> = native
+                .cpu
+                .memory_accesses()
+                .iter()
+                .copied()
+                .filter(|access| {
+                    let at = match access {
+                        MemoryAccess::Read { address, .. }
+                        | MemoryAccess::Write { address, .. } => usize::from(*address),
+                    };
+                    (input..input + 12).contains(&at)
+                })
+                .collect();
+            let wanted = if index < 6 {
+                (0..2)
+                    .map(|offset| MemoryAccess::Read {
+                        address: (input + index as usize * 2 + offset) as u16,
+                        value: 37,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(reads, wanted);
+        }
+        assert_eq!(
+            native.symbols["hand_field_high_end"] - native.symbols["hand_field_high"],
+            22
+        );
+        eprintln!(
+            "affine field layout input=${input:04x}: handwritten22 bytes; generated {} CODE bytes",
+            native.code
+        );
+    }
+    for actual in hosts(&format!(
+        r#"{source}
+#include <stdio.h>
+int main(void){{uint16_t seed,index;uint8_t i;for(seed=0;seed<256u;++seed){{
+for(i=0;i<6u;++i){{input[i].low=(uint8_t)(i*74u+seed);input[i].high=(uint8_t)(i*74u+37u+seed);}}
+for(index=0;index<256u;++index){{putchar(field_high((uint8_t)index));putchar(field_reverse((uint8_t)index));putchar(field_arithmetic((uint8_t)index,(uint8_t)seed));}}}}
+for(index=0;index<8u;++index)for(seed=0;seed<256u;++seed){{for(i=0;i<6u;++i){{input[i].low=(uint8_t)(i*34u);input[i].high=(uint8_t)(i*34u+17u);}}field_index=(uint8_t)index;putchar(field_global((uint8_t)seed));putchar(field_index);}}
+return 0;}}
+"#
+    )) {
+        assert_eq!(actual, expected);
+    }
+}
+fn hosts(source: &str) -> Vec<Vec<u8>> {
+    let gcc = ["gcc", "gcc-16", "gcc-15", "gcc-14", "gcc-13"]
+        .into_iter()
+        .find(|c| {
+            Command::new(c).arg("--version").output().is_ok_and(|r| {
+                r.status.success()
+                    && !String::from_utf8_lossy(&r.stdout)
+                        .to_lowercase()
+                        .contains("clang")
+            })
+        })
+        .expect("independent addressing tests require GNU GCC and Clang");
+    let dir = directory("host");
+    let c = dir.join("program.c");
+    fs::write(&c, source).unwrap();
+    ["clang", gcc]
+        .into_iter()
+        .map(|compiler| {
+            let out = dir.join(compiler);
+            run(Command::new(compiler)
+                .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+                .arg(&c)
+                .arg("-o")
+                .arg(&out));
+            run(&mut Command::new(out))
+        })
+        .collect()
+}

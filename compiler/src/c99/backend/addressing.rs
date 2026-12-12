@@ -1,0 +1,770 @@
+//! Bounded absolute-indexed memory operations. Keep the original index value
+//! live until the access, and never turn arbitrary target addresses or volatile
+//! I/O into indexed bus accesses with their additional dummy-read behavior.
+use super::*;
+
+struct IndexedOrigin {
+    name: String,
+    offset: i32,
+    index: ValueId,
+    maximum: u16,
+    formed: usize,
+}
+
+struct Access {
+    at: usize,
+    offset: i32,
+    size: u16,
+    write: bool,
+}
+
+pub(super) struct AddressFacts<'a> {
+    pub function: &'a Function,
+    pub program: &'a Program,
+    pub known: &'a [Option<Known>],
+    pub count: &'a [usize],
+    pub address_taken: &'a [bool],
+    pub uses: &'a [Vec<usize>],
+    /// Bounds belong to this exact pointer-add instruction, after CFG joins,
+    /// loop widening and memory invalidation; never cache them by ValueId.
+    pub operand_maxima: &'a [[Option<u32>; 2]],
+}
+
+impl AddressFacts<'_> {
+    /// Elide only the widening whose sole consumer is this deferred address.
+    /// Keep the actual byte snapshot live instead, extending a memory-backed
+    /// snapshot only across an explicitly unchanged straight-line interval.
+    pub(super) fn byte_snapshot(
+        &self,
+        position: usize,
+        dst: ValueId,
+        indexed: &Known,
+    ) -> Option<(ValueId, ValueId)> {
+        let Known::Indexed(_, _, index) = indexed else {
+            return None;
+        };
+        if self.known[*index].is_some() || self.uses[*index] != [position] {
+            return None;
+        }
+        let (defined, source) =
+            self.function
+                .instructions
+                .iter()
+                .enumerate()
+                .find_map(|(at, inst)| {
+                    if let Inst::Cast {
+                        dst,
+                        src,
+                        boolean: false,
+                    } = inst
+                    {
+                        (*dst == *index).then_some((at, *src))
+                    } else {
+                        None
+                    }
+                })?;
+        if defined >= position
+            || self.function.values[source] != ValueType::BYTE
+            || self.count[source] != 1
+            || self.address_taken[source]
+        {
+            return None;
+        }
+        let last = self
+            .accesses(position, dst, 0)?
+            .iter()
+            .map(|a| a.at)
+            .max()?;
+        if self.function.instructions[defined + 1..last]
+            .iter()
+            .any(barrier)
+        {
+            return None;
+        }
+        Some((*index, source))
+    }
+
+    /// Constants may follow the parent address in the instruction stream. Read
+    /// their unique definition so recognizing a field does not depend on which
+    /// iteration of known-value discovery happens to visit it first.
+    fn constant(&self, value: ValueId) -> Option<u32> {
+        if self.count[value] != 1 || self.address_taken[value] {
+            return None;
+        }
+        self.function
+            .instructions
+            .iter()
+            .find_map(|inst| match inst {
+                Inst::Const { dst, value: n } if *dst == value => Some(*n),
+                _ => None,
+            })
+    }
+
+    fn displacement(&self, op: Binary, lhs: ValueId, rhs: ValueId, base: ValueId) -> Option<i32> {
+        match op {
+            Binary::Add if lhs == base && rhs != base => i32::try_from(self.constant(rhs)?).ok(),
+            Binary::Add if rhs == base && lhs != base => i32::try_from(self.constant(lhs)?).ok(),
+            Binary::Sub if lhs == base && rhs != base => {
+                i32::try_from(self.constant(rhs)?).ok()?.checked_neg()
+            }
+            _ => None,
+        }
+    }
+
+    /// Every descendant must remain an address: only constant field offsets
+    /// and ordinary bounded memory leaves are accepted. Validate the complete
+    /// tree before removing its parent pointer snapshot. A small work budget
+    /// prevents pathological shared expression graphs from expanding forever.
+    fn accesses(&self, position: usize, value: ValueId, offset: i32) -> Option<Vec<Access>> {
+        fn visit(
+            facts: &AddressFacts<'_>,
+            at: usize,
+            value: ValueId,
+            offset: i32,
+            depth: usize,
+            budget: &mut usize,
+            out: &mut Vec<Access>,
+        ) -> Option<()> {
+            if depth == 8 || *budget == 0 || facts.uses[value].is_empty() {
+                return None;
+            }
+            *budget -= 1;
+            for &use_at in &facts.uses[value] {
+                if use_at <= at {
+                    return None;
+                }
+                let (size, write) = match &facts.function.instructions[use_at] {
+                    Inst::Load {
+                        dst,
+                        address,
+                        volatile: false,
+                    } if *address == value => (facts.function.values[*dst].size, false),
+                    Inst::Store {
+                        address,
+                        src,
+                        volatile: false,
+                    } if *address == value && *src != value => {
+                        (facts.function.values[*src].size, true)
+                    }
+                    Inst::Binary { dst, op, lhs, rhs }
+                        if facts.function.values[*dst].size == 2
+                            && facts.count[*dst] == 1
+                            && !facts.address_taken[*dst] =>
+                    {
+                        let delta = facts.displacement(*op, *lhs, *rhs, value)?;
+                        visit(
+                            facts,
+                            use_at,
+                            *dst,
+                            offset.checked_add(delta)?,
+                            depth + 1,
+                            budget,
+                            out,
+                        )?;
+                        continue;
+                    }
+                    _ => return None,
+                };
+                out.push(Access {
+                    at: use_at,
+                    offset,
+                    size,
+                    write,
+                });
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        visit(self, position, value, offset, 0, &mut 256, &mut out)?;
+        Some(out)
+    }
+
+    /// Recover the original bounded index addition through immutable constant
+    /// fields. The bound belongs to that original instruction, never the later
+    /// field addition (whose bounded operand is usually just the constant).
+    fn origin(
+        &self,
+        position: usize,
+        op: Binary,
+        lhs: ValueId,
+        rhs: ValueId,
+        depth: usize,
+    ) -> Option<IndexedOrigin> {
+        if depth == 8 {
+            return None;
+        }
+        if op == Binary::Add {
+            let fixed = match (&self.known[lhs], &self.known[rhs]) {
+                (Some(Known::Address(name, offset)), _) => Some((name, *offset, rhs)),
+                (_, Some(Known::Address(name, offset))) => Some((name, *offset, lhs)),
+                _ => None,
+            };
+            if let Some((name, offset, index)) = fixed {
+                if self.function.values[index].size != 2
+                    || offset < 0
+                    || self.count[index] != 1
+                    || self.address_taken[index]
+                {
+                    return None;
+                }
+                let maximum = self
+                    .operand_maxima
+                    .get(position)
+                    .and_then(|bounds| bounds[usize::from(index == rhs)])
+                    .filter(|&maximum| maximum <= 255)
+                    .map(|n| n as u16)
+                    .or_else(|| self.index_maximum(index, 0))?;
+                return Some(IndexedOrigin {
+                    name: name.clone(),
+                    offset,
+                    index,
+                    maximum,
+                    formed: position,
+                });
+            }
+        }
+        for base in [lhs, rhs] {
+            let Some(delta) = self.displacement(op, lhs, rhs, base) else {
+                continue;
+            };
+            if self.function.values[base].size != 2
+                || self.count[base] != 1
+                || self.address_taken[base]
+            {
+                continue;
+            }
+            let (at, inst) = self
+                .function
+                .instructions
+                .iter()
+                .enumerate()
+                .find(|(_, inst)| destination(inst) == Some(base))?;
+            if at >= position {
+                return None;
+            }
+            let Inst::Binary { op, lhs, rhs, .. } = inst else {
+                return None;
+            };
+            let mut origin = self.origin(at, *op, *lhs, *rhs, depth + 1)?;
+            origin.offset = origin.offset.checked_add(delta)?;
+            return Some(origin);
+        }
+        None
+    }
+    /// This is a value bound, not a promise about a mutable source object.
+    /// Casts and copies themselves retain their materialized snapshots.
+    fn index_maximum(&self, value: ValueId, depth: usize) -> Option<u16> {
+        if depth == 8 || self.count[value] != 1 || self.address_taken[value] {
+            return None;
+        }
+        let ty = self.function.values[value];
+        if let Some(Known::Constant(n)) = self.known[value] {
+            return (n <= 255).then_some(n as u16);
+        }
+        let definition = self
+            .function
+            .instructions
+            .iter()
+            .find(|inst| destination(inst) == Some(value))?;
+        let bound = match definition {
+            Inst::Cast { src, boolean, .. } => {
+                if *boolean {
+                    Some(1)
+                } else if self.function.values[*src].size == 1 && !self.function.values[*src].signed
+                {
+                    Some(self.index_maximum(*src, depth + 1).unwrap_or(255))
+                } else {
+                    None
+                }
+            }
+            Inst::Copy { src, .. } => self.index_maximum(*src, depth + 1),
+            Inst::Binary {
+                op: Binary::Mul,
+                lhs,
+                rhs,
+                ..
+            } => {
+                // The unoptimized frontend represents byte-element scaling
+                // explicitly. Its result remains a materialized snapshot.
+                if self.known[*rhs] == Some(Known::Constant(1)) {
+                    self.index_maximum(*lhs, depth + 1)
+                } else if self.known[*lhs] == Some(Known::Constant(1)) {
+                    self.index_maximum(*rhs, depth + 1)
+                } else {
+                    None
+                }
+            }
+            Inst::Binary {
+                op: Binary::And,
+                lhs,
+                rhs,
+                ..
+            } => [*lhs, *rhs].into_iter().find_map(|operand| {
+                if let Some(Known::Constant(mask)) = self.known[operand] {
+                    (mask <= 255).then_some(mask as u16)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        bound.or_else(|| (ty.size == 1 && !ty.signed).then_some(255))
+    }
+
+    pub(super) fn indexed(
+        &self,
+        position: usize,
+        dst: ValueId,
+        op: Binary,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<Known> {
+        if self.function.values[dst].size != 2 {
+            return None;
+        }
+        let origin = self.origin(position, op, lhs, rhs, 0)?;
+        let IndexedOrigin {
+            name,
+            offset,
+            index,
+            maximum,
+            formed,
+        } = origin;
+        let (extent, read_only) = self
+            .program
+            .objects
+            .iter()
+            .find(|object| global_symbol(self.program, &object.name) == name)
+            .map(|object| (object.data.len(), object.read_only))
+            .or_else(|| {
+                self.function
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .find(|(id, local)| !local.volatile && local_symbol(self.function, *id) == name)
+                    .map(|(_, local)| (usize::from(local.size), false))
+            })?;
+        let accesses = self.accesses(position, dst, offset)?;
+        let last = accesses.iter().map(|access| access.at).max()?;
+        for access in accesses {
+            if !(1..=8).contains(&access.size)
+                || access.offset < 0
+                || access.write && read_only
+                || (access.offset as usize)
+                    .checked_add(usize::from(maximum))?
+                    .checked_add(usize::from(access.size))?
+                    > extent
+            {
+                return None;
+            }
+        }
+        // Even a single textual definition can execute repeatedly in a loop.
+        // Confine deferred use to the same straight-line, effect-free region;
+        // the final use itself may be the one ordinary store.
+        if self.function.instructions[formed + 1..last]
+            .iter()
+            .any(barrier)
+        {
+            return None;
+        }
+        Some(Known::Indexed(name.clone(), offset, index))
+    }
+}
+
+fn barrier(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Store { .. }
+            | Inst::Fill { .. }
+            | Inst::Call { .. }
+            | Inst::Label(_)
+            | Inst::Jump(_)
+            | Inst::Branch { .. }
+            | Inst::Contract { .. }
+            | Inst::Guard { .. }
+            | Inst::Trap { .. }
+            | Inst::Return(_)
+            | Inst::Load { volatile: true, .. }
+    )
+}
+
+impl Emitter<'_> {
+    pub(super) fn absolute_index(&self, address: ValueId) -> Option<(String, ValueId)> {
+        let mut value = address;
+        let mut delta = 0u16;
+        for _ in 0..8 {
+            match &self.frame.known[value] {
+                Some(Known::Offset(base, offset)) => {
+                    value = *base;
+                    delta = delta.wrapping_add(*offset);
+                }
+                Some(Known::Indexed(name, offset, index)) => {
+                    // The parent's complete-use proof guarantees that the
+                    // final offset is inside its object. Offset stores signed
+                    // differences in the target's 16-bit wrapping form.
+                    let offset = (*offset as u16).wrapping_add(delta);
+                    return Some((format!("{name}{offset:+}"), *index));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(body: &str) -> Program {
+        crate::c99::compile(
+            &format!(
+                r#"
+#include <stdint.h>
+uint8_t data[12], output[12];
+uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
+"#
+            ),
+            &[],
+            &["entry".into()],
+            true,
+        )
+        .unwrap()
+    }
+
+    fn indexed(program: &Program, object: &str) -> usize {
+        let function = &program.functions[0];
+        known_values(function,program).iter().filter(|value|matches!(value,Some(Known::Indexed(name,_,_))if name==&format!("__eb_obj_{object}"))).count()
+    }
+
+    #[test]
+    fn guarded_and_loop_scaled_indices_use_converged_point_bounds() {
+        assert_eq!(
+            indexed(
+                &program("if(index>=12u)return 0u; return data[index];"),
+                "data"
+            ),
+            1
+        );
+        let looped=program("for(index=0u;index<6u;++index){output[(uint8_t)(index<<1)]=data[(uint8_t)(index<<1)];}return 0u;");
+        assert_eq!(indexed(&looped, "data"), 1);
+        assert_eq!(indexed(&looped, "output"), 1);
+        assert_eq!(
+            indexed(
+                &program("if(index>=6u)return 0u; return data[(uint8_t)((index<<1)+1u)];"),
+                "data"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn affine_fields_keep_the_original_bound_and_validate_all_descendants() {
+        for body in [
+            "if(index>=6u)return 0u;return *(data+(uint16_t)(index<<1)+1u);",
+            "if(index>=6u)return 0u;return *(data+(uint16_t)(index<<1)+2u-1u);",
+            "if(index>=6u)return 0u;uint8_t *p=data+(uint16_t)(index<<1);return (uint8_t)(p[0]+p[1]);",
+        ] {
+            let program = program(body);
+            let function = &program.functions[0];
+            let frame = frame(function, &program).unwrap();
+            let mut helpers = BTreeSet::new();
+            let emitter = Emitter { program: &program, function, frame: &frame,
+                text: String::new(), serial: 0, helpers: &mut helpers,
+                pointers: [None, None], global_writes: &[], global_write: false };
+            assert!(function.instructions.iter().any(|inst| match inst {
+                Inst::Load { address, .. } => emitter.absolute_index(*address)
+                    .is_some_and(|(base, _)| base == "__eb_obj_data+1"),
+                _ => false,
+            }), "{body}");
+        }
+        for body in [
+            "if(index>=7u)return 0u;return *(data+(uint16_t)(index<<1)+1u);",
+            "if(index>=6u)return 0u;return *(data+(uint16_t)(index<<1)+2u);",
+            "if(index>=6u)return 0u;uint8_t *p=data+(uint16_t)(index<<1);*unknown=1u;return p[1];",
+            "if(index>=6u)return 0u;uint8_t *p=data+(uint16_t)(index<<1);if(output[0])*unknown=1u;return p[1];",
+            "if(index>=6u)return 0u;volatile uint8_t *p=data+(uint16_t)(index<<1);return p[1];",
+        ] {
+            assert_eq!(indexed(&program(body), "data"), 0, "{body}");
+        }
+        // The first independent leaf can still be indexed before the store;
+        // the second must retain its captured pointer across that store.
+        let split = program("if(index>=6u)return 0u;uint8_t *p=data+(uint16_t)(index<<1);output[0]=p[0];return p[1];");
+        assert!(!known_values(&split.functions[0], &split).iter().any(
+            |value| matches!(value, Some(Known::Indexed(name, 1, _)) if name == "__eb_obj_data")
+        ));
+    }
+
+    #[test]
+    fn redefinitions_unknown_aliases_and_unbounded_loops_retain_pointer_arithmetic() {
+        for body in [
+            "return data[index];",
+            "if(index>=12u)return 0u;index=(uint8_t)(index+20u);return data[index];",
+            "for(index=0u;index<13u;++index){output[0]=data[index];}return 0u;",
+            "uint8_t *alias=&index;if(index>=12u)return 0u;*unknown=255u;return data[*alias];",
+            "if(index>=12u)return 0u;return ((volatile uint8_t *)data)[index];",
+        ] {
+            assert_eq!(indexed(&program(body), "data"), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn point_bounds_do_not_authorize_redefined_or_address_taken_index_values() {
+        let mut program = Program {
+            objects: vec![Object {
+                name: "data".into(),
+                data: vec![0; 12],
+                relocations: vec![],
+                read_only: false,
+                alignment: 1,
+            }],
+            functions: vec![Function {
+                name: "entry".into(),
+                params: vec![],
+                return_type: Some(ValueType::BYTE),
+                locals: vec![],
+                values: vec![
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::BYTE,
+                    ValueType::WORD,
+                ],
+                instructions: vec![
+                    Inst::Address {
+                        dst: 0,
+                        address: Address::Global("data".into()),
+                    },
+                    Inst::Const { dst: 1, value: 3 },
+                    Inst::Binary {
+                        dst: 2,
+                        op: Binary::Add,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Inst::Const { dst: 1, value: 250 },
+                    Inst::Load {
+                        dst: 3,
+                        address: 2,
+                        volatile: false,
+                    },
+                    Inst::Return(Some(3)),
+                ],
+            }],
+            roots: vec!["entry".into()],
+        };
+        let bounds =
+            super::super::super::range::unsigned_operand_maxima(&program.functions[0], &program)
+                .unwrap();
+        assert_eq!(bounds[2][1], Some(3));
+        assert!(!matches!(
+            &known_values(&program.functions[0], &program)[2],
+            Some(Known::Indexed(..))
+        ));
+        program.functions[0].instructions[3] = Inst::Address {
+            dst: 4,
+            address: Address::Value(1),
+        };
+        assert!(!matches!(
+            &known_values(&program.functions[0], &program)[2],
+            Some(Known::Indexed(..))
+        ));
+    }
+
+    fn affine_ir() -> Program {
+        Program {
+            objects: vec![Object {
+                name: "data".into(),
+                data: vec![0; 12],
+                relocations: vec![],
+                read_only: false,
+                alignment: 1,
+            }],
+            functions: vec![Function {
+                name: "entry".into(),
+                params: vec![0],
+                return_type: Some(ValueType::BYTE),
+                locals: vec![Local {
+                    name: "index".into(),
+                    size: 1,
+                    alignment: 1,
+                    volatile: false,
+                }],
+                values: vec![
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::BYTE,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                    ValueType::BYTE,
+                    ValueType::WORD,
+                    ValueType::WORD,
+                ],
+                instructions: vec![
+                    Inst::Address {
+                        dst: 0,
+                        address: Address::Global("data".into()),
+                    },
+                    Inst::Address {
+                        dst: 1,
+                        address: Address::Local(0),
+                    },
+                    Inst::Load {
+                        dst: 2,
+                        address: 1,
+                        volatile: false,
+                    },
+                    Inst::Cast {
+                        dst: 3,
+                        src: 2,
+                        boolean: false,
+                    },
+                    Inst::Const { dst: 4, value: 3 },
+                    Inst::Binary {
+                        dst: 5,
+                        op: Binary::And,
+                        lhs: 3,
+                        rhs: 4,
+                    },
+                    Inst::Binary {
+                        dst: 6,
+                        op: Binary::Add,
+                        lhs: 0,
+                        rhs: 5,
+                    },
+                    Inst::Const { dst: 7, value: 1 },
+                    Inst::Binary {
+                        dst: 8,
+                        op: Binary::Add,
+                        lhs: 6,
+                        rhs: 7,
+                    },
+                    Inst::Load {
+                        dst: 9,
+                        address: 8,
+                        volatile: false,
+                    },
+                    Inst::Return(Some(9)),
+                ],
+            }],
+            roots: vec!["entry".into()],
+        }
+    }
+
+    #[test]
+    fn affine_tree_rejects_mutable_escaped_early_and_observable_children() {
+        let original = affine_ir();
+        assert!(matches!(
+            known_values(&original.functions[0], &original)[6],
+            Some(Known::Indexed(..))
+        ));
+        let barriers = [
+            Inst::Store {
+                address: 0,
+                src: 2,
+                volatile: false,
+            },
+            Inst::Call {
+                dst: None,
+                function: "unknown".into(),
+                args: vec![],
+            },
+            Inst::Label(0),
+            Inst::Address {
+                dst: 10,
+                address: Address::Value(8),
+            },
+            Inst::Copy { dst: 8, src: 6 },
+        ];
+        for barrier in barriers {
+            let mut changed = original.clone();
+            changed.functions[0].instructions.insert(9, barrier.clone());
+            assert!(
+                !matches!(
+                    known_values(&changed.functions[0], &changed)[6],
+                    Some(Known::Indexed(..))
+                ),
+                "{barrier:?}"
+            );
+        }
+        let mut changed = original.clone();
+        let load = changed.functions[0].instructions.remove(9);
+        changed.functions[0].instructions.insert(8, load);
+        assert_eq!(indexed(&changed, "data"), 0);
+        let mut changed = original.clone();
+        changed.functions[0].instructions[9] = Inst::Load {
+            dst: 9,
+            address: 8,
+            volatile: true,
+        };
+        assert_eq!(indexed(&changed, "data"), 0);
+        let mut changed = original.clone();
+        changed.functions[0].instructions[9] = Inst::Store {
+            address: 8,
+            src: 2,
+            volatile: false,
+        };
+        changed.objects[0].read_only = true;
+        assert_eq!(indexed(&changed, "data"), 0);
+        let mut changed = original;
+        changed.functions[0].instructions[0] = Inst::Const {
+            dst: 0,
+            value: 65530,
+        };
+        assert_eq!(indexed(&changed, "data"), 0);
+    }
+
+    #[test]
+    fn affine_offset_folding_retains_target_word_wrap_for_cancelled_offsets() {
+        for (first, second) in [(Binary::Add, Binary::Sub), (Binary::Sub, Binary::Add)] {
+            let mut program = affine_ir();
+            let f = &mut program.functions[0];
+            f.instructions[7] = Inst::Const {
+                dst: 7,
+                value: 65535,
+            };
+            f.instructions[8] = Inst::Binary {
+                dst: 8,
+                op: first,
+                lhs: 6,
+                rhs: 7,
+            };
+            f.instructions.insert(
+                9,
+                Inst::Binary {
+                    dst: 10,
+                    op: second,
+                    lhs: 8,
+                    rhs: 7,
+                },
+            );
+            f.instructions[10] = Inst::Load {
+                dst: 9,
+                address: 10,
+                volatile: false,
+            };
+            let function = &program.functions[0];
+            let frame = frame(function, &program).unwrap();
+            let mut helpers = BTreeSet::new();
+            let emitter = Emitter {
+                program: &program,
+                function,
+                frame: &frame,
+                text: String::new(),
+                serial: 0,
+                helpers: &mut helpers,
+                pointers: [None, None],
+                global_writes: &[],
+                global_write: false,
+            };
+            assert_eq!(
+                emitter.absolute_index(10),
+                Some(("__eb_obj_data+0".into(), 5))
+            );
+        }
+    }
+}
