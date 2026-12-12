@@ -252,6 +252,9 @@ impl Analysis<'_> {
     }
     pub(super) fn listing(&self) -> String {
         let mut output = format!("; CPU: {}\n", self.cpu.target().id);
+        if self.hints.format == super::asm_io::Format::Prg {
+            output.push_str("; Format: prg\n");
+        }
         let directive = match self.cpu {
             Cpu::Mos => {
                 writeln!(

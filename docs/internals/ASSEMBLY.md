@@ -22,11 +22,16 @@ overlapping bytes appear once as data. Unreached bytes also remain data.
 
 ## Rebuilding the bytes
 
-The [assembler](../../compiler/src/as8b/assemble.rs) selects the CPU from
-the leading comment or an explicit option. The first pass determines
-instruction widths and label addresses. The second resolves the operands
-and emits bytes. Address comments are for readers. The encoder must derive
-the result from the actual instructions and data directives.
+The [assembler](../../compiler/src/as8b/assemble.rs) selects the CPU and image
+format from the leading comment metadata (`; CPU:` and optional `; Format: prg`)
+or explicit options. The first pass determines instruction widths, origin and
+label addresses. The second resolves the operands and emits bytes, prepending
+the 2-byte little-endian load address when assembling a Commodore `.prg` image.
+For 6502 `.prg` inputs with no explicit entry hints, `da8b` also recognizes
+standard Commodore BASIC `SYS` stubs, preserving the stub bytes as data and
+seeding the `SYS` target as the entry point. Address comments are for readers.
+The encoder must derive the result from the actual instructions and data
+directives.
 
 A round trip can confirm the byte representation even if an indirect jump
 target is missing. Test the control-flow decisions separately, including

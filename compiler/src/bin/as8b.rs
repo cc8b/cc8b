@@ -25,12 +25,32 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "as8b — assemble a flat binary from a da8b listing
-Usage: as8b [--target CPU] input.asm [-o output.bin]
+const HELP: &str = "as8b — assemble a flat binary or Commodore PRG from a da8b listing
+Usage: as8b [--target CPU] [--format raw|prg] input.asm [-o output.bin|output.prg]
   --target, --cpu CPU   Override the leading ; CPU: header
+  --format raw|prg      Override the leading ; Format: header (or output .prg extension)
   --list-targets        List available and reserved CPU identifiers
-  -o, --output FILE     Default input name with .bin extension, or - for stdout
+  -o, --output FILE     Default input name with .bin/.prg extension, or - for stdout
 Supports one origin, instructions, labels, bytes and native words.";
+
+fn detect_format(source: &str) -> Result<Option<asm_io::Format>, String> {
+    let mut selected = None;
+    for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(comment) = line.strip_prefix(';') else {
+            break;
+        };
+        if let Some((key, value)) = comment.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("format") {
+                let fmt = asm_io::parse_format(value)?;
+                if selected.is_some_and(|s| s != fmt) {
+                    return Err("conflicting Format headers".into());
+                }
+                selected = Some(fmt);
+            }
+        }
+    }
+    Ok(selected)
+}
 
 fn detect(source: &str) -> Result<Cpu, String> {
     let mut selected = None;
@@ -64,7 +84,7 @@ fn number(text: &str) -> Result<u16, String> {
 
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
-    let (mut input, mut output, mut target) = (None, None, None);
+    let (mut input, mut output, mut target, mut format) = (None, None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -81,6 +101,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--target" | "--cpu" => target = Some(cpu(&value()?)?),
+            "--format" => format = Some(asm_io::parse_format(&value()?)?),
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ if input.is_none() => input = Some(PathBuf::from(arg)),
@@ -89,25 +110,44 @@ fn run() -> Result<(), String> {
         }
     }
     let input = input.ok_or(HELP)?;
-    let output = output.unwrap_or_else(|| input.with_extension("bin"));
-    if asm_io::same_file(&input, &output) {
-        return Err("use different input and output files".into());
-    }
     let source = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
     let source = source.trim_start_matches('\u{feff}');
     let target = match target {
         Some(chip) => chip,
         None => detect(source)?,
     };
-    let binary =
+    let format = match format {
+        Some(fmt) => fmt,
+        None => detect_format(source)?.unwrap_or_else(|| {
+            if output.as_deref().is_some_and(asm_io::is_prg_path) {
+                asm_io::Format::Prg
+            } else {
+                asm_io::Format::Bin
+            }
+        }),
+    };
+    let output = output.unwrap_or_else(|| {
+        input.with_extension(match format {
+            asm_io::Format::Bin => "bin",
+            asm_io::Format::Prg => "prg",
+        })
+    });
+    if asm_io::same_file(&input, &output) {
+        return Err("use different input and output files".into());
+    }
+    let (origin, binary) =
         assemble::assemble(source, target).map_err(|e| format!("{}: {e}", input.display()))?;
+    let bytes = match format {
+        asm_io::Format::Bin => binary,
+        asm_io::Format::Prg => asm_io::encode_prg(origin, &binary),
+    };
     if output.as_os_str() == "-" {
         io::stdout()
             .lock()
-            .write_all(&binary)
+            .write_all(&bytes)
             .map_err(|e| e.to_string())?;
     } else {
-        fs::write(&output, binary).map_err(|e| format!("{}: {e}", output.display()))?;
+        fs::write(&output, bytes).map_err(|e| format!("{}: {e}", output.display()))?;
     }
     Ok(())
 }
@@ -145,12 +185,12 @@ mod tests {
         let src = "ORG $8000\nloop: JR NZ, end ; $8000 ff 01\ndb $01, 2\nend: jp loop\ndw end";
         assert_eq!(
             assemble(src, Cpu::Z80).unwrap(),
-            [0x20, 2, 1, 2, 0xc3, 0, 0x80, 4, 0x80]
+            (0x8000, vec![0x20, 2, 1, 2, 0xc3, 0, 0x80, 4, 0x80])
         );
         let src = ".org $0100\nloop: jsr last\nbne loop\nlast: RTS";
         assert_eq!(
             assemble(src, Cpu::Mos).unwrap(),
-            [0x20, 5, 1, 0xd0, 0xfb, 0x60]
+            (0x0100, vec![0x20, 5, 1, 0xd0, 0xfb, 0x60])
         );
     }
     #[test]

@@ -423,3 +423,83 @@ fn all_6502_opcode_bytes_reassemble_via_both_assemblers() {
     let listing = round_trip("6502", 0x8000, &image, &hints);
     assert_eq!(listing.functions.lines().count(), 152);
 }
+
+#[test]
+fn c64_prg_round_trips_with_basic_stub_and_explicit_overrides() {
+    // Load at $0801: "10 SYS 2061" followed by 6502 routine at $080d.
+    let mut prg = vec![
+        0x01, 0x08, // PRG load address $0801
+        0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'1', 0x00, 0x00, 0x00,
+        0xa9, 0x42, // $080d: lda #$42
+        0x8d, 0x20, 0xd0, // $080f: sta $d020
+        0x60, // $0812: rts
+    ];
+    let dir = Fixture::new(&prg);
+    fs::write(dir.0.join("game.prg"), &prg).unwrap();
+
+    // Auto-detect PRG from .prg extension, seed $080d from BASIC SYS stub,
+    // and emit ; Format: prg so as8b defaults to producing an identical .prg.
+    let res = dir.cli(&["--target", "6502", "game.prg", "-o", "game.asm"]);
+    assert!(res.status.success(), "{}", text(&res.stderr));
+    let listing = fs::read_to_string(dir.0.join("game.asm")).unwrap();
+    assert!(listing.starts_with("; CPU: 6502\n; Format: prg\n"));
+    assert!(listing.contains(".org $0801"));
+    assert!(listing.contains("BASIC stub -> SYS $080d"));
+    assert!(listing.contains("sub_080d:"));
+    assert!(listing.contains("lda #$42"));
+
+    // as8b reads ; CPU: and ; Format: prg and writes game.prg by default.
+    fs::remove_file(dir.0.join("game.prg")).unwrap();
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).arg("game.asm"));
+    assert_eq!(fs::read(dir.0.join("game.prg")).unwrap(), prg);
+
+    // --raw also preserves ; Format: prg and round-trips byte for byte.
+    let raw = dir.cli(&["--target", "6502", "--raw", "game.prg", "-o", "raw.asm"]);
+    assert!(raw.status.success(), "{}", text(&raw.stderr));
+    let raw_text = fs::read_to_string(dir.0.join("raw.asm")).unwrap();
+    assert!(raw_text.starts_with("; CPU: 6502\n; Format: prg\n"));
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).arg("raw.asm"));
+    assert_eq!(fs::read(dir.0.join("raw.prg")).unwrap(), prg);
+
+    // Format override works on non-.prg filenames and can also strip header with --format raw.
+    let explicit = dir.cli(&[
+        "--target",
+        "6502",
+        "--format",
+        "prg",
+        "original.bin",
+        "-o",
+        "from_bin.asm",
+    ]);
+    assert!(explicit.status.success(), "{}", text(&explicit.stderr));
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).args([
+        "--format",
+        "raw",
+        "from_bin.asm",
+        "-o",
+        "payload.bin",
+    ]));
+    assert_eq!(fs::read(dir.0.join("payload.bin")).unwrap(), &prg[2..]);
+
+    // Reject --origin with PRG input and reject truncated PRG images.
+    let bad_origin = dir.cli(&["--target", "6502", "--origin", "$0801", "game.prg"]);
+    assert!(!bad_origin.status.success());
+    assert!(text(&bad_origin.stderr).contains("--origin"));
+
+    prg.truncate(2);
+    fs::write(dir.0.join("empty.prg"), &prg).unwrap();
+    let bad_len = dir.cli(&["--target", "6502", "empty.prg"]);
+    assert!(!bad_len.status.success());
+    assert!(text(&bad_len.stderr).contains("2-byte load address"));
+
+    // Pure machine-code PRG (no BASIC stub) defaults entry to its header origin.
+    let pure = [0x00, 0xc0, 0xea, 0x60]; // $C000: nop; rts
+    fs::write(dir.0.join("pure.prg"), pure).unwrap();
+    let pure_res = dir.cli(&["--target", "6502", "pure.prg", "-o", "pure.asm"]);
+    assert!(pure_res.status.success(), "{}", text(&pure_res.stderr));
+    let pure_asm = fs::read_to_string(dir.0.join("pure.asm")).unwrap();
+    assert!(pure_asm.contains(".org $c000"));
+    assert!(pure_asm.contains("sub_c000:"));
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).args(["pure.asm", "-o", "rebuilt.prg"]));
+    assert_eq!(fs::read(dir.0.join("rebuilt.prg")).unwrap(), pure);
+}

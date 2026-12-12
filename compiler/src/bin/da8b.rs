@@ -20,11 +20,12 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "da8b — disassemble a raw binary by following reachable code
-Usage: da8b --target CPU [options] input.bin [-o output.asm]
+const HELP: &str = "da8b — disassemble a raw binary or Commodore PRG by following reachable code
+Usage: da8b --target CPU [options] input.bin|input.prg [-o output.asm]
   --target, --cpu CPU    Select processor for this image
-  --origin ADDR          Load address (default 0)
-  --entry ADDR           Seed a routine (default origin if no entries or labels)
+  --format raw|prg       Input format (default prg for .prg files, else raw)
+  --origin ADDR          Load address for raw images (default 0)
+  --entry ADDR           Seed a routine (default origin or BASIC SYS for PRG)
   --label ADDR=NAME      Name and seed a routine
   --comment ADDR=TEXT    Annotate an address without forcing a decode
   --raw                  Omit symbolic names and annotations, keep the same code paths
@@ -56,6 +57,7 @@ impl Cpu {
 
 #[derive(Default)]
 struct Hints {
+    format: asm_io::Format,
     raw: bool,
     index_halves: bool,
     roots: BTreeSet<u16>,
@@ -95,7 +97,7 @@ fn hint(s: &str) -> Result<(u16, String), String> {
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let (mut input, mut output, mut index) = (None, None, None);
-    let (mut target, mut origin) = (None, 0);
+    let (mut target, mut origin, mut format) = (None, None, None);
     let mut hints = Hints::default();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -113,7 +115,8 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--target" | "--cpu" => target = Some(cpu(&value()?)?),
-            "--origin" => origin = addr(&value()?)?,
+            "--format" => format = Some(asm_io::parse_format(&value()?)?),
+            "--origin" => origin = Some(addr(&value()?)?),
             "--raw" => hints.raw = true,
             "--z80-index-halves" => hints.index_halves = true,
             "--entry" => {
@@ -161,8 +164,36 @@ fn run() -> Result<(), String> {
     {
         return Err("use different files for input, listing and function index".into());
     }
-    let image = fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
-    let analysis = flow::analyze(target, origin, &image, hints)?;
+    let raw_bytes = fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let format = format.unwrap_or_else(|| {
+        if asm_io::is_prg_path(&input) {
+            asm_io::Format::Prg
+        } else {
+            asm_io::Format::Bin
+        }
+    });
+    hints.format = format;
+    let (origin, image) = match format {
+        asm_io::Format::Bin => (origin.unwrap_or(0), raw_bytes.as_slice()),
+        asm_io::Format::Prg => {
+            if origin.is_some() {
+                return Err("--origin cannot be used with PRG input".into());
+            }
+            let (load, payload) = asm_io::parse_prg(&raw_bytes)?;
+            if target == Cpu::Mos && hints.roots.is_empty() {
+                if let Some((stub_len, entry)) = asm_io::basic_sys_stub(load, payload) {
+                    hints.roots.insert(entry);
+                    hints.data.push((load, stub_len));
+                    hints
+                        .comments
+                        .entry(load)
+                        .or_insert_with(|| format!("BASIC stub -> SYS ${entry:04x}"));
+                }
+            }
+            (load, payload)
+        }
+    };
+    let analysis = flow::analyze(target, origin, image, hints)?;
     let listing = analysis.listing();
     if let Some(path) = index {
         fs::write(&path, analysis.functions()).map_err(|e| format!("{}: {e}", path.display()))?;

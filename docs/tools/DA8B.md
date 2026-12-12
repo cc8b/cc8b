@@ -45,7 +45,8 @@ org $4000
 With no explicit CPU selection, `as8b` reads the header from the leading
 comment block. It rejects missing, unknown or conflicting CPU names.
 An explicit `--target` or `--cpu` takes precedence. The default output for
-`as8b path/name.asm` is `path/name.bin`. Use `-o -` for binary stdout.
+`as8b path/name.asm` is `path/name.bin` (or `path/name.prg` for PRG listings).
+Use `-o -` for binary stdout.
 
 Both tools expose the same [processor registry](../../compiler/src/asm_target.rs) through
 `--list-targets`. Check the installed build for the current list. A board
@@ -63,6 +64,30 @@ can have different instruction sets for the main and sound processors.
 
 Reserved IDs produce a diagnostic until an implementation is available.
 For example, selecting an 8080 cannot silently enable Z80 instructions.
+
+## Commodore `.prg` images
+
+`da8b` and `as8b` round-trip Commodore `.prg` files (a 2-byte little-endian load
+address followed by the image payload, as used by the Commodore 64 and Commander
+X16). Inputs ending in `.prg` default to `--format prg`, which reads the load
+address from the 2-byte header, emits `; Format: prg` below `; CPU:`, and
+detects standard Commodore BASIC `SYS` stubs (keeping the stub bytes as data and
+seeding the decimal `SYS` target) when no explicit `--entry` or `--label` is
+given.
+
+```sh
+da8b --target 6502 game.prg -o game.asm
+as8b game.asm -o rebuilt.prg
+cmp game.prg rebuilt.prg
+```
+
+With no `-o` flag, `as8b` writes `name.prg` when the listing carries
+`; Format: prg` (or `--format prg` is passed), prepending the `.org` load
+address as two little-endian bytes. Pass `--format raw` (or `bin`) or
+`--format prg` to either tool to override the filename extension or `; Format:`
+header. `--origin` cannot be combined with PRG input. Because `; Format: prg` is
+a comment, external assemblers such as `ca65` still assemble the raw payload
+unchanged.
 
 ## Current flat-image syntax
 

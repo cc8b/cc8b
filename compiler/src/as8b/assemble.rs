@@ -109,10 +109,11 @@ fn encode(cpu: Cpu, stmt: &Statement, pc: u16, operands: &str) -> Result<Vec<u8>
     }
 }
 
-pub(super) fn assemble(source: &str, cpu: Cpu) -> Result<Vec<u8>, String> {
+pub(super) fn assemble(source: &str, cpu: Cpu) -> Result<(u16, Vec<u8>), String> {
     let (statements, mut symbols) = parse(source)?;
     let mut binary = Vec::new();
     let mut lengths = Vec::new();
+    let mut origin = 0u16;
     for layout in [true, false] {
         let mut pc = 0usize;
         let mut origin_allowed = true;
@@ -124,7 +125,9 @@ pub(super) fn assemble(source: &str, cpu: Cpu) -> Result<Vec<u8>, String> {
                         "line {line}: expected one origin before labels and code"
                     ));
                 }
-                pc = usize::from(number(&stmt.operands).map_err(|e| format!("line {line}: {e}"))?);
+                let start = number(&stmt.operands).map_err(|e| format!("line {line}: {e}"))?;
+                origin = start;
+                pc = usize::from(start);
                 origin_allowed = false;
                 if layout {
                     lengths.push(0);
@@ -164,5 +167,5 @@ pub(super) fn assemble(source: &str, cpu: Cpu) -> Result<Vec<u8>, String> {
     if binary.is_empty() {
         return Err("no code or data to assemble".into());
     }
-    Ok(binary)
+    Ok((origin, binary))
 }

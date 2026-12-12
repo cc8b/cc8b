@@ -49,7 +49,8 @@ as8b build/return.asm -o build/return-rebuilt.bin
 cmp build/return.bin build/return-rebuilt.bin
 ```
 
-See [da8b and as8b](DA8B.md) for instruction syntax and control-flow hints.
+See [da8b and as8b](DA8B.md) for instruction syntax, Commodore `.prg` round
+trips and control-flow hints.
 
 For hardware integration, see the [X16 porting guide](../x16/README.md). For compiler
 implementation details, see the [optimization pipeline](../internals/PIPELINE.md).
