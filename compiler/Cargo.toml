@@ -3,7 +3,7 @@ name = "cc8b"
 version = "0.1.0"
 edition = "2021"
 default-run = "cc8b"
-description = "A typed C-subset compiler with native MOS 6502 and Z80 backends"
+description = "A typed C-subset compiler with native 6502, W65C816 and Z80 backends"
 license = "MIT"
 
 [lib]

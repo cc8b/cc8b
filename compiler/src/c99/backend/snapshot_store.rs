@@ -71,13 +71,16 @@ impl Emitter<'_> {
                         if b == 0 {
                             base.clone()
                         } else {
-                            format!("{base}+{b}")
+                            Self::direct_byte(&base, b)
                         }
                     })
                     .collect(),
                 false,
             )
         } else {
+            if self.native_unbounded(source, width as u16) {
+                return false;
+            }
             let (base, offset) = self.indexed_address(source, width as u16);
             let pointer = self.indirect_pointer(base, "__eb_src", Some(dst));
             self.line("ldy", format!("#{offset}"));
@@ -148,6 +151,8 @@ mod tests {
         // determines whether a local can safely receive the snapshot.
         for local in 4..=12 {
             let frame = Frame {
+                cpu: MosCpu::Nmos6502,
+                bounded_accesses: BTreeSet::new(),
                 indirect_bytes: BTreeSet::new(),
                 operand_maxima: vec![],
                 base: 16,

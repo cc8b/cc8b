@@ -398,6 +398,15 @@ pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
 
 /// CODE bytes, aligned image bytes and static instruction count.
 pub fn image_stats(text: &str) -> Option<(usize, usize, usize)> {
+    measure(text, instruction_bytes)
+}
+
+/// Each CPU supplies its own instruction widths. Sections and linker
+/// alignment follow the same near-memory layout.
+pub(super) fn measure(
+    text: &str,
+    mut width: impl FnMut(&str) -> Option<usize>,
+) -> Option<(usize, usize, usize)> {
     let mut instructions = 0;
     let mut segment = "";
     let (mut code_size, mut rodata_size, mut rodata_align) = (0usize, 0usize, 1usize);
@@ -414,8 +423,9 @@ pub fn image_stats(text: &str) -> Option<(usize, usize, usize)> {
             continue;
         }
         if segment == "\"CODE\"" {
-            code_size += instruction_bytes(line)?;
-            instructions += 1;
+            let bytes = width(line)?;
+            code_size += bytes;
+            instructions += usize::from(bytes != 0);
             continue;
         }
         if let Some(n) = line.strip_prefix(".align ") {

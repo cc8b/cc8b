@@ -1,0 +1,416 @@
+//! Native W65C816 instruction selection for a single 64 KiB bank.
+//!
+//! Share the frontend, static frames, register allocation and outlining
+//! with the 6502. Select the final widths only once those passes are done.
+//! Every label, call and return sees M=X=1. PBR, DBR and D are zero.
+//! E must be clear before the first call. Entry remains the loader's job.
+use super::{abi, emit_layout, outline, register_liveness, selection, EmitOptions, Program};
+use crate::machine::StateSet as S;
+use crate::profile::Profile;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
+
+pub fn emit_65816_with_profile(
+    program: &Program,
+    options: EmitOptions,
+    profile: &Profile,
+    flat: bool,
+    optimize: bool,
+) -> Result<String, String> {
+    let image = emit_layout(program, options, profile, flat, super::MosCpu::W65C816)?;
+    if !optimize {
+        return Ok(image);
+    }
+    let mut out = String::with_capacity(image.len());
+    let offsets = frame_offsets(&image);
+    let mut block = Vec::new();
+    let mut code = false;
+    let inputs = abi::call_inputs(program);
+    let mut live = S::ALL;
+    let mut private_storage = false;
+    for line in image.lines() {
+        let text = line.trim();
+        // Split before independently callable functions, shared helpers
+        // and data. Unresolved edges are conservative register barriers.
+        if text.starts_with(".segment ") || (text.ends_with(':') && text.starts_with("__eb_")) {
+            select(&mut out, &block, live, &inputs, &offsets, private_storage);
+            block.clear();
+            if text.starts_with(".segment ") {
+                code = text == ".segment \"CODE\"";
+            }
+            let name = text
+                .strip_prefix("__eb_fn_")
+                .and_then(|s| s.strip_suffix(':'));
+            let function = name.and_then(|n| program.functions.iter().find(|f| f.name == n));
+            live = function.map_or(S::ALL, |f| abi::return_live(program, f));
+            // A volatile local can share a frame with ordinary data over
+            // its lifetime. Keep byte order explicit throughout that routine.
+            private_storage = function.is_some_and(|f| !f.locals.iter().any(|l| l.volatile));
+        }
+        if code {
+            block.push(line.to_owned());
+        } else {
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    select(&mut out, &block, live, &inputs, &offsets, private_storage);
+    Ok(out)
+}
+
+pub fn image_stats_65816(assembly: &str) -> Option<(usize, usize, usize)> {
+    let mut wide = false;
+    selection::measure(assembly, |line| {
+        let (op, arg) = parts(line);
+        match op {
+            ".a16" | ".a8" => {
+                wide = op == ".a16";
+                Some(0)
+            }
+            "rep" | "sep" | "bra" => Some(2),
+            "inc" | "dec" if arg == "a" => Some(1),
+            "stz" => selection::instruction_bytes(&format!("sta {arg}")),
+            "lda" | "adc" | "sbc" | "eor" | "and" | "ora" if wide && arg.starts_with('#') => {
+                Some(3)
+            }
+            _ => selection::instruction_bytes(line),
+        }
+    })
+}
+
+fn parts(s: &str) -> (&str, &str) {
+    let s = s.split(';').next().unwrap_or("").trim();
+    let (op, arg) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
+    (op, arg.trim())
+}
+
+type Offsets<'a> = HashMap<&'a str, i64>;
+fn frame_offsets(text: &str) -> Offsets<'_> {
+    let mut offsets: Offsets<'_> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, offset) = line.trim().split_once(" = __eb_frames + ")?;
+            Some((name, offset.parse().ok()?))
+        })
+        .collect();
+    offsets.insert("__eb_frames", 0);
+    offsets
+}
+
+fn frame_byte(arg: &str, offsets: &Offsets<'_>) -> Option<i64> {
+    if arg.starts_with('(') {
+        return None;
+    }
+    let (name, n) = outline::expression(arg)?;
+    // Model each two-byte pointer separately. Gaps in this coordinate
+    // space prevent merging the end of one allocation with another.
+    match name?.as_str() {
+        "__eb_src" if (0..=1).contains(&n) => Some(-8 + n),
+        "__eb_dst" if (0..=1).contains(&n) => Some(-4 + n),
+        alias => offsets.get(alias)?.checked_add(n).filter(|&i| i >= 0),
+    }
+}
+
+fn byte(arg: &str) -> Option<u8> {
+    let (name, value) = outline::expression(arg.strip_prefix('#')?)?;
+    if name.is_some() {
+        return None;
+    }
+    u8::try_from(value).ok()
+}
+
+// Only combine accesses to the compiler's own activation storage. The
+// observable order of global, volatile and indexed I/O stays unchanged.
+// A low-byte store must not have supplied either high-byte operand.
+fn word(lo: &str, hi: &str, dst: i64, offsets: &Offsets<'_>) -> Option<String> {
+    if let (Some(l), Some(h)) = (byte(lo), byte(hi)) {
+        return Some(format!("#${:04x}", u16::from_le_bytes([l, h])));
+    }
+    let first = frame_byte(lo, offsets)?;
+    (first + 1 != dst && frame_byte(hi, offsets)? == first + 1).then(|| lo.to_owned())
+}
+
+type Op<'a> = (&'a str, &'a str);
+
+/// A paired ALU operation costs six bytes even in direct page. REP/SEP
+/// cost four bytes, so a word operation still saves at least two bytes
+/// (one with an immediate). The high-byte carry flows to the next pair.
+fn wide(ops: &[Op<'_>], offsets: &Offsets<'_>) -> Option<String> {
+    let [("lda", l), (op, r), ("sta", dst), ("lda", h), (other, s), ("sta", end), ..] = ops else {
+        return None;
+    };
+    if op != other || !matches!(*op, "adc" | "sbc" | "and" | "eor" | "ora") {
+        return None;
+    }
+    let target = frame_byte(dst, offsets)?;
+    if frame_byte(end, offsets)? != target + 1 {
+        return None;
+    }
+    let lhs = word(l, h, target, offsets)?;
+    let rhs = word(r, s, target, offsets)?;
+    // Two immediate words would break even and the frontend normally
+    // folds them anyway. Compare against the shortest possible layout.
+    if lhs.starts_with('#') && rhs.starts_with('#') {
+        return None;
+    }
+    Some(format!("    lda {lhs}\n    {op} {rhs}\n    sta {dst}\n"))
+}
+
+/// Only shorten a jump if the original byte stream proves the displacement
+/// fits. Unknown directives break the proof. Every other rewrite shrinks or
+/// maintains the instruction span, even with direct-page operands.
+fn short_jumps(lines: &[String]) -> Vec<bool> {
+    let mut labels = HashMap::new();
+    let mut positions = Vec::with_capacity(lines.len());
+    let (mut section, mut pc) = (0, 0isize);
+    for line in lines {
+        let code = line.split(';').next().unwrap().trim();
+        positions.push((section, pc));
+        if let Some(label) = code.strip_suffix(':') {
+            labels.insert(label, (section, pc));
+        } else if !code.is_empty() {
+            if let Some(width) = selection::instruction_bytes(code) {
+                pc += width as isize;
+            } else {
+                section += 1;
+            }
+        }
+    }
+    lines
+        .iter()
+        .zip(positions)
+        .map(|(line, (area, origin))| {
+            let (op, arg) = parts(line);
+            op == "jmp"
+                && labels.get(arg).is_some_and(|&(target_area, target)| {
+                    // A forward target moves back one byte with the shorter BRA.
+                    let disp = target - origin - if target > origin { 3 } else { 2 };
+                    area == target_area && i8::try_from(disp).is_ok()
+                })
+        })
+        .collect()
+}
+
+fn select(
+    out: &mut String,
+    lines: &[String],
+    returns: S,
+    inputs: &BTreeMap<String, S>,
+    offsets: &Offsets<'_>,
+    private_storage: bool,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    // Analyze the byte-width graph once. Each substitution preserves
+    // all live state, and no substitution crosses a control boundary.
+    let live = register_liveness::analyze(lines, &BTreeMap::new(), inputs, returns);
+    let ops: Vec<_> = lines.iter().map(|line| parts(line)).collect();
+    let short = short_jumps(lines);
+    let binary = private_storage && !ops.iter().any(|(op, _)| matches!(*op, "sed" | "plp"));
+    let mut i = 0;
+    while i < ops.len() {
+        let tail = &ops[i..];
+        let dead = |len: usize, flags: S| !live.live_out[i + len - 1].intersects(flags);
+        // INC and DEC preserve C and V, unlike ADC and SBC. A carry
+        // feeding another byte is live even if the final carry is dead.
+        if let [(flag, ""), ("lda", src), (op, one), ..] = tail {
+            if binary
+                && matches!((*flag, *op), ("clc", "adc") | ("sec", "sbc"))
+                && byte(one) == Some(1)
+            {
+                let change = if *op == "adc" { "inc" } else { "dec" };
+                if dead(3, S::C | S::V) {
+                    writeln!(out, "    lda {src}\n    {change} a").unwrap();
+                    i += 3;
+                    continue;
+                }
+                if tail.len() >= 7
+                    && byte(tail[5].1) == Some(0)
+                    && dead(7, S::A | S::Z | S::C | S::V)
+                    && wide(&tail[1..], offsets).is_some()
+                {
+                    let dst = tail[3].1;
+                    writeln!(out, "    rep #$20\n.a16\n    lda {src}\n    {change} a\n    sta {dst}\n    sep #$20\n.a8").unwrap();
+                    i += 7;
+                    continue;
+                }
+            }
+        }
+        if let Some(word) = private_storage.then(|| wide(tail, offsets)).flatten() {
+            // After narrowing, A contains the low byte. N is equivalent
+            // to the final high-byte sign, Z is a whole-word test.
+            if dead(6, S::A | S::Z) {
+                out.push_str("    rep #$20\n.a16\n");
+                out.push_str(&word);
+                i += 6;
+                while let Some(next) = wide(&ops[i..], offsets) {
+                    if live.live_out[i + 5].intersects(S::A | S::Z) {
+                        break;
+                    }
+                    out.push_str(&next);
+                    i += 6;
+                }
+                out.push_str("    sep #$20\n.a8\n");
+                continue;
+            }
+        }
+        match tail {
+            [("jmp", target), ..] if short[i] => {
+                writeln!(out, "    bra {target}").unwrap();
+                i += 1;
+            }
+            [("lda", zero), ("sta", dst), ..]
+                if byte(zero) == Some(0)
+                    && !dst.starts_with('(')
+                    && !dst.contains(',')
+                    && dead(2, S::A | S::Z | S::N) =>
+            {
+                writeln!(out, "    stz {dst}").unwrap();
+                i += 2;
+            }
+            [("ldy", zero), (op, ptr), ..]
+                if byte(zero) == Some(0)
+                    && matches!(
+                        *op,
+                        "lda" | "sta" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp"
+                    )
+                    && ptr.starts_with('(')
+                    && ptr.ends_with("),y")
+                    && dead(
+                        2,
+                        if *op == "sta" {
+                            S::Y | S::N | S::Z
+                        } else {
+                            S::Y
+                        },
+                    ) =>
+            {
+                writeln!(out, "    {op} {}", &ptr[..ptr.len() - 2]).unwrap();
+                i += 2;
+            }
+            _ => {
+                writeln!(out, "{}", lines[i]).unwrap();
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: &str = "left = __eb_frames + 0\nright = __eb_frames + 2\nout = __eb_frames + 4";
+    const ADD: &str = "lda left\nadc right\nsta out\nlda left+1\nadc right+1\nsta out+1\n";
+
+    fn rewrite(text: &str, returns: S, ordinary: bool) -> String {
+        let mut output = String::new();
+        let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        select(
+            &mut output,
+            &lines,
+            returns,
+            &BTreeMap::new(),
+            &frame_offsets(FRAME),
+            ordinary,
+        );
+        output
+    }
+
+    #[test]
+    fn pair_native_ops_across_an_unbroken_carry_chain() {
+        let input = format!("clc\n{ADD}{ADD}rts");
+        let text = rewrite(&input, S::D, true);
+        assert_eq!(text.matches("rep #$20").count(), 1);
+        assert_eq!(text.matches("sep #$20").count(), 1);
+        assert_eq!(text.matches("adc right").count(), 2);
+        assert!(text.ends_with(".a8\nrts\n"));
+        let one = rewrite(
+            &ADD.replace("right+1", "#18").replace("right", "#$34"),
+            S::D,
+            true,
+        );
+        assert!(one.contains("adc #$1234"));
+    }
+
+    #[test]
+    fn no_fusion_across_aliases_observable_access_or_live_high_byte() {
+        for input in [
+            ADD.replace("out", "__eb_frames+1"),
+            ADD.replace("out", "__eb_frames+3"),
+            ADD.replace("right", "device"),
+            ADD.replace("left+1", "__eb_frames")
+                .replace("left", "__eb_dst+1"),
+            ADD.replace("left+1", "__eb_dst")
+                .replace("left", "__eb_src+1"),
+            ADD.replace("left", "$c000"),
+            ADD.replace("sta out\n", "sta out\njoin:\n"),
+            format!("{ADD}jsr unknown"),
+            format!("{ADD}beq outside"),
+        ] {
+            assert_eq!(rewrite(&input, S::D, true).trim(), input.trim(), "{input}");
+        }
+        for live in [S::A, S::Z] {
+            assert_eq!(rewrite(ADD, live, true), ADD);
+        }
+        assert_eq!(rewrite(ADD, S::D, false), ADD);
+    }
+
+    #[test]
+    fn preserve_carry_overflow_and_decimal_arithmetic() {
+        for (flag, op, acc) in [("clc", "adc", "inc"), ("sec", "sbc", "dec")] {
+            let input = format!("{flag}\nlda left\n{op} #$01\n");
+            assert!(rewrite(&input, S::N | S::Z, true).contains(&format!("{acc} a")));
+            for live in [S::C, S::V] {
+                assert_eq!(rewrite(&input, live, true), input);
+            }
+            let decimal = format!("sed\n{input}cld\n");
+            assert_eq!(rewrite(&decimal, S::A, true), decimal);
+            let word = format!("{input}sta out\nlda left+1\n{op} #0\nsta out+1\n");
+            let wide = rewrite(&word, S::D, true);
+            assert!(wide.contains(&format!(".a16\n    lda left\n    {acc} a")));
+            assert!(rewrite(&word, S::C, true).contains(&format!("{op} #$0001")));
+        }
+    }
+
+    #[test]
+    fn zero_store_and_unindexed_indirect_preserve_live_flags_and_registers() {
+        let zero = "lda #0\nsta $d000\n";
+        assert_eq!(rewrite(zero, S::D, true), "    stz $d000\n");
+        for live in [S::A, S::Z, S::N] {
+            assert_eq!(rewrite(zero, live, true), zero);
+        }
+        let store = "ldy #0\nsta (__eb_dst),y\n";
+        assert_eq!(rewrite(store, S::A, true), "    sta (__eb_dst)\n");
+        for live in [S::Y, S::Z, S::N] {
+            assert_eq!(rewrite(store, live, true), store);
+        }
+        let read = "ldy #0\nlda (__eb_src),y\n";
+        assert_eq!(rewrite(read, S::Z, true), "    lda (__eb_src)\n");
+        assert_eq!(rewrite(read, S::Y, true), read);
+    }
+
+    #[test]
+    fn shorten_jumps_only_inside_proven_signed_byte_range() {
+        for (n, forward, backward) in [(126, true, true), (127, true, false), (128, false, false)] {
+            let pad = "nop\n".repeat(n);
+            let f = format!("jmp there\n{pad}there:\n");
+            let b = format!("here:\n{pad}jmp here\n");
+            assert_eq!(rewrite(&f, S::D, true).contains("bra there"), forward);
+            assert_eq!(rewrite(&b, S::D, true).contains("bra here"), backward);
+        }
+        for other in [
+            "jmp there\n.align 256\nthere:\n",
+            "jmp elsewhere\n",
+            "jmp (__eb_dst)\n",
+        ] {
+            assert_eq!(rewrite(other, S::D, true), other);
+        }
+    }
+
+    #[test]
+    fn count_wide_immediates_without_counting_assembler_directives() {
+        let text = ".segment \"CODE\"\nrep #$20\n.a16\nlda #$1234\ninc a\nsep #$20\n.a8\nlda #1\nstz $40\nbra done\ndone:\nrts\n.segment \"RODATA\"\n.align 4\n.byte 42";
+        assert_eq!(image_stats_65816(text), Some((15, 17, 8)));
+    }
+}

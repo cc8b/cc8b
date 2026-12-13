@@ -20,6 +20,8 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
         instructions: vec![],
     };
     let frame = Frame {
+        cpu: MosCpu::Nmos6502,
+        bounded_accesses: BTreeSet::new(),
         indirect_bytes,
         operand_maxima: vec![],
         base: 16,

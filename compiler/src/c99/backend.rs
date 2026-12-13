@@ -56,6 +56,9 @@ mod suffix;
 #[path = "backend/video.rs"]
 mod video;
 pub use selection::image_stats;
+#[path = "backend/w65816.rs"]
+mod w65816;
+pub use w65816::{emit_65816_with_profile, image_stats_65816};
 #[path = "backend/snapshot_store.rs"]
 mod snapshot_store;
 #[path = "backend/storage.rs"]
@@ -76,8 +79,17 @@ enum Known {
     /// A zero-extension used only by a proven deferred indexed address.
     ByteIndex(ValueId),
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MosCpu {
+    #[default]
+    Nmos6502,
+    W65C816,
+}
+
 #[derive(Default)]
 struct Frame {
+    cpu: MosCpu,
+    bounded_accesses: BTreeSet<ValueId>,
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
     known: Vec<Option<Known>>,
@@ -708,7 +720,7 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    emit_layout(program, options, profile, false)
+    emit_layout(program, options, profile, false, MosCpu::Nmos6502)
 }
 
 /// Emit for the cc8b flat linker, which owns $40..$ef. Platform adapters
@@ -718,7 +730,7 @@ pub fn emit_flat_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    emit_layout(program, options, profile, true)
+    emit_layout(program, options, profile, true, MosCpu::Nmos6502)
 }
 
 fn emit_layout(
@@ -726,8 +738,9 @@ fn emit_layout(
     options: EmitOptions,
     profile: &crate::profile::Profile,
     flat: bool,
+    cpu: MosCpu,
 ) -> Result<String, String> {
-    let selected = emit_selected(program, options, profile, flat)?;
+    let selected = emit_selected(program, options, profile, flat, cpu)?;
     if !options.switch_tables || !selected.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
@@ -739,6 +752,7 @@ fn emit_layout(
         },
         profile,
         flat,
+        cpu,
     )?;
     // Outlining and section alignment can reverse a local win. Compare both
     // final emitted images, including the gap before aligned RODATA, and keep
@@ -759,6 +773,7 @@ fn emit_selected(
     options: EmitOptions,
     profile: &crate::profile::Profile,
     flat: bool,
+    cpu: MosCpu,
 ) -> Result<String, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
@@ -792,9 +807,17 @@ fn emit_selected(
     let conservative_frames = frames(program)?;
     let proven_stores = global_writes::plans(program, &conservative_frames);
     let (mut frames, order) = refine_frames(program, conservative_frames, &proven_stores)?;
-    let mut out = String::from(
-        "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
-    );
+    if cpu == MosCpu::W65C816 {
+        let bounds = global_writes::bounded_accesses(program, &frames);
+        for (frame, bounded) in frames.iter_mut().zip(bounds) {
+            frame.cpu = cpu;
+            frame.bounded_accesses = bounded;
+        }
+    }
+    let mut out = String::from(match cpu {
+        MosCpu::Nmos6502 => "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
+        MosCpu::W65C816 => "; Native W65C816. E=0, M=X=1, direct page and banks zero, binary mode.\n.setcpu \"65816\"\n.a8\n.i8\n",
+    });
     out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
     out.push_str(
         ".ifdef CC8B_ZP_GLOBALS\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n",
@@ -911,7 +934,7 @@ fn emit_selected(
             assembly.push_str(&body.text);
             assembly.push_str(&body.switches.tables);
         }
-        helpers::emit(&mut assembly, &helpers);
+        helpers::emit(&mut assembly, &helpers, cpu);
         if options.outline {
             let mut code = outline::optimize(assembly, program, &frames, &indirect_edges, profile);
             // Prove the stack bound before indirect calls obscure the CFG.
@@ -1354,11 +1377,41 @@ impl Emitter<'_> {
             self.helper("copy");
         }
     }
+    // Absolute device addresses are near pointers too. At $ffff, byte
+    // two is $0000. Leaving "$ffff+1" to ca65 can select a long access.
+    fn direct_byte(address: &str, b: usize) -> String {
+        if let Some(base) = address
+            .strip_prefix('$')
+            .and_then(|s| u16::from_str_radix(s, 16).ok())
+        {
+            if base.checked_add(b as u16).is_none() {
+                return format!("${:04x}", base.wrapping_add(b as u16));
+            }
+        }
+        format!("{address}+{b}")
+    }
+
+    // Advance a scratch pointer modulo 65536. Native (dp),Y addressing
+    // would otherwise carry into the next data bank on a boundary.
+    fn advance_near(&mut self, pointer: &str) {
+        let next = self.fresh();
+        self.line("inc", pointer);
+        self.line("bne", &next);
+        self.line("inc", format!("{pointer}+1"));
+        self.label(&next);
+    }
+
+    fn native_unbounded(&self, address: ValueId, size: u16) -> bool {
+        self.frame.cpu == MosCpu::W65C816
+            && size > 1
+            && !self.frame.bounded_accesses.contains(&address)
+    }
+
     fn value_to_memory(&mut self, v: ValueId, address: &str, size: u16) {
         if size <= 8 {
             for b in 0..usize::from(size) {
                 self.line("lda", self.byte(v, b));
-                self.line("sta", format!("{address}+{b}"));
+                self.line("sta", Self::direct_byte(address, b));
             }
         } else {
             self.fixed_pointer(address, "__eb_dst");
@@ -1455,7 +1508,17 @@ impl Emitter<'_> {
             self.copy_count(size);
         } else if let Some(base) = self.direct_address(address) {
             for b in 0..usize::from(size) {
-                self.line("lda", format!("{base}+{b}"));
+                self.line("lda", Self::direct_byte(&base, b));
+                self.line("sta", self.slot(dst, b));
+            }
+        } else if self.native_unbounded(address, size) {
+            self.pointer(address, "__eb_src");
+            self.line("ldy", "#0");
+            for b in 0..usize::from(size) {
+                if b != 0 {
+                    self.advance_near("__eb_src");
+                }
+                self.line("lda", "(__eb_src),y");
                 self.line("sta", self.slot(dst, b));
             }
         } else {
@@ -1498,6 +1561,16 @@ impl Emitter<'_> {
                     self.fixed_pointer(&self.slot(src, 0), "__eb_src");
                     self.copy_count(size);
                 }
+            } else if self.native_unbounded(address, size) {
+                self.pointer(address, "__eb_dst");
+                self.line("ldy", "#0");
+                for b in 0..usize::from(size) {
+                    if b != 0 {
+                        self.advance_near("__eb_dst");
+                    }
+                    self.line("lda", self.byte(src, b));
+                    self.line("sta", "(__eb_dst),y");
+                }
             } else {
                 // Both paths immediately overwrite A/NZ with LDY/LDA. Reusing
                 // the pointer therefore need not reconstruct the setup's A.
@@ -1514,8 +1587,16 @@ impl Emitter<'_> {
         }
     }
     fn indexed_address(&self, address: ValueId, size: u16) -> (ValueId, u16) {
+        // The 65816 adds Y to the full banked address. C pointer arithmetic
+        // and peekw/pokew require the offset to wrap in 16 bits instead.
+        // Materialize the word addition before accessing an unbounded base.
         match self.frame.known[address] {
-            Some(Known::Offset(base, offset)) if u32::from(offset) + u32::from(size) <= 256 => {
+            Some(Known::Offset(base, offset))
+                if u32::from(offset) + u32::from(size) <= 256
+                    && (offset == 0
+                        || self.frame.cpu == MosCpu::Nmos6502
+                        || self.frame.bounded_accesses.contains(&address)) =>
+            {
                 (base, offset)
             }
             _ => (address, 0),

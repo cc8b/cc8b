@@ -12,7 +12,7 @@ Usage:
   cc8b [options] input.c -o output.asm
 
 Options:
-  --target CPU       6502 (default, ca65) or z80 (Pasmo)
+  --target CPU       6502 (default), 65816 (both ca65), or z80 (Pasmo)
   -O0, --no-opt      Disable optional optimization passes
   -O1               Enable optimization (default)
   --debug-contracts Check unproved assumptions at runtime (both compilation modes)
@@ -23,7 +23,7 @@ Options:
   --entry NAME      Export this root and remove unreachable functions (repeatable)
   --keep-all-functions  Preserve all definitions as exported roots
   --stats           Report bytes, instruction counts, known cycles or T-states and storage
-  --no-register-allocation  Disable 6502 allocation or Z80 CFG register passes
+  --no-register-allocation  Disable 6502/65816 allocation or Z80 CFG register passes
   --no-register-abi  Keep static memory arguments/results for private Z80 calls
   --no-private-locals  Disable Z80 nonescaping local promotion
   --no-register-arithmetic  Disable Z80 register arithmetic selection
@@ -46,10 +46,10 @@ Options:
   --no-word-promotion  Disable Z80 private-word register promotion
   --no-flag-reuse  Disable Z80 redundant flag-test elimination
   --no-call-preservation  Assume Z80 calls clobber all registers
-  --no-aggregate-copy  Disable 6502 aggregate copy coalescing (whole-program only)
+  --no-aggregate-copy  Disable 6502/65816 aggregate copy coalescing (whole-program only)
   --profile-use     Require an embedded profile for this target and enable outlining
   --no-profile      Ignore embedded profiles, even with --outline
-  --outline         Share repeated leaves (whole-program only; 6502 +12 cycles, Z80 +27 T-states per call)
+  --outline         Share repeated leaves (whole-program only; 6502/65816 +12 cycles, Z80 +27 T-states per call)
   --whole-program   Compile aggregates, globals and calls with the static native ABI
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
@@ -60,19 +60,22 @@ Options:
 Use '-' as input to read stdin. The kernel subset supports byte/word scalar functions,
 branches, loops, inlined helper calls and literal printf specialization.
 Whole-program mode adds byte/word/32-bit integers, aggregates and direct calls.
-Z80 always uses this whole-program frontend; --whole-program is optional there.
-Z80 does not yet support evolutionary search or checked-C output.
+65816 and Z80 always use this whole-program frontend. Both omit evolutionary
+search and checked-C output. The 65816 aliases 65c816 and w65c816 select
+the 65816 profile and define __CC8B_65816__ as 1.
 No floating-point or 64-bit runtime is included. Unsupported types
 and formats are errors. Roots default to main, or all functions if main is absent.
 6502 kernel ABI: parameters at $20..$3f, scratch $40..$ef, result A or A/X.
 The caller must reserve those addresses; this is not an OS-specific ABI.
 Whole-program ABI uses exported static argument/result slots and rejects recursion.
+65816 uses near JSR/RTS in bank zero. Enter and return in native mode
+with E=0, M=X=1, D=DBR=PBR=0 and decimal mode clear.
 Z80 exports static slots and uses registers for eligible private calls; no zero-page reserve.
 Z80 keeps fixed native selection/cleanup at -O0; optional ABI/CFG passes are disabled.
 At -O1 a matching whole-program profile automatically enables guided outlining.
 Use --no-profile for a baseline, or --no-profile --outline for size alone.
-6502 outlining reserves the entire hardware stack page, including inactive bytes;
-programs inspecting that page must opt out. It adds one bounded leaf-call level.
+6502/65816 outlining reserves the stack page ($0100..$01ff), including inactive bytes.
+Programs inspecting that page must opt out. Outlining adds one bounded leaf-call level.
 The emitted stack bound reserves 16 bytes for caller/interrupt use; this budget
 must be honored by the target runtime, not assumed for arbitrary incoming SP.
 ";
@@ -80,6 +83,7 @@ must be honored by the target runtime, not assumed for arbitrary incoming SP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Mos6502,
+    W65C816,
     Z80,
 }
 
@@ -263,18 +267,20 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     }
     let target = match target.to_ascii_lowercase().as_str() {
         "6502" | "mos6502" => Target::Mos6502,
+        "65816" | "65c816" | "w65c816" => Target::W65C816,
         "z80" => Target::Z80,
         _ => {
             return Err(format!(
-                "unknown target '{target}'; supported targets: 6502, z80"
+                "unknown target '{target}'; supported targets: 6502, 65816, z80"
             ))
         }
     };
-    if target == Target::Z80 {
-        if !aggregate_copy {
-            return Err("--no-aggregate-copy is currently a 6502-only option".into());
-        }
-        whole_program = true;
+    whole_program |= matches!(target, Target::Z80 | Target::W65C816);
+    if target == Target::W65C816 {
+        defines.insert(0, ("__CC8B_65816__".into(), "1".into()));
+    }
+    if target == Target::Z80 && !aggregate_copy {
+        return Err("--no-aggregate-copy requires the 6502/65816 backend".into());
     }
     if !register_abi && target != Target::Z80 {
         return Err("--no-register-abi is currently a Z80-only option".into());
@@ -313,13 +319,13 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         return Err("--search requires optimization; remove -O0/--no-opt".into());
     }
     if !whole_program && !z80_passes.switch_tables {
-        return Err("--no-switch-tables requires --whole-program or --target z80".into());
+        return Err("--no-switch-tables requires --whole-program on 6502".into());
     }
     if !whole_program && !defines.is_empty() {
         return Err("-D requires --whole-program".into());
     }
     if profile == ProfileMode::Require && !whole_program {
-        return Err("--profile-use requires --whole-program or --target z80".into());
+        return Err("--profile-use requires --whole-program on 6502".into());
     }
     if outline && !whole_program {
         return Err("--outline requires --whole-program".into());
@@ -356,7 +362,9 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         let mut artifacts = vec![Path::new(&output).to_path_buf()];
         if link {
             let extensions: &[&str] = match target {
-                Target::Mos6502 => &["asm", "o", "cfg", "map", "lbl", "data.bin", "json"],
+                Target::Mos6502 | Target::W65C816 => {
+                    &["asm", "o", "cfg", "map", "lbl", "data.bin", "json"]
+                }
                 Target::Z80 => &["asm", "lbl", "data.bin", "json"],
             };
             artifacts.extend(
@@ -416,6 +424,7 @@ fn run(options: Options) -> Result<(), String> {
         fs::read_to_string(&options.input).map_err(|error| format!("{}: {error}", options.input))?
     };
     if options.whole_program {
+        use eightbit_c::c99::backend;
         let program = eightbit_c::c99::compile_with_options(
             &source,
             &options.defines,
@@ -427,6 +436,7 @@ fn run(options: Options) -> Result<(), String> {
         let cpu = match options.target {
             Target::Z80 => "z80",
             Target::Mos6502 => "6502",
+            Target::W65C816 => "65816",
         };
         use eightbit_c::profile::Profile;
         let profile = match options.profile {
@@ -444,23 +454,26 @@ fn run(options: Options) -> Result<(), String> {
         let outline = options.outline || profile.is_some();
         let profile = profile.unwrap_or_default();
         let assembly = match options.target {
-            Target::Mos6502 => {
-                use eightbit_c::c99::backend;
-                let emit = if options.link {
-                    backend::emit_flat_with_profile
-                } else {
-                    backend::emit_with_profile
+            Target::Mos6502 | Target::W65C816 => {
+                let passes = backend::EmitOptions {
+                    outline,
+                    register_allocation: options.optimize && options.register_allocation,
+                    aggregate_copy: options.optimize && options.aggregate_copy,
+                    switch_tables: options.optimize && options.z80_passes.switch_tables,
                 };
-                emit(
-                    &program,
-                    eightbit_c::c99::backend::EmitOptions {
-                        outline,
-                        register_allocation: options.optimize && options.register_allocation,
-                        aggregate_copy: options.optimize && options.aggregate_copy,
-                        switch_tables: options.optimize && options.z80_passes.switch_tables,
-                    },
-                    &profile,
-                )?
+                if options.target == Target::W65C816 {
+                    backend::emit_65816_with_profile(
+                        &program,
+                        passes,
+                        &profile,
+                        options.link,
+                        options.optimize,
+                    )?
+                } else if options.link {
+                    backend::emit_flat_with_profile(&program, passes, &profile)?
+                } else {
+                    backend::emit_with_profile(&program, passes, &profile)?
+                }
             }
             Target::Z80 => {
                 let mut passes = options.z80_passes;
@@ -493,11 +506,20 @@ fn run(options: Options) -> Result<(), String> {
                 native.assembly
             }
         };
+        let report_size = |linked_bytes: Option<usize>| {
+            let stats = match options.target {
+                Target::Mos6502 => backend::image_stats(&assembly),
+                Target::W65C816 => backend::image_stats_65816(&assembly),
+                Target::Z80 => None, // Reported by the Z80 emitter above.
+            };
+            if let Some((estimate, _, count)) = stats {
+                let bytes = linked_bytes.unwrap_or(estimate);
+                eprintln!("{cpu} CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
+            }
+        };
         if options.stats {
-            if options.target == Target::Mos6502 && !options.link {
-                if let Some((bytes, _, count)) = eightbit_c::c99::backend::image_stats(&assembly) {
-                    eprintln!("6502 CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
-                }
+            if !options.link {
+                report_size(None);
             }
             eprintln!(
                 "whole program: {} functions, {} objects, {} object bytes; static nonrecursive ABI",
@@ -508,22 +530,23 @@ fn run(options: Options) -> Result<(), String> {
         }
         if options.link {
             let report = match options.target {
-                Target::Mos6502 => eightbit_c::c99::link::build_with_size(
-                    &assembly,Path::new(&options.output),&program.roots
-                ).map(|(report,bytes)| {
+                Target::Mos6502 | Target::W65C816 => {
+                    let (report, bytes) = eightbit_c::c99::link::build_with_size(
+                        &assembly,
+                        Path::new(&options.output),
+                        &program.roots,
+                    )?;
                     if options.stats {
-                        if let Some((_,_,count))=eightbit_c::c99::backend::image_stats(&assembly){
-                            eprintln!("6502 CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
-                        }
+                        report_size(Some(bytes));
                     }
                     report
-                }),
+                }
                 Target::Z80 => eightbit_c::z80::link::build(
                     &assembly,
                     Path::new(&options.output),
                     &program.roots,
-                ),
-            }?;
+                )?,
+            };
             eprintln!("{report}");
             return Ok(());
         }
@@ -701,6 +724,63 @@ mod tests {
         assert!(options(&["--unknown"]).is_err());
     }
     #[test]
+    fn aliases_select_native_65816_and_shared_whole_program_passes() {
+        for target in ["65816", "65C816", "W65c816"] {
+            let Action::Compile(result) = options(&[
+                "-t",
+                target,
+                "-DFIRST=3",
+                "--link",
+                "--no-aggregate-copy",
+                "--no-register-allocation",
+                "--no-switch-tables",
+                "--debug-contracts",
+                "--entry",
+                "tick",
+                "driver.c",
+                "driver.bin",
+            ])
+            .unwrap() else {
+                panic!()
+            };
+            assert_eq!(result.target, Target::W65C816);
+            assert!(result.whole_program && result.link && result.debug_contracts);
+            assert!(!result.aggregate_copy && !result.register_allocation);
+            assert!(!result.z80_passes.switch_tables);
+            assert_eq!(result.roots, Some(vec!["tick".to_owned()]));
+            assert_eq!(
+                result.defines,
+                [
+                    ("__CC8B_65816__".into(), "1".into()),
+                    ("FIRST".into(), "3".into())
+                ]
+            );
+        }
+        for flag in [
+            "--no-register-abi",
+            "--no-indexed-trials",
+            "--emit-checked-c",
+        ] {
+            assert!(options(&["--target=65816", flag, "a.c", "a.asm"]).is_err());
+        }
+        assert!(options(&["--target=65816", "--search", "size", "a.c", "a.asm"]).is_err());
+        for path in [
+            "a.asm",
+            "a.o",
+            "a.cfg",
+            "a.map",
+            "a.lbl",
+            "a.data.bin",
+            "a.json",
+        ] {
+            assert!(
+                options(&["--target=65816", "--link", path, "a.bin"]).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn z80_uses_shared_whole_program_frontend_and_rejects_6502_passes() {
         let Action::Compile(result) =
             options(&["--target=Z80", "--link", "-DVALUE=42", "a.c", "b.bin"]).unwrap()
@@ -713,7 +793,7 @@ mod tests {
             options(&["--target", "z80", "--no-aggregate-copy", "a.c", "b.asm"])
                 .err()
                 .unwrap()
-                .contains("6502-only")
+                .contains("6502/65816")
         );
         assert!(options(&["--target", "z80", "--outline", "a.c", "b.asm"]).is_ok());
         for args in [vec!["--search", "size"], vec!["--emit-checked-c"]] {

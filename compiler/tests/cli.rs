@@ -222,7 +222,7 @@ fn z80_rejects_target_specific_options_and_preserves_source_sidecars() {
         None,
     );
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output.stderr).contains("6502-only"));
+    assert!(text(&output.stderr).contains("--no-aggregate-copy requires the 6502/65816 backend"));
     unchanged(&dir.file("output.asm"), "preserved");
     for extension in ["asm", "lbl", "json", "data.bin"] {
         let input = format!("core.{extension}");
@@ -985,9 +985,9 @@ fn whole_program_contracts_are_checked_and_never_silently_stripped() {
 }
 
 #[test]
-fn stats_and_outlining_are_available_on_both_link_targets() {
+fn stats_and_outlining_are_available_on_all_link_targets() {
     let dir = Workspace::new();
-    for cpu in ["z80", "6502"] {
+    for cpu in ["z80", "6502", "65816"] {
         let source = "#include <cc8b.h>\nuint8_t answer(void) { return 42u; }";
         let output = dir.run(
             &[
@@ -1014,4 +1014,69 @@ fn stats_and_outlining_are_available_on_both_link_targets() {
             );
         }
     }
+}
+
+#[test]
+fn native_65816_uses_its_own_macro_and_profile_for_all_aliases() {
+    let dir = Workspace::new();
+    let source = r#"
+#include <stdint.h>
+#if __CC8B_65816__ != 1
+#error Missing __CC8B_65816__
+#endif
+uint8_t tick(uint8_t value) { return value + 1u; }
+/* cc8b-profile
+"6502":
+  - tick
+"z80":
+  - tick
+*/
+"#;
+    let rejected = dir.run(
+        &[
+            "--target=w65c816",
+            "--profile-use",
+            "--link",
+            "-",
+            "tick.bin",
+        ],
+        Some(source),
+    );
+    assert!(!rejected.status.success());
+    let error = text(&rejected.stderr);
+    assert!(
+        error.contains("missing embedded cc8b-profile for 65816"),
+        "{error}"
+    );
+    assert!(!dir.file("tick.bin").exists());
+
+    let source = source.replace("\"6502\"", "\"65816\"");
+    let linked = dir.run(
+        &[
+            "--target",
+            "65c816",
+            "--profile-use",
+            "--link",
+            "-",
+            "tick.bin",
+        ],
+        Some(&source),
+    );
+    expect_success(&linked);
+    let assembly = fs::read_to_string(dir.file("tick.asm")).unwrap();
+    assert!(assembly.contains(".setcpu \"65816\""));
+    let manifest = fs::read_to_string(dir.file("tick.json")).unwrap();
+    assert!(manifest.contains("\"target\": \"w65c816\""));
+    assert!(manifest.contains("\"tick__arg0\"") && manifest.contains("\"tick__result\""));
+
+    let automatic = dir.run(&["-t", "65816", "--stats", "-", "-"], Some(&source));
+    expect_success(&automatic);
+    assert!(text(&automatic.stderr).contains("65816 profile: 1 hot functions"));
+    assert!(text(&automatic.stderr).contains("65816 CODE:"));
+    let baseline = dir.run(
+        &["-t", "w65c816", "--no-profile", "--stats", "-", "-"],
+        Some(&source),
+    );
+    expect_success(&baseline);
+    assert!(!text(&baseline.stderr).contains("65816 profile:"));
 }

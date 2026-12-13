@@ -123,6 +123,28 @@ pub fn build_with_size(
     output: &Path,
     roots: &[String],
 ) -> Result<(String, usize), String> {
+    // The emitted ca65 CPU directive travels with the assembly, including
+    // when a library caller links it outside the CLI. Both CPUs use the
+    // same 16-bit flat layout. Skip comments and keep legacy input defaulting
+    // to the NMOS 6502 when no CPU directive is present.
+    let declared_cpu = assembly.lines().find_map(|line| {
+        let code = line.split(';').next().unwrap_or_default().trim();
+        let (op, cpu) = code.split_once(char::is_whitespace)?;
+        op.eq_ignore_ascii_case(".setcpu").then(|| cpu.trim())
+    });
+    let (cpu, target, abi) = if declared_cpu == Some("\"65816\"") {
+        (
+            "65816",
+            "w65c816",
+            "static, nonrecursive, nonreentrant, bank zero near JSR/RTS, native mode E=0, M=X=1, D=DBR=PBR=0, decimal clear on entry and exit, exported __argN and __result storage",
+        )
+    } else {
+        (
+            "6502",
+            "nmos6502",
+            "static, nonrecursive, nonreentrant; binary-mode entry; exported __argN and __result storage",
+        )
+    };
     if output
         .extension()
         .is_none_or(|extension| extension != "bin")
@@ -189,7 +211,7 @@ pub fn build_with_size(
     let rom_end = rodata_origin + rodata_size;
     let end = 0xfffeusize;
     if origin >= end || rom_end > end {
-        return Err(format!("native image does not fit flat 6502 memory: CODE={code_size}, RODATA={rodata_size}, DATA={data_size}, BSS={bss_size}; ROM starts ${origin:04x}, {} bytes available",end.saturating_sub(origin)));
+        return Err(format!("native image does not fit flat {cpu} memory: CODE={code_size}, RODATA={rodata_size}, DATA={data_size}, BSS={bss_size}; ROM starts ${origin:04x}, {} bytes available",end.saturating_sub(origin)));
     }
     let zp_origin = aligned(0x40, alignment("ZEROPAGE"));
     if zp_origin + size("ZEROPAGE") > 0x40 + ZP_BYTES {
@@ -234,7 +256,7 @@ pub fn build_with_size(
         return Err("invalid zero-page BSS bounds".into());
     }
     let mut fields = vec![
-        "  \"target\": \"nmos6502\"".to_string(),
+        format!("  \"target\": \"{target}\""),
         format!("  \"rom_image\": {}", json_string(&image_name)),
         format!("  \"rom_origin\": {origin}"),
         format!("  \"rom_bytes\": {rom_bytes}"),
@@ -251,7 +273,7 @@ pub fn build_with_size(
         format!("  \"zero_page_origin\": {zp_origin}"),
         format!("  \"zero_page_bytes\": {}", size("ZEROPAGE")),
         format!("  \"ram_initializer\": {}", json_string(&data_name)),
-        "  \"abi\": \"static, nonrecursive, nonreentrant; binary-mode entry; exported __argN and __result storage\"".to_string(),
+        format!("  \"abi\": {}", json_string(abi)),
     ];
     let mut exported = Vec::new();
     for root in roots {
@@ -364,6 +386,7 @@ table: .byte $ab
             [0x12, 0x34, 0x56]
         );
         let manifest = fs::read_to_string(output.with_extension("json")).unwrap();
+        assert!(manifest.contains("\"target\": \"nmos6502\""));
         assert!(manifest.contains("\"rom_bytes\": 129"));
         assert!(manifest.contains("\"initialized_ram_bytes\": 3"));
         assert!(manifest.contains("\"rom_image\": \"core.bin\""));
@@ -374,11 +397,60 @@ table: .byte $ab
     }
 
     #[test]
+    fn links_65816_in_bank_zero_with_native_near_abi() {
+        let fixture = Fixture::new();
+        let output = fixture.output();
+        let source = r#"
+; Bank zero direct page and static argument slots.
+.setcpu "65816" ; 8-bit accumulator and index registers at entry
+.segment "ZEROPAGE"
+.res 1
+.segment "DATA"
+.byte $aa
+.segment "BSS"
+.export entry__arg0, entry__result
+entry__arg0: .res 2
+entry__result: .res 2
+.segment "CODE"
+.export entry
+entry:
+    rep #$20
+    .a16
+    lda #$1234
+    sep #$20
+    .a8
+    rts
+"#;
+        let (_, size) = build_with_size(source, &output, &["entry".into()]).unwrap();
+        assert_eq!(size, 8);
+        assert_eq!(
+            fs::read(&output).unwrap(),
+            [0xc2, 0x20, 0xa9, 0x34, 0x12, 0xe2, 0x20, 0x60]
+        );
+        assert_eq!(fs::read(output.with_extension("data.bin")).unwrap(), [0xaa]);
+        let manifest = fs::read_to_string(output.with_extension("json")).unwrap();
+        for expected in [
+            "\"target\": \"w65c816\"",
+            "\"entry\": 768",
+            "\"entry__arg0\": 513",
+            "\"entry__result\": 515",
+            "\"zero_page_bytes\": 1",
+            "JSR/RTS",
+            "E=0",
+            "M=X=1",
+            "D=DBR=PBR=0",
+            "decimal clear on entry and exit",
+        ] {
+            assert!(manifest.contains(expected), "{expected}: {manifest}");
+        }
+    }
+
+    #[test]
     fn links_a_core_without_ram_or_read_only_data() {
         let fixture = Fixture::new();
         let output = fixture.output();
         build(
-            ".export entry\n.segment \"CODE\"\nentry: rts\n",
+            "; .setcpu \"65816\"\n.export entry\n.segment \"CODE\"\nentry: rts\n",
             &output,
             &["entry".into()],
         )
@@ -388,6 +460,7 @@ table: .byte $ab
             .unwrap()
             .is_empty());
         let manifest = fs::read_to_string(output.with_extension("json")).unwrap();
+        assert!(manifest.contains("\"target\": \"nmos6502\""));
         assert!(manifest.contains("\"rom_origin\": 512"));
         assert!(manifest.contains("\"ram_bytes\": 0"));
     }
@@ -402,6 +475,14 @@ table: .byte $ab
         )
         .unwrap_err();
         assert!(error.contains("does not fit flat 6502 memory"), "{error}");
+        assert!(!fixture.output().exists());
+        let error = build(
+            ".setcpu \"65816\"\n.segment \"CODE\"\n.res $ff00\n",
+            &fixture.output(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("does not fit flat 65816 memory"), "{error}");
         assert!(!fixture.output().exists());
     }
 

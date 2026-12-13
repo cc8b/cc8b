@@ -16,7 +16,7 @@ fn negate(out: &mut String, name: &str, size: usize) {
         line(out, "sta", format!("{name}+{b}"));
     }
 }
-pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>) {
+pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>, cpu: super::MosCpu) {
     let mut needed = needed.clone();
     for size in [1, 2, 4] {
         if needed.contains(&format!("sdiv{size}")) {
@@ -24,7 +24,10 @@ pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>) {
         }
     }
     if needed.contains("fill") {
-        fill(out);
+        match cpu {
+            super::MosCpu::Nmos6502 => fill(out),
+            super::MosCpu::W65C816 => fill_near(out),
+        }
     }
     if needed.contains("copy") {
         copy(out, false);
@@ -91,6 +94,33 @@ fn bcd_add_byte(out: &mut String) {
     line(out, "plp", "");
     line(out, "rts", "");
 }
+/// Keep the fill byte in A. X counts the first partial page, then
+/// complete pages. Y=0 after rounding up denotes 256 nonempty pages.
+/// Increment the near pointer directly so $ffff wraps to bank zero.
+fn fill_near(out: &mut String) {
+    label(out, "__eb_fill");
+    line(out, "ldy", "__eb_len+1");
+    line(out, "ldx", "__eb_len");
+    line(out, "bne", "__eb_fill_partial");
+    line(out, "cpy", "#0");
+    line(out, "beq", "__eb_fill_done");
+    line(out, "jmp", "__eb_fill_byte");
+    label(out, "__eb_fill_partial");
+    line(out, "iny", "");
+    label(out, "__eb_fill_byte");
+    line(out, "sta", "(__eb_dst)");
+    line(out, "inc", "__eb_dst");
+    line(out, "bne", "__eb_fill_next");
+    line(out, "inc", "__eb_dst+1");
+    label(out, "__eb_fill_next");
+    line(out, "dex", "");
+    line(out, "bne", "__eb_fill_byte");
+    line(out, "dey", "");
+    line(out, "bne", "__eb_fill_byte");
+    label(out, "__eb_fill_done");
+    line(out, "rts", "");
+}
+
 /// A is the fill byte, dst/len are unsigned words. Full pages retain A and
 /// use Y as their byte index; a partial final page uses X as its count. Unlike
 /// decrementing a word for every byte, this pays pointer carry once per page.

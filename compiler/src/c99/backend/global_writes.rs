@@ -1,6 +1,7 @@
-//! Bounded global destinations at private, constant-address call sites.
-//! This proves only that a store cannot change the compiler's pointer backing
-//! cells or zero-page pointers. It never treats two user pointers as disjoint.
+//! Bounded global accesses at private, constant-address call sites.
+//! A complete window protects the compiler's pointer backing cells from
+//! stores and keeps banked addressing inside one object. It never implies
+//! that two user pointers are disjoint.
 use super::*;
 use std::collections::VecDeque;
 
@@ -77,6 +78,9 @@ struct Context<'a> {
     function: &'a Function,
     frame: &'a Frame,
     inputs: &'a [Option<Window>],
+    // Only the bank-boundary proof tracks pointer-valued local variables.
+    // These occupy the tail of State::values, so all kills and CFG joins apply.
+    tracked_locals: &'a [bool],
 }
 
 /// A summary is contextual: a helper writing through its pointer argument is
@@ -120,8 +124,9 @@ impl CallSummaries<'_> {
             function: &self.program.functions[id],
             frame: &self.frames[id],
             inputs: &inputs,
+            tracked_locals: &[],
         };
-        let answer = function_plan(context, self).preserves;
+        let answer = function_plan(context, self, |_, _, _| {}).preserves;
         self.active.remove(&id);
         self.cache.insert(key, answer);
         answer
@@ -136,6 +141,44 @@ struct Plan {
 impl Context<'_> {
     fn value(&self, state: &State, id: ValueId) -> Option<Window> {
         global(self.program, &self.frame.known[id]).or(state.values[id])
+    }
+
+    /// An indirect,Y access on the 65816 carries into the next bank. A
+    /// wrapped 16-bit result may be in bounds while its base is not. Require
+    /// the complete access to fit the original base's window without wrapping
+    /// either the effective address or the byte index. Known::Offset supplies
+    /// the exact base relationship. Both facts must still hold at this use.
+    fn bounded_access(&self, state: &State, inst: &Inst) -> Option<ValueId> {
+        let (address, value) = match *inst {
+            Inst::Load {
+                address,
+                dst,
+                volatile: false,
+            } => (address, dst),
+            Inst::Store {
+                address,
+                src,
+                volatile: false,
+            } => (address, src),
+            _ => return None,
+        };
+        let width = self.function.values[value].size;
+        let (base, offset) = match self.frame.known[address] {
+            Some(Known::Offset(base, offset @ 0..=255)) if offset > 0 || width > 1 => {
+                (base, offset)
+            }
+            // Reading or writing a word at Y=0 still needs a proof for Y=1.
+            None | Some(Known::Storage(_) | Known::Relocated(..)) if width > 1 => (address, 0),
+            _ => return None,
+        };
+        let end = offset.checked_add(width)?;
+        let window = self.value(state, base)?;
+        let displaced = self.value(state, address)?;
+        ((1..=8).contains(&width)
+            && end <= 256
+            && end <= window.after
+            && window.shifted(i64::from(offset))? == displaced)
+            .then_some(address)
     }
     fn local(&self, address: ValueId, width: u16) -> Option<usize> {
         let Some(Known::Address(name, offset)) = &self.frame.known[address] else {
@@ -220,6 +263,8 @@ impl Context<'_> {
                                 if state.parameters[parameter] {
                                     result = self.inputs[parameter];
                                 }
+                            } else if self.tracked_locals.get(local) == Some(&true) {
+                                result = state.values[self.function.values.len() + local];
                             }
                         }
                     }
@@ -234,9 +279,20 @@ impl Context<'_> {
                 safe_store = self
                     .value(state, *address)
                     .is_some_and(|window| width <= window.after);
-                if !safe_store && self.local(*address, width).is_none() {
-                    state.clobber();
-                    preserves = false;
+                if !safe_store {
+                    if let Some(local) = self.local(*address, width) {
+                        if self.tracked_locals.get(local) == Some(&true) {
+                            // A partial overwrite loses the whole pointer.
+                            state.values[self.function.values.len() + local] = if width == 2 {
+                                self.value(state, *src)
+                            } else {
+                                None
+                            };
+                        }
+                    } else {
+                        state.clobber();
+                        preserves = false;
+                    }
                 }
             }
             Inst::Call { function, args, .. } => {
@@ -266,7 +322,11 @@ impl Context<'_> {
     }
 }
 
-fn function_plan(context: Context<'_>, summaries: &mut CallSummaries<'_>) -> Plan {
+fn function_plan(
+    context: Context<'_>,
+    summaries: &mut CallSummaries<'_>,
+    mut visit: impl FnMut(&Context<'_>, &State, &Inst),
+) -> Plan {
     let f = context.function;
     let n = f.instructions.len();
     let mut plan = vec![false; n];
@@ -291,7 +351,7 @@ fn function_plan(context: Context<'_>, summaries: &mut CallSummaries<'_>) -> Pla
     let mut entries = vec![None; n];
     entries[0] = Some(State {
         parameters: context.inputs.iter().map(Option::is_some).collect(),
-        values: vec![None; f.values.len()],
+        values: vec![None; f.values.len() + context.tracked_locals.len()],
     });
     let mut pending = VecDeque::from([0]);
     let mut queued = vec![false; n];
@@ -335,6 +395,8 @@ fn function_plan(context: Context<'_>, summaries: &mut CallSummaries<'_>) -> Pla
     let mut preserves = true;
     for (at, entry) in entries.into_iter().enumerate() {
         if let Some(mut state) = entry {
+            // Observe converged facts only, before this instruction's effects.
+            visit(&context, &state, &f.instructions[at]);
             let (store, retained) =
                 context.transfer(&mut state, at, &f.instructions[at], summaries);
             plan[at] = store;
@@ -361,6 +423,115 @@ fn eligible_parameters(program: &Program, f: &Function) -> Vec<bool> {
         .collect()
 }
 
+fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummaries<'a> {
+    CallSummaries {
+        program,
+        frames,
+        names: program
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.as_str(), i))
+            .collect(),
+        eligible: program
+            .functions
+            .iter()
+            .map(|f| eligible_parameters(program, f))
+            .collect(),
+        cache: HashMap::new(),
+        active: BTreeSet::new(),
+    }
+}
+
+/// Propagate the intersection of *all* private call sites in caller-first
+/// order. A missing call site (unreachable code or exhausted CFG budget)
+/// leaves its callee pending, so no partial set of callers can justify it.
+/// Contextual clobber summaries never publish their own access proofs.
+pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTreeSet<ValueId>> {
+    let mut summaries = call_summaries(program, frames);
+    let names = summaries.names.clone();
+    let mut pending = vec![0usize; frames.len()];
+    for inst in program.functions.iter().flat_map(|f| &f.instructions) {
+        if let Inst::Call { function, .. } = inst {
+            if let Some(&callee) = names.get(function.as_str()) {
+                pending[callee] += 1;
+            }
+        }
+    }
+    let mut ready: Vec<_> = (0..frames.len()).filter(|&id| pending[id] == 0).collect();
+    let mut inputs: Vec<Option<Vec<Option<Window>>>> = vec![None; frames.len()];
+    let mut result = vec![BTreeSet::new(); frames.len()];
+    while let Some(id) = ready.pop() {
+        let function = &program.functions[id];
+        let mut args = inputs[id]
+            .take()
+            .unwrap_or_else(|| vec![None; function.params.len()]);
+        for (arg, eligible) in args.iter_mut().zip(&summaries.eligible[id]) {
+            if !eligible {
+                *arg = None;
+            }
+        }
+        let escaped = super::super::opt::escaping_locals(function).0;
+        let tracked: Vec<_> = function
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(i, local)| {
+                local.size == 2
+                    && !local.volatile
+                    && !escaped.contains(&i)
+                    && !function.params.contains(&i)
+            })
+            .collect();
+        let context = Context {
+            program,
+            function,
+            frame: &frames[id],
+            inputs: &args,
+            tracked_locals: &tracked,
+        };
+        // A single address may be used repeatedly. Every dereference must
+        // fit its entire width, even when an earlier use was narrower.
+        let mut remaining = BTreeMap::<ValueId, usize>::new();
+        for inst in &function.instructions {
+            if let Inst::Load { address, .. } | Inst::Store { address, .. } = *inst {
+                *remaining.entry(address).or_default() += 1;
+            }
+        }
+        function_plan(context, &mut summaries, |context, state, inst| {
+            if let Some(address) = context.bounded_access(state, inst) {
+                *remaining.get_mut(&address).unwrap() -= 1;
+            }
+            let Inst::Call { function, args, .. } = inst else {
+                return;
+            };
+            let Some(&callee) = names.get(function.as_str()) else {
+                return;
+            };
+            if args.len() != program.functions[callee].params.len() {
+                return;
+            }
+            let actual = args.iter().map(|&arg| context.value(state, arg));
+            if let Some(previous) = &mut inputs[callee] {
+                for (window, next) in previous.iter_mut().zip(actual) {
+                    *window = window.zip(next).map(|(a, b)| a.union(b));
+                }
+            } else {
+                inputs[callee] = Some(actual.collect());
+            }
+            pending[callee] -= 1;
+            if pending[callee] == 0 {
+                ready.push(callee);
+            }
+        });
+        result[id] = remaining
+            .into_iter()
+            .filter_map(|(id, n)| (n == 0).then_some(id))
+            .collect();
+    }
+    result
+}
+
 pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
     let mut inputs: Vec<Vec<Option<Window>>> = program
         .functions
@@ -372,18 +543,13 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
         .iter()
         .map(|f| vec![false; f.params.len()])
         .collect();
-    let names: HashMap<_, _> = program
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(id, f)| (f.name.as_str(), id))
-        .collect();
+    let mut summaries = call_summaries(program, frames);
     for (caller, frame) in program.functions.iter().zip(frames) {
         for inst in &caller.instructions {
             let Inst::Call { function, args, .. } = inst else {
                 continue;
             };
-            let Some(&id) = names.get(function.as_str()) else {
+            let Some(&id) = summaries.names.get(function.as_str()) else {
                 continue;
             };
             for (parameter, arg) in args.iter().enumerate() {
@@ -399,26 +565,13 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
             }
         }
     }
-    let eligible: Vec<_> = program
-        .functions
-        .iter()
-        .map(|f| eligible_parameters(program, f))
-        .collect();
-    for (parameters, eligibility) in inputs.iter_mut().zip(&eligible) {
+    for (parameters, eligibility) in inputs.iter_mut().zip(&summaries.eligible) {
         for (parameter, &valid) in parameters.iter_mut().zip(eligibility) {
             if !valid {
                 *parameter = None;
             }
         }
     }
-    let mut summaries = CallSummaries {
-        program,
-        frames,
-        names,
-        eligible,
-        cache: HashMap::new(),
-        active: BTreeSet::new(),
-    };
     program
         .functions
         .iter()
@@ -431,8 +584,10 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
                     function,
                     frame,
                     inputs,
+                    tracked_locals: &[],
                 },
                 &mut summaries,
+                |_, _, _| {},
             )
             .stores
         })
@@ -471,6 +626,190 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
             .zip(&all[index])
             .filter_map(|(inst, flag)| matches!(inst, Inst::Store { .. }).then_some(*flag))
             .collect()
+    }
+
+    fn bounded_offsets(program: &Program, name: &str) -> Vec<u16> {
+        let frames = super::super::frames(program).unwrap();
+        let id = program
+            .functions
+            .iter()
+            .position(|f| f.name == name)
+            .unwrap();
+        bounded_accesses(program, &frames)[id]
+            .iter()
+            .map(|&address| match frames[id].known[address] {
+                Some(Known::Offset(_, offset)) => offset,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_fields_need_a_complete_window_at_every_call() {
+        let body = "p[1]=n; *(uint16_t *)(p+2u)=(uint16_t)p[4];";
+        for (calls, expected) in [
+            ("touch(data,n);touch(other+59u,n);", vec![1, 2, 4]),
+            ("touch(data,n);touch(other+60u,n);", vec![1, 2]),
+            ("touch(data,n);touch(other+61u,n);", vec![1]),
+            ("touch(data,n);touch(unknown,n);", vec![]),
+            ("touch(data,n);touch(data-1u,n);", vec![]),
+            ("touch(data,n);touch(data+65535u,n);", vec![]),
+        ] {
+            let program = compile(body, calls);
+            let mut offsets = bounded_offsets(&program, "touch");
+            offsets.sort_unstable();
+            assert_eq!(offsets, expected, "{calls}");
+        }
+        let mut program = compile(body, "touch(data,n);touch(other,n);");
+        program.roots.push("touch".into());
+        assert!(bounded_offsets(&program, "touch").is_empty());
+    }
+
+    #[test]
+    fn zero_displacement_still_needs_room_for_all_bytes() {
+        for (offset, fits) in [(62, true), (63, false)] {
+            let program = compile(
+                "*(uint16_t *)p=n;",
+                &format!("touch(data,n);touch(other+{offset}u,n);"),
+            );
+            assert_eq!(bounded_offsets(&program, "touch").contains(&0), fits);
+        }
+    }
+
+    #[test]
+    fn private_helpers_intersect_dynamic_local_windows_after_clobbers() {
+        let helpers = "static void leaf(uint8_t *q, uint8_t n) { q[3] = n; }";
+        for (effect, fits) in [
+            ("", true),
+            ("if(n) q = other + 60u;", true),
+            ("if(n) q = other + 61u;", false),
+            ("if(n) q = (uint8_t *)0xffffu;", false),
+            ("*((uint8_t *)&q) = n;", false),
+            ("if(n) *((uint8_t *)0x8000u) = n;", false),
+            ("if(n) leaf((uint8_t *)0x8000u, n);", false),
+        ] {
+            let body = format!("uint8_t *q = p + ((uint16_t)(n & 15u) * 4u); {effect} leaf(q,n);");
+            let program = with_helpers(helpers, &body);
+            assert_eq!(
+                bounded_offsets(&program, "leaf").contains(&3),
+                fits,
+                "{effect}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_field_must_fit_the_widest_dereference() {
+        for (offset, fits) in [(61, true), (62, false)] {
+            let mut program = compile(
+                "p[1]=n;",
+                &format!("touch(data,n);touch(other+{offset}u,n);"),
+            );
+            let id = program
+                .functions
+                .iter()
+                .position(|f| f.name == "touch")
+                .unwrap();
+            let frames = super::super::frames(&program).unwrap();
+            let f = &mut program.functions[id];
+            let (at, address) = f
+                .instructions
+                .iter()
+                .enumerate()
+                .find_map(|(at, inst)| {
+                    let Inst::Store { address, .. } = *inst else {
+                        return None;
+                    };
+                    matches!(frames[id].known[address], Some(Known::Offset(_, 1)))
+                        .then_some((at, address))
+                })
+                .unwrap();
+            // Reuse the exact IR address for a word load and a byte store.
+            let dst = f.values.len();
+            f.values.push(ValueType::WORD);
+            f.instructions.insert(
+                at,
+                Inst::Load {
+                    dst,
+                    address,
+                    volatile: false,
+                },
+            );
+            let frames = super::super::frames(&program).unwrap();
+            assert!(matches!(
+                frames[id].known[address],
+                Some(Known::Offset(_, 1))
+            ));
+            assert_eq!(
+                bounded_accesses(&program, &frames)[id].contains(&address),
+                fits
+            );
+        }
+    }
+
+    #[test]
+    fn computed_result_alone_cannot_authorize_a_wrapped_base() {
+        let program = compile("p[1]=n;", "touch(data,n);touch(other,n);");
+        let id = program
+            .functions
+            .iter()
+            .position(|f| f.name == "touch")
+            .unwrap();
+        let frames = super::super::frames(&program).unwrap();
+        let f = &program.functions[id];
+        let (inst, address, base) = f
+            .instructions
+            .iter()
+            .find_map(|inst| {
+                let Inst::Store { address, .. } = *inst else {
+                    return None;
+                };
+                let Some(Known::Offset(base, 1)) = frames[id].known[address] else {
+                    return None;
+                };
+                Some((inst, address, base))
+            })
+            .unwrap();
+        let context = Context {
+            program: &program,
+            function: f,
+            frame: &frames[id],
+            inputs: &[],
+            tracked_locals: &[],
+        };
+        let mut state = State {
+            parameters: vec![],
+            values: vec![None; f.values.len()],
+        };
+        state.values[address] = Some(Window {
+            before: 1,
+            after: 63,
+        });
+        assert_eq!(context.bounded_access(&state, inst), None);
+        state.values[base] = Some(Window {
+            before: 63,
+            after: 1,
+        });
+        assert_eq!(context.bounded_access(&state, inst), None);
+        state.values[base] = Some(Window {
+            before: 0,
+            after: 64,
+        });
+        assert_eq!(context.bounded_access(&state, inst), Some(address));
+    }
+
+    #[test]
+    fn bounded_fields_reject_clobbers_at_joins_and_loop_backedges() {
+        for effect in [
+            "*((uint8_t *)0x8000u)=n;",
+            "if(n!=0u) *((uint8_t *)0x8000u)=n;",
+            "while(n!=0u){*((uint8_t *)0x8000u)=n;--n;}",
+            "(void)*((volatile uint8_t *)p);",
+        ] {
+            let body = format!("p[1]=n;{effect}p[2]=p[3];");
+            let program = compile(&body, "touch(data,n);touch(other,n);");
+            assert_eq!(bounded_offsets(&program, "touch"), [1], "{effect}");
+        }
     }
 
     fn with_helpers(helpers: &str, body: &str) -> Program {
@@ -529,26 +868,6 @@ void entry(uint8_t n) {{ touch(data,n); touch(other,n); }}
             .iter()
             .map(|f| frame(f, program).unwrap())
             .collect()
-    }
-
-    fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummaries<'a> {
-        CallSummaries {
-            program,
-            frames,
-            names: program
-                .functions
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (f.name.as_str(), i))
-                .collect(),
-            eligible: program
-                .functions
-                .iter()
-                .map(|f| eligible_parameters(program, f))
-                .collect(),
-            cache: HashMap::new(),
-            active: BTreeSet::new(),
-        }
     }
 
     #[test]
