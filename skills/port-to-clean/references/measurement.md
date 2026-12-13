@@ -30,8 +30,9 @@ including any earlier result it contained. Never edit the frozen copy.
 State whether later edits have been tested. Keep full-game results distinct
 from pilots. Count cached input once, and include reasoning in output only
 once. Note whose usage was measured, the pricing basis and any excluded
-work. Keep billing identifiers, request logs and private source hashes out
-of the summary.
+work. Keep model and provider names, pricing links, billing identifiers,
+request logs and private source hashes in the private report. Review
+free-form text for identifying details before export.
 
 Verify both candidates with the same original-instruction oracle or observed
 replays. Vary hidden inputs, reset memory and check all observed side effects.

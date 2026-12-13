@@ -118,18 +118,19 @@ def check_trial(lines):
     if result == "Untested":
         require(len(lines) == 2, "an untested target has no trial measurements")
         return
+    require(not any(re.match(r"(?:model|provider)\b", line, re.I) for line in lines),
+            "keep model and provider fields in the private trial record")
     date.fromisoformat(field(2, "Date", r"[0-9]{4}-[0-9]{2}-[0-9]{2}"))
-    field(3, "Model", r"[A-Za-z0-9][A-Za-z0-9._+-]*")
-    field(4, "Tested notes SHA-256", r"[0-9a-f]{64}")
+    field(3, "Tested notes SHA-256", r"[0-9a-f]{64}")
     counts = []
-    for i, name in enumerate(("Total tokens", "New input", "Cached input", "Output"), 5):
+    for i, name in enumerate(("Total tokens", "New input", "Cached input", "Output"), 4):
         value = field(i, name, r"unknown|[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+")
         counts.append(None if value == "unknown" else int(value.replace(",", "")))
     if None not in counts:
         require(counts[0] == sum(counts[1:]), "trial token counts do not add up")
-    field(9, "Estimated cost", r"unknown|USD [0-9]+(?:\.[0-9]+)?")
-    field(10, "Elapsed seconds", r"unknown|[0-9]+")
-    require(len(lines) > 11, "describe the trial scope and checks in prose")
+    field(8, "Estimated cost", r"unknown|USD [0-9]+(?:\.[0-9]+)?")
+    field(9, "Elapsed seconds", r"unknown|[0-9]+")
+    require(len(lines) > 10, "describe the trial scope and checks in prose")
 
 
 def parse(data, *, require_trial=False):
@@ -159,7 +160,7 @@ def parse(data, *, require_trial=False):
         elif current == "Sources":
             sections[current].append(line)
         elif current == TRIAL:
-            if len(sections[TRIAL]) not in (0, 4):
+            if len(sections[TRIAL]) not in (0, 3):
                 prose(line, n)
             sections[TRIAL].append(line)
         elif line.startswith("### "):

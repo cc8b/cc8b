@@ -105,7 +105,6 @@ illustrative.
 Target gate.c
 Result Passed
 Date 2026-01-01
-Model example-model
 Tested notes SHA-256 56c87c0b29aa492501288fa7a5cb3da932db31ff0108b721b1c07411d99ea9ae
 Total tokens 11,500
 New input 1,000
@@ -119,9 +118,10 @@ covers worker usage only. The timed run used an earlier draft.
 ~~~
 
 Use the bare target filename without a directory. The result is Passed,
-Failed or Incomplete for a measured attempt. Use the recorded model ID,
-calendar date and lowercase SHA-256 of the actual notes supplied. The
-digest identifies the input before adding these measurements. Label later
+Failed or Incomplete for a measured attempt. Give the calendar date and
+lowercase SHA-256 of the actual notes supplied. Keep model and provider
+names out of the fields and summary prose. The digest identifies the input
+before adding these measurements. Label later
 edits explicitly. Count new input, cached input and output once each. The
 checker verifies the total. Use lowercase `unknown` for unavailable token
 counts, cost or time. Give the estimated cost in USD and distinguish it

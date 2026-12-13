@@ -59,10 +59,11 @@ document. It never executes a CLEAN file.
    builds omit both. Use bare switch names in the notes. See the
    [format guide](references/format.md#optional-test-controls-and-rom-fixes).
 5. End every .clean with **Trial results**. Start with the target basename
-   and Untested. After an independent run, record the outcome, date, model,
+   and Untested. After an independent run, record the outcome, date,
    digest of the exact notes supplied, token breakdown, estimated cost,
    elapsed time and scope. Label earlier revisions and unknown values.
-   Keep the frozen inputs and itemized usage outside the export.
+   Keep model and provider identities, frozen inputs and itemized usage
+   in the private trial records. Review the summary prose for attribution.
 6. Build the identity section from the supplied files with the fingerprint
    command. Check the finished document against the same media. Read it
    line by line for source, disassembly, raw data, pseudocode, declarations,

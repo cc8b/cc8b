@@ -94,7 +94,8 @@ class CleanTests(unittest.TestCase):
         self.assertIn("11,500", clean.excerpt(measured, "Trial results"))
         self.assertNotIn("gate.c", clean.excerpt(measured, "Limits"))
         for old, new in [(b"Target gate.c", b"Target ../gate.c"),
-                         (b"Model example-model", b"Model example()"),
+                         (b"Date 2026-01-01", b"Date 2026-01-01\nModel example-model"),
+                         (b"Elapsed seconds 90", b"Elapsed seconds 90\nProvider example"),
                          (b"Result Passed", b"Result Untested"),
                          (b"Date 2026-01-01", b"Date 2026-02-30"),
                          (b"Tested notes SHA-256 ", b"Tested notes SHA-256 z"),
