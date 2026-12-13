@@ -93,6 +93,7 @@ fn promote_one(
         .map(|line| register_effects(line, slots, options, &labels))
         .collect();
     let register_after = combine_liveness(lines, slots, options);
+    let barriers: Vec<_> = lines.iter().map(|line| slots.web_barrier(line)).collect();
     let mut best: Option<(usize, BTreeSet<usize>, &'static str)> = None;
     for cell in cells {
         let groups = if split {
@@ -122,7 +123,12 @@ fn promote_one(
                     break;
                 }
             }
-            if live.first().copied().unwrap_or(false) {
+            if live.first().copied().unwrap_or(false)
+                || live
+                    .iter()
+                    .zip(&barriers)
+                    .any(|(used, blocked)| *used && *blocked)
+            {
                 continue;
             }
             let mut available = NORMAL_REGISTERS & !register_mask("a");
@@ -193,7 +199,7 @@ fn promote_one(
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
-    if !slots.retain_private {
+    if !slots.retain_private && !(options.private_frame && options.address_retention) {
         return lines.to_vec();
     }
     let mut result = lines.to_vec();

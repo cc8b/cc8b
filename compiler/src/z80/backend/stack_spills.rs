@@ -38,10 +38,7 @@ pub(in super::super) fn apply(
             // A numeric or indirect access can reach a saved slot. Without
             // frame isolation even a call can modify that value. In contrast
             // to register forwarding, the original store disappears here.
-            if !slots.retain_private
-                && (!local_spills::transparent(line)
-                    || matches!(line, Line::Op(_, args) if args.iter().any(|a| memory(a).is_some())))
-            {
+            if slots.web_barrier(line) {
                 pending.clear();
             }
             continue;

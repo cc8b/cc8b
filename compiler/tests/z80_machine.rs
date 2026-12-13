@@ -311,6 +311,7 @@ fn cfg_options(returns: &[&str], calls: &[(&str, &[&str])]) -> machine::MachineO
                 )
             })
             .collect(),
+        ..Default::default()
     }
 }
 

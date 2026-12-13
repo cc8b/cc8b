@@ -78,6 +78,7 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
         .map(|line| register_effects(line, slots, options, &labels))
         .collect();
     let register_after = combine_liveness(lines, slots, options);
+    let barriers: Vec<_> = lines.iter().map(|line| slots.web_barrier(line)).collect();
     let mut best: Option<(usize, usize, BTreeSet<usize>)> = None;
     for cell in cells {
         let groups = if options.spill_webs {
@@ -109,7 +110,12 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
                 }
             }
             // A value supplied through external RAM has no defining register move.
-            if live.first().copied().unwrap_or(false) {
+            if live.first().copied().unwrap_or(false)
+                || live
+                    .iter()
+                    .zip(&barriers)
+                    .any(|(used, blocked)| *used && *blocked)
+            {
                 continue;
             }
             let mut available = REGISTERS & !register_mask("a");
@@ -177,10 +183,9 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
-    // These are the same object-bounds, frame-escape and pinning proofs used
-    // to retain compiler snapshots across user writes. Unknown aliases stay
-    // with the existing memory implementation.
-    if !slots.retain_private {
+    // A nonescaping private frame can also qualify one lifetime at a time.
+    // Any unproven memory access inside it blocks that allocation.
+    if !slots.retain_private && !(options.private_frame && options.address_retention) {
         return lines.to_vec();
     }
     let mut result = lines.to_vec();

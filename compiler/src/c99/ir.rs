@@ -22,7 +22,7 @@ impl ValueType {
     };
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relocation {
     pub offset: u16,
     pub symbol: String,
@@ -39,7 +39,7 @@ pub enum ObjectPlacement {
     Bss,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Object {
     pub placement: ObjectPlacement,
     pub name: String,
@@ -66,7 +66,7 @@ impl Object {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
     pub name: String,
     pub size: u16,
@@ -77,7 +77,7 @@ pub struct Local {
     pub volatile: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Address {
     Global(String),
     Local(LocalId),
@@ -119,7 +119,7 @@ pub enum ContractKind {
     Assert,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inst {
     Const {
         dst: ValueId,
@@ -235,7 +235,7 @@ pub enum Inst {
     Return(Option<ValueId>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     pub params: Vec<LocalId>,
@@ -245,7 +245,7 @@ pub struct Function {
     pub instructions: Vec<Inst>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Program {
     pub objects: Vec<Object>,
     pub functions: Vec<Function>,

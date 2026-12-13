@@ -170,7 +170,7 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<NativeOutput, String> {
-    let mut cache = CleanupCache::default();
+    let mut cache = TrialCache::default();
     let result = select_dispatch(program, options, &mut cache)?;
     Ok(if options.outline {
         result.outlined(profile)
@@ -189,12 +189,16 @@ struct CleanupKey {
     pinned: BTreeSet<String>,
     options: machine::MachineOptions,
 }
-type CleanupCache = HashMap<CleanupKey, String>;
+#[derive(Default)]
+struct TrialCache {
+    cleanup: HashMap<CleanupKey, String>,
+    proofs: super::copy::ProofCache,
+}
 
 fn select_dispatch(
     program: &Program,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     verify::verify(program)?;
     if options.switch_tables
@@ -224,7 +228,7 @@ fn select_dispatch(
 fn emit_abi_selected(
     program: &Program,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     if options.aggregate_returns
         && options.register_abi
@@ -252,7 +256,7 @@ fn emit_abi_selected(
 fn emit_layout_selected(
     program: &Program,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     if options.aggregate_isolation
         && program
@@ -280,7 +284,7 @@ fn emit_layout_selected(
 fn emit_selected(
     program: &Program,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     let mut selected = program.clone();
     let mut emitted = emit_native(&selected, options, cache)?;
@@ -324,7 +328,7 @@ fn select_rewrites(
     mut optimized: Program,
     baseline: NativeOutput,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<(Program, NativeOutput), String> {
     let Some(old_sizes) = baseline.function_code_sizes() else {
         return Ok((original, baseline));
@@ -494,20 +498,20 @@ impl NativeOutput {
 fn emit_native(
     program: &Program,
     options: EmitOptions,
-    cache: &mut CleanupCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     let coalesced = options
         .copy_coalescing
-        .then(|| super::copy::optimize(program));
+        .then(|| super::copy::optimize(program, &mut cache.proofs));
     let program = coalesced.as_ref().unwrap_or(program);
     verify::verify(program)?;
     let forward_copies = if options.copy_coalescing {
-        super::copy::forward_plans(program)
+        super::copy::forward_plans(program, &mut cache.proofs)
     } else {
         BTreeMap::new()
     };
     let bounded_writes = if options.address_retention || options.spill_promotion {
-        super::copy::bounded_writes(program)
+        cache.proofs.bounded_writes(program)
     } else {
         BTreeSet::new()
     };
@@ -616,6 +620,13 @@ fn emit_native(
     }
     let origin = layout::align(ram, 256);
     writeln!(out,"__cc8b_ram_origin equ 512\n__cc8b_ram_end equ {ram}\n__cc8b_data_origin equ {data_origin}\n__cc8b_data_end equ {data_end}\n__cc8b_bss_origin equ {bss_origin}\n__cc8b_bss_end equ {ram}\n    org {origin}\n__cc8b_code_start:").unwrap();
+    let global_sizes = std::sync::Arc::new(
+        program
+            .objects
+            .iter()
+            .map(|obj| (layout::global(program, &obj.name), obj.data.len()))
+            .collect::<BTreeMap<_, _>>(),
+    );
     let names: HashMap<_, _> = program
         .functions
         .iter()
@@ -645,7 +656,9 @@ fn emit_native(
                 })
             })
             .collect();
-        let safe_locals = private::locals(f, &frames[id], abi::private_function(program, f));
+        let private_function = abi::private_function(program, f);
+        let safe_locals = private::locals(f, &frames[id], private_function);
+        let private_frame = private_function && private::isolated(f, &frames[id]);
         for &local in &abis[id].private_parameters {
             // An unbounded local-derived read can also observe neighboring
             // parameter records. Apply the same proof to the older ABI pass.
@@ -676,6 +689,8 @@ fn emit_native(
             .map(|value| layout::value(f, value))
             .collect();
         let machine_options = machine::MachineOptions {
+            global_sizes: global_sizes.clone(),
+            private_frame,
             cfg_registers: options.cfg_registers,
             instruction_combine: options.instruction_combine,
             address_retention: options.address_retention,
@@ -687,9 +702,7 @@ fn emit_native(
             indexed_trials: options.indexed_trials,
             word_promotion: options.word_promotion,
             flag_reuse: options.flag_reuse,
-            isolated_frame: abi::private_function(program, f)
-                && private::isolated(f, &frames[id])
-                && bounded_writes.contains(&f.name),
+            isolated_frame: private_frame && bounded_writes.contains(&f.name),
             return_registers: abis[id].return_registers(),
             calls: graph[id]
                 .iter()
@@ -748,6 +761,7 @@ fn emit_native(
                 options: machine_options.clone(),
             };
             let body = cache
+                .cleanup
                 .entry(key)
                 .or_insert_with_key(|k| {
                     machine::clean_with_options(&k.source, &k.slots, &k.pinned, &k.options)

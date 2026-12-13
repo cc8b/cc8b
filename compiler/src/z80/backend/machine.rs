@@ -39,6 +39,11 @@ pub(super) struct CallAbi {
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct MachineOptions {
     pub cfg_registers: bool,
+    /// Private ABI and nonescaping local addresses, even in a function with
+    /// an unbounded write elsewhere. Such writes still block live snapshots.
+    pub private_frame: bool,
+    /// Materialized RAM and ROM objects are separate from the static frame.
+    pub global_sizes: std::sync::Arc<BTreeMap<String, usize>>,
     /// Additional instruction selection. Kept separate so the established
     /// register/dataflow pass remains a reproducible comparison baseline.
     pub instruction_combine: bool,
@@ -51,6 +56,7 @@ pub(super) struct MachineOptions {
     pub indexed_trials: bool,
     pub word_promotion: bool,
     pub flag_reuse: bool,
+    /// Stronger whole-function proof including every write and callee.
     pub isolated_frame: bool,
     pub return_registers: BTreeSet<String>,
     pub calls: BTreeMap<String, CallAbi>,
@@ -197,6 +203,7 @@ struct Slots<'a> {
     cells: Vec<usize>,
     address_retention: bool,
     retain_private: bool,
+    global_sizes: Option<std::sync::Arc<BTreeMap<String, usize>>>,
 }
 impl<'a> Slots<'a> {
     fn new(
@@ -223,6 +230,7 @@ impl<'a> Slots<'a> {
                 .collect(),
             address_retention: false,
             retain_private: false,
+            global_sizes: None,
         };
         for name in pinned {
             result.pin(name);
@@ -284,9 +292,62 @@ impl<'a> Slots<'a> {
     ) -> Self {
         let mut slots = Self::new(values, pinned, lines);
         slots.address_retention = options.address_retention;
+        if options.address_retention {
+            slots.global_sizes = Some(options.global_sizes.clone());
+        }
         slots.retain_private =
             options.address_retention && options.isolated_frame && slots.pinned.is_empty();
         slots
+    }
+    /// Exact symbolic direct references cannot touch any frame byte if the
+    /// complete access stays within the declared global object's extent.
+    fn global_access(&self, line: &Line) -> bool {
+        let Some(sizes) = &self.global_sizes else {
+            return false;
+        };
+        let Line::Op(op, args) = line else {
+            return false;
+        };
+        if op != "ld" || args.len() != 2 {
+            return false;
+        }
+        let write = memory(&args[0]).is_some();
+        let Some(address) = memory(&args[usize::from(!write)]) else {
+            return false;
+        };
+        if !address.starts_with("__eb_obj_") {
+            return false;
+        }
+        let Some(KnownWord::Address(name, offset)) = KnownWord::parse(address) else {
+            return false;
+        };
+        let reg = &args[usize::from(write)];
+        let width = if reg == "a" {
+            1
+        } else if pair(reg).is_some() || reg == "ix" {
+            2
+        } else {
+            return false;
+        };
+        sizes
+            .get(&name)
+            .is_some_and(|&size| usize::from(offset) + width <= size)
+    }
+    // Where a complete-function proof failed, do not carry a register web
+    // across any access that can reach the private frame. Branches themselves
+    // are transparent; the caller checks every reachable path with liveness.
+    fn web_barrier(&self, line: &Line) -> bool {
+        if self.retain_private || slot_access(line, self).is_some() || self.global_access(line) {
+            return false;
+        }
+        match line {
+            Line::Label(_) | Line::IndirectJump(_) => false,
+            Line::Other(s) => !s.trim().is_empty(),
+            Line::Op(op, _) if matches!(op.as_str(), "jr" | "jp" | "djnz" | "ret") => false,
+            Line::Op(_, args) => {
+                !local_spills::transparent(line) || args.iter().any(|arg| memory(arg).is_some())
+            }
+        }
     }
     fn pin(&mut self, name: &str) {
         if let Some(&(at, size)) = self.values.get(name) {
@@ -828,7 +889,7 @@ fn forward_state(
                         for (byte, r) in ids.into_iter().enumerate() {
                             state.memory.insert(at + byte, state.bytes[r].clone());
                         }
-                    } else {
+                    } else if !slots.retain_private && !slots.global_access(line) {
                         state.user_write(slots);
                     }
                 } else {

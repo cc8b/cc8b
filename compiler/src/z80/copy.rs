@@ -899,8 +899,8 @@ fn transform(f: &mut Function, groups: Vec<Vec<CopyPiece>>) {
 
 /// Produce an independently owned program. The shared IR and input source stay
 /// unchanged. Fail-closed recognition never needs a speculative runtime guard.
-pub(super) fn optimize(program: &Program) -> Program {
-    let params = parameter_facts(program);
+pub(super) fn optimize(program: &Program, cache: &mut ProofCache) -> Program {
+    let params = &cache.get(program).parameters;
     let objects = program
         .objects
         .iter()
@@ -908,7 +908,7 @@ pub(super) fn optimize(program: &Program) -> Program {
         .collect();
     let mut result = program.clone();
     for (f, facts) in result.functions.iter_mut().zip(params) {
-        let runs = groups(f, &facts, &objects);
+        let runs = groups(f, facts, &objects);
         transform(f, runs);
     }
     result
@@ -930,8 +930,8 @@ pub(super) struct Plan {
 }
 /// Plans refer to this exact program's instruction indexes. Build them after
 /// preprocessing and consume them without changing the IR again.
-pub(super) fn forward_plans(program: &Program) -> BTreeMap<String, Plan> {
-    let params = parameter_facts(program);
+pub(super) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeMap<String, Plan> {
+    let params = &cache.get(program).parameters;
     let objects = program
         .objects
         .iter()
@@ -940,7 +940,7 @@ pub(super) fn forward_plans(program: &Program) -> BTreeMap<String, Plan> {
     let mut plans = BTreeMap::new();
     for (f, facts) in program.functions.iter().zip(params) {
         let mut plan = Plan::default();
-        for group in groups(f, &facts, &objects) {
+        for group in groups(f, facts, &objects) {
             if group.len() > 65535 || group.iter().any(|p| p.bytes != 1) {
                 continue;
             }
@@ -1096,7 +1096,13 @@ fn write_proof(program: &Program) -> (Vec<Vec<Fact>>, BTreeSet<String>) {
         safe = next;
     }
 }
-fn parameter_facts(program: &Program) -> Vec<Vec<Fact>> {
+
+struct Proof {
+    parameters: Vec<Vec<Fact>>,
+    bounded: BTreeSet<String>,
+}
+
+fn prove(program: &Program) -> Proof {
     let (mut facts, safe) = write_proof(program);
     // Copy recognition uses a simple block walk. For a function containing any
     // unsafe write/call, discard imported facts altogether rather than letting
@@ -1110,14 +1116,43 @@ fn parameter_facts(program: &Program) -> Vec<Vec<Fact>> {
                 .collect();
         }
     }
-    facts
+    Proof {
+        parameters: facts,
+        bounded: safe,
+    }
 }
 
-/// Functions whose direct and transitive writes remain wholly inside declared
-/// mutable objects. Unknown pointer writes, numeric/private-frame aliases and
-/// readonly-base wrapping fail closed, even across several levels of calls.
-pub(super) fn bounded_writes(program: &Program) -> BTreeSet<String> {
-    write_proof(program).1
+/// ABI, frame and switch trials revisit the same IR. Global load reuse, CSE
+/// and copy coalescing can each change it, including by reverting a subset
+/// of functions in place. Compare the complete IR structurally before reusing
+/// a proof. Keep at most two snapshots per candidate in a normal trial
+/// (before and after copy coalescing), scoped to one compilation.
+#[derive(Default)]
+pub(super) struct ProofCache {
+    entries: std::collections::VecDeque<(Program, Proof)>,
+}
+
+impl ProofCache {
+    // One baseline plus three attempts each for globals and CSE.
+    const LIMIT: usize = 2 * (1 + 3 + 3);
+
+    fn get(&mut self, program: &Program) -> &Proof {
+        if let Some(i) = self.entries.iter().position(|(key, _)| key == program) {
+            return &self.entries[i].1;
+        }
+        if self.entries.len() == Self::LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((program.clone(), prove(program)));
+        &self.entries.back().unwrap().1
+    }
+
+    /// Direct and transitive writes must stay inside declared mutable
+    /// objects. Numeric and private-frame aliases, unknown pointer writes
+    /// and wrapping readonly addresses fail closed, even across calls.
+    pub(super) fn bounded_writes(&mut self, program: &Program) -> BTreeSet<String> {
+        self.get(program).bounded.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1202,6 +1237,7 @@ mod tests {
     }
     #[test]
     fn write_bounds_reject_readonly_wrap_and_overrun_but_accept_zero_fill() {
+        let mut cache = ProofCache::default();
         for (read_only, offset, count, expected) in [
             (false, 0, 8, true),
             (false, 0, 9, false),
@@ -1263,7 +1299,7 @@ mod tests {
                 }],
             };
             assert_eq!(
-                bounded_writes(&program).contains("entry"),
+                cache.bounded_writes(&program).contains("entry"),
                 expected,
                 "readonly={read_only},offset={offset},count={count}"
             );
@@ -1271,6 +1307,7 @@ mod tests {
     }
     #[test]
     fn control_flow_recipe_requires_definition_on_every_path() {
+        let mut cache = ProofCache::default();
         for dominates in [false, true] {
             let mut code = vec![Inst::Const { dst: 0, value: 1 }];
             if dominates {
@@ -1325,7 +1362,7 @@ mod tests {
                     instructions: code,
                 }],
             };
-            assert_eq!(bounded_writes(&program).contains("entry"), dominates);
+            assert_eq!(cache.bounded_writes(&program).contains("entry"), dominates);
         }
     }
 
@@ -1542,7 +1579,33 @@ mod tests {
     }
 
     #[test]
+    fn trials_reuse_equal_ir_and_recheck_in_place_rewrites() {
+        let mut cache = ProofCache::default();
+        let mut program = product_write_program(ValueType::BYTE, 2, 512);
+        let original = program.clone();
+        optimize(&program, &mut cache);
+        forward_plans(&original, &mut cache);
+        assert!(cache.bounded_writes(&original).contains("entry"));
+        assert_eq!(cache.entries.len(), 1);
+
+        program.objects[1].data.pop();
+        assert!(!cache.bounded_writes(&program).contains("entry"));
+        program.objects[1].data.push(0);
+        for scale in 3..(3 + ProofCache::LIMIT as u32) {
+            program.functions[0].instructions[3] = Inst::Const {
+                dst: 3,
+                value: scale,
+            };
+            assert!(!cache.bounded_writes(&program).contains("entry"));
+        }
+        assert_eq!(cache.entries.len(), ProofCache::LIMIT);
+        assert!(cache.bounded_writes(&original).contains("entry"));
+        assert_eq!(cache.entries.len(), ProofCache::LIMIT);
+    }
+
+    #[test]
     fn scaled_byte_write_proofs_keep_signed_casts_extents_and_alias_barriers() {
+        let mut cache = ProofCache::default();
         for (source, scale, extent, expected) in [
             (ValueType::BYTE, 2, 512, true),
             (ValueType::BYTE, 2, 511, false),
@@ -1563,7 +1626,7 @@ mod tests {
             let program = product_write_program(source, scale, extent);
             verify::verify(&program).unwrap();
             assert_eq!(
-                bounded_writes(&program).contains("entry"),
+                cache.bounded_writes(&program).contains("entry"),
                 expected,
                 "source{source:?},scale{scale},extent{extent}"
             );
@@ -1619,7 +1682,7 @@ mod tests {
             function.instructions.splice(3..3, mutation);
             verify::verify(&program).unwrap();
             assert!(
-                !bounded_writes(&program).contains("entry"),
+                !cache.bounded_writes(&program).contains("entry"),
                 "mutation{mode}"
             );
         }

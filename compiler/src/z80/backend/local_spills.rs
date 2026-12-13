@@ -28,7 +28,8 @@ fn registers(name: &str) -> Option<Vec<usize>> {
 
 /// No branches, opaque effects, or indirect memory accesses may separate
 /// a captured store and a reload. A direct load from user memory stays in
-/// place. All writes except tracked private stores are barriers.
+/// place. Only tracked private stores and accesses proven to stay within
+/// a separate global object can cross the window.
 pub(super) fn transparent(line: &Line) -> bool {
     let Line::Op(op, args) = line else {
         return matches!(line, Line::Other(_));
@@ -89,7 +90,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         let Some(access) =
             slot_access(line, slots).filter(|a| a.register != "ix" && !slots.pinned(a.at, a.width))
         else {
-            if !transparent(line) {
+            if !transparent(line) && !slots.global_access(line) {
                 known.clear();
             }
             continue;
