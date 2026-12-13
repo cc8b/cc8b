@@ -82,6 +82,15 @@ them. Map cues or timed voice changes to the chosen sound hardware.
 Keep register layouts, slot numbers and upload scheduling in the X16
 adapter. Use the core's logical state for gameplay queries. If original
 hardware reads affected gameplay, verify a faithful equivalent separately.
+Use `-DCC8B_VIDEO_X16` and `#define TILE_STRIDE EB_HW_TILE_STRIDE(40u)`
+for a 40-column view. This selects a 64-cell, 128-byte VERA map row.
+Set the layer width to match. Keep the packed source at 40 cells, draw
+the 40 visible entries and skip the 24 unused cells per row.
+Compute each logical cell once and reuse the offset for tile and color.
+Translate that offset into a VERA address inside the adapter. Account for
+auto-increment and other users of the address latch before reusing a physical
+address. Keep output selection in the binding section. Use
+`<cc8b_hw_output.h>` after binding any optional presentation outputs.
 Prefer direct writes or a small dirty list where those preserve timing.
 Measure the full input, rendering and audio path in the busiest scene.
 

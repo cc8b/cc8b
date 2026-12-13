@@ -148,11 +148,34 @@ can use completely different displays.
   For deferred output, buffer only the dirty fields or ordered events that
   must survive until the device accepts them. State the capacity and prove
   that the busiest tick fits. Preserve retriggers and intermediate gate writes.
-- Keep custom setup in the adapter. Use `#ifdef` for a binding's presence
-  and `#if` for a numeric feature switch. Keep full coordinates, palette
+- Request a constant pitch, for example `#define TILE_STRIDE EB_HW_TILE_STRIDE(40u)`.
+  Keep packed source strides and visible column counts separate from hardware
+  pitch. Check the first and last visible cells and untouched padding. Never
+  convert each packed position back to a row and column inside a hot loop.
+- Compute a logical tile index once. For a row-major map use
+  `uint16_t cell = EB_HW_TILE_OFFSET(x, y, stride);` after checking the
+  coordinates. Use a pure mapping helper for rotated or split layouts.
+  Reuse the cell for tile and color operations. When reading and updating
+  one tile, save `uint16_t addr = EB_HW_TILE_ADDR(cell);` and use
+  `EB_HW_TILE_READ_AT(addr)` and `EB_HW_TILE_WRITE_AT(addr, tile)`.
+  Advance the logical cell by the stride in loops. Inspect both listings
+  for repeated arithmetic. Preserve each
+  observable read and its order, even if the address stays constant.
+- Put binding tests and custom setup in the adapter. Keep per-sprite and
+  per-tile conditionals out of the shared update loop. For optional sprite,
+  scroll and voice output, include `<cc8b_hw_output.h>` after the real bindings.
+  Unbound calls discard their arguments, so update state and sample inputs
+  separately. Always implement required readback and collision semantics.
+  Keep full coordinates, palette
   and sprite attributes distinct. Test both axes independently, X across
   255, and the same hit and miss with default and replaced output bindings.
   A renderer change must preserve the collision state observed by the rules.
+- For speech, tunes or effects, publish a named `EB_HW_AUDIO_PLAY` at
+  the request site. Stop a lane with `EB_HW_AUDIO_STOP`. Use ordered
+  `EB_HW_AUDIO_COMMAND` calls for sequencer writes, including repeats and
+  zeros. Retain exact voice modulation where needed. After staging a full
+  voice bank, `EB_HW_AUDIO_COMMIT()` lets an adapter publish it atomically.
+  Test simultaneous retriggers and reset. Keep any readable shadow state.
 - Retain hardware semantics that affect the rules. A latched collision,
   raster read, keyboard matrix combination, audio modulation sequence or
   read-after-write to video RAM may be observable. Declare that dependency

@@ -1138,6 +1138,8 @@ fn header(name: &str) -> Option<&'static str> {
         "eightbit_contracts.h" => Some(include_str!("../../include/eightbit_contracts.h")),
         "cc8b.h" => Some(include_str!("../../include/cc8b.h")),
         "cc8b_hw.h" => Some(include_str!("../../include/cc8b_hw.h")),
+        "cc8b_hw_audio.h" => Some(include_str!("../../include/cc8b_hw_audio.h")),
+        "cc8b_hw_output.h" => Some(include_str!("../../include/cc8b_hw_output.h")),
         "cc8b_video.h" => Some(include_str!("../../include/cc8b_video.h")),
         "limits.h" => Some(LIMITS),
         _ => None,

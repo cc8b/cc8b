@@ -84,9 +84,17 @@ binding block at the beginning of the translation unit.
 | Operation | Semantics |
 | --- | --- |
 | `EB_HW_ACTIONS(player)`, `EB_HW_SYSTEM()` | Active-high player actions for indexes 0 and 1, and system switches. Sample once at the original latch point. |
+| `EB_HW_TILE_STRIDE(width)` | Smallest hardware pitch in cells that fits a fixed number of columns. Invalid or variable widths fail compilation. |
+| `EB_HW_TILE_OFFSET(column, row, stride)` | Pure row-major offset in cells. Evaluates each byte coordinate once, requires a positive constant stride and returns a `uint16_t`. |
+| `EB_HW_TILE_ADDR(cell)`, `EB_HW_COLOR_ADDR(cell)` | Pure conversion of a logical cell to a reusable, plane-specific `uint16_t` address. |
+| `EB_HW_TILE_READ_AT(addr)`, `EB_HW_TILE_WRITE_AT(addr, code)` | Access an address returned by `EB_HW_TILE_ADDR`. |
+| `EB_HW_COLOR_READ_AT(addr)`, `EB_HW_COLOR_WRITE_AT(addr, palette)` | Access an address returned by `EB_HW_COLOR_ADDR`. |
 | `EB_HW_TILE_READ(cell)`, `EB_HW_TILE_WRITE(cell, code)` | Zero-based cell within the logical tile plane. |
 | `EB_HW_COLOR_READ(cell)`, `EB_HW_COLOR_WRITE(cell, palette)` | The corresponding index in the separate color plane. |
 | `EB_HW_SPRITE_WRITE(slot, x, y, image, palette)`, `EB_HW_SPRITES_CLEAR()` | Present one complete sprite or clear the presentation slots. Map coordinates and image bits at the boundary. |
+| `EB_HW_AUDIO_PLAY(lane, cue, flags)`, `EB_HW_AUDIO_STOP(lane)` | Start an effect, speech sample or tune. Select `EB_AUDIO_ONCE` or `EB_AUDIO_LOOP`. Playing again restarts the cue, even on the same tick. Stop affects only its lane. |
+| `EB_HW_AUDIO_COMMAND(id, value)` | Publish each byte command in order, including duplicate commands and zeros. |
+| `EB_HW_AUDIO_VOLUME(level)`, `EB_HW_AUDIO_COMMIT()` | Set master gain in the source range, with zero silent. Publish the complete group of audio updates without advancing time or restarting oscillators. |
 | `EB_HW_VOICE_WRITE(channel, waveform, phase_step, volume)` | Present a logical voice at the declared tick. The source program defines pitch units, waveform identities and range. |
 | `EB_HW_KEY()` | Sample one held ASCII key or `EB_KEY_NONE`. Keep debounce and repeat in the rules. |
 | `EB_HW_SCROLL(region, x, y)` | Set the view origin in logical pixels within a region configured during setup. |
@@ -101,11 +109,86 @@ playback in an adapter when a voice snapshot cannot represent it. For a
 scrolling display, update the origin or changed rows when possible. Measure
 the worst frame before copying both full planes every tick.
 
+Keep preprocessor choices together in the adapter. If unconnected sprite,
+scroll or voice updates can be omitted, include
+[`<cc8b_hw_output.h>`](../../compiler/include/cc8b_hw_output.h) once **after**
+binding the real outputs. Perform any checks for required pairs of operations
+before this include. The header supplies empty macros for missing presentation
+outputs, so the same calls work in every build. Their arguments disappear
+too. Sample inputs and change state before the call. The header leaves
+input, collision and tile/color access to the program or its adapter.
+
 Always update positions and visibility used by the rules even if the output
 binding is replaced. A useful test runs the same two sprites through the
 default and a recording adapter, once overlapping and once separated. Check
 the collision result in both runs. Include positions crossing X = 255 and
 horizontal-only and vertical-only scaling.
+
+#### Sound events and continuous voices
+
+Use [`<cc8b_hw_audio.h>`](../../compiler/include/cc8b_hw_audio.h) after the
+bindings when the core needs optional audio events but owns a fallback voice
+bank. It leaves `EB_HW_VOICE_WRITE` available for a presence check. The
+broader output header includes these defaults and also supplies empty voice
+operations. Neither header reserves mixer RAM.
+
+Choose the interface that captures the original behavior. Use a named cue
+for a phrase, an ordered command for a sequencer request, and voice updates
+for continuous pitch, waveform, pulse or envelope changes. A logical lane
+is a source-defined byte ID. Keep sample data, oscillator clocks, mixer
+configuration and register layouts in the adapter. Avoid triggering the
+same sound from both a polled request byte and a cue callback.
+
+The [audio example](../../compiler/tests/fixtures/portable_audio.c) records
+two identical cues and commands, a zero command, gate edges and two commits.
+Its [native test](../../compiler/tests/platform_adapters.rs) checks the exact
+byte sequence on both targets. Recording only the final volume or gate loses
+a retrigger. Test clock and sample output separately in each real adapter.
+
+#### Tile pitch and memory access
+
+```c
+#include <cc8b_hw.h>
+#define TILE_STRIDE EB_HW_TILE_STRIDE(40u)
+```
+
+Select the video layout at build time. The same 40-column request works
+with each layout below. Width counts visible cells. Pitch counts all cells
+between successive row starts. Multiply by the entry size only when
+converting to a byte address.
+
+| Layout | Supported pitch in cells | Selected for 40 columns |
+| --- | --- | ---: |
+| Packed RAM, default | Requested width | 40 |
+| `-DCC8B_VIDEO_C64` or `__C64__` | 40 | 40 |
+| `-DCC8B_VIDEO_X16` or `-DCOMMANDER_X16=1` | 32, 64, 128, 256 | 64 |
+
+The [VERA map format](https://github.com/X16Community/x16-docs/blob/master/X16%20Reference%20-%2009%20-%20VERA%20Programmer%27s%20Reference.md)
+uses two-byte entries. The 40 visible cells occupy 80 bytes of a 128-byte
+row. A packed 40×25 source plane still holds 1,000 entries. Walk it with a
+40-cell stride. In the destination, advance by `TILE_STRIDE` per row,
+or skip `TILE_STRIDE - 40u` cells after each visible span. Existing source
+offsets, collision data and template widths continue to refer to packed RAM.
+
+For another layout define `EB_HW_SELECT_TILE_STRIDE(width)` before the
+header. Return the smallest supported constant pitch at least as large as
+the requested width, or zero if it cannot fit. cc8b checks the result at
+compile time even without optimization.
+
+Compute the logical cell once and pass it to each operation. For a row-major
+map, check coordinates and the plane extent before computing the offset.
+For a rotated or split map, use the source program's own mapping function.
+Advance the saved offset in a loop. Avoid repeating address arithmetic across
+calls or stores, where the compiler may have to discard earlier expressions.
+Keep every observable read in its original order, even at an unchanged cell.
+
+When accessing the same plane several times, save its address too.
+`EB_HW_TILE_ADDR(cell)` adds a mapped base once. An existing cell-based
+binding gets the cell itself. For a custom mapping define the plane's
+`*_ADDR` and supported `*_AT` operations before including the header.
+Keep address conversion pure. Bank selection and a device's address latch
+belong in the actual accesses. Never pass a tile address to a color operation.
+For a single access the ordinary cell-based form is sufficient.
 
 For a direct 16-bit address window define `EB_HW_TILE_BASE` or
 `EB_HW_COLOR_BASE`. Each selects both a volatile read and a volatile write.
@@ -120,10 +203,15 @@ Preserve any readback used by the rules.
 #define EB_HW_TILE_BASE  0x8000u
 #define EB_HW_COLOR_BASE 0x8800u
 #include <cc8b_hw.h>
+#define TILE_STRIDE EB_HW_TILE_STRIDE(40u)
 
-void set_cell(uint16_t cell, uint8_t tile, uint8_t palette)
+void recolor(uint8_t x, uint8_t y, uint8_t palette)
 {
-    EB_HW_TILE_WRITE(cell, tile);
+    if (x >= 40u || y >= 25u) return;
+    uint16_t cell = EB_HW_TILE_OFFSET(x, y, TILE_STRIDE);
+    uint16_t address = EB_HW_TILE_ADDR(cell);
+    uint8_t tile = EB_HW_TILE_READ_AT(address);
+    EB_HW_TILE_WRITE_AT(address, (uint8_t)(tile | 0x80u));
     EB_HW_COLOR_WRITE(cell, palette);
 }
 ```
