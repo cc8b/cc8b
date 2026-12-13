@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+pub(super) const ZP_BYTES: usize = 0xf0 - 0x40;
+
 fn command(tool: &str, args: &[&Path]) -> Result<String, String> {
     let output = Command::new(tool)
         .args(args)
@@ -112,6 +114,15 @@ fn json_string(value: &str) -> String {
 /// callable functions. Platform code supplies startup and device I/O.
 /// Image paths inside the manifest are relative to its containing directory.
 pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, String> {
+    build_with_size(assembly, output, roots).map(|(report, _)| report)
+}
+
+/// Return the assembled CODE size, including any shorter zero-page operands.
+pub fn build_with_size(
+    assembly: &str,
+    output: &Path,
+    roots: &[String],
+) -> Result<(String, usize), String> {
     if output
         .extension()
         .is_none_or(|extension| extension != "bin")
@@ -137,7 +148,17 @@ pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", manifest.display())),
     }
-    fs::write(&asm, assembly).map_err(|e| e.to_string())?;
+    // Keep the saved source independently reassemblable, including the
+    // layout choice. Assembly for external linkers defaults to BSS frames.
+    let mut text = String::new();
+    if assembly.contains("__cc8b_zp_bss_end:") {
+        text.push_str("CC8B_ZP_GLOBALS = 1\n");
+    }
+    if assembly.contains(".ifdef CC8B_ZP_FRAMES\n") {
+        text.push_str("CC8B_ZP_FRAMES = 1\n");
+    }
+    text.push_str(assembly);
+    fs::write(&asm, text).map_err(|e| e.to_string())?;
     command("ca65", &[&asm, Path::new("-o"), &object])?;
     let segments = segments(&command("od65", &[Path::new("--dump-segments"), &object])?)?;
     let size = |name: &str| segments.get(name).map_or(0, |segment| segment.size);
@@ -171,7 +192,7 @@ pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, 
         return Err(format!("native image does not fit flat 6502 memory: CODE={code_size}, RODATA={rodata_size}, DATA={data_size}, BSS={bss_size}; ROM starts ${origin:04x}, {} bytes available",end.saturating_sub(origin)));
     }
     let zp_origin = aligned(0x40, alignment("ZEROPAGE"));
-    if zp_origin + size("ZEROPAGE") > 0xf0 {
+    if zp_origin + size("ZEROPAGE") > 0x40 + ZP_BYTES {
         return Err("native zero-page scratch exceeds $40..$ef".into());
     }
     // Explicit segment starts make object alignment part of the image layout,
@@ -203,6 +224,15 @@ pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, 
         .file_name()
         .ok_or("native RAM initializer needs a filename")?
         .to_string_lossy();
+    // Only the persistent user globals require initialization. In particular
+    // the ABI argument area must not be reset on each call.
+    let zp_bss = usize::from(*symbols.get("__cc8b_zp_bss_start").unwrap_or(&0));
+    let zp_end = usize::from(*symbols.get("__cc8b_zp_bss_end").unwrap_or(&0));
+    if zp_bss != zp_end
+        && !(zp_origin <= zp_bss && zp_bss < zp_end && zp_end <= zp_origin + size("ZEROPAGE"))
+    {
+        return Err("invalid zero-page BSS bounds".into());
+    }
     let mut fields = vec![
         "  \"target\": \"nmos6502\"".to_string(),
         format!("  \"rom_image\": {}", json_string(&image_name)),
@@ -216,6 +246,8 @@ pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, 
         format!("  \"rodata_bytes\": {rodata_size}"),
         format!("  \"bss_origin\": {bss_origin}"),
         format!("  \"bss_bytes\": {bss_size}"),
+        format!("  \"zero_page_bss_origin\": {zp_bss}"),
+        format!("  \"zero_page_bss_bytes\": {}", zp_end - zp_bss),
         format!("  \"zero_page_origin\": {zp_origin}"),
         format!("  \"zero_page_bytes\": {}", size("ZEROPAGE")),
         format!("  \"ram_initializer\": {}", json_string(&data_name)),
@@ -240,7 +272,7 @@ pub fn build(assembly: &str, output: &Path, roots: &[String]) -> Result<String, 
     }
     fields.push(format!("  \"exports\": {{\n{}\n  }}", exported.join(",\n")));
     fs::write(&manifest, format!("{{\n{}\n}}\n", fields.join(",\n"))).map_err(|e| e.to_string())?;
-    Ok(format!("linked {}: CODE {code_size}, RODATA {rodata_size}, BSS {bss_size}, DATA {data_size}, ZP {}; ROM ${origin:04x}..${:04x} (end exclusive); layout {}",output.display(),size("ZEROPAGE"),origin as u64+rom_bytes,manifest.display()))
+    Ok((format!("linked {}: CODE {code_size}, RODATA {rodata_size}, BSS {bss_size}, DATA {data_size}, ZP {}; ROM ${origin:04x}..${:04x} (end exclusive); layout {}",output.display(),size("ZEROPAGE"),origin as u64+rom_bytes,manifest.display()),code_size))
 }
 
 #[cfg(test)]

@@ -124,6 +124,23 @@ impl Cpu {
         &self.output
     }
 
+    /// Once at power-on, before writing entry arguments. Leave the surrounding
+    /// scratch and frame bytes poisoned to catch accidental dependencies.
+    #[allow(dead_code)]
+    pub fn clear_zero_page_bss(&mut self, labels: &std::collections::HashMap<String, u16>) {
+        match (
+            labels.get("__cc8b_zp_bss_start"),
+            labels.get("__cc8b_zp_bss_end"),
+        ) {
+            (Some(&start), Some(&end)) => {
+                assert!(0x40 <= start && start < end && end <= 0xf0);
+                self.memory[usize::from(start)..usize::from(end)].fill(0);
+            }
+            (None, None) => {}
+            _ => panic!("incomplete zero-page BSS bounds"),
+        }
+    }
+
     /// Explicit test-owned user data, never the compiler ABI, stack, or code.
     /// A wrapping word uses two separately allowed regions at $ffff and $0000.
     pub fn allow_user_memory(&mut self, start: u16, length: usize) -> Result<(), String> {

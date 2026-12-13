@@ -685,6 +685,7 @@ fn snapshot_program(inplace: bool, escape: u8) -> Program {
     Program {
         roots: vec!["entry".into()],
         objects: vec![Object {
+            placement: Default::default(),
             name: "published".into(),
             data: vec![0; 2],
             alignment: 1,

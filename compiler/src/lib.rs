@@ -3,6 +3,7 @@
 pub mod c99;
 pub mod cfg;
 pub mod contracts;
+mod dispatch;
 pub mod ir;
 pub mod lexer;
 pub mod machine;

@@ -641,6 +641,7 @@ fn initialized_relocations_and_cross_page_pointer_transactions() {
     data[255..259].copy_from_slice(&0x89ab_cdefu32.to_le_bytes());
     let objects = vec![
         Object {
+            placement: Default::default(),
             name: "buffer".into(),
             data,
             relocations: vec![],
@@ -648,6 +649,7 @@ fn initialized_relocations_and_cross_page_pointer_transactions() {
             alignment: 128,
         },
         Object {
+            placement: Default::default(),
             name: "pointer".into(),
             data: vec![0; 2],
             relocations: vec![Relocation {
@@ -928,6 +930,7 @@ fn indexed_pointer_offsets_keep_base_snapshots_and_overlapping_word_copies() {
     let source = program(
         functions,
         vec![Object {
+            placement: Default::default(),
             name: "overlap".into(),
             data: vec![0x34, 0x12, 0x56],
             relocations: vec![],

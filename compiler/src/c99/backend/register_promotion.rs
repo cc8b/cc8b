@@ -388,6 +388,7 @@ mod tests {
         let program = Program {
             functions: vec![function],
             objects: vec![Object {
+                placement: Default::default(),
                 name: "data".into(),
                 data: vec![0; 256],
                 relocations: vec![],

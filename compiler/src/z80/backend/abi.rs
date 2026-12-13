@@ -217,6 +217,7 @@ mod tests {
         assert_eq!(entry(&p, &a, "f").result, Some(4));
         assert_eq!(entry(&p, &a, "root").result, None);
         p.objects.push(Object {
+            placement: Default::default(),
             name: "entry_pointer".into(),
             data: vec![0, 0],
             relocations: vec![Relocation {

@@ -6,6 +6,21 @@
  */
 #include <stdint.h>
 
+/* File-scope writable objects, either uninitialized or initialized to zero.
+ * CC8B_HOT asks for fast storage when available. Ordinary RAM must work.
+ * CC8B_BSS keeps bulk state in ordinary zero-filled RAM. CC8B_ZP is the
+ * equivalent 6502-specific spelling for the optional hot placement.
+ * These prefixes leave standard C types and pointer arithmetic unchanged.
+ */
+#ifdef __EIGHTBIT__
+#define CC8B_HOT __cc8b_zp
+#define CC8B_BSS __cc8b_bss
+#else
+#define CC8B_HOT
+#define CC8B_BSS
+#endif
+#define CC8B_ZP CC8B_HOT
+
 /* Packed-decimal addition, with no caller-visible carry or flag state.
  * Each byte follows Z80 ADD/ADC then DAA, even for nondecimal nibbles.
  * Valid BCD operands add modulo 100, 10000, 1000000 or 100000000.

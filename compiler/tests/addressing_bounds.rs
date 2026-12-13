@@ -145,6 +145,7 @@ fn program(padding: usize) -> Program {
     program.objects.insert(
         0,
         Object {
+            placement: Default::default(),
             name: "test_padding".into(),
             data: vec![0; padding],
             relocations: vec![],
@@ -378,6 +379,7 @@ fn affine_fields_match_handwritten_and_hosts_with_captured_indices_and_page_cros
         program.objects.insert(
             0,
             Object {
+                placement: Default::default(),
                 name: "affine_padding".into(),
                 data: vec![0; padding],
                 relocations: vec![],

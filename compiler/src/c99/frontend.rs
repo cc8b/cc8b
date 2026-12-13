@@ -42,6 +42,14 @@ struct Field {
 #[derive(Clone, Debug)]
 struct Types(Vec<Type>);
 impl Types {
+    fn readonly(&self, ty: Ty) -> bool {
+        self.0[ty].constant
+            || match self.0[ty].kind {
+                Kind::Array { element, .. } => self.readonly(element),
+                _ => false,
+            }
+    }
+
     fn contains_volatile(&self, ty: Ty) -> bool {
         let ty = &self.0[ty];
         ty.volatile
@@ -198,6 +206,7 @@ enum Initializer {
 }
 #[derive(Clone, Debug)]
 struct Decl {
+    placement: ir::ObjectPlacement,
     name: String,
     ty: Ty,
     init: Option<Initializer>,

@@ -695,6 +695,7 @@ mod tests {
         Program {
             functions: vec![f],
             objects: vec![Object {
+                placement: Default::default(),
                 name: "g".into(),
                 data: vec![0; 8],
                 relocations: vec![],

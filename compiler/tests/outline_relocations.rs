@@ -263,6 +263,7 @@ fn code_relocations_and_immediate_addresses_resolve_after_helpers_move_functions
     for optimized in [false, true] {
         let mut p = c99::compile(&source(), &[], &roots(), optimized).unwrap();
         p.objects.push(Object {
+            placement: Default::default(),
             name: "entry_table".into(),
             data: vec![0; 8],
             relocations: vec![

@@ -5,6 +5,8 @@
 //! overlapping byte/word accesses cannot create false independence. User memory
 //! accesses are never removed. Addresses taken by bulk instructions are pinned.
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "compact.rs"]
+mod compact;
 #[path = "flags.rs"]
 mod flags;
 #[path = "immediates.rs"]
@@ -2248,13 +2250,35 @@ pub(super) fn clean_with_options(
     pinned: &BTreeSet<String>,
     options: &MachineOptions,
 ) -> String {
+    let baseline = clean_core(source, private_values, pinned, options);
+    if !options.instruction_combine {
+        return baseline;
+    }
+    let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
+    if !complete_dispatches(&lines) {
+        return baseline;
+    }
+    let slots = Slots::with_options(private_values, pinned, &lines, options);
+    let selected = compact::apply(&lines, &slots, options);
+    if selected == lines || !relative_ranges_valid(&selected) {
+        return baseline;
+    }
+    selected.iter().map(|line| line.text() + "\n").collect()
+}
+
+fn clean_core(
+    source: &str,
+    private_values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+) -> String {
     if !complete_dispatches(&source.lines().map(Line::parse).collect::<Vec<_>>()) {
         return source.to_owned();
     }
     if options.flag_reuse {
         let mut baseline_options = options.clone();
         baseline_options.flag_reuse = false;
-        let baseline = clean_with_options(source, private_values, pinned, &baseline_options);
+        let baseline = clean_core(source, private_values, pinned, &baseline_options);
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::with_options(private_values, pinned, &lines, options);
         let reused = flags::apply(&lines, &slots, options);
@@ -2262,7 +2286,7 @@ pub(super) fn clean_with_options(
             return baseline;
         }
         let source = reused.iter().map(Line::text).collect::<Vec<_>>().join("\n");
-        let candidate = clean_with_options(&source, private_values, pinned, &baseline_options);
+        let candidate = clean_core(&source, private_values, pinned, &baseline_options);
         if matches!((encoded_bytes(&candidate), encoded_bytes(&baseline)),
             (Some(new), Some(old)) if new <= old)
             && relative_ranges_valid(&candidate.lines().map(Line::parse).collect::<Vec<_>>())
@@ -2274,7 +2298,7 @@ pub(super) fn clean_with_options(
     if options.word_promotion {
         let mut baseline_options = options.clone();
         baseline_options.word_promotion = false;
-        let baseline = clean_with_options(source, private_values, pinned, &baseline_options);
+        let baseline = clean_core(source, private_values, pinned, &baseline_options);
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::with_options(private_values, pinned, &lines, options);
         let promoted = word_promote::apply(&lines, &slots, options);
@@ -2287,7 +2311,7 @@ pub(super) fn clean_with_options(
             .map(Line::text)
             .collect::<Vec<_>>()
             .join("\n");
-        let candidate = clean_with_options(&source, private_values, pinned, &baseline_options);
+        let candidate = clean_core(&source, private_values, pinned, &baseline_options);
         if matches!((encoded_bytes(&candidate), encoded_bytes(&baseline)),
             (Some(new), Some(old)) if new <= old)
             && relative_ranges_valid(&candidate.lines().map(Line::parse).collect::<Vec<_>>())
@@ -2299,7 +2323,7 @@ pub(super) fn clean_with_options(
     if options.indexed_addressing {
         let mut baseline_options = options.clone();
         baseline_options.indexed_addressing = false;
-        let baseline = clean_with_options(source, private_values, pinned, &baseline_options);
+        let baseline = clean_core(source, private_values, pinned, &baseline_options);
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::with_options(private_values, pinned, &lines, options);
         let rewritten = if options.indexed_trials {
@@ -2315,7 +2339,7 @@ pub(super) fn clean_with_options(
             .map(Line::text)
             .collect::<Vec<_>>()
             .join("\n");
-        let candidate = clean_with_options(&source, private_values, pinned, &baseline_options);
+        let candidate = clean_core(&source, private_values, pinned, &baseline_options);
         if matches!((encoded_bytes(&candidate), encoded_bytes(&baseline)),
             (Some(new), Some(old)) if new <= old)
             && relative_ranges_valid(&candidate.lines().map(Line::parse).collect::<Vec<_>>())
@@ -2333,9 +2357,9 @@ pub(super) fn clean_with_options(
             // cell must not perturb profitable earlier register choices.
             let mut whole_cell = options.clone();
             whole_cell.spill_webs = false;
-            clean_with_options(source, private_values, pinned, &whole_cell)
+            clean_core(source, private_values, pinned, &whole_cell)
         } else {
-            clean_with_options(source, private_values, pinned, &baseline_options)
+            clean_core(source, private_values, pinned, &baseline_options)
         };
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::with_options(private_values, pinned, &lines, options);
@@ -2348,7 +2372,7 @@ pub(super) fn clean_with_options(
             .map(Line::text)
             .collect::<Vec<_>>()
             .join("\n");
-        let candidate = clean_with_options(&source, private_values, pinned, &baseline_options);
+        let candidate = clean_core(&source, private_values, pinned, &baseline_options);
         if matches!((encoded_bytes(&candidate), encoded_bytes(&baseline)),
             (Some(new), Some(old)) if new <= old)
             && relative_ranges_valid(&candidate.lines().map(Line::parse).collect::<Vec<_>>())
@@ -2362,7 +2386,7 @@ pub(super) fn clean_with_options(
         baseline_options.address_retention = false;
         baseline_options.memory_updates = false;
         baseline_options.branch_fusion = false;
-        let baseline = clean_with_options(source, private_values, pinned, &baseline_options);
+        let baseline = clean_core(source, private_values, pinned, &baseline_options);
         let original: Vec<_> = baseline.lines().map(Line::parse).collect();
         let mut lines: Vec<_> = original
             .iter()
@@ -2424,7 +2448,7 @@ pub(super) fn clean_with_options(
     if options.instruction_combine {
         let mut baseline_options = options.clone();
         baseline_options.instruction_combine = false;
-        let baseline = clean_with_options(source, private_values, pinned, &baseline_options);
+        let baseline = clean_core(source, private_values, pinned, &baseline_options);
         let original: Vec<_> = baseline.lines().map(Line::parse).collect();
         let slots = Slots::new(private_values, pinned, &original);
         // A span can grow while the whole function shrinks. Discard prior JR

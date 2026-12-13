@@ -74,6 +74,7 @@ fn fixture() -> (Program, Frame, BTreeSet<usize>) {
     let program = Program {
         functions: vec![function],
         objects: vec![Object {
+            placement: Default::default(),
             name: "data".into(),
             data: vec![0; 1024],
             relocations: vec![],

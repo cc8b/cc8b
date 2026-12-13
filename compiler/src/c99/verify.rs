@@ -142,6 +142,7 @@ pub fn verify(program: &Program) -> Result<(), String> {
         }
     }
     for object in &program.objects {
+        object.validate_placement()?;
         if object.data.is_empty()
             || object.data.len() > usize::from(u16::MAX)
             || !alignment(object.alignment)
@@ -518,6 +519,7 @@ mod tests {
         };
         p.functions[0].return_type = Some(p.functions[0].values[0]);
         p.objects.push(Object {
+            placement: Default::default(),
             name: "ptr".into(),
             data: vec![0, 0],
             relocations: vec![Relocation {

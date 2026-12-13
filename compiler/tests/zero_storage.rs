@@ -1,0 +1,147 @@
+//! Assemble the same program with both native linkers, then boot from dirty
+//! memory. Only nonzero DATA is allowed in the writable initializer file.
+mod support;
+mod z80_support;
+
+use eightbit_c::{c99, z80};
+use std::{collections::HashMap, fs, path::Path};
+
+fn field(json: &str, key: &str) -> usize {
+    json.lines()
+        .find_map(|s| s.trim().strip_prefix(&format!("\"{key}\": ")))
+        .unwrap()
+        .trim_end_matches(',')
+        .parse()
+        .unwrap()
+}
+
+const SOURCE: &str = r#"
+#include <cc8b.h>
+static CC8B_ZP uint8_t ticks;
+static CC8B_ZP uint8_t pairs[3] = {0};
+static CC8B_BSS uint8_t screen[1024];
+static uint8_t seed = 7;
+void advance(void) {
+    ++ticks;
+    pairs[2] += ticks;
+    screen[1023] += seed;
+    ++seed;
+}
+"#;
+#[test]
+fn reserve_clear_once_then_preserve_user_state_on_both_chips() {
+    let program = c99::compile(SOURCE, &[], &["advance".into()], true).unwrap();
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/zero-init-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    for mos in [true, false] {
+        let path = directory.join(if mos { "mos.bin" } else { "z80.bin" });
+        if mos {
+            c99::link::build(
+                &c99::backend::emit_flat_with_profile(
+                    &program,
+                    Default::default(),
+                    &Default::default(),
+                )
+                .unwrap(),
+                &path,
+                &program.roots,
+            )
+            .unwrap();
+        } else {
+            z80::link::build(
+                &z80::backend::emit(&program).unwrap(),
+                &path,
+                &program.roots,
+            )
+            .unwrap();
+        }
+        let json = fs::read_to_string(path.with_extension("json")).unwrap();
+        let f = |k| field(&json, k);
+        let labels: HashMap<String, u16> = fs::read_to_string(path.with_extension("lbl"))
+            .unwrap()
+            .lines()
+            .filter_map(|s| {
+                let mut it = s.split_whitespace();
+                if it.next() != Some("al") {
+                    return None;
+                }
+                let addr = u16::from_str_radix(it.next()?, 16).ok()?;
+                Some((it.next()?.trim_start_matches('.').to_string(), addr))
+            })
+            .collect();
+        let at = |name: &str| usize::from(labels[name]);
+        let image = fs::read(&path).unwrap();
+        let init = fs::read(path.with_extension("data.bin")).unwrap();
+        assert_eq!(init, [7]);
+        assert_eq!(image.len(), f("code_bytes") + f("rodata_bytes"));
+        assert_eq!(f("zero_page_bss_bytes"), if mos { 4 } else { 0 });
+        assert_eq!(at("ticks") < 256, mos);
+        assert!(at("screen") >= 512);
+        let start = f("rom_origin");
+        let load = |m: &mut [u8]| {
+            assert_eq!(m[at("screen") + 1023], 0xa5);
+            m[f("bss_origin")..f("bss_origin") + f("bss_bytes")].fill(0);
+            m[at("seed")..at("seed") + init.len()].copy_from_slice(&init);
+        };
+        let check = |m: &[u8]| {
+            assert_eq!(m[at("ticks")], 2);
+            assert_eq!(m[at("pairs") + 2], 3);
+            assert_eq!(m[at("screen") + 1023], 15);
+            assert_eq!(m[at("seed")], 9);
+        };
+        if mos {
+            let mut cpu = support::Cpu::new(&image, start as u16);
+            cpu.allow_user_memory(512, start - 512).unwrap();
+            load(&mut cpu.memory);
+            let zp = f("zero_page_bss_origin");
+            assert_eq!(cpu.memory[zp], 0xa5);
+            cpu.clear_zero_page_bss(&labels);
+            assert_eq!(&cpu.memory[zp..zp + 4], &[0; 4]);
+            assert_eq!(cpu.memory[zp - 1], 0xa5);
+            assert_eq!(cpu.memory[zp + 4], 0xa5);
+            for _ in 0..2 {
+                cpu.call(labels["advance"], &[]).unwrap();
+            }
+            check(&cpu.memory);
+        } else {
+            let mut cpu = z80_support::Cpu::new(&image, start as u16);
+            cpu.allow_memory(512, start - 512);
+            load(&mut cpu.memory);
+            for _ in 0..2 {
+                cpu.call(labels["advance"]).unwrap();
+            }
+            check(&cpu.memory);
+        }
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn exact_page_limit_spills_frames_and_oversize_requests_to_bss() {
+    for (n, expected) in [(155, 155), (156, 0), (1000, 0)] {
+        let source = format!(
+            "#include <cc8b.h>\nCC8B_ZP uint8_t cells[{n}];\nvoid tick(void) {{ ++cells[0]; }}"
+        );
+        let program = c99::compile(&source, &[], &["tick".into()], true).unwrap();
+        let asm =
+            c99::backend::emit_flat_with_profile(&program, Default::default(), &Default::default())
+                .unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/zero-limit-{}-{n}", std::process::id()));
+        let path = dir.join("test.bin");
+        c99::link::build(&asm, &path, &program.roots).unwrap();
+        let json = fs::read_to_string(path.with_extension("json")).unwrap();
+        assert_eq!(field(&json, "zero_page_bss_bytes"), expected);
+        assert!(field(&json, "zero_page_bytes") <= 176);
+        if expected == 155 {
+            assert!(!asm.contains(".ifdef CC8B_ZP_FRAMES"));
+        } else {
+            assert!(field(&json, "bss_bytes") >= n);
+        }
+        assert!(fs::read(path.with_extension("data.bin"))
+            .unwrap()
+            .is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -29,13 +29,41 @@ pub struct Relocation {
     pub addend: i16,
 }
 
+/// File-scope storage requests are properties of objects, never of C types.
+/// Targets without a zero page allocate these as ordinary zero-filled RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjectPlacement {
+    #[default]
+    Default,
+    ZeroPage,
+    Bss,
+}
+
 #[derive(Clone, Debug)]
 pub struct Object {
+    pub placement: ObjectPlacement,
     pub name: String,
     pub data: Vec<u8>,
     pub relocations: Vec<Relocation>,
     pub read_only: bool,
     pub alignment: u8,
+}
+
+impl Object {
+    pub(crate) fn validate_placement(&self) -> Result<(), String> {
+        let prefix = match self.placement {
+            ObjectPlacement::Default => return Ok(()),
+            ObjectPlacement::ZeroPage => "CC8B_HOT/CC8B_ZP",
+            ObjectPlacement::Bss => "CC8B_BSS",
+        };
+        if self.read_only || !self.relocations.is_empty() || self.data.iter().any(|&b| b != 0) {
+            return Err(format!(
+                "{}: {prefix} requires a mutable, zero-initialized object without relocations",
+                self.name
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]

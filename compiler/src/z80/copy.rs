@@ -1213,6 +1213,7 @@ mod tests {
         ] {
             let program = Program {
                 objects: vec![Object {
+                    placement: Default::default(),
                     name: "data".into(),
                     data: vec![0; 8],
                     relocations: vec![],
@@ -1307,6 +1308,7 @@ mod tests {
             ]);
             let program = Program {
                 objects: vec![Object {
+                    placement: Default::default(),
                     name: "data".into(),
                     data: vec![0; 1],
                     relocations: vec![],
@@ -1446,6 +1448,7 @@ mod tests {
         Program {
             objects: vec![
                 Object {
+                    placement: Default::default(),
                     name: "index".into(),
                     data: vec![0; usize::from(source.size)],
                     relocations: vec![],
@@ -1453,6 +1456,7 @@ mod tests {
                     alignment: 1,
                 },
                 Object {
+                    placement: Default::default(),
                     name: "buffer".into(),
                     data: vec![0; extent],
                     relocations: vec![],

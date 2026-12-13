@@ -21,7 +21,7 @@ fn canonical(operand: &str, aliases: &HashMap<&str, usize>) -> Option<String> {
     })
 }
 
-fn leaf(line: &str, aliases: &HashMap<&str, usize>) -> Option<(String, usize)> {
+pub(super) fn leaf(line: &str, aliases: &HashMap<&str, usize>) -> Option<(String, usize)> {
     let parsed = Line::parse(line);
     let size = bytes(&parsed)?;
     let Line::Op(op, mut args) = parsed else {
@@ -82,10 +82,11 @@ fn leaf(line: &str, aliases: &HashMap<&str, usize>) -> Option<(String, usize)> {
 
 // Direct calls are position independent. Only compiler-generated entries
 // participate, excluding absolute addresses, local labels and runtime traps.
-fn direct_call(line: &str) -> Option<&str> {
+pub(super) fn direct_call(line: &str) -> Option<&str> {
     let name = line.trim().strip_prefix("call ")?;
-    (name.starts_with("__eb_fn_") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .then_some(name)
+    ((name.starts_with("__eb_fn_") || name.starts_with("__eb_z80_outline_"))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(name)
 }
 
 // The original stack bound covers ordinary calls and spill words. Charge
@@ -136,27 +137,7 @@ fn extra_stack(code: &str) -> Option<usize> {
     Some(peak)
 }
 
-pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Option<String> {
-    // The two plans compete for overlapping sites. A non-leaf trial can
-    // also run out of stack while the simpler leaf-only choice still fits.
-    let plain = plan(source, profile, false);
-    let calls = plan(source, profile, true);
-    match (plain, calls) {
-        (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
-        (a, b) => a.or(b).map(|(_, text)| text),
-    }
-}
-
-fn plan(
-    source: &str,
-    profile: &crate::profile::Profile,
-    allow_calls: bool,
-) -> Option<(usize, String)> {
-    let (header, rest) = source.split_once("__cc8b_code_start:\n")?;
-    let (body, tail) = rest.split_once("__cc8b_code_end:\n")?;
-    if body.lines().any(|s| s.starts_with("__eb_z80_outline_")) {
-        return None;
-    }
+pub(super) fn canonical_aliases(header: &str) -> HashMap<&str, usize> {
     let aliases: HashMap<&str, usize> = header
         .lines()
         .filter_map(|s| {
@@ -164,6 +145,94 @@ fn plan(
             Some((name, n.parse().ok()?))
         })
         .collect();
+    aliases
+}
+
+pub(super) fn stack_bound(source: &str) -> Option<usize> {
+    source
+        .lines()
+        .find_map(|s| s.strip_prefix("__cc8b_stack_required equ "))?
+        .parse()
+        .ok()
+}
+
+pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Option<String> {
+    // The two plans compete for overlapping sites. A non-leaf trial can
+    // also run out of stack while the simpler leaf-only choice still fits.
+    if source.lines().any(|s| s.starts_with("__eb_z80_outline_")) {
+        return None;
+    }
+    fn size(source: &str) -> Option<usize> {
+        super::machine::encoded_bytes(
+            source
+                .split_once("__cc8b_code_start:\n")?
+                .1
+                .split_once("__cc8b_code_end:\n")?
+                .0,
+        )
+    }
+    let plain = optimize_body(source, profile);
+    if let Some(rotated) = super::rotate_shared::optimize(source, profile) {
+        let trial = optimize_body(&rotated, profile).unwrap_or(rotated);
+        if matches!((size(&trial),size(plain.as_deref().unwrap_or(source))),(Some(new),Some(old)) if new<old)
+        {
+            return Some(trial);
+        }
+    }
+    plain
+}
+
+fn optimize_body(source: &str, profile: &crate::profile::Profile) -> Option<String> {
+    let stack = stack_bound(source)?;
+    // Reconsider overlapping subruns in the emitted helpers. An extracted
+    // helper can itself call older helpers. Recheck the whole graph against
+    // the original stack budget each round and retain only strict size wins.
+    let best = [true, false]
+        .into_iter()
+        .filter_map(|calls| {
+            let (mut saved, mut text) = plan(source, profile, calls, stack)?;
+            for _ in 0..4 {
+                let Some((bytes, next)) = plan(&text, profile, true, stack) else {
+                    break;
+                };
+                saved += bytes;
+                text = next;
+            }
+            Some((saved, text))
+        })
+        .max_by_key(|p| p.0)
+        .map(|p| p.1);
+    let current = best.as_deref().unwrap_or(source);
+    let best = if let Some((text, required)) = stack_bound(current)
+        .and_then(|n| crate::dispatch::optimize(current, crate::dispatch::Cpu::Z80, profile, n))
+    {
+        let old = stack_bound(current)?;
+        Some(text.replacen(
+            &format!("__cc8b_stack_required equ {old}\n"),
+            &format!("__cc8b_stack_required equ {required}\n"),
+            1,
+        ))
+    } else {
+        best
+    };
+    let best = super::suffix::share(best.as_deref().unwrap_or(source), profile).or(best);
+    let best = super::finish::optimize(best.as_deref().unwrap_or(source), profile).or(best);
+    super::hoist::optimize(best.as_deref().unwrap_or(source)).or(best)
+}
+
+fn plan(
+    source: &str,
+    profile: &crate::profile::Profile,
+    allow_calls: bool,
+    original_stack: usize,
+) -> Option<(usize, String)> {
+    let (header, rest) = source.split_once("__cc8b_code_start:\n")?;
+    let (body, tail) = rest.split_once("__cc8b_code_end:\n")?;
+    let base = body
+        .lines()
+        .filter(|s| s.starts_with("__eb_z80_outline_"))
+        .count();
+    let aliases = canonical_aliases(header);
     let old_stack = *aliases.get("__cc8b_stack_required")?;
     // Unreferenced block markers can split otherwise identical code. Scan
     // every operand, including inline dispatch tables and switch comments,
@@ -199,6 +268,10 @@ fn plan(
             {
                 hot = profile.protects(name);
             }
+            if line.starts_with("__eb_z80_outline_") {
+                functions = true;
+                hot = false;
+            }
             if !functions || hot {
                 return None;
             }
@@ -223,6 +296,7 @@ fn plan(
     let mut helpers = String::new();
     let mut saved = 0;
     for (id, group) in groups.iter().enumerate() {
+        let id = id + base;
         let label = format!("__eb_z80_outline_{id}");
         let first = group.starts[0];
         writeln!(helpers, "{label}:").unwrap();
@@ -263,7 +337,7 @@ fn plan(
         }
     }
     rewritten.push_str(&helpers);
-    let stack = old_stack.checked_add(extra_stack(&rewritten)?)?;
+    let stack = original_stack.checked_add(extra_stack(&rewritten)?)?;
     if stack > 256 {
         return None;
     }

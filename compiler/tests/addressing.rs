@@ -314,6 +314,7 @@ fn byte_index_load_is_compared_with_handwritten_absolute_indexed_abi() {
     program.objects.insert(
         0,
         Object {
+            placement: Default::default(),
             name: "padding".into(),
             data: vec![0; 7],
             relocations: vec![],
@@ -461,6 +462,7 @@ fn indexed_ir(width: u16, store: bool, mutation: u8, numeric: bool) -> Program {
     };
     Program {
         objects: vec![Object {
+            placement: Default::default(),
             name: "window".into(),
             data: vec![0; 512],
             relocations: vec![],

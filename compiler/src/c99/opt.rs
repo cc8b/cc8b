@@ -1167,6 +1167,7 @@ mod tests {
             objects: ["table", "data", "dead"]
                 .iter()
                 .map(|name| Object {
+                    placement: Default::default(),
                     name: (*name).into(),
                     data: vec![0, 0],
                     relocations: if *name == "table" {

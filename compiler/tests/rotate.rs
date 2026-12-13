@@ -957,6 +957,12 @@ fn handwritten_rotate_and_fixed_global_gate_match_all_variants() {
                 } else {
                     native.code
                 };
+                if name == "rotate_global" && optimized && variant == "current" {
+                    assert!(
+                        code <= size && max <= cycles,
+                        "optimized rotate_global used {code} bytes and {max} cycles, hand routine uses {size} bytes and {cycles} cycles"
+                    );
+                }
                 report.push_str(&format!(
                     "{name},{variant}_opt{},{code},{},{min},{},{max}\n",
                     u8::from(optimized),
@@ -969,6 +975,89 @@ fn handwritten_rotate_and_fixed_global_gate_match_all_variants() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rotate-costs.csv");
     fs::write(&path, &report).unwrap();
     eprintln!("{report}Costs: {}", path.display());
+}
+
+#[test]
+fn rotate_join_uses_carry_only_when_both_incoming_paths_preserve_it() {
+    // The two possible old values have opposite top bits. On one path a
+    // volatile shift can replace carry with the *other* bit at the join.
+    for clobber in [false, true] {
+        let shift = if clobber {
+            "phase = (uint8_t)(phase << 1);"
+        } else {
+            ""
+        };
+        for predicate in ["==", "!="] {
+            let source = format!(
+                r#"
+#include <cc8b.h>
+uint32_t patterns[2];
+volatile uint8_t phase;
+uint8_t selected(uint8_t choice) {{
+    uint32_t old;
+    if (choice == 0u) {{
+        old = patterns[0];
+        patterns[0] = (old << 1) | (old >> 31);
+    }} else {{
+        old = patterns[1];
+        patterns[1] = (old << 1) | (old >> 31);
+        {shift}
+    }}
+    if ((old >> 31) {predicate} 0u) return 0x37u;
+    return 0x89u;
+}}
+"#
+            );
+            let program = c99::compile(&source, &[], &["selected".into()], true).unwrap();
+            let assembly = c99::backend::emit(&program).unwrap();
+            let body = assembly.split_once("__eb_fn_selected:").unwrap().1;
+            let carry_branches = body
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("bcc ") || line.starts_with("bcs "))
+                .count();
+            if !clobber {
+                assert_eq!(body.matches("rol __eb_obj_patterns+").count(), 8, "{body}");
+                assert_eq!(carry_branches, 1, "{body}");
+                assert!(!body.contains("rol a"), "{body}");
+            } else {
+                assert!(body.contains("sta __eb_obj_phase"), "{body}");
+                assert_eq!(carry_branches, 0, "{body}");
+            }
+            let mut native = Native::assembly(program, assembly, "");
+            let base = usize::from(native.symbols["patterns"]);
+            let phase = clobber.then(|| usize::from(native.symbols["phase"]));
+            for half in 0..=65535u32 {
+                let value = (half << 16) | (half ^ 0xa55a);
+                for choice in [0usize, 1] {
+                    let mut words = [value, !value];
+                    for (bytes, word) in native.cpu.memory[base..base + 8]
+                        .chunks_exact_mut(4)
+                        .zip(words)
+                    {
+                        bytes.copy_from_slice(&word.to_le_bytes());
+                    }
+                    let bit = words[choice] >> 31;
+                    let other = ((1 - bit) << 7) as u8 | 0x35;
+                    if let Some(at) = phase {
+                        native.cpu.memory[at] = other;
+                    }
+                    let result = native.call("selected", "selected", &[choice as u32]);
+                    let taken = (bit == 0) == (predicate == "==");
+                    assert_eq!(result, if taken { 0x37 } else { 0x89 });
+                    words[choice] = words[choice].rotate_left(1);
+                    for (bytes, word) in
+                        native.cpu.memory[base..base + 8].chunks_exact(4).zip(words)
+                    {
+                        assert_eq!(bytes, word.to_le_bytes());
+                    }
+                    if let Some(at) = phase {
+                        assert_eq!(native.cpu.memory[at], other << choice);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1191,6 +1280,7 @@ fn global_derived_flat_ir_address_outside_object_does_not_imply_disjointness() {
                     };
                     let mut program = Program {
                         objects: vec![Object {
+                            placement: Default::default(),
                             name: "small".into(),
                             data: vec![0],
                             relocations: vec![],
@@ -1263,6 +1353,7 @@ fn object_rotate(width: u8, left: u8, source: u32, target: u32, volatile: bool) 
     };
     Program {
         objects: vec![Object {
+            placement: Default::default(),
             name: "buffer".into(),
             data: vec![0; 8],
             relocations: vec![],

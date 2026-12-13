@@ -209,15 +209,20 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
         if target == "z80" {
             assert_eq!(shared.stack, plain.stack + 2);
         }
-        // Each result now tail-jumps to a second shared leaf. The leaf
-        // replaces an existing return, so each path adds only the jump.
+        // STA zp / RTS is already three bytes. The flat 6502 build keeps
+        // it inline. An absolute Z80 store and RET can share a tail.
         let tail = if target == "6502" {
             "jmp __eb_outline_"
         } else {
             "jp __eb_z80_outline_"
         };
-        assert_eq!(shared.asm.matches(tail).count(), 8, "{}", shared.asm);
-        let overhead = overhead + if target == "6502" { 3 } else { 10 };
+        let (tails, extra_steps, tail_cost) = if target == "6502" {
+            (0, 2, 0)
+        } else {
+            (8, 3, 10)
+        };
+        assert_eq!(shared.asm.matches(tail).count(), tails, "{}", shared.asm);
+        let overhead = overhead + tail_cost;
         let mut a = Runner::new(target, &plain);
         let mut b = Runner::new(target, &shared);
         let mut steps = [0; 2];
@@ -228,7 +233,7 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
                 let size = b.check(&shared, index, value);
                 assert_eq!(
                     size,
-                    (base.0 + 3, base.1 + overhead),
+                    (base.0 + extra_steps, base.1 + overhead),
                     "{target} output{index}({value})"
                 );
                 steps[0] += base.0;
@@ -239,7 +244,7 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
         }
         eprintln!(
             "{target} over 1024 calls: {} -> {} code bytes, {} -> {} instructions, \
-             {} -> {} {unit} (+3 instructions and +{overhead} {unit} per entry)",
+             {} -> {} {unit} (+{extra_steps} instructions and +{overhead} {unit} per entry)",
             plain.bytes.len(),
             shared.bytes.len(),
             steps[0],

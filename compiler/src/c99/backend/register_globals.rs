@@ -234,6 +234,7 @@ mod tests {
             objects: [false, true]
                 .into_iter()
                 .map(|read_only| Object {
+                    placement: Default::default(),
                     name: if read_only { "rom" } else { "data" }.into(),
                     data: vec![0; 8],
                     relocations: vec![],

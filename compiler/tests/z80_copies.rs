@@ -245,6 +245,7 @@ fn published_neighbor_pointer_or_call_invalidates_private_parameter_copy_facts()
         function.instructions.splice(2..3, publish);
         if global {
             p.objects.push(Object {
+                placement: Default::default(),
                 name: "published".into(),
                 data: vec![0; 2],
                 relocations: vec![],
@@ -472,6 +473,7 @@ fn unknown_destination_and_escaped_function_keep_scalar_accesses() {
     assert_eq!(old.asm, new.asm);
     let mut p = c99::compile(&positive(), &[], &["run".into()], false).unwrap();
     p.objects.push(c99::ir::Object {
+        placement: Default::default(),
         name: "escaped_function".into(),
         data: vec![0, 0],
         relocations: vec![c99::ir::Relocation {
@@ -576,6 +578,7 @@ fn wrapped_pointer_program(offset: u16) -> c99::ir::Program {
     Program {
         objects: vec![
             Object {
+                placement: Default::default(),
                 name: "output".into(),
                 data: vec![0; 16],
                 relocations: vec![],
@@ -583,6 +586,7 @@ fn wrapped_pointer_program(offset: u16) -> c99::ir::Program {
                 alignment: 1,
             },
             Object {
+                placement: Default::default(),
                 name: "table".into(),
                 data: vec![0xBE],
                 relocations: vec![],
@@ -849,6 +853,7 @@ fn mismatched_parameter_load_program(wide: bool) -> c99::ir::Program {
     Program {
         objects: vec![
             Object {
+                placement: Default::default(),
                 name: "output".into(),
                 data: vec![0; 16],
                 relocations: vec![],
@@ -856,6 +861,7 @@ fn mismatched_parameter_load_program(wide: bool) -> c99::ir::Program {
                 alignment: 1,
             },
             Object {
+                placement: Default::default(),
                 name: "table".into(),
                 data: (0..256).map(|i| i as u8).collect(),
                 relocations: vec![],

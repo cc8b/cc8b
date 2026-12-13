@@ -529,6 +529,7 @@ fn captured_program(mutation: u8) -> Program {
     ]);
     Program {
         objects: vec![Object {
+            placement: Default::default(),
             name: "input".into(),
             data: vec![0],
             relocations: vec![],
@@ -644,6 +645,7 @@ fn indirect_case_successors_preserve_private_temporaries_and_external_entries() 
             }
             f.instructions = instructions;
             p.objects.push(Object {
+                placement: Default::default(),
                 name: "payload".into(),
                 data: vec![0],
                 relocations: vec![],
@@ -843,6 +845,7 @@ fn loop_capture_program() -> Program {
         }
     }
     p.objects.push(Object {
+        placement: Default::default(),
         name: "flag".into(),
         data: vec![0],
         relocations: vec![],

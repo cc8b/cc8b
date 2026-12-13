@@ -111,6 +111,7 @@ fn program(input: ValueType, product: ValueType, multiplier: u32) -> Program {
     Program {
         objects: vec![
             Object {
+                placement: Default::default(),
                 name: "arena".into(),
                 data: vec![0; 512],
                 relocations: vec![],
@@ -118,6 +119,7 @@ fn program(input: ValueType, product: ValueType, multiplier: u32) -> Program {
                 alignment: 1,
             },
             Object {
+                placement: Default::default(),
                 name: "result".into(),
                 data: vec![0; 4],
                 relocations: vec![],

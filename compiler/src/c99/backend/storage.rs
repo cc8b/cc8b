@@ -337,6 +337,7 @@ mod tests {
         let (f, mut known, flags) = fixture(2);
         let program = Program {
             objects: vec![Object {
+                placement: Default::default(),
                 name: "data".into(),
                 data: vec![0; 8],
                 relocations: vec![],

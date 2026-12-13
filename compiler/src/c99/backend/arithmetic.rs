@@ -505,6 +505,14 @@ impl Emitter<'_> {
         if accumulator {
             self.line("lda", self.slot(dst, start));
         }
+        // Move the sole surviving bit through carry. LDA leaves C intact.
+        if accumulator && count == Some(7) && (op == Binary::Shl || !signed) {
+            self.line(if op == Binary::Shl { "lsr" } else { "asl" }, "a");
+            self.line("lda", "#0");
+            self.line(if op == Binary::Shl { "ror" } else { "rol" }, "a");
+            self.line("sta", self.slot(dst, start));
+            return;
+        }
         // An accumulator ASL/LSR is one byte and two cycles. Four through
         // six repetitions are no larger than LDX/shift/DEX/BNE, and avoid
         // its loop cost. Signed right shifts also need CMP to seed carry;

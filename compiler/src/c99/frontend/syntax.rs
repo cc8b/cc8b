@@ -291,19 +291,42 @@ impl Parser {
                 | "inline"
                 | "register"
                 | "auto"
+                | "__cc8b_zp"
+                | "__cc8b_bss"
         ) || self.aliases.contains_key(self.peek())
     }
     fn spec(&mut self) -> Result<(Ty, bool, bool), String> {
+        let (ty, static_, typedef, _) = self.decl_spec(false)?;
+        Ok((ty, static_, typedef))
+    }
+    fn decl_spec(
+        &mut self,
+        file_scope: bool,
+    ) -> Result<(Ty, bool, bool, ir::ObjectPlacement), String> {
         let mut constant = false;
         let mut volatile = false;
         let mut static_ = false;
         let mut typedef = false;
+        let mut placement = ir::ObjectPlacement::Default;
         loop {
             match self.peek() {
                 "const" => constant = true,
                 "volatile" => volatile = true,
                 "static" => static_ = true,
                 "typedef" => typedef = true,
+                prefix @ ("__cc8b_zp" | "__cc8b_bss") => {
+                    if !file_scope {
+                        return Err(self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS require a file-scope object"));
+                    }
+                    if placement != ir::ObjectPlacement::Default {
+                        return Err(self.err("duplicate or conflicting CC8B_HOT/CC8B_ZP/CC8B_BSS prefixes"));
+                    }
+                    placement = if prefix == "__cc8b_zp" {
+                        ir::ObjectPlacement::ZeroPage
+                    } else {
+                        ir::ObjectPlacement::Bss
+                    };
+                }
                 "extern" | "inline" | "register" | "auto" => {}
                 _ => break,
             }
@@ -375,6 +398,7 @@ impl Parser {
             self.types.qualified(ty, constant, volatile),
             static_,
             typedef,
+            placement,
         ))
     }
     fn structure(&mut self) -> Result<Ty, String> {
@@ -531,6 +555,7 @@ impl Parser {
                         pty = self.types.pointer(element);
                     }
                     list.push(Decl {
+                        placement: ir::ObjectPlacement::Default,
                         name,
                         ty: pty,
                         init: None,
@@ -587,13 +612,20 @@ impl Parser {
         Ok(ty)
     }
     fn external(&mut self) -> Result<(), String> {
-        let (base, static_, typedef) = self.spec()?;
+        let (base, static_, typedef, placement) = self.decl_spec(true)?;
+        let placed = placement != ir::ObjectPlacement::Default;
+        if placed && (typedef || self.peek() == ";") {
+            return Err(self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS require a file-scope object"));
+        }
         if self.eat(";") {
             return Ok(());
         }
         loop {
             let (name, mut ty, params) = self.declarator(base, false)?;
             if let Some(params) = params {
+                if placed {
+                    return Err(self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS cannot be applied to functions"));
+                }
                 let body = if self.peek() == "{" {
                     Some(self.statement()?)
                 } else {
@@ -638,12 +670,35 @@ impl Parser {
                 }
                 self.aliases.insert(name, ty);
             } else if let Some(old) = self.globals.iter_mut().find(|g| g.name == name) {
+                // A later plain declaration must not erase a previous request.
+                if placed || old.placement != ir::ObjectPlacement::Default {
+                    if placed
+                        && old.placement != ir::ObjectPlacement::Default
+                        && placement != old.placement
+                    {
+                        return Err(self.err(format!(
+                            "conflicting CC8B_HOT/CC8B_ZP/CC8B_BSS declarations for '{name}'"
+                        )));
+                    }
+                    if self.types.readonly(ty) || self.types.readonly(old.ty) {
+                        return Err(self.err(format!(
+                            "CC8B_HOT, CC8B_ZP and CC8B_BSS require a mutable object '{name}'"
+                        )));
+                    }
+                    if old.init.is_some() && init.is_some() {
+                        return Err(self.err(format!("duplicate initializer for '{name}'")));
+                    }
+                    if placed {
+                        old.placement = placement;
+                    }
+                }
                 if init.is_some() {
                     old.ty = ty;
                     old.init = init;
                 }
             } else {
                 self.globals.push(Decl {
+                    placement,
                     name,
                     ty,
                     init,
@@ -674,6 +729,7 @@ impl Parser {
                 self.aliases.insert(name, ty);
             } else {
                 decls.push(Decl {
+                    placement: ir::ObjectPlacement::Default,
                     name,
                     ty,
                     init,

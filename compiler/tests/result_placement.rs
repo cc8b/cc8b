@@ -252,6 +252,7 @@ fn overlap_program(width: u16, op: Binary, left: u32, right: u32, output: u32) -
     Program {
         roots: vec!["overlap".into()],
         objects: vec![Object {
+            placement: Default::default(),
             name: "bytes".into(),
             data: vec![0; 16],
             relocations: vec![],
@@ -402,6 +403,7 @@ fn numeric_aliases_and_out_of_object_extents_keep_the_snapshot_fallback() {
                     } else {
                         p.objects[0].data.truncate(8);
                         p.objects.push(Object {
+                            placement: Default::default(),
                             name: "neighbor".into(),
                             data: vec![0; 8],
                             relocations: vec![],

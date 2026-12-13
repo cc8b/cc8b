@@ -565,6 +565,7 @@ fn public_address_escaped_and_volatile_parameter_functions_keep_memory_arguments
             let mut p = c99::compile(&source, &[], &roots, optimized).unwrap();
             if mode == 1 {
                 p.objects.push(Object {
+                    placement: Default::default(),
                     name: "published".into(),
                     data: vec![0, 0],
                     relocations: vec![Relocation {

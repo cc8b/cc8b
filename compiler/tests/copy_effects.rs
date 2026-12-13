@@ -173,6 +173,7 @@ fn mask(value: u32, width: u16) -> u32 {
 
 fn object(name: &str, width: u16) -> Object {
     Object {
+        placement: Default::default(),
         name: name.into(),
         data: vec![0; usize::from(width)],
         relocations: vec![],

@@ -4,6 +4,9 @@
 //! machine edges, helper dependencies and optimization statistics.
 use super::*;
 
+#[path = "register_transfers.rs"]
+mod transfers;
+
 pub(super) struct Candidate {
     pub text: String,
     pub switches: switch::Output,
@@ -71,6 +74,23 @@ pub(super) fn emit(
                 f.name, stats.loads_removed, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&retained.lines.join("\n"), f, frame, &switches.edges);
+            lines = text.lines().map(str::to_owned).collect();
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
+        if let Some(pairs) =
+            register_flow::pairs::optimize(&lines, &private, &live, program, f, frame)
+        {
+            let stats = pairs.stats;
+            writeln!(out,
+                "; register-pairs {}: {} private slots bypassed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            text = peephole::optimize(&pairs.lines.join("\n"), f, frame, &switches.edges);
             lines = text.lines().map(str::to_owned).collect();
             live = register_liveness::analyze(
                 &lines,
@@ -155,7 +175,15 @@ pub(super) fn emit(
             );
             let dead = register_dead::optimize(&lines, &live);
             if dead.stats.instructions_removed == 0 {
-                break;
+                // Reuse the current CFG. The next iteration recomputes
+                // liveness after a transfer or comparison is folded.
+                let Some(folded) = transfers::optimize(&lines, &live) else {
+                    break;
+                };
+                writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
+                    f.name, folded.bytes, folded.cycles).unwrap();
+                text = peephole::optimize(&folded.lines.join("\n"), f, frame, &switches.edges);
+                continue;
             }
             writeln!(out,
                 "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",

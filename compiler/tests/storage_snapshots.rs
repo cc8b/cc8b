@@ -382,6 +382,7 @@ fn transfer(
     Program {
         objects: vec![
             Object {
+                placement: Default::default(),
                 name: "window".into(),
                 data: vec![0; 16],
                 relocations: vec![],
@@ -389,6 +390,7 @@ fn transfer(
                 alignment: 1,
             },
             Object {
+                placement: Default::default(),
                 name: "other".into(),
                 data: vec![0; 16],
                 relocations: vec![],

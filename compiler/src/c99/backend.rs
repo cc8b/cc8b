@@ -14,6 +14,8 @@ mod arithmetic;
 mod byte_update;
 #[path = "backend/call_preservation.rs"]
 mod call_preservation;
+#[path = "backend/finish.rs"]
+mod finish;
 #[path = "backend/global_writes.rs"]
 mod global_writes;
 #[path = "backend/helpers.rs"]
@@ -45,8 +47,12 @@ mod register_promotion;
 mod register_select;
 #[path = "backend/result_placement.rs"]
 mod result_placement;
+#[path = "backend/rotate.rs"]
+mod rotate;
 #[path = "backend/selection.rs"]
 mod selection;
+#[path = "backend/suffix.rs"]
+mod suffix;
 #[path = "backend/video.rs"]
 mod video;
 pub use selection::image_stats;
@@ -699,7 +705,26 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    let selected = emit_selected(program, options, profile)?;
+    emit_layout(program, options, profile, false)
+}
+
+/// Emit for the cc8b flat linker, which owns $40..$ef. Platform adapters
+/// using emit_with_profile keep the traditional 21-byte scratch ABI.
+pub fn emit_flat_with_profile(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+) -> Result<String, String> {
+    emit_layout(program, options, profile, true)
+}
+
+fn emit_layout(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    flat: bool,
+) -> Result<String, String> {
+    let selected = emit_selected(program, options, profile, flat)?;
     if !options.switch_tables || !selected.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
@@ -710,6 +735,7 @@ pub fn emit_with_profile(
             ..options
         },
         profile,
+        flat,
     )?;
     // Outlining and section alignment can reverse a local win. Compare both
     // final emitted images, including the gap before aligned RODATA, and keep
@@ -729,6 +755,7 @@ fn emit_selected(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
+    flat: bool,
 ) -> Result<String, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
@@ -766,16 +793,26 @@ fn emit_selected(
         "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
     );
     out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
-    emit_objects(&mut out, program)?;
+    out.push_str(
+        ".ifdef CC8B_ZP_GLOBALS\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n",
+    );
+    let zp_used = emit_objects(&mut out, program)?;
     let size = frames
         .iter()
         .map(|f| f.base + f.size)
         .max()
         .unwrap_or(0)
         .max(1);
-    writeln!(out, ".segment \"BSS\"\n.align 4\n__eb_frames: .res {size}").unwrap();
+    // The flat linker owns $40..$ef. A custom adapter may have only the
+    // 21 mandatory scratch bytes. Move the entire overlay or none of it:
+    // aliases, array addresses and public argument offsets stay contiguous.
+    out.push_str(".segment \"BSS\"\n");
+    if flat && align(zp_used, 4) + size <= super::link::ZP_BYTES {
+        out.push_str(".ifdef CC8B_ZP_FRAMES\n.segment \"ZEROPAGE\"\n.endif\n");
+    }
+    writeln!(out, ".align 4\n__eb_frames: .res {size}").unwrap();
     if contracts_checked {
-        out.push_str(".export __eb_contract_site\n__eb_contract_site: .res 2\n");
+        out.push_str(".segment \"BSS\"\n.export __eb_contract_site\n__eb_contract_site: .res 2\n");
     }
     for (f, frame) in program.functions.iter().zip(&frames) {
         writeln!(
@@ -863,7 +900,30 @@ fn emit_selected(
         }
         helpers::emit(&mut assembly, &helpers);
         if options.outline {
-            outline::optimize(assembly, program, &frames, &indirect_edges, profile)
+            let mut code = outline::optimize(assembly, program, &frames, &indirect_edges, profile);
+            // Prove the stack bound before indirect calls obscure the CFG.
+            // Each subsequent pass accounts for the extra return addresses.
+            if let Some(mut stack) = outline::stack_required(&code, program, &indirect_edges, 0) {
+                let mut changed = false;
+                if code.contains("jmp (__eb_dst)") {
+                    if let Some((text, required)) =
+                        crate::dispatch::optimize(&code, crate::dispatch::Cpu::Mos, profile, stack)
+                    {
+                        code = text;
+                        stack = required;
+                        changed = true;
+                    }
+                }
+                if let Some((text, required)) = suffix::share(&code, profile, stack) {
+                    code = text;
+                    stack = required;
+                    changed = true;
+                }
+                if changed {
+                    writeln!(code, "; Stack bound including switch calls, shared suffixes and IRQ reserve: {stack}/256.").unwrap();
+                }
+            }
+            finish::optimize(&code).unwrap_or(code)
         } else {
             assembly
         }
@@ -883,8 +943,13 @@ fn emit_selected(
     }
     Ok(baseline)
 }
-fn emit_objects(out: &mut String, program: &Program) -> Result<(), String> {
+// Only explicitly marked mutable zero objects compete for zero page. A
+// custom linker with less scratch can omit CC8B_ZP_GLOBALS. Its normal BSS
+// clear then covers these objects as well. No data image is emitted either way.
+fn emit_objects(out: &mut String, program: &Program) -> Result<usize, String> {
+    let mut zp_used = 21; // private registers through __eb_sign
     for object in &program.objects {
+        object.validate_placement()?;
         let segment = if object.read_only {
             "RODATA"
         } else if object.relocations.is_empty() && object.data.iter().all(|&b| b == 0) {
@@ -892,12 +957,16 @@ fn emit_objects(out: &mut String, program: &Program) -> Result<(), String> {
         } else {
             "DATA"
         };
-        writeln!(
-            out,
-            ".segment \"{segment}\"\n.export .ident(\"{0}\") := __eb_obj_{0}",
-            object.name
-        )
-        .unwrap();
+        writeln!(out, ".segment \"{segment}\"").unwrap();
+        if object.placement == ObjectPlacement::ZeroPage {
+            let alignment = usize::from(object.alignment).max(1);
+            let next = align(zp_used, alignment) + object.data.len();
+            if alignment <= 0x40 && next <= super::link::ZP_BYTES {
+                out.push_str(".ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.endif\n");
+                zp_used = next;
+            }
+        }
+        writeln!(out, ".export .ident(\"{0}\") := __eb_obj_{0}", object.name).unwrap();
         if object.alignment > 1 {
             writeln!(out, ".align {}", object.alignment).unwrap();
         }
@@ -943,7 +1012,10 @@ fn emit_objects(out: &mut String, program: &Program) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    if zp_used > 21 {
+        out.push_str(".segment \"BSS\"\n.ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.exportzp __cc8b_zp_bss_end\n__cc8b_zp_bss_end:\n.endif\n");
+    }
+    Ok(zp_used)
 }
 struct Emitter<'a> {
     program: &'a Program,
@@ -1510,6 +1582,7 @@ impl Emitter<'_> {
             .values()
             .flat_map(|plan| plan.omitted.iter().copied())
             .collect();
+        let carry_plan = self.carry_plan();
         let mut switch_output = switch::Output::default();
         let mut skip_until = 0;
         let mut skip = None;
@@ -1531,6 +1604,9 @@ impl Emitter<'_> {
             if let Some(plan) = aggregate_copies.get(&position) {
                 self.aggregate_copy(plan);
                 skip = Some(position + 1);
+                continue;
+            }
+            if self.carry_rotate(position, &carry_plan) {
                 continue;
             }
             if self.byte_update(position, &uses) {

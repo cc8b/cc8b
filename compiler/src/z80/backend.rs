@@ -15,12 +15,20 @@ mod layout;
 #[path = "backend/machine.rs"]
 mod machine;
 pub use machine::timing::FunctionCost;
+#[path = "backend/finish.rs"]
+mod finish;
+#[path = "backend/hoist.rs"]
+mod hoist;
 #[path = "backend/outline.rs"]
 mod outline;
 #[path = "backend/private.rs"]
 mod private;
 #[path = "backend/rotate.rs"]
 mod rotate;
+#[path = "backend/rotate_shared.rs"]
+mod rotate_shared;
+#[path = "backend/suffix.rs"]
+mod suffix;
 #[path = "backend/switch.rs"]
 mod switch;
 use layout::{Frame, Known};
@@ -2835,6 +2843,7 @@ mod tests {
     fn nonzero_constant_pointer_offsets_are_immediate_addresses() {
         let p = Program {
             objects: vec![Object {
+                placement: Default::default(),
                 name: "table".into(),
                 data: vec![0; 8],
                 relocations: vec![],

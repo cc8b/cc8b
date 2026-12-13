@@ -128,6 +128,7 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
         roots: vec![],
         objects: vec![
             Object {
+                placement: Default::default(),
                 name: "data".into(),
                 data: vec![0; 16],
                 read_only: false,
@@ -135,6 +136,7 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
                 relocations: vec![],
             },
             Object {
+                placement: Default::default(),
                 name: "rom".into(),
                 data: vec![0; 8],
                 read_only: true,

@@ -2119,6 +2119,7 @@ fn packed_call_program(escaped: bool) -> c99::ir::Program {
     };
     if escaped {
         program.objects.push(Object {
+            placement: Default::default(),
             name: "escaped_function".into(),
             data: vec![0, 0],
             relocations: vec![Relocation {
@@ -2467,6 +2468,7 @@ fn private_tail_chains_return_all_scalar_widths_with_escaped_leaf_fallback() {
             program.roots.push("tail_level0".into());
             if escaped {
                 program.objects.push(Object {
+                    placement: Default::default(),
                     name: "tail_entry".into(),
                     data: vec![0, 0],
                     relocations: vec![Relocation {

@@ -184,6 +184,7 @@ fn arena_program(functions: Vec<Function>) -> Program {
         roots: functions.iter().map(|f| f.name.clone()).collect(),
         functions,
         objects: vec![Object {
+            placement: Default::default(),
             name: "arena".into(),
             data: vec![0; 64],
             relocations: vec![],

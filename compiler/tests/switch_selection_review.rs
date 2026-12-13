@@ -396,6 +396,7 @@ fn aligned_constants_and_outlining_cannot_turn_switch_selection_into_rom_growth(
             // This constant need not be referenced to participate in layout;
             // the native emitter receives an already retained IR object.
             program.objects.push(Object {
+                placement: Default::default(),
                 name: "aligned".into(),
                 data: vec![77],
                 relocations: vec![],

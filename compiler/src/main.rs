@@ -444,16 +444,24 @@ fn run(options: Options) -> Result<(), String> {
         let outline = options.outline || profile.is_some();
         let profile = profile.unwrap_or_default();
         let assembly = match options.target {
-            Target::Mos6502 => eightbit_c::c99::backend::emit_with_profile(
-                &program,
-                eightbit_c::c99::backend::EmitOptions {
-                    outline,
-                    register_allocation: options.optimize && options.register_allocation,
-                    aggregate_copy: options.optimize && options.aggregate_copy,
-                    switch_tables: options.optimize && options.z80_passes.switch_tables,
-                },
-                &profile,
-            )?,
+            Target::Mos6502 => {
+                use eightbit_c::c99::backend;
+                let emit = if options.link {
+                    backend::emit_flat_with_profile
+                } else {
+                    backend::emit_with_profile
+                };
+                emit(
+                    &program,
+                    eightbit_c::c99::backend::EmitOptions {
+                        outline,
+                        register_allocation: options.optimize && options.register_allocation,
+                        aggregate_copy: options.optimize && options.aggregate_copy,
+                        switch_tables: options.optimize && options.z80_passes.switch_tables,
+                    },
+                    &profile,
+                )?
+            }
             Target::Z80 => {
                 let mut passes = options.z80_passes;
                 passes.register_abi = options.register_abi;
@@ -486,7 +494,7 @@ fn run(options: Options) -> Result<(), String> {
             }
         };
         if options.stats {
-            if options.target == Target::Mos6502 {
+            if options.target == Target::Mos6502 && !options.link {
                 if let Some((bytes, _, count)) = eightbit_c::c99::backend::image_stats(&assembly) {
                     eprintln!("6502 CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
                 }
@@ -500,11 +508,16 @@ fn run(options: Options) -> Result<(), String> {
         }
         if options.link {
             let report = match options.target {
-                Target::Mos6502 => eightbit_c::c99::link::build(
-                    &assembly,
-                    Path::new(&options.output),
-                    &program.roots,
-                ),
+                Target::Mos6502 => eightbit_c::c99::link::build_with_size(
+                    &assembly,Path::new(&options.output),&program.roots
+                ).map(|(report,bytes)| {
+                    if options.stats {
+                        if let Some((_,_,count))=eightbit_c::c99::backend::image_stats(&assembly){
+                            eprintln!("6502 CODE: {bytes} bytes; {count} static instructions; measure cycles on the executed path");
+                        }
+                    }
+                    report
+                }),
                 Target::Z80 => eightbit_c::z80::link::build(
                     &assembly,
                     Path::new(&options.output),

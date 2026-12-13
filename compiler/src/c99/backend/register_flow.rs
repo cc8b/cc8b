@@ -11,6 +11,9 @@ use super::{Address, Frame, Function, Inst, Program};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[path = "register_pairs.rs"]
+pub(super) mod pairs;
+
 const MAX_LINES: usize = 65_536;
 const MAX_TRACKED_BYTES: usize = 4_096;
 const MAX_WORK_ITEMS: usize = 2_000_000;
@@ -425,6 +428,29 @@ pub(super) fn optimize(
     )
 }
 
+fn address_info(
+    eligible: &BTreeSet<usize>,
+    analysis: &Analysis,
+    facts: &Facts,
+) -> (Vec<Source>, Vec<bool>) {
+    let sources: Vec<_> = analysis
+        .effects
+        .iter()
+        .map(|effect| source(effect, eligible, facts))
+        .collect();
+    let bounded: Vec<_> = analysis
+        .effects
+        .iter()
+        .map(|effect| {
+            effect.global_write
+                || facts
+                    .location(&effect.operand, memory_writes(effect.opcode))
+                    .is_some()
+        })
+        .collect();
+    (sources, bounded)
+}
+
 fn retain(
     lines: &[String],
     eligible: &BTreeSet<usize>,
@@ -444,21 +470,7 @@ fn retain(
     {
         return unchanged();
     }
-    let sources: Vec<_> = analysis
-        .effects
-        .iter()
-        .map(|effect| source(effect, eligible, facts))
-        .collect();
-    let bounded: Vec<_> = analysis
-        .effects
-        .iter()
-        .map(|effect| {
-            effect.global_write
-                || facts
-                    .location(&effect.operand, memory_writes(effect.opcode))
-                    .is_some()
-        })
-        .collect();
+    let (sources, bounded) = address_info(eligible, analysis, facts);
     let Some(values) = solve(analysis, Values::default(), Values::meet, |at, incoming| {
         transfer_values(incoming, &analysis.effects[at], sources[at], bounded[at])
     }) else {

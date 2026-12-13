@@ -1,7 +1,8 @@
-//! Opt-in code-size outlining after ordinary machine cleanup. Extracted leaves
-//! preserve the original sequence's register/flag effects, but add twelve cycles and one
-//! two-byte hardware-stack entry. The hardware stack page (including inactive
-//! bytes) is ABI-owned; programs inspecting it must leave outlining disabled.
+//! Opt-in code-size outlining after ordinary machine cleanup. A shared helper
+//! preserves all register/flag effects. Calls cost twelve cycles and a two-byte
+//! stack entry, except where a tail jump can reuse the caller's return address.
+//! The hardware stack page (including inactive bytes) is ABI-owned. Programs
+//! inspecting it must leave outlining disabled.
 use super::*;
 
 const IRQ_HEADROOM: usize = 16;
@@ -77,9 +78,16 @@ fn render(symbol: Option<&str>, offset: i64) -> String {
     }
 }
 
+struct ObjectAccess {
+    extent: usize,
+    read_only: bool,
+    direct_bytes: usize,
+}
+
 struct Facts {
     aliases: BTreeMap<String, usize>,
-    objects: BTreeMap<String, (usize, bool)>,
+    objects: BTreeMap<String, ObjectAccess>,
+    functions: BTreeSet<String>,
     frame_bytes: usize,
 }
 impl Facts {
@@ -107,7 +115,28 @@ impl Facts {
             objects: program
                 .objects
                 .iter()
-                .map(|o| (global_symbol(program, &o.name), (o.data.len(), o.read_only)))
+                .map(|o| {
+                    // Price a ZP request at its shortest encoding. If this
+                    // object falls back to BSS, every eliminated duplicate
+                    // saves one additional byte. The plan comparison checks
+                    // the absolute-address layout after tail folding too.
+                    let direct_bytes = if o.placement == ObjectPlacement::ZeroPage {
+                        2
+                    } else {
+                        3
+                    };
+                    let access = ObjectAccess {
+                        extent: o.data.len(),
+                        read_only: o.read_only,
+                        direct_bytes,
+                    };
+                    (global_symbol(program, &o.name), access)
+                })
+                .collect(),
+            functions: program
+                .functions
+                .iter()
+                .map(|f| format!("__eb_fn_{}", f.name))
                 .collect(),
             frame_bytes: frames.iter().map(|f| f.base + f.size).max().unwrap_or(0),
         }
@@ -128,6 +157,15 @@ impl Facts {
     }
     fn instruction(&self, line: &str) -> Option<Instruction> {
         let (op, operand) = split(line);
+        // Only compiler-generated functions and previously verified helpers.
+        // Absolute addresses, local labels and runtime traps stay in place.
+        if op == "jsr" && (self.functions.contains(operand) || numbered(operand, "__eb_outline_")) {
+            return Some(Instruction {
+                opcode: op.into(),
+                operand: operand.into(),
+                bytes: 3,
+            });
+        }
         if matches!(
             op,
             "tax"
@@ -244,11 +282,11 @@ impl Facts {
                 return None;
             }
             3
-        } else if let Some(&(extent, readonly)) = self.objects.get(&symbol) {
-            if offset >= extent || (write && readonly) {
+        } else if let Some(object) = self.objects.get(&symbol) {
+            if offset >= object.extent || (write && object.read_only) {
                 return None;
             }
-            3
+            object.direct_bytes
         } else if scratch_byte(&canonical).is_some() {
             2
         } else {
@@ -265,11 +303,22 @@ impl Facts {
 /// Bound real emitted call/temporary-stack use, including runtime helpers.
 /// Explicit switch successor sets make indirect dispatch auditable. Unknown
 /// targets, unbalanced stack paths, recursion and positive stack cycles fail
-/// closed. The bound includes an external JSR, the added leaf, and IRQ margin.
+/// closed. Reserve one extra JSR for the original leaf-only plan.
 fn stack_bound(
     source: &str,
     program: &Program,
     indirect: &BTreeMap<String, Vec<String>>,
+) -> Option<usize> {
+    stack_required(source, program, indirect, 2)
+}
+
+/// Hardware stack bound for emitted code, including external entry, IRQ margin
+/// and any additional space a prospective optimization wants to reserve.
+pub(super) fn stack_required(
+    source: &str,
+    program: &Program,
+    indirect: &BTreeMap<String, Vec<String>>,
+    reserve: usize,
 ) -> Option<usize> {
     let mut code = false;
     let mut instructions = Vec::<(String, String)>::new();
@@ -298,7 +347,8 @@ fn stack_bound(
         .map(|f| format!("__eb_fn_{}", f.name))
         .collect();
     for (op, operand) in &instructions {
-        if op == "jsr" {
+        // A shared helper may be reached exclusively by terminal jumps.
+        if op == "jsr" || (op == "jmp" && operand.starts_with("__eb_outline_")) {
             entries.insert(operand.clone());
         }
     }
@@ -413,7 +463,7 @@ fn stack_bound(
             &mut done,
         )?);
     }
-    let required = maximum.checked_add(4 + IRQ_HEADROOM)?;
+    let required = maximum.checked_add(2 + IRQ_HEADROOM + reserve)?;
     (required <= 256).then_some(required)
 }
 
@@ -423,7 +473,7 @@ fn stack_bound(
 /// Keep labels/directives/comments as boundaries; no other entry may lose
 /// its RTS. Registers, flags and memory effects are unchanged, while each
 /// replacement saves one byte, nine cycles and one two-byte stack entry.
-fn tail_calls(source: String, program: &Program) -> String {
+fn tail_calls(source: String, program: &Program) -> (String, usize) {
     let lines: Vec<_> = source.lines().collect();
     let functions: BTreeSet<_> = program
         .functions
@@ -470,7 +520,7 @@ fn tail_calls(source: String, program: &Program) -> String {
     if replacements != 0 {
         writeln!(output, "; Size tail calls: {replacements} code bytes saved; -9 cycles/site; original stack bound retained.").unwrap();
     }
-    output
+    (output, replacements)
 }
 
 pub(super) fn optimize(
@@ -484,13 +534,84 @@ pub(super) fn optimize(
         return format!("{source}; Size outlining declined: unknown/deep emitted stack use.\n");
     };
     let facts = Facts::new(program, frames);
-    let lines: Vec<_> = source.lines().collect();
+    // Call-containing runs compete with the old leaves at overlapping sites.
+    // Compare linked sizes after tail folding and keep the leaf plan for ties.
+    let plain = plan(&source, &facts, indirect, profile, false);
+    let mut bound = plain.as_ref().map(|_| stack);
+    let (plain, bytes) = plain.unwrap_or_else(|| (source.clone(), 0));
+    let (mut best, tails) = tail_calls(plain, program);
+    let mut saved = bytes + tails;
+    let mut estimate = selection::image_bytes(&best);
+    // The second round can share a newly emitted JSR together with its setup.
+    // Limit nesting, and recheck the whole graph after every substitution:
+    // independently outlined callers and callees can be active simultaneously.
+    for round in 0..2 {
+        let input = if round == 0 { &source } else { &best };
+        let Some((candidate, bytes)) = plan(input, &facts, indirect, profile, true) else {
+            break;
+        };
+        let (candidate, tails) = tail_calls(candidate, program);
+        // Compare the conservative (possibly ZP) plan with its own baseline,
+        // then check the entire absolute-address image for custom adapters.
+        let gain = bytes + tails + if round == 0 { 0 } else { saved };
+        if gain <= saved {
+            break;
+        }
+        let size = selection::image_bytes(&candidate);
+        if !matches!((size, estimate), (Some((code, rom)), Some((old_code, old_rom)))
+            if code < old_code && rom <= old_rom)
+        {
+            break;
+        }
+        let Some(required) = stack_required(&candidate, program, indirect, 0) else {
+            break;
+        };
+        bound = Some(required);
+        saved = gain;
+        estimate = size;
+        best = candidate;
+    }
+    if let Some(required) = bound {
+        writeln!(best, "; Stack bound including entry, helpers and {IRQ_HEADROOM}-byte IRQ reserve: {required}/256.").unwrap();
+    }
+    best
+}
+
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn plan(
+    source: &str,
+    facts: &Facts,
+    indirect: &BTreeMap<String, Vec<String>>,
+    profile: &crate::profile::Profile,
+    allow_calls: bool,
+) -> Option<(String, usize)> {
+    // Some private block boundaries have no incoming edges after cleanup.
+    // Inspect relocations, table entries and the machine switch graph, too.
+    let mut referenced = BTreeSet::new();
+    if allow_calls {
+        for line in source.lines().filter(|l| !l.ends_with(':')) {
+            referenced.extend(
+                line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .filter(|name| name.contains("__block") || name.contains("__internal")),
+            );
+        }
+        for (site, targets) in indirect {
+            referenced.insert(site.as_str());
+            referenced.extend(targets.iter().map(String::as_str));
+        }
+    }
+    let mut lines = Vec::new();
+    let mut owner = "";
     let mut code = false;
     let mut unique = Vec::<Instruction>::new();
     let mut ids = BTreeMap::new();
     let mut parsed = Vec::new();
     let mut hot = false;
-    for line in &lines {
+    for line in source.lines() {
         if line.trim().starts_with(".segment ") {
             code = line.trim() == ".segment \"CODE\"";
         }
@@ -498,12 +619,28 @@ pub(super) fn optimize(
             .strip_prefix("__eb_fn_")
             .and_then(|s| s.strip_suffix(':'))
         {
+            owner = name;
             hot = profile.protects(name);
         } else if line.starts_with("__eb_") && line.ends_with(':') {
+            owner = "";
             hot = false;
         }
+        if allow_calls && code && !hot && !owner.is_empty() {
+            if let Some(label) = line.strip_suffix(':') {
+                if label
+                    .strip_prefix(owner)
+                    .is_some_and(|s| numbered(s, "__block") || numbered(s, "__internal"))
+                    && !referenced.contains(label)
+                {
+                    continue;
+                }
+            }
+        }
+        lines.push(line);
         let item = if code && !hot {
-            facts.instruction(line)
+            facts
+                .instruction(line)
+                .filter(|inst| allow_calls || inst.opcode != "jsr")
         } else {
             None
         };
@@ -518,7 +655,22 @@ pub(super) fn optimize(
             }
         }));
     }
-    let sizes: Vec<_> = unique.iter().map(|instruction| instruction.bytes).collect();
+    // Aliases have already been canonicalized. If a linker can place the
+    // frames in zero page, price direct accesses at their shorter encoding.
+    // A profitable replacement must shrink at each site in both layouts.
+    let zp_frames = source.contains(".ifdef CC8B_ZP_FRAMES\n");
+    let sizes: Vec<_> = unique
+        .iter()
+        .map(|inst| {
+            if zp_frames
+                && (inst.operand == "__eb_frames" || inst.operand.starts_with("__eb_frames+"))
+            {
+                2
+            } else {
+                inst.bytes
+            }
+        })
+        .collect();
     let tail_return = |at: usize| lines.get(at).is_some_and(|line| line.trim() == "rts");
     let planned = crate::outline::plan(&parsed, &sizes, tail_return);
     let mut replacements = BTreeMap::new();
@@ -527,18 +679,28 @@ pub(super) fn optimize(
     let mut total_saved = 0;
     let mut total_sites = 0;
     let mut serial = 0;
+    let mut kind = "leaves";
+    // A second round starts with all of the first round's labels in scope.
+    // Check identifiers once instead of searching the whole assembly per site.
+    let occupied: BTreeSet<_> = source
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|name| numbered(name, "__eb_outline_"))
+        .collect();
     for group in planned {
         let first = group.starts[0];
         let label = loop {
             let label = format!("__eb_outline_{serial}");
             serial += 1;
-            if !source.contains(&label) {
+            if !occupied.contains(label.as_str()) {
                 break label;
             }
         };
         writeln!(helpers, "{label}:").unwrap();
         for id in &parsed[first..first + group.length] {
             let inst = &unique[id.expect("outlined instruction")];
+            if inst.opcode == "jsr" {
+                kind = "helpers";
+            }
             writeln!(
                 helpers,
                 "    {}{}{}",
@@ -557,7 +719,7 @@ pub(super) fn optimize(
         }
     }
     if groups == 0 {
-        return tail_calls(source, program);
+        return None;
     }
     let mut output = String::new();
     let mut i = 0;
@@ -575,9 +737,9 @@ pub(super) fn optimize(
             i += 1;
         }
     }
-    writeln!(output,".segment \"CODE\"\n; Size outlining: {groups} leaves, {total_sites} sites, {total_saved} code bytes saved; +12 cycles/call or +3 cycles/tail jump.\n; Stack bound including entry, added leaf and {IRQ_HEADROOM}-byte IRQ reserve: {stack}/256.").unwrap();
+    writeln!(output,".segment \"CODE\"\n; Size outlining: {groups} {kind}, {total_sites} sites, {total_saved} code bytes saved; +12 cycles/call or +3 cycles/tail jump.").unwrap();
     output.push_str(&helpers);
-    tail_calls(output, program)
+    Some((output, total_saved))
 }
 
 #[cfg(test)]
@@ -587,6 +749,7 @@ mod tests {
         Program {
             objects: vec![
                 Object {
+                    placement: Default::default(),
                     name: "data".into(),
                     data: vec![0; 8],
                     relocations: vec![],
@@ -594,6 +757,7 @@ mod tests {
                     alignment: 1,
                 },
                 Object {
+                    placement: Default::default(),
                     name: "other".into(),
                     data: vec![0; 8],
                     relocations: vec![],
@@ -625,6 +789,134 @@ mod tests {
             ..Frame::default()
         }
     }
+    fn call_program(names: &[&str]) -> Program {
+        let mut p = program();
+        for name in names {
+            let mut f = p.functions[0].clone();
+            f.name = (*name).into();
+            p.functions.push(f);
+        }
+        p
+    }
+    #[test]
+    fn optional_zero_page_frames_must_pay_even_at_two_bytes_per_access() {
+        let mut body = String::from(".segment \"CODE\"\n__eb_fn_entry:\n");
+        for n in 0..3 {
+            writeln!(body, "copy{n}:\n lda entry__arg0\n sta __eb_frames+1").unwrap();
+        }
+        body.push_str(" rts\n");
+        let run = |input| {
+            optimize(
+                input,
+                &program(),
+                &[frame()],
+                &BTreeMap::new(),
+                &Default::default(),
+            )
+        };
+        assert!(run(body.clone()).contains("jsr __eb_outline_"));
+        let zp = format!(".ifdef CC8B_ZP_FRAMES\n.segment \"ZEROPAGE\"\n.endif\n{body}");
+        assert_eq!(run(zp.clone()), zp);
+    }
+    #[test]
+    fn zero_page_global_call_sites_must_pay_even_with_absolute_fallback() {
+        let mut p = call_program(&["leaf"]);
+        let mut source = String::from(
+            ".segment \"BSS\"\n__eb_obj_data:\n .res 8\n.segment \"CODE\"\n__eb_fn_entry:\n",
+        );
+        let run = |p: &Program, body: &str| {
+            let text = format!("{body} rts\n__eb_fn_leaf:\n adc #1\n rts\n");
+            optimize(
+                text,
+                p,
+                &[frame(), frame()],
+                &BTreeMap::new(),
+                &Default::default(),
+            )
+        };
+        // Three 6-byte copies pay for a helper in BSS. At 5 bytes per
+        // copy in ZP the same trial breaks even and must be declined.
+        let site = " jsr __eb_fn_leaf\n sta __eb_obj_data+1\n php\n plp\n";
+        source.push_str(&site.repeat(3));
+        assert!(run(&p, &source).contains("jsr __eb_outline_"));
+        p.objects[0].placement = ObjectPlacement::ZeroPage;
+        assert!(!run(&p, &source).contains("__eb_outline_"));
+        // A fourth site pays in either layout. No symbol is hardcoded to
+        // an address, even if a custom adapter keeps this object in BSS.
+        source.push_str(site);
+        let out = run(&p, &source);
+        assert_eq!(out.matches("jsr __eb_outline_").count(), 4);
+        assert_eq!(out.matches("sta __eb_obj_data+1").count(), 1);
+        assert!(out.contains("2 code bytes saved"), "{out}");
+    }
+    #[test]
+    fn sharing_charges_nested_calls_and_falls_back_at_stack_limit() {
+        let p = call_program(&["relay", "leaf"]);
+        let mut source = String::from(".segment \"CODE\"\n");
+        for (caller, callee) in [("entry", "relay"), ("relay", "leaf")] {
+            writeln!(source, "__eb_fn_{caller}:").unwrap();
+            for i in 0..3 {
+                writeln!(
+                    source,
+                    "{caller}_site{i}:\n lda #1\n jsr __eb_fn_{callee}\n sta __eb_obj_data"
+                )
+                .unwrap();
+            }
+            source.push_str(" rts\n");
+        }
+        source.push_str("__eb_fn_leaf:\n");
+        let edges = BTreeMap::new();
+        let frames = [frame(), frame(), frame()];
+        // Two simultaneous JSRs become four. The extra two stack entries
+        // cannot be charged as a single leaf, even with a leaf-only fallback.
+        for pushes in [230, 231] {
+            let body = format!(
+                "{source}{}{} rts\n",
+                " pha\n".repeat(pushes),
+                " pla\n".repeat(pushes)
+            );
+            assert_eq!(stack_required(&body, &p, &edges, 0), Some(22 + pushes));
+            let out = optimize(body.clone(), &p, &frames, &edges, &Default::default());
+            if pushes == 230 {
+                assert_eq!(stack_required(&out, &p, &edges, 0), Some(256));
+                assert_eq!(out.matches("jsr __eb_fn_").count(), 2);
+                assert!(out.contains("256/256."), "{out}");
+            } else {
+                assert_eq!(out, body);
+            }
+        }
+    }
+    #[test]
+    fn shared_terminal_call_reuses_return_and_keeps_branch_and_table_entries() {
+        let p = call_program(&["leaf"]);
+        let mut source = String::from(
+            ".segment \"CODE\"\n__eb_fn_entry:\n bcc entry__block1\n bne entry__block2\n",
+        );
+        for i in 0..3 {
+            writeln!(source, "entry__block{i}:\n lda #5\nentry__internal{i}:\n ldx #7\n ldy #8\n jsr __eb_fn_leaf\n rts").unwrap();
+        }
+        source
+            .push_str("__eb_fn_leaf:\n adc #1\n rts\n.segment \"RODATA\"\n .word entry__block0\n");
+        let edges = BTreeMap::new();
+        let frames = [frame(), frame()];
+        let out = optimize(source.clone(), &p, &frames, &edges, &Default::default());
+        assert_eq!(out.matches("jmp __eb_outline_").count(), 3, "{out}");
+        assert_eq!(out.matches("jmp __eb_fn_leaf").count(), 1, "{out}");
+        assert_eq!(stack_required(&out, &p, &edges, 0), Some(18));
+        for i in 0..3 {
+            assert!(out.contains(&format!("entry__block{i}:")));
+            assert!(!out.contains(&format!("entry__internal{i}:")));
+        }
+        let profile = crate::profile::Profile::from_source(
+            "/* cc8b-profile\n6502:\n  - entry\n*/",
+            "6502",
+            &p,
+        )
+        .unwrap();
+        let hot = optimize(source, &p, &frames, &edges, &profile);
+        assert!(!hot.contains("__eb_outline_"));
+        assert_eq!(hot.matches("jmp __eb_fn_leaf").count(), 3);
+    }
     #[test]
     fn bounded_memory_and_symbolic_relocations() {
         let facts = Facts::new(&program(), &[frame()]);
@@ -637,6 +929,10 @@ mod tests {
             "lda __eb_frames-1",
             "lda __eb_frames+4",
             "jsr anywhere",
+            "jsr __eb_fn_absent",
+            "jsr __eb_fn_entry+1",
+            "jsr __eb_outline_fake",
+            "jsr $1234",
             "pha",
             "tsx",
             "jmp somewhere",
@@ -737,7 +1033,9 @@ mod tests {
             assert!(!result.contains("Size tail calls:"));
         }
         let data = ".segment \"RODATA\"\njsr __eb_leaf\nrts\n.segment \"CODE\"\n__eb_fn_entry:\nrts\n__eb_leaf:\nrts\n";
-        assert!(tail_calls(data.into(), &program()).contains("jsr __eb_leaf\nrts"));
+        assert!(tail_calls(data.into(), &program())
+            .0
+            .contains("jsr __eb_leaf\nrts"));
     }
     #[test]
     fn stack_bound_includes_live_pushes_and_nested_calls() {

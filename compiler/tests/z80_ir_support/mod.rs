@@ -258,6 +258,7 @@ impl IrBuilder {
         Program {
             objects: ["g", "h", "out"]
                 .map(|name| Object {
+                    placement: Default::default(),
                     name: name.into(),
                     data: vec![0; 8],
                     relocations: vec![],

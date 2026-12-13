@@ -112,7 +112,7 @@ pub(super) fn lower(unit: Unit, roots: &[String]) -> Result<ir::Program, String>
         );
     }
     for d in &unit.globals {
-        env.object(d.name.clone(), d.ty, d.init.as_ref())?;
+        env.object(d.name.clone(), d)?;
     }
     let mut functions = Vec::new();
     for f in unit.functions.iter().filter(|f| f.body.is_some()) {
@@ -164,6 +164,7 @@ impl Environment {
         let name = format!("__c_string_{}", self.unique);
         self.unique += 1;
         self.objects.push(ir::Object {
+            placement: ir::ObjectPlacement::Default,
             name: name.clone(),
             data: bytes.to_vec(),
             relocations: Vec::new(),
@@ -245,29 +246,25 @@ impl Environment {
             _ => Err("unknown constant address type".into()),
         }
     }
-    fn readonly(&self, ty: Ty) -> bool {
-        self.types.0[ty].constant
-            || match self.types.0[ty].kind {
-                Kind::Array { element, .. } => self.readonly(element),
-                _ => false,
-            }
-    }
-    fn object(&mut self, name: String, ty: Ty, init: Option<&Initializer>) -> Result<(), String> {
+    fn object(&mut self, name: String, decl: &Decl) -> Result<(), String> {
+        let ty = decl.ty;
         self.supported(ty)?;
         let size = self.types.0[ty].size;
         if size == 0 {
             return Err(format!("zero/incomplete object '{name}'"));
         }
         let mut obj = ir::Object {
+            placement: decl.placement,
             name,
             data: vec![0; usize::from(size)],
             relocations: Vec::new(),
-            read_only: self.readonly(ty),
+            read_only: self.types.readonly(ty),
             alignment: 1,
         };
-        if let Some(init) = init {
+        if let Some(init) = &decl.init {
             self.object_init(&mut obj, 0, ty, None, init)?;
         }
+        obj.validate_placement()?;
         self.objects.push(obj);
         Ok(())
     }
@@ -1353,7 +1350,7 @@ impl<'a> FunctionLower<'a> {
         if d.static_ {
             let name = format!("__{}_{}_{}", self.function.name, d.name, self.env.unique);
             self.env.unique += 1;
-            self.env.object(name.clone(), d.ty, d.init.as_ref())?;
+            self.env.object(name.clone(), d)?;
             self.scopes.last_mut().unwrap().insert(
                 d.name.clone(),
                 Binding {

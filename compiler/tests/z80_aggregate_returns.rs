@@ -202,6 +202,7 @@ fn overlapping_volatile_structs_capture_all_bytes_before_publication_or_later_ca
         objects: [("backing", 8), ("marker", 1)]
             .into_iter()
             .map(|(name, size)| Object {
+                placement: Default::default(),
                 name: name.into(),
                 data: vec![0; size],
                 relocations: vec![],

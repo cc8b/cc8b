@@ -411,3 +411,145 @@ fn live_flags_registers_and_control_flow_block_constant_fusion() {
         assert!(code.contains("ld (__eb_obj_port),a"), "{code}");
     }
 }
+
+#[test]
+fn late_memory_alu_matches_hand_code_for_every_pair_and_carry() {
+    let slots = Slots::new();
+    let fixture = Fixture::new();
+    for operation in [
+        "add a,", "adc a,", "sub ", "sbc a,", "and ", "xor ", "or ", "cp ",
+    ] {
+        let end = "push af\npop hl\nld (OUTPUT),hl\nret\n";
+        let source =
+            format!("ld a,(INPUT)\nld b,a\nld a,(INPUT+1)\nld c,a\nld a,b\n{operation}c\n{end}");
+        let hand = format!("ld a,(INPUT)\nld hl,INPUT+1\n{operation}(hl)\n{end}");
+        let code = optimized(&source, &slots, true);
+        // Cpu::call resets AF. Enter through OR A or SCF to exercise both
+        // carry inputs using real instructions outside the optimized body.
+        let assemble = |name: &str, body: &str| {
+            fixture.assemble(name, &format!("or a\njr body\nscf\nbody:\n{body}"), &slots)
+        };
+        let (mut raw, before) = assemble("alu-source", &source);
+        let (mut result, after) = assemble("alu-final", &code);
+        let (reference, hand_size) = assemble("alu-hand", &hand);
+        assert_eq!(after, hand_size, "{code}");
+        assert_eq!(before - after, 3);
+        assert_eq!(
+            &result.memory[0x4000..0x4000 + after],
+            &reference.memory[0x4000..0x4000 + after]
+        );
+        for state in 0..=u16::MAX {
+            let [left, right] = state.to_le_bytes();
+            for (entry, carry) in [(0x4000, 0), (0x4003, 1)] {
+                for cpu in [&mut raw, &mut result] {
+                    cpu.memory[0x9000..0x9002].copy_from_slice(&[left, right]);
+                    cpu.call(entry).unwrap();
+                }
+                if operation == "adc a," {
+                    assert_eq!(result.a, left.wrapping_add(right).wrapping_add(carry));
+                } else if operation == "sbc a," {
+                    assert_eq!(result.a, left.wrapping_sub(right).wrapping_sub(carry));
+                }
+                equal(&raw, &result);
+                assert_eq!(raw.cycles - result.cycles, 12);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_repeated_stores_keep_low_first_bus_order_and_live_registers() {
+    let slots = Slots::new();
+    let fixture = Fixture::new();
+    let setup = "ld a,(INPUT)\n";
+    let words = concat!(
+        "ld (__eb_obj_device),a\nld (__eb_obj_device+1),a\n",
+        "ld (__eb_obj_device+5),a\nld (__eb_obj_device+6),a\n",
+    );
+    let tail = "push af\npop hl\nld (OUTPUT+8),hl\nret\n";
+    let source = format!("{setup}{words}{tail}");
+    let hand = format!("{setup}ld l,a\nld h,a\nld (OUTPUT),hl\nld (OUTPUT+5),hl\n{tail}");
+    let code = optimized(&source, &slots, true);
+    let assemble = |name: &str, text: &str| {
+        fixture.assemble(name, &format!("__eb_obj_device EQU OUTPUT\n{text}"), &slots)
+    };
+    let (mut raw, before) = assemble("stores", &source);
+    let (mut result, after) = assemble("stores-final", &code);
+    let (mut reference, hand_size) = assemble("stores-hand", &hand);
+    assert_eq!(after, hand_size, "{code}");
+    assert_eq!(before - after, 4);
+    for value in 0..=255u8 {
+        for cpu in [&mut raw, &mut result, &mut reference] {
+            run(cpu, 0x4000, &[value]);
+        }
+        equal(&raw, &result);
+        equal(&reference, &result);
+        assert_eq!(raw.cycles - result.cycles, 12);
+    }
+    let live = format!("{setup}{words}ld (OUTPUT+10),hl\nret\n");
+    assert_eq!(optimized(&live, &slots, true).matches("),a").count(), 4);
+    let reverse = "ld a,(INPUT)\nld (__eb_obj_device+1),a\nld (__eb_obj_device),a\nret\n";
+    assert_eq!(optimized(reverse, &slots, true).matches("),a").count(), 2);
+}
+
+#[test]
+fn late_compare_folds_test_all_bytes_and_reject_live_results() {
+    let slots = Slots::new();
+    let fixture = Fixture::new();
+    for (test, condition, replacement) in [
+        ("cp 1", "z", "dec a"),
+        ("cp 255", "nz", "inc a"),
+        ("cp 1", "nc", "or a"),
+        ("cp 128", "c", "rlca"),
+        ("and 1", "z", "rrca"),
+        ("and 128", "nz", "rlca"),
+    ] {
+        let prefix = format!("ld a,(INPUT)\n{test}\njr {condition},taken\n");
+        let source =
+            format!("{prefix}ld a,17\nld (OUTPUT),a\nret\ntaken:\nld a,29\nld (OUTPUT),a\nret\n");
+        let code = optimized(&source, &slots, true);
+        assert!(code.contains(replacement), "{code}");
+        let (mut raw, before) = fixture.assemble("compare", &source, &slots);
+        let (mut result, after) = fixture.assemble("compare-final", &code, &slots);
+        assert_eq!(before - after, 1);
+        for value in 0..=255u8 {
+            for cpu in [&mut raw, &mut result] {
+                run(cpu, 0x4000, &[value]);
+            }
+            equal(&raw, &result);
+            assert_eq!(raw.cycles - result.cycles, 3);
+        }
+        for branch in ["ret\ntaken:\n", "nop\ntaken:\n"] {
+            let live = format!("{prefix}{branch}push af\npop hl\nld (OUTPUT),hl\nret\n");
+            let selected = optimized(&live, &slots, true);
+            assert!(selected.contains(test), "{selected}");
+        }
+    }
+}
+
+#[test]
+fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
+    let slots = Slots::new();
+    let source = "ld b,a\nld a,(INPUT)\nld c,a\nld a,b\ncp c\n";
+    for operand in ["bc", "hl"] {
+        let live =
+            format!("{source}ld (OUTPUT),{operand}\npush af\npop hl\nld (OUTPUT+2),hl\nret\n");
+        assert!(!optimized(&live, &slots, true).contains("cp (hl)"));
+    }
+    let address = "ld l,a\nld a,(hl)\nld c,a\nld a,l\ncp c\npush af\npop hl\nld (OUTPUT),hl\nret\n";
+    assert!(!optimized(address, &slots, true).contains("cp (hl)"));
+
+    let mut opts = options(true);
+    opts.branch_fusion = true;
+    opts.calls.insert("child".into(), Default::default());
+    let select = |body: &str| machine::clean_with_options(body, &slots, &Default::default(), &opts);
+    assert_eq!(select("call child\nret\n").trim(), "jp child");
+    for body in [
+        "call unknown\nret\n",
+        "call nz,child\nret\n",
+        "call child\nret z\nret\n",
+        "call child\nexit:\nret\n",
+    ] {
+        assert!(select(body).contains("call"), "{body}");
+    }
+}

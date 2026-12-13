@@ -913,6 +913,7 @@ fn address_taken_ir_snapshots_keep_their_canonical_storage() {
     // also covers an explicitly address-taken IR value in a colored temp slot.
     let mut program = Program::default();
     program.objects.push(Object {
+        placement: Default::default(),
         name: "input".into(),
         data: vec![0, 0],
         relocations: vec![],

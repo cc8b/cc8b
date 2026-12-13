@@ -600,6 +600,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     fn point_bounds_do_not_authorize_redefined_or_address_taken_index_values() {
         let mut program = Program {
             objects: vec![Object {
+                placement: Default::default(),
                 name: "data".into(),
                 data: vec![0; 12],
                 relocations: vec![],
@@ -662,6 +663,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     fn affine_ir() -> Program {
         Program {
             objects: vec![Object {
+                placement: Default::default(),
                 name: "data".into(),
                 data: vec![0; 12],
                 relocations: vec![],

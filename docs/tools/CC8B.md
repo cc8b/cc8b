@@ -42,6 +42,22 @@ addition at several widths. GCC/Clang use the same ordinary C definitions with
 `-I compiler/include` from the repository root; our preprocessor includes the
 header directly. See [BCD.md](BCD.md) for the operation contracts.
 
+### Portable includes and build switches
+
+Start the shared C file with `<stdint.h>` and include only the cc8b headers
+it uses. Include `<stddef.h>` for an actual layout dependency such as
+`offsetof`. cc8b supplies both standard headers. They require no linked
+library. Keep host I/O, allocation, operating system and SDK headers in
+the adapter or tests. In whole-program mode cc8b reads its bundled headers
+and skips includes in inactive branches.
+
+Use `#ifdef EB_HW_ACTIONS` to check whether a binding exists. For a numeric
+option use `#if defined(COMMANDER_X16) && COMMANDER_X16`. A definition of
+`0` still satisfies `#ifdef`. The bare command-line option
+`-DCOMMANDER_X16` supplies `1`. Choose the machine explicitly in the build
+because a CPU target alone cannot identify it. Both native targets define
+`__EIGHTBIT__` in whole-program mode.
+
 ## Intrinsics
 
 cc8b does not support inline assembly. To take advantage of a special CPU
@@ -55,6 +71,69 @@ The Z80 backend emits `ADD` followed by `DAA`. The 6502 backend uses a
 short adjustment routine in binary mode. GCC and Clang use the portable
 C definition in [`cc8b.h`](../../compiler/include/cc8b.h). The same call
 works on all three paths.
+
+### Compile-time hardware bindings
+
+Include [`<cc8b_hw.h>`](../../compiler/include/cc8b_hw.h) to share the same
+logical operations across CPU families. The header defines action bits and
+optional mapped planes. It allocates no buffers and installs no runtime
+dispatch. The core provides a fallback for each operation it needs. A target
+can bind a macro to a short C function before the core, or supply an entire
+binding block at the beginning of the translation unit.
+
+| Operation | Semantics |
+| --- | --- |
+| `EB_HW_ACTIONS(player)`, `EB_HW_SYSTEM()` | Active-high player actions for indexes 0 and 1, and system switches. Sample once at the original latch point. |
+| `EB_HW_TILE_READ(cell)`, `EB_HW_TILE_WRITE(cell, code)` | Zero-based cell within the logical tile plane. |
+| `EB_HW_COLOR_READ(cell)`, `EB_HW_COLOR_WRITE(cell, palette)` | The corresponding index in the separate color plane. |
+| `EB_HW_SPRITE_WRITE(slot, x, y, image, palette)`, `EB_HW_SPRITES_CLEAR()` | Present one complete sprite or clear the presentation slots. Map coordinates and image bits at the boundary. |
+| `EB_HW_VOICE_WRITE(channel, waveform, phase_step, volume)` | Present a logical voice at the declared tick. The source program defines pitch units, waveform identities and range. |
+| `EB_HW_KEY()` | Sample one held ASCII key or `EB_KEY_NONE`. Keep debounce and repeat in the rules. |
+| `EB_HW_SCROLL(region, x, y)` | Set the view origin in logical pixels within a region configured during setup. |
+| `EB_HW_SPRITE_FLAGS(slot, flags)` | Supply visibility, flips, independent doubling on X and Y, background priority and multicolor using `EB_SPRITE_*`. Zero hides the slot. Keep the full coordinate in the position argument and palette bits in the palette argument. |
+| `EB_HW_SPRITE_OVERLAP(group)` | Sample a byte of latched hits once. Bit 0 represents logical slot `8 * group`. Use only if the target reproduces the original collision rules and timing. |
+| `EB_HW_VOICE_PULSE(channel, width)`, `EB_HW_VOICE_ENVELOPE(channel, attack, decay, sustain, release)`, `EB_HW_VOICE_GATE(channel, on)` | Use source units for pulse width and envelope parameters. Preserve every gate transition in order, including off and on in the same tick. |
+
+These names are optional binding conventions. A target implements the operations
+it uses. Leave display modes, region definitions, graphic uploads, audio
+instruments and interrupt installation in custom setup code. Keep specialized
+playback in an adapter when a voice snapshot cannot represent it. For a
+scrolling display, update the origin or changed rows when possible. Measure
+the worst frame before copying both full planes every tick.
+
+Always update positions and visibility used by the rules even if the output
+binding is replaced. A useful test runs the same two sprites through the
+default and a recording adapter, once overlapping and once separated. Check
+the collision result in both runs. Include positions crossing X = 255 and
+horizontal-only and vertical-only scaling.
+
+For a direct 16-bit address window define `EB_HW_TILE_BASE` or
+`EB_HW_COLOR_BASE`. Each selects both a volatile read and a volatile write.
+Choose bases that keep the entire plane within the address space, separate
+from linked code, the stack, RAM and the other plane. The linker cannot infer
+the size of an arbitrary memory-mapped device. Hosted tests link
+`compiler/runtime/memory.c` for a shared byte-addressed arena.
+Use custom operations for banked memory, address ports and non-linear devices.
+Preserve any readback used by the rules.
+
+```c
+#define EB_HW_TILE_BASE  0x8000u
+#define EB_HW_COLOR_BASE 0x8800u
+#include <cc8b_hw.h>
+
+void set_cell(uint16_t cell, uint8_t tile, uint8_t palette)
+{
+    EB_HW_TILE_WRITE(cell, tile);
+    EB_HW_COLOR_WRITE(cell, palette);
+}
+```
+
+The [example](../../compiler/tests/fixtures/portable_io.c) selects two device
+layouts independently of the CPU. Use `-DPACKED_DISPLAY=1` for the second
+layout. The [native tests](../../compiler/tests/platform_adapters.rs) check
+ordered transactions and single evaluation of mapped offsets. For a real
+port, compare linked sizes after each binding change. Report the change in
+RAM separately from instructions emitted for data conversion.
 
 ### Video memory transfers
 
@@ -200,6 +279,19 @@ address. The compiler checks the stack bound. Reserve the complete target stack
 page, including inactive bytes. If a program inspects those bytes, pass
 `--no-profile` and omit `--outline` to keep outlining disabled.
 
+Both backends can share sequences that contain direct calls. They also
+recognize cold switch tables whose cases all resume at one continuation.
+Calling the dispatcher once lets a table entry point directly to a callee.
+The compiler checks the table entries, incoming edges and available stack
+space before using this form.
+
+The Z80 backend also tries existing function endings as shared routines,
+relaxes jumps again after layout and lifts identical loads from both arms
+of a branch. When enough cold 32-bit rotates have the same memory access
+pattern, it compares the complete image against one using a shared routine.
+This form uses four extra stack bytes and takes 216 T-states compared with
+111 inline. Profile-protected routines retain their inline rotates.
+
 The whole-program target uses 8-bit char, 16-bit int/pointers, 32-bit long,
 little-endian scalars and one-byte aggregate alignment. Ordinary C structs,
 compound literals, aggregate arguments/results, static/local arrays, pointer
@@ -219,6 +311,51 @@ overlaid across disjoint call paths. This ABI is
 nonrecursive and nonreentrant: an interrupt cannot reenter a suspended
 operation. Entry assumes binary arithmetic mode. Startup must initialize RAM
 and reserve the reported zero-page scratch and hardware stack.
+
+### Zero-initialized globals
+
+Use the declaration prefixes from `<cc8b.h>` for writable file-scope state.
+
+```c
+#include <cc8b.h>
+
+static CC8B_HOT uint8_t elapsed_ticks;
+static CC8B_HOT uint16_t cursor;
+static CC8B_BSS uint8_t screen[1024];
+```
+
+`CC8B_HOT` requests fast storage for frequently accessed state. A program
+must work with the object anywhere in ordinary RAM. `CC8B_ZP` is an
+equivalent spelling for code written with 6502 placement in mind.
+`CC8B_BSS` identifies bulk storage. Both placement classes accept an
+omitted initializer or an all-zero initializer.
+cc8b rejects nonzero data, relocations and read-only objects here. The
+prefixes expand away under GCC and Clang, where static storage already
+starts at zero. Z80 places both groups in ordinary BSS.
+
+The flat 6502 linker owns `$40..$ef`. The first 21 bytes hold compiler
+scratch. `CC8B_HOT` requests space for each whole object in declaration order,
+including alignment. A request that does not fit falls back to BSS.
+`CC8B_BSS` keeps bulk state out of zero page. After the globals the flat
+build places the entire aligned call-frame overlay in the available space
+if it fits. This keeps public argument symbols and array offsets intact.
+
+For a native image, initialize RAM **once before setting entry arguments**.
+Load the DATA initializer, clear `bss_bytes` at `bss_origin` and clear
+`zero_page_bss_bytes` at `zero_page_bss_origin` when nonempty. Use the
+linked JSON manifest. Both cleared regions occupy RAM only. Their contents
+add no bytes to either the ROM or the DATA initializer. Leave them intact
+between calls. The flat image exports callable functions and relies on its
+platform startup for this initialization.
+
+Custom 6502 adapters using `emit_with_profile` or standalone assembly retain
+the 21-byte scratch layout and BSS frames. To enable marked globals in a
+custom ca65 build, define `CC8B_ZP_GLOBALS`, reserve the reported space and
+clear the half-open interval from `__cc8b_zp_bss_start` to
+`__cc8b_zp_bss_end`. The Rust flat-image path uses
+`emit_flat_with_profile` followed by `c99::link::build`.
+
+### Whole-program optimization
 
 The whole-program optimizer folds constants, removes dead functions/data,
 forwards safe local values, propagates scalar ranges and known bits through

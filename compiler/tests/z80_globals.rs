@@ -580,6 +580,7 @@ impl IrBuilder {
         Program {
             objects: ["g", "h", "out"]
                 .map(|name| Object {
+                    placement: Default::default(),
                     name: name.into(),
                     data: vec![0; 8],
                     relocations: vec![],
@@ -995,6 +996,7 @@ fn absolute_and_wrapping_rom_based_writes_cannot_keep_stale_global_facts() {
                 let after = ir.load(ValueType::WORD, g);
                 let mut program = ir.program(after);
                 program.objects.push(Object {
+                    placement: Default::default(),
                     name: "rom".into(),
                     data: vec![0x77; 8],
                     relocations: vec![],

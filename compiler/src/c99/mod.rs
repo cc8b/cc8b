@@ -10,6 +10,7 @@ pub mod opt;
 pub(crate) mod ordering;
 pub mod preprocess;
 pub mod range;
+pub(crate) mod rotate_plan;
 pub mod verify;
 
 pub fn compile(

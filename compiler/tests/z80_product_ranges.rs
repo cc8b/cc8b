@@ -47,6 +47,7 @@ fn program(shift: bool) -> Program {
     p.functions[0].return_type = None;
     *p.functions[0].instructions.last_mut().unwrap() = Inst::Return(None);
     p.objects = vec![Object {
+        placement: Default::default(),
         name: "state".into(),
         data: vec![0; 611],
         relocations: vec![],
