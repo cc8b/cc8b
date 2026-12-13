@@ -1,6 +1,7 @@
 /* cc8b native smoke test for the Wildbits/K2 MMU machine.
  * Text, palette and glyphs are initialized here. No firmware calls. */
 #include <stdint.h>
+#include <cc8b.h>
 #define REG(address) (*(volatile uint8_t *)(address))
 #define poke(address,value) (REG(address) = (value))
 #define peek(address) REG(address)
@@ -14,8 +15,31 @@ enum {
     INK = 0xd804,
     PAPER = 0xd840,
     TITLE = MATRIX + 13 * 40 + 14,
+    FAR_CELL = MATRIX + 14 * 40 + 18,
     PULSE = MATRIX + 16 * 40 + 19
 };
+
+#ifdef __CC8B_65816__
+/* On text page 2, $00:C242 is a blank screen cell. The same offset
+ * in banks $20, $40 and $60 maps to three independent SRAM windows.
+ * Derive one address from the live page register to exercise a dynamic
+ * store against a constant load, then reverse those roles for '+'. */
+static void show_banks(void)
+{
+    uint8_t page = peek(IO_PAGE);
+    uint8_t bank = (uint8_t)(page << 5);
+    uint16_t offset = MATRIX + ((uint16_t)page << 8) + 0x42u;
+    eb_poke_far(0x20u, FAR_CELL, 'K');
+    eb_poke_far(bank, offset, '2');
+    eb_poke_far(0x60u, FAR_CELL, '+');
+
+    /* A store that lost its bank byte would have changed the screen. */
+    if (peek(FAR_CELL) != ' ') return;
+    poke(FAR_CELL, eb_peek_far(0x20u, FAR_CELL));
+    poke(FAR_CELL + 1u, eb_peek_far(0x40u, FAR_CELL));
+    poke(FAR_CELL + 2u, eb_peek_far((uint8_t)(bank + 0x20u), offset));
+}
+#endif
 
 void k2_probe(void)
 {
@@ -61,6 +85,9 @@ void k2_probe(void)
     poke(IO_PAGE, 2u);
     for (wait = 0u; wait < 1200u; ++wait) poke(MATRIX + wait, ' ');
     for (i = 0u; i < 13u; ++i) poke(TITLE + i, title[i]);
+#ifdef __CC8B_65816__
+    show_banks();
+#endif
 
     for (;;) {
         poke(PULSE, pulse ? '+' : '*');

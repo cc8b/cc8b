@@ -1,4 +1,4 @@
-//! Execute linked cc8b programs in native 65C816 mode with bank zero RAM.
+//! Execute linked cc8b programs in native 65C816 mode.
 //! These optional tests require the compiler and its external linker tools.
 //! Set CC8B to an absolute executable path or build the default release binary.
 //! cargo test --release --test compiler -- --ignored
@@ -9,6 +9,9 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "compiler/far.rs"]
+mod far;
 
 const SOURCE: &str = r#"
 #include <stdint.h>
@@ -145,6 +148,10 @@ impl Bus for Image {
 
 impl Image {
     fn compile(level: &str, entries: &[&str]) -> Self {
+        Self::compile_source(level, entries, SOURCE)
+    }
+
+    fn compile_source(level: &str, entries: &[&str], text: &str) -> Self {
         let executable = std::env::var_os("CC8B")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -158,7 +165,7 @@ impl Image {
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("test.c");
         let binary = dir.join("test.bin");
-        fs::write(&source, SOURCE).unwrap();
+        fs::write(&source, text).unwrap();
         let mut command = Command::new(executable);
         command.args(["--target", "65816", "--whole-program", "--link", level]);
         for name in entries {
@@ -247,44 +254,51 @@ struct Routine {
 
 impl Routine {
     fn run(&self, bus: &mut Image, a: u32, b: u32) -> u32 {
-        bus.accesses.clear();
-        bus.wide = false;
         for (base, value) in [(self.left, a), (self.right, b)] {
             bus.memory[base..base + self.input_size]
                 .copy_from_slice(&value.to_le_bytes()[..self.input_size]);
         }
+        bus.execute(self.entry, (a ^ b) as u8, |cpu, near| cpu.step(near));
+        let mut result = [0; 4];
+        result[..self.output_size]
+            .copy_from_slice(&bus.memory[self.result..self.result + self.output_size]);
+        u32::from_le_bytes(result)
+    }
+}
+
+impl Image {
+    fn execute(&mut self, entry: u16, seed: u8, mut step: impl FnMut(&mut Cpu, &mut Self) -> u64) {
+        self.accesses.clear();
+        self.wide = false;
         // A native-mode JSR pushes the address immediately before the return PC.
-        bus.memory[0x1fe..0x200].copy_from_slice(&(RETURN_PC - 1).to_le_bytes());
+        self.memory[0x1fe..0x200].copy_from_slice(&(RETURN_PC - 1).to_le_bytes());
         let mut cpu = Cpu::new();
         cpu.regs.e = false;
         cpu.regs.s = 0x1fd;
-        cpu.regs.pc = self.entry;
+        cpu.regs.pc = entry;
         cpu.regs.a = 0x5aa5;
         cpu.regs.x = 0x55;
         cpu.regs.y = 0xaa;
         let widths = flags::MEMORY | flags::INDEX;
         let arithmetic = flags::CARRY | flags::NEGATIVE | flags::ZERO | flags::OVERFLOW;
-        cpu.regs.p = widths | flags::IRQ_DISABLE | (((a ^ b) as u8) & arithmetic);
+        cpu.regs.p = widths | flags::IRQ_DISABLE | (seed & arithmetic);
         for steps in 1..=4096 {
             let pc = cpu.regs.pc24() as usize;
-            assert!(bus.code.contains(&pc), "escaped code at ${pc:06x}");
+            assert!(self.code.contains(&pc), "escaped code at ${pc:06x}");
             // Count real wide work, excluding SEP restoring the 8-bit ABI.
-            bus.wide |= !cpu.regs.m8() && bus.memory[pc] != 0xe2;
-            cpu.step(bus);
+            self.wide |= !cpu.regs.m8() && self.memory[pc] != 0xe2;
+            step(&mut cpu, self);
             if cpu.regs.pc == RETURN_PC {
-                bus.cost = (steps, cpu.cycles);
-                assert_eq!(bus.memory[pc], 0x60, "expected RTS");
+                self.cost = (steps, cpu.cycles);
+                assert_eq!(self.memory[pc], 0x60, "expected RTS");
                 assert_eq!(cpu.regs.s, 0x1ff);
                 assert!(!cpu.regs.e);
                 assert_eq!((cpu.regs.d, cpu.regs.dbr, cpu.regs.pbr), (0, 0, 0));
                 assert_eq!(cpu.regs.p & (widths | flags::DECIMAL), widths);
-                let mut result = [0; 4];
-                result[..self.output_size]
-                    .copy_from_slice(&bus.memory[self.result..self.result + self.output_size]);
-                return u32::from_le_bytes(result);
+                return;
             }
         }
-        panic!("no return from ${:04x}({a:#x}, {b:#x})", self.entry);
+        panic!("no return from ${entry:04x}");
     }
 }
 
