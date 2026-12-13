@@ -33,6 +33,18 @@ level-two headings in order. Use a dollar sign for hexadecimal addresses.
   Name the independent reference, the fields or events to observe, the
   comparison order, pass criteria and how to find the first difference.
   Distinguish tests of original behavior from comparisons between builds.
+  Include a short account of bounds checked in the reference port when
+  available. Identify the routine or event, the units, the last valid
+  value and the first invalid one. Distinguish a compiler proof after a
+  guard from a debug assertion on state produced elsewhere. Preserve
+  ordinary wraparound and valid one-past sentinels. Explain which switches
+  enable diagnostics. Give observed changes in bytes and clocks only when
+  measured. If the reference has no contracts, label proposals explicitly.
+  Use prose throughout, including for the bounds. Leave expressions,
+  directives and commands in the separate test package.
+  State the linked targets, release and checked replay requirements and
+  which startup, input, gameplay, display and audio evidence must be seen
+  on supplied machines. Keep CPU timing separate from the total package.
 - **Gotchas** describes likely mistakes with a discriminating observation
   for each. Give a boundary, a counterexample or a symptom that identifies
   the mistake. Keep this section useful to someone debugging a fresh port.

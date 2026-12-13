@@ -40,6 +40,13 @@ document. It never executes a CLEAN file.
    Leave declarations, formatting rules and adapters to the test package.
    Check coverage against the staged tests without opening the private port.
    Record the first integration failure as a gotcha when it helps diagnosis.
+   Audit the supplied machine adapters too. Identify bulk transfers, address
+   hooks, display timing, input and audio callbacks that desktop tests miss.
+   Have the evaluator report verified bounds from the private reference in
+   plain language. Describe the operation, valid endpoints, the point at
+   which the bound holds, legitimate wrap or sentinel cases and what fails
+   when the bound is wrong. Label new suggestions separately. Never copy
+   contract text or put the reference in the worker's context.
 4. Write behavioral checks as ordinary sentences with a starting state, an
    action, a time boundary and an observable result. Distinguish continuous
    input from injected state. For Verification, inspect the test suites
@@ -74,5 +81,8 @@ document. It never executes a CLEAN file.
    with one routine. Keep the reference hidden. Independently report
    compilation, conformance, token usage, cost and elapsed time.
    Record interface failures separately from behavioral mismatches.
+   Require the worker to replay linked target code, measure bytes and clocks,
+   and run the packaged build on every supplied emulator. Have the evaluator
+   repeat the checks in a fresh workspace on the exact submission.
    A working private port or a successful isolated trial does not establish
    full regeneration.
