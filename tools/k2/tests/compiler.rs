@@ -12,6 +12,8 @@ use std::process::Command;
 
 #[path = "compiler/far.rs"]
 mod far;
+#[path = "compiler/near.rs"]
+mod near;
 
 const SOURCE: &str = r#"
 #include <stdint.h>

@@ -61,7 +61,12 @@ resources. Loading under an operating system requires a separate adapter.
 `make test-k2` runs the probe, emulator tests, packager checks and
 [CPU execution tests](tests/compiler.rs). The standalone test crate keeps
 the CPU model out of cc8b. It checks register widths on return, arithmetic,
-decimal carries, memory access order and near pointers that cross $FFFF.
+decimal carries, memory access order and near pointers that cross `$FFFF`.
+The [near pointer tests](tests/compiler/near.rs) run a loop over a bounded
+array of structs, then compile the same helpers with an extra caller that
+can supply any 16-bit address. The first build checks code size and cycle
+cost. The second moves the record across the bank boundary one byte at a
+time and checks that reads and writes wrap within bank zero.
 The [banked access tests](tests/compiler/far.rs) use a separate CPU bus
 to exercise the full 24-bit address range, including addresses beyond
 the K2's installed RAM. Handwritten addition and banked memory routines

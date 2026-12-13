@@ -91,6 +91,8 @@ struct CallSummaries<'a> {
     program: &'a Program,
     frames: &'a [Frame],
     names: HashMap<&'a str, usize>,
+    // Used only for the bank proof, never for deferred loads or aliasing.
+    bss_stores: BTreeSet<(&'a str, usize)>,
     eligible: Vec<Vec<bool>>,
     cache: HashMap<(usize, Vec<Option<Window>>), bool>,
     active: BTreeSet<usize>,
@@ -289,7 +291,10 @@ impl Context<'_> {
                                 None
                             };
                         }
-                    } else {
+                    } else if !summaries
+                        .bss_stores
+                        .contains(&(self.function.name.as_str(), at))
+                    {
                         state.clobber();
                         preserves = false;
                     }
@@ -429,6 +434,7 @@ fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummarie
     CallSummaries {
         program,
         frames,
+        bss_stores: BTreeSet::new(),
         names: program
             .functions
             .iter()
@@ -445,12 +451,79 @@ fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummarie
     }
 }
 
+/// A runtime subscript can have a wider range than its array. Even when the
+/// compiler can't prove the subscript in bounds, it can sometimes exclude a
+/// write to any frame. emit_objects places fixed BSS globals consecutively
+/// before the frame overlay. Ignore padding and optional zero-page globals
+/// when computing the minimum space left in that segment.
+///
+/// This fact only protects the bytes holding a pointer. It does not extend
+/// the pointer's object window or authorize an indexed access to the array.
+fn fixed_bss_stores<'a>(program: &'a Program, frames: &[Frame]) -> BTreeSet<(&'a str, usize)> {
+    let mut suffix = HashMap::new();
+    let mut remaining = 0usize;
+    for object in program.objects.iter().rev() {
+        if object.placement != ObjectPlacement::ZeroPage && object_segment(object) == "BSS" {
+            remaining += object.data.len();
+            suffix.insert(global_symbol(program, &object.name), remaining);
+        }
+    }
+    let mut stores = BTreeSet::new();
+    if suffix.is_empty() {
+        return stores;
+    }
+    for (f, frame) in program.functions.iter().zip(frames) {
+        let mut space = vec![0; f.values.len()];
+        for (at, inst) in f.instructions.iter().enumerate() {
+            match *inst {
+                // relocate_words requires a single definition and a single
+                // use in the same straight-line region without side effects.
+                // Use the original add's operands and bounds together. The
+                // relocation itself may already include a folded index bias.
+                Inst::Binary {
+                    dst,
+                    op: Binary::Add,
+                    lhs,
+                    rhs,
+                } if matches!(frame.known[dst], Some(Known::Relocated(..))) => {
+                    let Some(bounds) = frame.operand_maxima.get(at) else {
+                        continue;
+                    };
+                    for (base, bound) in [(lhs, bounds[1]), (rhs, bounds[0])] {
+                        let (Some(Known::Address(name, offset)), Some(max)) =
+                            (&frame.known[base], bound)
+                        else {
+                            continue;
+                        };
+                        let Some(&span) = suffix.get(name) else {
+                            continue;
+                        };
+                        if let Ok(start) = usize::try_from(*offset) {
+                            space[dst] = span.saturating_sub(start).saturating_sub(max as usize);
+                        }
+                    }
+                }
+                Inst::Store {
+                    address,
+                    src,
+                    volatile: false,
+                } if space[address] >= usize::from(f.values[src].size) => {
+                    stores.insert((f.name.as_str(), at));
+                }
+                _ => {}
+            }
+        }
+    }
+    stores
+}
+
 /// Propagate the intersection of *all* private call sites in caller-first
 /// order. A missing call site (unreachable code or exhausted CFG budget)
 /// leaves its callee pending, so no partial set of callers can justify it.
 /// Contextual clobber summaries never publish their own access proofs.
 pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTreeSet<ValueId>> {
     let mut summaries = call_summaries(program, frames);
+    summaries.bss_stores = fixed_bss_stores(program, frames);
     let names = summaries.names.clone();
     let mut pending = vec![0usize; frames.len()];
     for inst in program.functions.iter().flat_map(|f| &f.instructions) {
@@ -698,6 +771,74 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
                 "{effect}"
             );
         }
+    }
+
+    #[test]
+    fn indexed_bss_stores_preserve_only_the_frame_across_calls() {
+        // data and other each occupy 64 bytes. The caller bounds n, but
+        // leaf only knows its mask, which covers both objects together.
+        for (store, fits) in [
+            ("data[n & 127u] = n;", true),
+            ("data[n] = n;", false),
+            ("other[n & 127u] = n;", false),
+            ("data[(n & 127u) + 1u] = n;", false),
+            ("data[(n & 127u) - 1u] = n;", false),
+            ("*(uint16_t *)(data + (n & 127u)) = n;", false),
+            ("*(volatile uint8_t *)(data + (n & 127u)) = n;", false),
+        ] {
+            let program = with_helpers(
+                &format!("static void leaf(uint8_t *q,uint8_t n){{ {store} q[1]=n; }}"),
+                "if(n > 0u && n < 63u) leaf(p,n);",
+            );
+            assert_eq!(
+                bounded_offsets(&program, "leaf").contains(&1),
+                fits,
+                "{store}"
+            );
+            assert_eq!(
+                bounded_offsets(&program, "touch").contains(&3),
+                fits,
+                "{store}"
+            );
+            // The separate proof used to defer loads stays object-local.
+            assert!(!flags(&program).last().unwrap(), "{store}");
+        }
+    }
+
+    #[test]
+    fn only_fixed_bss_contributes_to_the_guaranteed_span() {
+        let original = with_helpers(
+            "static void leaf(uint8_t n){ data[n & 127u] = n; }",
+            "if(n < 64u) leaf(n);",
+        );
+        let mut frames = super::super::frames(&original).unwrap();
+        assert_eq!(fixed_bss_stores(&original, &frames).len(), 1);
+        for id in [0, 1] {
+            for placement in ["optional", "initialized", "readonly", "relocated", "short"] {
+                let mut program = original.clone();
+                let object = &mut program.objects[id];
+                match placement {
+                    "optional" => object.placement = ObjectPlacement::ZeroPage,
+                    "initialized" => object.data[0] = 1,
+                    "readonly" => object.read_only = true,
+                    "relocated" => object.relocations.push(Relocation {
+                        offset: 0,
+                        symbol: "data".into(),
+                        addend: 0,
+                    }),
+                    _ => object.data.truncate(63),
+                }
+                let layout = super::super::frames(&program).unwrap();
+                assert!(
+                    fixed_bss_stores(&program, &layout).is_empty(),
+                    "{id} {placement}"
+                );
+            }
+        }
+        for frame in &mut frames {
+            frame.operand_maxima.clear();
+        }
+        assert!(fixed_bss_stores(&original, &frames).is_empty());
     }
 
     #[test]

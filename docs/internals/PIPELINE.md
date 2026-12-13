@@ -276,6 +276,27 @@ live until the memory access. A nonvolatile load can use its original storage
 directly only when no intervening write, call or control-flow edge changes the
 snapshot. Multi-byte load/store overlap keeps an explicit saved value.
 
+### Near pointers on the 65816
+
+The 65816 can carry an index into the next data bank. An ordinary cc8b
+pointer wraps at `$FFFF` in bank zero. To use `(base),Y` for a field, the
+compiler checks the entire access against the space available at every
+caller. If that proof fails, it computes the address with 16-bit arithmetic
+and advances a temporary pointer between bytes when necessary.
+
+An intervening store can invalidate this proof if it could overwrite the
+saved pointer. Consider a helper updating a 128-byte table with a byte
+index checked by its caller. The helper may only see the range 0 through
+255. If another 128 bytes of fixed BSS follow the table, the entire range
+is still clear of the compiler's call frames. The
+[bank analysis](../../compiler/src/targets/mos6502/backend/global_writes.rs)
+can then keep the pointer bounds through that store and the call. It checks
+the original address addition and the full write width. Padding and optional
+zero-page objects contribute no guaranteed space. The table keeps its
+declared size, and the C program must still keep its subscripts in bounds.
+
+### Indexed addressing and pointer reuse
+
 For absolute indexed object accesses, `AddressFacts` now also reads converged
 operand bounds at the exact pointer-add instruction. Guarded and counted-loop
 indices, including scaled struct offsets, can use the byte index when the full

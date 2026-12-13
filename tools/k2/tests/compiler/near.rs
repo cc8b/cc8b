@@ -1,0 +1,135 @@
+//! Exercise the same private helpers with and without a bounded set of callers.
+use super::Image;
+
+const SOURCE: &str = r#"
+#include <stdint.h>
+#include <cc8b.h>
+
+typedef struct {
+    uint16_t count, step;
+    uint8_t enabled, tag;
+} counter_t;
+/* Keep at least 128 bytes of BSS after samples. The callers bound the
+ * tag, but the helper sees a byte index into a 128-byte array. */
+uint8_t samples[128];
+counter_t counters[24];
+
+static void advance(counter_t *p, uint16_t delta) {
+    samples[p->tag] = (uint8_t)p->count;
+    if (p->enabled) {
+        p->step += delta;
+        p->count += p->step;
+    }
+}
+
+static uint16_t read_count(counter_t *p) {
+    if (p->enabled) return p->count;
+    return p->tag;
+}
+
+uint16_t advance_all(uint16_t delta, uint16_t total) {
+    uint8_t i;
+    for (i = 12u; i < 24u; ++i) {
+        counter_t *p = &counters[i];
+        if (p->tag >= 128u) continue;
+        advance(p, delta);
+        total += read_count(p);
+    }
+    return total;
+}
+
+uint16_t advance_one(counter_t *p, uint16_t delta) {
+    if (p->tag >= 128u) return 0u;
+    advance(p, delta);
+    return read_count(p);
+}
+"#;
+
+fn advance(record: &mut [u8], delta: u16) -> u16 {
+    if record[4] == 0 {
+        return record[5].into();
+    }
+    let step = u16::from_le_bytes([record[2], record[3]]).wrapping_add(delta);
+    let count = u16::from_le_bytes([record[0], record[1]]).wrapping_add(step);
+    record[..2].copy_from_slice(&count.to_le_bytes());
+    record[2..4].copy_from_slice(&step.to_le_bytes());
+    count
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn bounded_struct_loop_keeps_field_addresses_across_calls() {
+    // Only the array loop reaches the private helpers in this image.
+    for opt in ["-O0", "-O1"] {
+        let mut image = Image::compile_source(opt, &["advance_all"], SOURCE);
+        let all = image.routine("advance_all", 2, 2);
+        let start = image.symbols["counters"];
+        let mut records = [0u8; 24 * 6];
+        let mut samples = [0xa5u8; 128];
+        let first = image.symbols["samples"];
+        assert_eq!(first + samples.len(), start);
+        image.memory[first..first + samples.len()].copy_from_slice(&samples);
+        for (i, record) in records.chunks_exact_mut(6).enumerate() {
+            let n = i as u8;
+            record.copy_from_slice(&[0xe8 + n, n, n, 0xff, n & 1, 0x68 + n]);
+        }
+        // Process only the second half so that even -O0 fits the instruction
+        // limit. Skip its first record and use tag 127 on the last one.
+        records[12 * 6 + 5] = 128;
+        let range = start..start + records.len();
+        image.memory[range.clone()].copy_from_slice(&records);
+        let mut peak = (0, 0);
+        for delta in [1, 0xff, 0x8000, 0xffff] {
+            let mut total = 0xfffeu16;
+            for record in records.chunks_exact_mut(6).skip(12) {
+                if record[5] >= 128 {
+                    continue;
+                }
+                samples[usize::from(record[5])] = record[0];
+                total = total.wrapping_add(advance(record, delta));
+            }
+            assert_eq!(all.run(&mut image, delta.into(), 0xfffe), u32::from(total));
+            assert_eq!(image.memory[range.clone()], records, "{opt} {delta:#x}");
+            assert_eq!(image.memory[first..first + samples.len()], samples);
+            assert!(image.accesses.is_empty());
+            peak.0 = peak.0.max(image.cost.0);
+            peak.1 = peak.1.max(image.cost.1);
+        }
+        println!(
+            "{opt} bounded struct loop (bytes, peak instructions, peak clocks) {:?}",
+            (image.code.len(), peak.0, peak.1)
+        );
+        if opt == "-O1" {
+            // Rebuilding the pointer for each field used 409 bytes and
+            // 5,445 clocks. Require a win without prescribing opcodes.
+            assert!(image.code.len() < 409 && peak.1 < 5445);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn mixed_callers_wrap_struct_fields_in_bank_zero() {
+    // The second caller can supply any near address. Sweep the boundary
+    // through both words and the trailing bytes. Image rejects bank-one I/O.
+    for opt in ["-O0", "-O1"] {
+        let mut image = Image::compile_source(opt, &["advance_one", "advance_all"], SOURCE);
+        let one = image.routine("advance_one", 2, 2);
+        for base in 0xfffau16..=0xffff {
+            let address = |i: usize| usize::from(base.wrapping_add(i as u16));
+            for enabled in [0, 1] {
+                let mut record = [0xff, 0xfe, 0xf1, 0x3c, enabled, 0x75];
+                for (i, &byte) in record.iter().enumerate() {
+                    image.memory[address(i)] = byte;
+                }
+                let sample = image.symbols["samples"] + 0x75;
+                image.memory[sample] = 0;
+                let result = advance(&mut record, 0x321);
+                assert_eq!(one.run(&mut image, base.into(), 0x321), u32::from(result));
+                assert_eq!(image.memory[sample], 0xff);
+                let actual = std::array::from_fn(|i| image.memory[address(i)]);
+                assert_eq!(record, actual, "{opt} {base:#x} enabled={enabled}");
+            }
+        }
+    }
+}

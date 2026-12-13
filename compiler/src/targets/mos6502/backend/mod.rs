@@ -937,6 +937,17 @@ fn emit_selected(
     }
     Ok(baseline)
 }
+// Keep the bank-safety proof and the emitted segment order in agreement.
+fn object_segment(object: &Object) -> &'static str {
+    if object.read_only {
+        "RODATA"
+    } else if object.relocations.is_empty() && object.data.iter().all(|&b| b == 0) {
+        "BSS"
+    } else {
+        "DATA"
+    }
+}
+
 // Only explicitly marked mutable zero objects compete for zero page. A
 // custom linker with less scratch can omit CC8B_ZP_GLOBALS. Its normal BSS
 // clear then covers these objects as well. No data image is emitted either way.
@@ -944,13 +955,7 @@ fn emit_objects(out: &mut String, program: &Program) -> Result<usize, String> {
     let mut zp_used = 21; // private registers through __eb_sign
     for object in &program.objects {
         object.validate_placement()?;
-        let segment = if object.read_only {
-            "RODATA"
-        } else if object.relocations.is_empty() && object.data.iter().all(|&b| b == 0) {
-            "BSS"
-        } else {
-            "DATA"
-        };
+        let segment = object_segment(object);
         writeln!(out, ".segment \"{segment}\"").unwrap();
         if object.placement == ObjectPlacement::ZeroPage {
             let alignment = usize::from(object.alignment).max(1);
