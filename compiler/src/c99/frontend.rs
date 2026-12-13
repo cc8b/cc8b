@@ -7,6 +7,9 @@ use std::collections::HashMap;
 mod lower;
 mod syntax;
 
+const PEEK_FAR: &str = "__cc8b_peek_far";
+const POKE_FAR: &str = "__cc8b_poke_far";
+
 type Ty = usize;
 const VOID: Ty = 0;
 const U8: Ty = 1;

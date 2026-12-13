@@ -303,6 +303,8 @@ impl Context<'_> {
                 }
             }
             Inst::Vram { .. }
+            | Inst::FarLoad { .. }
+            | Inst::FarStore { .. }
             | Inst::Fill { .. }
             | Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. } => {

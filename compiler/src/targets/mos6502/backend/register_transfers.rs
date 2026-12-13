@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 fn direct(effect: &LineEffects) -> bool {
     // LDX/Y and STX/Y cannot use the same indexed or indirect modes as A.
-    !effect.operand.contains(',') && !effect.operand.starts_with('(')
+    !effect.barrier && !effect.operand.contains(',') && !effect.operand.starts_with('(')
 }
 
 fn round_trip(first: &LineEffects, last: &LineEffects) -> bool {

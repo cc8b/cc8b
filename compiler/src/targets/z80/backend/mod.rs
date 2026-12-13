@@ -2329,6 +2329,12 @@ impl Emitter<'_> {
                 Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
                 Inst::Load { dst, address, .. } => self.load(*dst, *address),
                 Inst::Store { address, src, .. } => self.store(*address, *src),
+                Inst::FarLoad { .. } | Inst::FarStore { .. } => {
+                    return Err(
+                        "far memory requires --target 65816 or CC8B_FAR_MAPPED with eb_far_bank"
+                            .into(),
+                    );
+                }
                 Inst::Vram { .. } => {
                     return Err(
                         "CC8B_VIDEO_X16 needs the 6502 target; on Z80 supply eb_vram_bank instead"

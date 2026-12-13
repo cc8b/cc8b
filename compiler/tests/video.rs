@@ -1,5 +1,6 @@
 //! The C interface names a destination in video memory. Verify the mapped
 //! implementation independently of the register trace on the X16 adapter.
+//! Reuse the mapped-memory harness for CPU data banks on hosts and 8-bit CPUs.
 mod support;
 mod z80_support;
 
@@ -81,11 +82,50 @@ fn field(file: &Path, name: &str) -> u16 {
 
 #[test]
 fn mapped_adapter_runs_the_same_calls_on_both_cpus_and_hosts() {
-    let dir = std::env::temp_dir().join(format!("cc8b-video-map-{}", std::process::id()));
+    check_mapping("video", &format!("{PROGRAM}\n{MAPPED}"));
+}
+
+#[test]
+fn mapped_cpu_memory_selects_every_bank_once_per_access() {
+    check_mapping(
+        "far",
+        r#"
+#include <stdint.h>
+#define CC8B_FAR_MAPPED
+#include <cc8b.h>
+
+volatile uint8_t pages[2][258];
+uint8_t selections;
+volatile uint8_t *eb_far_bank(uint8_t bank) {
+    ++selections;
+    return pages[bank == 0xffu];
+}
+
+uint8_t check(void) {
+    uint8_t page = 0xfeu, value = 0x34u;
+    uint16_t offset = 256u;
+    selections = 0u;
+    eb_poke_far(page++, offset++, value++);
+    eb_poke_far(page, 256u, value);
+    if (offset != 257u || value != 0x35u || page != 0xffu) return 1u;
+    if (eb_peek_far(0xfeu, 256u) != 0x34u) return 2u;
+    if (eb_peek_far(0xffu, 256u) != 0x35u) return 3u;
+    (void)eb_peek_far(0xffu, 256u);
+    if (selections != 5u) return 4u;
+    return 0u;
+}
+#ifndef __EIGHTBIT__
+int main(void) { return check(); }
+#endif
+"#,
+    );
+}
+
+fn check_mapping(adapter: &str, source: &str) {
+    let dir = std::env::temp_dir().join(format!("cc8b-{adapter}-map-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let source = format!("{PROGRAM}\n{MAPPED}");
     let c = dir.join("mapped.c");
-    fs::write(&c, &source).unwrap();
+    fs::write(&c, source).unwrap();
     for cc in support::host_compilers() {
         let exe = dir.join("mapped");
         assert!(Command::new(cc)
@@ -107,7 +147,7 @@ fn mapped_adapter_runs_the_same_calls_on_both_cpus_and_hosts() {
         assert!(Command::new(&exe).status().unwrap().success());
     }
     for opt in [true, false] {
-        let program = c99::compile(&source, &[], &["check".into()], opt).unwrap();
+        let program = c99::compile(source, &[], &["check".into()], opt).unwrap();
         for is_z80 in [true, false] {
             let file = dir.join("mapped.bin");
             if is_z80 {

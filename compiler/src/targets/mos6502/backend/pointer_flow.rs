@@ -193,7 +193,10 @@ pub(super) fn optimize(
     if function.instructions.iter().any(|inst| {
         matches!(
             inst,
-            Inst::Load { volatile: true, .. } | Inst::Store { volatile: true, .. }
+            Inst::Load { volatile: true, .. }
+                | Inst::Store { volatile: true, .. }
+                | Inst::FarLoad { .. }
+                | Inst::FarStore { .. }
         )
     }) {
         return output;

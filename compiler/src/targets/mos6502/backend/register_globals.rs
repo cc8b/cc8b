@@ -30,14 +30,18 @@ pub(super) struct Output {
 /// functions. This also covers deferred Known::Storage operands, which can
 /// originate only from ordinary IR loads. Do not apply this to arbitrary asm.
 pub(super) fn annotate(source: &str, function: &Function) -> String {
-    let ordinary_loads = !function
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst, Inst::Load { volatile: true, .. }));
-    let ordinary_stores = !function
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst, Inst::Store { volatile: true, .. }));
+    let ordinary_loads = !function.instructions.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Load { volatile: true, .. } | Inst::FarLoad { .. }
+        )
+    });
+    let ordinary_stores = !function.instructions.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Store { volatile: true, .. } | Inst::FarStore { .. }
+        )
+    });
     let mut output = String::with_capacity(source.len());
     for line in source.lines() {
         let marker = if !line.contains(';') {

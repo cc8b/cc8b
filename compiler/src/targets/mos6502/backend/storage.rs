@@ -193,6 +193,8 @@ pub(super) fn load(
                 }
             }
             Inst::Vram { .. }
+            | Inst::FarLoad { .. }
+            | Inst::FarStore { .. }
             | Inst::Fill { .. }
             | Inst::Call { .. }
             | Inst::Label(_)

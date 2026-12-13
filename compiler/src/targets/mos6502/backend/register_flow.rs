@@ -47,7 +47,13 @@ pub(super) fn eligible_bytes(
     // A cast can access an ordinary declaration through a volatile pointer.
     // Qualifying only the declaration would miss that observable access path.
     for inst in &function.instructions {
-        if let Inst::Load {
+        if let Inst::FarLoad {
+            offset: address, ..
+        }
+        | Inst::FarStore {
+            offset: address, ..
+        }
+        | Inst::Load {
             address,
             volatile: true,
             ..

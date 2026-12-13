@@ -140,6 +140,16 @@ fn branch(op: Opcode) -> bool {
     matches!(op, Bcc | Bcs | Beq | Bne | Bmi | Bpl | Bvc | Bvs)
 }
 
+/// Accept only the two long forms emitted by the 65816 backend. Direct-page indirect long has
+/// a one-byte operand even though the referenced pointer is three bytes.
+pub(crate) fn long_access_bytes(arg: &str) -> Option<usize> {
+    if arg == "[__eb_a]" {
+        return Some(2);
+    }
+    let digits = arg.strip_prefix("f:$")?;
+    (digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_hexdigit())).then_some(4)
+}
+
 /// Convert just the addressing shape needed by machine::Instruction::effects.
 /// X-indexed symbolic forms are not yet represented in the shared Operand
 /// enum; their base effect is identical and the X read is added explicitly.
@@ -173,6 +183,16 @@ fn operand(op: Opcode, text: &str) -> Option<(Operand, StateSet, bool)> {
         // Taking a compiler-storage address can expose a deferred store.
         let escape = value.contains("__eb_frames") || value.contains("__value");
         return Some((Operand::Immediate(0), StateSet::EMPTY, escape));
+    }
+    // The 65816 byte-width long modes have the same CPU register
+    // effects as absolute LDA/STA. Keep a memory barrier for the device
+    // and the three-byte scratch pointer used by indirect long.
+    if matches!(op, Lda | Sta) && long_access_bytes(text).is_some() {
+        return Some((
+            Operand::AbsoluteLabel(text.into(), 0),
+            StateSet::EMPTY,
+            true,
+        ));
     }
     if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix("),y")) {
         return expression(inner).then_some((Operand::IndirectY(0), StateSet::EMPTY, true));

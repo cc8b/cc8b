@@ -11,6 +11,7 @@ pub(crate) fn destination(inst: &Inst) -> Option<ValueId> {
         | Inst::Copy { dst, .. }
         | Inst::Cast { dst, .. }
         | Inst::Load { dst, .. }
+        | Inst::FarLoad { dst, .. }
         | Inst::Unary { dst, .. }
         | Inst::Rotate { dst, .. }
         | Inst::Binary { dst, .. }
@@ -29,6 +30,8 @@ pub(crate) fn uses(inst: &Inst) -> Vec<ValueId> {
         | Inst::Rotate { src, .. } => vec![*src],
         Inst::Load { address, .. } => vec![*address],
         Inst::Store { address, src, .. } => vec![*address, *src],
+        Inst::FarLoad { bank, offset, .. } => vec![*bank, *offset],
+        Inst::FarStore { bank, offset, src } => vec![*bank, *offset, *src],
         Inst::Fill {
             address,
             value,
@@ -222,6 +225,25 @@ pub fn verify(program: &Program) -> Result<(), String> {
                     if ty(*address) != ValueType::WORD =>
                 {
                     return Err(error("memory address must be unsigned 16-bit"))
+                }
+                Inst::FarLoad {
+                    bank,
+                    offset,
+                    dst: byte,
+                }
+                | Inst::FarStore {
+                    bank,
+                    offset,
+                    src: byte,
+                } => {
+                    if ty(*bank) != ValueType::BYTE
+                        || ty(*offset) != ValueType::WORD
+                        || ty(*byte) != ValueType::BYTE
+                    {
+                        return Err(error(
+                            "far memory requires an unsigned byte bank, word offset and byte value",
+                        ));
+                    }
                 }
                 Inst::Vram { args, fill } => {
                     let byte = ValueType::BYTE;

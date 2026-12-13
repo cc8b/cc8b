@@ -376,6 +376,8 @@ fn barrier(inst: &Inst) -> bool {
         inst,
         Inst::Store { .. }
             | Inst::Vram { .. }
+            | Inst::FarLoad { .. }
+            | Inst::FarStore { .. }
             | Inst::Fill { .. }
             | Inst::Call { .. }
             | Inst::Label(_)
@@ -643,8 +645,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
             roots: vec!["entry".into()],
         };
         let bounds =
-            crate::c99::range::unsigned_operand_maxima(&program.functions[0], &program)
-                .unwrap();
+            crate::c99::range::unsigned_operand_maxima(&program.functions[0], &program).unwrap();
         assert_eq!(bounds[2][1], Some(3));
         assert!(!matches!(
             &known_values(&program.functions[0], &program)[2],

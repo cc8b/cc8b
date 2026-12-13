@@ -1,5 +1,7 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
 use crate::c99::ir::*;
+use crate::c99::verify::destination;
+use crate::targets::w65816::far;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 mod abi;
@@ -40,6 +42,7 @@ pub use selection::image_stats;
 // the shared ABI, expression parser, size model and live-out facts.
 pub(in crate::targets) use abi::{call_inputs, return_live};
 pub(in crate::targets) use outline::expression as parse_operand;
+pub(in crate::targets) use register_liveness::long_access_bytes;
 pub(in crate::targets) use selection::{instruction_bytes, measure};
 
 pub(in crate::targets) fn live_after(
@@ -89,49 +92,15 @@ struct Frame {
 fn align(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
-fn destination(inst: &Inst) -> Option<ValueId> {
-    match inst {
-        Inst::Const { dst, .. }
-        | Inst::Address { dst, .. }
-        | Inst::Copy { dst, .. }
-        | Inst::Cast { dst, .. }
-        | Inst::Load { dst, .. }
-        | Inst::Unary { dst, .. }
-        | Inst::Rotate { dst, .. }
-        | Inst::Binary { dst, .. }
-        | Inst::WideningMul { dst, .. }
-        | Inst::BcdAdd { dst, .. } => Some(*dst),
-        Inst::Call { dst, .. } => *dst,
-        _ => None,
-    }
-}
+// Code generation also needs storage for address-taken values, even
+// where taking the address does not read the stored bytes.
 fn operands(inst: &Inst) -> Vec<ValueId> {
     match inst {
         Inst::Address {
             address: Address::Value(v),
             ..
         } => vec![*v],
-        Inst::Copy { src, .. }
-        | Inst::Cast { src, .. }
-        | Inst::Unary { src, .. }
-        | Inst::Rotate { src, .. } => vec![*src],
-        Inst::Load { address, .. } => vec![*address],
-        Inst::Store { address, src, .. } => vec![*address, *src],
-        Inst::Fill {
-            address,
-            value,
-            count,
-        } => vec![*address, *value, *count],
-        Inst::Binary { lhs, rhs, .. }
-        | Inst::WideningMul { lhs, rhs, .. }
-        | Inst::BcdAdd { lhs, rhs, .. } => vec![*lhs, *rhs],
-        Inst::Branch { condition, .. }
-        | Inst::Contract { condition, .. }
-        | Inst::Guard { condition, .. } => vec![*condition],
-        Inst::Vram { args, .. } => args.to_vec(),
-        Inst::Call { args, .. } => args.clone(),
-        Inst::Return(Some(v)) => vec![*v],
-        _ => vec![],
+        _ => crate::c99::verify::uses(inst),
     }
 }
 fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
@@ -345,6 +314,8 @@ fn known_values_with_global_stores(
                                         matches!(
                                             inst,
                                             Inst::Vram { .. }
+                                                | Inst::FarLoad { .. }
+                                                | Inst::FarStore { .. }
                                                 | Inst::Fill { .. }
                                                 | Inst::Call { .. }
                                                 | Inst::Label(_)
@@ -763,6 +734,9 @@ fn emit_selected(
     for function in &program.functions {
         for inst in &function.instructions {
             match inst {
+                Inst::FarLoad { .. } | Inst::FarStore { .. } if cpu != MosCpu::W65C816 => {
+                    return Err(format!("{}: far memory requires --target 65816 or CC8B_FAR_MAPPED with eb_far_bank", function.name));
+                }
                 Inst::Contract { site, .. } => return Err(format!(
                     "{}: unresolved contract site {site}; run contract analysis before native emission",
                     function.name
@@ -1476,6 +1450,15 @@ impl Emitter<'_> {
             }
         }
     }
+    fn far_operand(&mut self, bank: ValueId, offset: ValueId) -> String {
+        let address = [
+            self.byte(offset, 0),
+            self.byte(offset, 1),
+            self.byte(bank, 0),
+        ];
+        far::operand(address, |op, arg| self.line(op, arg))
+    }
+
     fn load(&mut self, dst: ValueId, address: ValueId) {
         let size = self.ty(dst).size;
         if let Some((base, index)) = self.absolute_index(address) {
@@ -1857,6 +1840,28 @@ impl Emitter<'_> {
                 Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
                 Inst::Load { dst, address, .. } => self.load(*dst, *address),
                 Inst::Store { address, src, .. } => self.store(*address, *src),
+                // A constant zero bank uses the normal near modes, including
+                // direct-page pointers. Each IR operation still touches one byte.
+                Inst::FarLoad { dst, bank, offset }
+                    if matches!(self.frame.known[*bank], Some(Known::Constant(0))) =>
+                {
+                    self.load(*dst, *offset);
+                }
+                Inst::FarStore { bank, offset, src }
+                    if matches!(self.frame.known[*bank], Some(Known::Constant(0))) =>
+                {
+                    self.store(*offset, *src);
+                }
+                Inst::FarLoad { dst, bank, offset } => {
+                    let operand = self.far_operand(*bank, *offset);
+                    self.line("lda", operand);
+                    self.line("sta", self.slot(*dst, 0));
+                }
+                Inst::FarStore { bank, offset, src } => {
+                    let operand = self.far_operand(*bank, *offset);
+                    self.line("lda", self.byte(*src, 0));
+                    self.line("sta", operand);
+                }
                 Inst::Vram { args, fill } => self.video_write(*args, *fill),
                 Inst::Fill {
                     address,

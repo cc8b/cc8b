@@ -21,6 +21,30 @@
 #endif
 #define CC8B_ZP CC8B_HOT
 
+/* Access one byte of banked CPU memory. Ordinary C pointers stay near.
+ * A bank is 64 KiB. The offset wraps within the selected bank.
+ * On a host, supply eb_far_bank() for the banks your program uses.
+ * Define CC8B_FAR_MAPPED for a target that selects a window in software.
+ */
+#if defined(__EIGHTBIT__) && !defined(CC8B_FAR_MAPPED)
+uint8_t __cc8b_peek_far(uint8_t bank, uint16_t offset);
+void __cc8b_poke_far(uint8_t bank, uint16_t offset, uint8_t value);
+#define eb_peek_far __cc8b_peek_far
+#define eb_poke_far __cc8b_poke_far
+#else
+volatile uint8_t *eb_far_bank(uint8_t bank);
+
+static inline uint8_t eb_peek_far(uint8_t bank, uint16_t offset)
+{
+    return eb_far_bank(bank)[offset];
+}
+
+static inline void eb_poke_far(uint8_t bank, uint16_t offset, uint8_t value)
+{
+    eb_far_bank(bank)[offset] = value;
+}
+#endif
+
 /* Packed-decimal addition, with no caller-visible carry or flag state.
  * Each byte follows Z80 ADD/ADC then DAA, even for nondecimal nibbles.
  * Valid BCD operands add modulo 100, 10000, 1000000 or 100000000.

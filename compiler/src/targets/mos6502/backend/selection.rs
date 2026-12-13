@@ -329,6 +329,11 @@ pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
     if operand.is_empty() || operand == "a" && matches!(op, "asl" | "lsr" | "rol" | "ror") {
         return Some(1);
     }
+    if matches!(op, "lda" | "sta") {
+        if let Some(bytes) = long_access_bytes(operand) {
+            return Some(bytes);
+        }
+    }
     if operand.starts_with('#') || operand.starts_with('(') {
         return Some(2);
     }

@@ -352,13 +352,20 @@ fn forward_locals(function: &mut Function) {
             }
             Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. }
+            | Inst::FarLoad { .. }
+            | Inst::FarStore { .. }
             | Inst::Vram { .. }
             | Inst::Fill { .. } => saved.clear(),
             _ => {}
         }
         if matches!(
             inst,
-            Inst::Store { .. } | Inst::Call { .. } | Inst::Vram { .. } | Inst::Fill { .. }
+            Inst::Store { .. }
+                | Inst::Call { .. }
+                | Inst::FarLoad { .. }
+                | Inst::FarStore { .. }
+                | Inst::Vram { .. }
+                | Inst::Fill { .. }
         ) {
             for value in &escaped {
                 addresses[*value] = None;
@@ -420,6 +427,15 @@ fn forward_copies(function: &mut Function) {
             | Inst::Unary { src, .. }
             | Inst::Rotate { src, .. } => rewrite(src),
             Inst::Load { address, .. } => rewrite(address),
+            Inst::FarLoad { bank, offset, .. } => {
+                rewrite(bank);
+                rewrite(offset);
+            }
+            Inst::FarStore { bank, offset, src } => {
+                rewrite(bank);
+                rewrite(offset);
+                rewrite(src);
+            }
             Inst::Fill {
                 address,
                 value,
@@ -509,6 +525,8 @@ fn fold_block_locals(function: &mut Function) {
             Inst::Call { .. }
                 | Inst::Load { .. }
                 | Inst::Store { .. }
+                | Inst::FarLoad { .. }
+                | Inst::FarStore { .. }
                 | Inst::Vram { .. }
                 | Inst::Fill { .. }
         ) {
@@ -874,6 +892,16 @@ fn compact(function: &mut Function) {
             Inst::Load { dst, address, .. } => {
                 *dst = value_map[*dst];
                 *address = value_map[*address];
+            }
+            Inst::FarLoad { dst, bank, offset }
+            | Inst::FarStore {
+                src: dst,
+                bank,
+                offset,
+            } => {
+                *dst = value_map[*dst];
+                *bank = value_map[*bank];
+                *offset = value_map[*offset];
             }
             Inst::Store { address, src, .. } => {
                 *address = value_map[*address];

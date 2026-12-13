@@ -316,10 +316,14 @@ impl Parser {
                 "typedef" => typedef = true,
                 prefix @ ("__cc8b_zp" | "__cc8b_bss") => {
                     if !file_scope {
-                        return Err(self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS require a file-scope object"));
+                        return Err(
+                            self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS require a file-scope object")
+                        );
                     }
                     if placement != ir::ObjectPlacement::Default {
-                        return Err(self.err("duplicate or conflicting CC8B_HOT/CC8B_ZP/CC8B_BSS prefixes"));
+                        return Err(
+                            self.err("duplicate or conflicting CC8B_HOT/CC8B_ZP/CC8B_BSS prefixes")
+                        );
                     }
                     placement = if prefix == "__cc8b_zp" {
                         ir::ObjectPlacement::ZeroPage
@@ -622,9 +626,33 @@ impl Parser {
         }
         loop {
             let (name, mut ty, params) = self.declarator(base, false)?;
+            // Validate each prototype before declarations with the same
+            // name are merged. A later declaration cannot change the ABI.
+            if matches!(name.as_str(), PEEK_FAR | POKE_FAR) {
+                let int = |t: Ty, expected: Ty| {
+                    matches!(self.types.0[t].kind, Kind::Integer { boolean: false, .. })
+                        && self.types.value(t) == self.types.value(expected)
+                };
+                let valid = match (name.as_str(), params.as_deref()) {
+                    (PEEK_FAR, Some([bank, offset])) => {
+                        int(ty, U8) && int(bank.ty, U8) && int(offset.ty, U16)
+                    }
+                    (POKE_FAR, Some([bank, offset, value])) => {
+                        ty == VOID && int(bank.ty, U8) && int(offset.ty, U16) && int(value.ty, U8)
+                    }
+                    _ => false,
+                };
+                if !valid || typedef || self.peek() != ";" {
+                    return Err(self.err(format!(
+                        "'{name}' is a reserved far-memory intrinsic with a fixed signature"
+                    )));
+                }
+            }
             if let Some(params) = params {
                 if placed {
-                    return Err(self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS cannot be applied to functions"));
+                    return Err(
+                        self.err("CC8B_HOT, CC8B_ZP and CC8B_BSS cannot be applied to functions")
+                    );
                 }
                 let body = if self.peek() == "{" {
                     Some(self.statement()?)

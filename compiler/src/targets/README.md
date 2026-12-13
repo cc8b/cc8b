@@ -8,7 +8,7 @@ does not imply support for the others.
 | Target | C compilation | Assembly and disassembly | Linking |
 | --- | --- | --- | --- |
 | [NMOS 6502](mos6502/mod.rs) | [Scalar kernels](mos6502/kernel/mod.rs) and [whole programs](mos6502/backend/mod.rs) | [as8b](mos6502/assemble.rs) and [da8b](mos6502/disassemble.rs) | [ca65 and ld65](mos6502/link.rs) |
-| [W65C816](w65816/mod.rs) | Whole programs using the shared MOS allocator, bank-zero pointer checks and native instruction selection | ca65 accepts the compiler output. as8b and da8b lack a 65816 mode. | [MOS flat linker](mos6502/link.rs) |
+| [W65C816](w65816/mod.rs) | Whole programs using the shared MOS allocator, near pointers and [24-bit data access](w65816/far.rs) | ca65 accepts the compiler output. as8b and da8b lack a 65816 mode. | [MOS flat linker](mos6502/link.rs) |
 | [Z80](z80/mod.rs) | [Whole programs](z80/backend/mod.rs) | [as8b](z80/assemble.rs) and [da8b](z80/disassemble.rs) | [Pasmo](z80/link.rs) |
 
 The [6502 machine model](mos6502/machine/mod.rs) describes instruction

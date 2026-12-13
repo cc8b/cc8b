@@ -1,9 +1,11 @@
-//! Native W65C816 instruction selection for a single 64 KiB bank.
+//! Native W65C816 instruction selection with near pointers and explicit far data.
 //!
 //! Share the frontend, static frames, register allocation and outlining
 //! with the 6502. Select the final widths only once those passes are done.
 //! Every label, call and return sees M=X=1. PBR, DBR and D are zero.
 //! E must be clear before the first call. Entry remains the loader's job.
+pub(in crate::targets) mod far;
+
 use super::mos6502::backend::{self, EmitOptions, MosCpu};
 use crate::c99::ir::Program;
 use crate::machine::StateSet as S;
@@ -202,6 +204,13 @@ fn select(
     if lines.is_empty() {
         return;
     }
+    let filtered;
+    let lines = if private_storage {
+        filtered = far::reuse_pointer(lines, offsets);
+        filtered.as_ref()
+    } else {
+        lines
+    };
     // Analyze the byte-width graph once. Each substitution preserves
     // all live state, and no substitution crosses a control boundary.
     let live = backend::live_after(lines, inputs, returns);
@@ -263,6 +272,7 @@ fn select(
             [("lda", zero), ("sta", dst), ..]
                 if byte(zero) == Some(0)
                     && !dst.starts_with('(')
+                    && backend::long_access_bytes(dst).is_none()
                     && !dst.contains(',')
                     && dead(2, S::A | S::Z | S::N) =>
             {

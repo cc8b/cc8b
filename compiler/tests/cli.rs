@@ -1080,3 +1080,49 @@ uint8_t tick(uint8_t value) { return value + 1u; }
     expect_success(&baseline);
     assert!(!text(&baseline.stderr).contains("65816 profile:"));
 }
+
+#[test]
+fn far_access_is_explicit_and_never_silently_truncates_the_bank() {
+    let dir = Workspace::new();
+    let source = r#"
+#include <cc8b.h>
+void write_zero(uint8_t bank, uint16_t offset) {
+    eb_poke_far(0x20u, 0xc000u, 0u);
+    eb_poke_far(bank, offset, 0u);
+}
+void near_only(void) { *(volatile uint8_t *)0xc000u = 0u; }
+"#;
+    for cpu in ["6502", "z80"] {
+        let output = dir.run(&["--whole-program", "-t", cpu, "-", "-"], Some(source));
+        assert!(!output.status.success());
+        assert!(
+            text(&output.stderr).contains("CC8B_FAR_MAPPED"),
+            "{}",
+            text(&output.stderr)
+        );
+        // Unreachable routines must impose no requirement on the target.
+        let near = dir.run(
+            &[
+                "--whole-program",
+                "-t",
+                cpu,
+                "--entry",
+                "near_only",
+                "-",
+                "-",
+            ],
+            Some(source),
+        );
+        expect_success(&near);
+        assert!(!text(&near.stdout).contains("write_zero"));
+    }
+    let output = dir.run(
+        &["-t", "65816", "--entry", "write_zero", "-", "-"],
+        Some(source),
+    );
+    expect_success(&output);
+    let code = text(&output.stdout);
+    // STZ, STX and STY have no long forms.
+    assert!(code.contains("sta f:$20c000"), "{code}");
+    assert!(code.contains("sta [__eb_a]"), "{code}");
+}

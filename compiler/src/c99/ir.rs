@@ -149,6 +149,19 @@ pub enum Inst {
         src: ValueId,
         volatile: bool,
     },
+    /// Volatile byte access to (bank << 16) | offset. The bank may be
+    /// zero, and device reads can have side effects even if dst is unused.
+    FarLoad {
+        dst: ValueId,
+        bank: ValueId,
+        offset: ValueId,
+    },
+    /// Volatile byte write with the same bank-zero aliasing as FarLoad.
+    FarStore {
+        bank: ValueId,
+        offset: ValueId,
+        src: ValueId,
+    },
     /// Consecutive video writes. Snapshot bank, offset, CPU source pointer
     /// (or repeated byte for a fill) and byte count before the first access.
     /// Zero count touches neither the device nor the source.

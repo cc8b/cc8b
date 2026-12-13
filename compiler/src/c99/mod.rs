@@ -83,6 +83,124 @@ pub fn compile_preprocessed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ir::{Inst, ValueType};
+
+    #[test]
+    fn far_memory_requires_the_reserved_signatures_even_after_a_header() {
+        for declaration in [
+            "uint8_t __cc8b_peek_far;",
+            "uint16_t __cc8b_peek_far(uint8_t, uint16_t);",
+            "uint8_t __cc8b_peek_far(int8_t, uint16_t);",
+            "uint8_t __cc8b_peek_far(uint8_t, uint8_t *);",
+            "uint8_t __cc8b_peek_far(uint8_t b, uint16_t p) { return b; }",
+            "uint8_t __cc8b_poke_far(uint8_t, uint16_t, uint8_t);",
+            "void __cc8b_poke_far(uint8_t, uint16_t, int8_t);",
+            "void __cc8b_poke_far(uint8_t, uint16_t);",
+            "void __cc8b_poke_far(uint8_t b, uint16_t p, uint8_t v) {}",
+        ] {
+            let source = format!("#include <cc8b.h>\n{declaration}\nvoid entry(void) {{}}");
+            let message = compile(&source, &[], &[], true).unwrap_err();
+            assert!(
+                message.contains("reserved far-memory intrinsic"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn far_memory_preserves_byte_transactions_and_full_offset_demand() {
+        let source = r#"
+            #include <cc8b.h>
+            void entry(uint8_t bank, uint16_t p) {
+                uint16_t offset = p + 0x1200u;
+                (void)eb_peek_far(bank, offset);
+                (void)eb_peek_far(bank, offset);
+                eb_poke_far(bank, offset, eb_peek_far(bank, offset));
+                eb_poke_far(bank, offset, 0x1ffu);
+            }
+        "#;
+        for optimize in [false, true] {
+            let program = compile(source, &[], &[], optimize).unwrap();
+            let f = &program.functions[0];
+            let mut effects = String::new();
+            for inst in &f.instructions {
+                let (bank, offset, value) = match *inst {
+                    Inst::FarLoad { dst, bank, offset } => {
+                        effects.push('R');
+                        (bank, offset, dst)
+                    }
+                    Inst::FarStore { bank, offset, src } => {
+                        effects.push('W');
+                        (bank, offset, src)
+                    }
+                    _ => continue,
+                };
+                assert_eq!(f.values[bank], ValueType::BYTE);
+                assert_eq!(f.values[offset], ValueType::WORD);
+                assert_eq!(f.values[value], ValueType::BYTE);
+                for id in [bank, offset, value] {
+                    let mut broken = program.clone();
+                    broken.functions[0].values[id].signed = true;
+                    assert!(verify::verify(&broken).is_err());
+                }
+            }
+            assert_eq!(effects, "RRRWW");
+        }
+    }
+
+    #[test]
+    fn far_memory_invalidates_bank_zero_facts_and_escaped_local_stores() {
+        for operation in [
+            "(void)eb_peek_far(0u, offset)",
+            "eb_poke_far(0u, offset, 9u)",
+        ] {
+            let source = format!(
+                "#include <cc8b.h>\nuint8_t value; void entry(uint16_t offset) {{\n\
+                 value = 7u; {operation}; /*@ prove(value == 7u); @*/ }}"
+            );
+            for optimize in [false, true] {
+                let message = compile(&source, &[], &[], optimize).unwrap_err();
+                assert!(message.contains("could not prove"), "{message}");
+            }
+        }
+        let source = "#include <cc8b.h>\nuint8_t entry(void) { uint8_t x = 7u;\n\
+                      eb_poke_far(0u, (uint16_t)&x, 9u); return x; }";
+        let program = compile(source, &[], &[], true).unwrap();
+        let code = &program.functions[0].instructions;
+        let write = code
+            .iter()
+            .position(|i| matches!(i, Inst::FarStore { .. }))
+            .unwrap();
+        assert!(code[..write]
+            .iter()
+            .any(|i| matches!(i, Inst::Store { .. })));
+        assert!(code[write + 1..]
+            .iter()
+            .any(|i| matches!(i, Inst::Load { .. })));
+    }
+
+    #[test]
+    fn far_memory_keeps_discarded_helper_reads_and_prevents_loop_replacement() {
+        let source = r#"
+            #include <cc8b.h>
+            static uint8_t read_status(void) { return eb_peek_far(1u, 2u); }
+            void entry(uint8_t *p, uint8_t n) {
+                (void)read_status();
+                while (n) { *p++ = 42u; (void)eb_peek_far(0u, 3u); --n; }
+            }
+        "#;
+        let program = compile(source, &[], &["entry".into()], true).unwrap();
+        let code = || program.functions.iter().flat_map(|f| &f.instructions);
+        assert_eq!(
+            code().filter(|i| matches!(i, Inst::FarLoad { .. })).count(),
+            2
+        );
+        assert!(!code().any(|i| matches!(i, Inst::Fill { .. })));
+        for f in &program.functions {
+            assert!(byte_loop::plans(&program, f).is_empty());
+        }
+    }
+
     #[test]
     fn bitfields_have_neither_independent_addresses_nor_sizeof() {
         for expression in ["sizeof(s.flag)", "sizeof(p->flag)", "&s.flag"] {

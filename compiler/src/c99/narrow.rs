@@ -153,6 +153,13 @@ pub(super) fn narrow(function: &mut Function) -> bool {
                     use_bytes(*count, 2);
                 }
                 Inst::Load { address, .. } => use_bytes(*address, 2),
+                Inst::FarLoad { bank, offset, .. } | Inst::FarStore { bank, offset, .. } => {
+                    use_bytes(*bank, 1);
+                    use_bytes(*offset, 2);
+                    if let Inst::FarStore { src, .. } = inst {
+                        use_bytes(*src, 1);
+                    }
+                }
                 Inst::Store { address, src, .. } => {
                     use_bytes(*address, 2);
                     use_bytes(*src, original[*src].size);

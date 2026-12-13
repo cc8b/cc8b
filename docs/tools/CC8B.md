@@ -363,12 +363,13 @@ The aliases `65c816` and `w65c816` select the same CPU. The frontend defines
 `__CC8B_65816__` as 1 and reads the `"65816"` section of an embedded profile.
 The link manifest identifies this target as `w65c816`.
 
-The first ABI uses **bank zero and 16-bit near pointers**. Enter in native
+The ABI uses **bank zero and 16-bit near pointers**. Enter in native
 mode with E clear, M and X set, decimal mode clear and the direct page,
 data bank and program bank all zero. Keep the stack in page one. Exported
 routines take static arguments and return through the result slots recorded
 in the manifest. Calls use `JSR` and `RTS`. The loader owns initialization.
-There are no far pointers or cross-bank calls.
+Use the explicit byte operations below for data in other banks. Ordinary
+C pointers, linked objects and function calls still stay in bank zero.
 
 The backend shares the 6502 allocator, then uses register and flag liveness
 to select `STZ`, `BRA`, accumulator increment and decrement, and unindexed
@@ -383,6 +384,45 @@ access stays in bounds. Volatile byte transfers remain ordered.
 Use `make test-k2` to execute generated code and compare its costs against
 handwritten routines. The [Wildbits K2 guide](../../tools/k2/README.md)
 covers startup and loading the linked output as a PGZ.
+
+### Banked CPU memory
+
+Pass an 8-bit bank and a 16-bit offset to the intrinsics in
+[`cc8b.h`](../../compiler/include/cc8b.h). The following routine copies
+a byte from address `$20:C242` to the same offset in bank `$40`.
+
+```c
+#include <stdint.h>
+#include <cc8b.h>
+
+void copy_byte(void)
+{
+    uint8_t cell = eb_peek_far(0x20u, 0xc242u);
+    eb_poke_far(0x40u, 0xc242u, cell);
+}
+```
+
+Each call makes one volatile byte access. A discarded read still happens.
+Incrementing a `uint16_t` offset past `$FFFF` wraps to zero in the same bank.
+Advance the bank explicitly to cross that boundary. The CPU has 24 address
+bits, but the board determines which addresses have memory behind them.
+
+With a constant address, the 65816 can use long `LDA` and `STA` directly.
+For a computed address, it builds a three-byte pointer in existing direct-page
+scratch space. Neither operation changes the data bank register. A constant
+bank of zero allows the ordinary near addressing modes.
+
+For GCC or Clang, implement `volatile uint8_t *eb_far_bank(uint8_t bank)` in
+the adapter. Return the base of the selected bank and ensure each offset
+is valid in that mapping. Map bank zero to the same storage as any near
+accesses to those bytes. The header allocates no backing memory.
+
+For a 6502 or Z80 with a banked window, define `CC8B_FAR_MAPPED` before
+including `cc8b.h` and supply the same function. It can switch a window
+and return its base. Limit offsets to the window's actual size. Without
+that binding, cc8b diagnoses a reachable far access on those targets.
+The [mapped adapter tests](../../compiler/tests/video.rs) cover both
+CPU backends and host compilers.
 
 ## Complete native programs
 

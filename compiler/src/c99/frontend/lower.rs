@@ -1130,7 +1130,19 @@ impl<'a> FunctionLower<'a> {
                 } else {
                     Some(self.temp(result))
                 };
-                if let Some(fill) = video_intrinsic(name) {
+                if name == PEEK_FAR {
+                    self.emit(Inst::FarLoad {
+                        dst: out.expect("validated far load result").id,
+                        bank: values[0],
+                        offset: values[1],
+                    });
+                } else if name == POKE_FAR {
+                    self.emit(Inst::FarStore {
+                        bank: values[0],
+                        offset: values[1],
+                        src: values[2],
+                    });
+                } else if let Some(fill) = video_intrinsic(name) {
                     self.emit(Inst::Vram {
                         args: values.try_into().expect("validated video signature"),
                         fill,
