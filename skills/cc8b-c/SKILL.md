@@ -44,8 +44,9 @@ interrupts and timing. Keep raw and annotated listings. Verify the raw bytes
 by assembling them again. Check intentional overlapping instructions and
 computed jumps before deciding routine boundaries.
 
-For a substantial translation, read [Parallel translation and testing](references/verification.md)
-before assigning work. Give independent routines to subagents in parallel.
+Read [Parallel translation and testing](references/verification.md) before
+assigning work. Use the [replay procedure](references/verification.md#verify-a-whole-port-with-deterministic-replays)
+for each integrated port. Give independent routines to subagents in parallel.
 Freeze their shared symbols and test interfaces first. Use a separate agent
 for the reference runner or independent tests when capacity permits. One
 integrator owns the final C file. Run and verify each increment before relying
@@ -59,7 +60,9 @@ on it. Keep other independent work moving while checks run.
   have a ninth bit. Cast at the original wrap point. Check integer promotions
   on both the 16-bit-int target and host. Avoid signed overflow, accidental
   sign extension and assumptions about pointer size.
-- Keep the shared core independent of the C library. Avoid `stdio.h`,
+- Include only `<stdint.h>` and the cc8b headers used by the core. Add
+  `<stddef.h>` when a standard definition such as `offsetof` is required.
+  Keep the shared core independent of the C runtime. Avoid `stdio.h`,
   `stdlib.h`, allocation, logging and POSIX calls. Put host diagnostics in
   the test harness. Use the appropriate cc8b headers for contracts, memory
   access or packed decimal arithmetic. Keep inline assembly out of portable
@@ -69,26 +72,184 @@ on it. Keep other independent work moving while checks run.
   `<cc8b_video.h>`. Keep device selection in the build and supply a mapped
   `eb_vram_bank` for host comparisons. Split runs at 255 bytes and bank
   boundaries. Check the [transfer contract](../../docs/tools/CC8B.md#video-memory-transfers).
-- Most persistent objects belong at file scope. Use `static` for private
-  state, `const` tables for immutable data and a clear reset path. For a
-  single device, prefer `advance(void)` accessing `phase` directly over
-  threading `state_t *s` through callers. Return a small value instead of
-  writing through a temporary output pointer. Group related fields in a
-  struct when it helps, then access the known instance by name.
-- Keep genuine indirection for runtime-selected buffers or multiple live
-  instances. For repeated records try byte indexes into parallel arrays.
-  If original routines use different fixed addresses or rules, give them
-  direct entry points. Share common arithmetic. Check whether inlining
-  already removes a pointer before duplicating code. Measure the callers too.
-- Aim for **under 256 bytes of hot globals**. Count frequently touched fields
-  separately from tables, bulk RAM and display or sound buffers. On 6502,
-  subtract platform, bank, interrupt and compiler reservations from zero page.
-  Check the actual linked addresses. Use generated offsets at assembly
-  boundaries. Host struct padding and bitfield order can differ.
-- Give locals short live ranges. Whole-program cc8b uses registers and static
-  slots that can overlap across disjoint calls. Avoid recursion and interrupt
-  reentry. Budget the hardware stack for calls, temporaries and interrupts.
-  Keep volatile traffic at hardware boundaries and preserve access order.
+
+## Arrange state by lifetime and access pattern
+
+Plan the layout **before dividing the port among agents**. Record who writes
+each field, how often it is read, when it resets and whether its address is
+observable. A correct core must work with all writable objects in ordinary
+RAM. Treat any fast memory as a target-specific opportunity.
+
+| Lifetime and use | Representation in the shared C file |
+| --- | --- |
+| Immutable rules, movement patterns, lookup tables | File-scope `static const` arrays of the narrowest accurate type. Verify placement in read-only storage. |
+| Frequent cross-tick state | Small named file-scope objects. Use `static CC8B_HOT` for zero-filled counters, positions or indexes that dominate the measured inner loop. |
+| Bulk or less frequent state | `static CC8B_BSS` for zero-filled history, maps, queues and saved records. Split a hot cursor from its large buffer. |
+| Mutable nonzero defaults | Use a writable initializer or copy defaults at reset. Count initializer bytes, reset code and startup cost. |
+| Temporary results | Ordinary byte or word locals near their use. Keep them live for as few calls as possible. |
+| Device state | Keep bus addresses, banks, access order and interrupt ownership in the adapter. Preserve observable reads and writes. |
+
+- **Known instance.** Give related fields a named struct and access the
+  instance directly, such as `player.x`. Prefer `advance_player(void)` to
+  threading a state pointer through all callers. Return a byte when one
+  result suffices. Use pointers for truly runtime-selected storage.
+- **Repeated instances.** Use an array of records when a routine consumes
+  whole records. Try parallel byte arrays when a loop scans one field across
+  many instances. Compare the cost of multiplying the index by the record
+  stride with direct indexing. Preserve fixed entry points when the original
+  has distinct rules for specific instances. Measure the callers too.
+- **Layout.** Keep fields used together close. Split rarely touched data out
+  of a hot struct so a single counter cannot pull a whole map into fast RAM.
+  Check padding and actual target offsets. Avoid hard-coded host offsets,
+  pointer widths and bitfield order. Preserve externally defined layouts
+  with explicit byte encoding, masks or generated offsets. Change field order
+  only when no access depends on it.
+- **Locals.** Allow cc8b to assign registers and overlap static frame slots
+  across disjoint calls. Avoid escaping addresses of temporaries, recursion
+  and interrupt reentry. A local does not need `static` to avoid a stack
+  allocation. Give persistent state an explicit owner and reset policy.
+  Budget stack space for return addresses, saves and interrupts.
+- **Placement.** Aim for fewer than 256 frequently used bytes as a design
+  heuristic. Rank by accesses and savings per byte. On a 6502, deduct system,
+  interrupt, adapter and compiler reservations. A marked object may fall back
+  to normal RAM. One more object can also displace the entire frame overlay.
+  On a Z80 both hints use ordinary BSS. Compare linked sizes and measured
+  clocks with and without the hint on each target.
+- **Initialization.** Both hints require zero-filled writable globals.
+  Verify [the linked RAM ranges](../../docs/tools/CC8B.md#zero-initialized-globals)
+  starting with dirty RAM. Clear the declared zero-filled ranges once before
+  entry and verify zero initializer bytes. Test a second round separately.
+  Reset round state deliberately and preserve credits or persistent scores
+  when the original does.
+
+## Select device operations at build time
+
+Start with [the shared hardware operations](../../docs/tools/CC8B.md#compile-time-hardware-bindings)
+from `<cc8b_hw.h>`. Bind only the operations the rules use. Put short `static inline`
+functions in the adapter section of the same file or supply them from the
+platform build. Select one implementation at preprocessing time. The CPU
+and device layout are separate choices. Two machines with the same CPU
+can use completely different displays.
+
+| Concern | Shared code owns | Platform adapter owns |
+| --- | --- | --- |
+| Keyboard and joystick | Named action bits, player identity, held/pressed rules and repeat timing | Key scans, pad protocol, polarity, bindings and disconnect handling |
+| Video | Logical cells, tile identity, palette intent and any state read back by gameplay | Screen layout, bank selection, tile encoding, colors, scaling and transfer scheduling |
+| Sprites | Actor coordinates, pose, visibility and gameplay collision rules | Sprite slots, hardware attributes, coordinate conversion, clipping and multiplexing |
+| Audio | Cue identity, starts, stops, priority and audible timing | Channel allocation, mixer, device pitch units, envelopes, samples and ordered register writes |
+
+- Choose the narrowest useful operation. Examples include `read_actions()`,
+  `place_player(x)`, `light_marker()` and `play_chime()`. A fixed actor can
+  have a dedicated entry. Use an index only for a real runtime choice.
+  Avoid a universal device struct, function-pointer table, per-frame
+  format conversion or a duplicate framebuffer just to cross this boundary.
+- Sample input once at the original latch point. Use direct writes for
+  immediate outputs. Batch adjacent video updates when timing permits.
+  For deferred output, buffer only the dirty fields or ordered events that
+  must survive until the device accepts them. State the capacity and prove
+  that the busiest tick fits. Preserve retriggers and intermediate gate writes.
+- Keep custom setup in the adapter. Use `#ifdef` for a binding's presence
+  and `#if` for a numeric feature switch. Keep full coordinates, palette
+  and sprite attributes distinct. Test both axes independently, X across
+  255, and the same hit and miss with default and replaced output bindings.
+  A renderer change must preserve the collision state observed by the rules.
+- Retain hardware semantics that affect the rules. A latched collision,
+  raster read, keyboard matrix combination, audio modulation sequence or
+  read-after-write to video RAM may be observable. Declare that dependency
+  and reproduce it explicitly. A sound cue alone suffices only if the
+  adapter can reproduce the required modulation and timing.
+- Use a host adapter that records logical events. Compare the event stream
+  at tick boundaries and verify each real adapter's ordered writes against
+  its own layout. Inspect the linked symbols and assembly for unused device
+  storage, extra calls, copies and runtime target checks. Time setup plus I/O.
+
+The [single-file adapter example](../../compiler/tests/fixtures/portable_io.c)
+uses two synthetic layouts. The default maps active-high keys to actions and
+writes a tone gate twice. `-DPACKED_DISPLAY=1` selects an active-low pad,
+interleaved sprite records and a sound command. The same update compiles for
+both CPUs. The [native test](../../compiler/tests/platform_adapters.rs)
+runs all input-byte pairs on both layouts, checking the order and values of
+the reads and writes. Run it from the tools checkout.
+
+```sh
+cargo test --release --manifest-path compiler/Cargo.toml --test platform_adapters
+```
+
+## Example port file prefix
+
+Start with units and ownership, fixed-width types, named records, storage
+groups and immutable tables. This small complete example adds a reset and
+one update so the intended lifetimes are visible. Both ring lengths are
+powers of two. The masks implement wraparound and the proofs check the
+resulting indexes. The layout works when both placement hints expand away.
+
+```c
+/* One fixed tick per call. The horizontal coordinate wraps at 256.
+ * The adapter owns input sampling, drawing and the tick clock.
+ */
+#include <stdint.h>
+#include <cc8b.h>
+
+#define TRAIL_LENGTH 64u
+
+/* The player moves on three of every four ticks. */
+typedef struct {
+    uint8_t x;
+    uint8_t phase;
+    uint8_t trail_head;
+} player_t;
+
+/* Access the one player directly. Store the longer history separately. */
+static CC8B_HOT player_t player;
+static CC8B_BSS uint8_t trail_x[TRAIL_LENGTH];
+static const uint8_t step_by_phase[4] = { 1u, 1u, 0u, 1u };
+
+/* A new round can start without a cold boot. */
+void reset_round(void)
+{
+    uint8_t slot;
+    player.x = 0u;
+    player.phase = 0u;
+    player.trail_head = 0u;
+    for (slot = 0u; slot < TRAIL_LENGTH; ++slot) {
+        trail_x[slot] = 0u;
+    }
+}
+
+/* Return the position that just left the trail. */
+uint8_t advance_player(void)
+{
+    uint8_t phase = (uint8_t)(player.phase & 3u);
+    uint8_t slot = (uint8_t)(player.trail_head & (TRAIL_LENGTH - 1u));
+    /*@ prove(phase < 4u); @*/
+    /*@ prove(slot < TRAIL_LENGTH); @*/
+    uint8_t oldest = trail_x[slot];
+
+    player.x = (uint8_t)(player.x + step_by_phase[phase]);
+    trail_x[slot] = player.x;
+    player.phase = (uint8_t)(phase + 1u);
+    player.trail_head = (uint8_t)(slot + 1u);
+    return oldest;
+}
+```
+
+Check the linked symbols for `player`, `trail_x` and `step_by_phase`.
+The logical budget is three hot bytes, 64 bulk bytes and four constant bytes.
+Track compiler scratch, frame storage and padding separately. Verify that
+removing the placement hints leaves the replay unchanged. For example, save
+the block as `port.c` and run these checks from the tools checkout.
+
+```sh
+for cpu in 6502 z80; do
+    compiler/target/release/cc8b --target "$cpu" --whole-program \
+        --entry reset_round --entry advance_player --link port.c "$cpu.bin"
+done
+```
+
+In the host and target harnesses run 1,024 ticks, call `reset_round()` and
+repeat. Expect 64 zero returns at the start of each round. Tick 65 returns
+the position from tick 1, tick 66 returns the position from tick 2, and so
+on. Check the first wrap of the byte coordinate as well as the ring index.
 
 ## Tell the compiler what is true
 

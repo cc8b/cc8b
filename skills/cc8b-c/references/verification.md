@@ -124,3 +124,65 @@ rerun the failed case, complete domain and integrated suite. Recheck the
 [source comparison](source-comparison.md) and time the packaged target with
 all services active. State which binaries actually ran, what remained
 unavailable, and exactly which domains were exhaustive.
+
+## Verify a whole port with deterministic replays
+
+Keep the original program, the C translation and each linked target as
+independent test subjects. Label the evidence by what actually ran.
+
+| Comparison | What a match establishes |
+| --- | --- |
+| Original image vs reassembled listing and linked tables | Identity of the bytes checked, including table length and order |
+| Original instructions vs C on identical inputs | Translation fidelity for the exercised routines, states and observables |
+| Clang vs GCC on the same C | Host agreement on the recorded behavior |
+| Assembled cc8b output vs agreed host trace | Compiler and ABI agreement on the replayed paths |
+| Packaged target vs reference captures | Startup, input, display, sound and timing coverage on the tested environment |
+
+1. **Pin the reference.** Verify revision, length, hashes, bank order and
+   entry points. Identify actual instruction traces, independently verified
+   tables, hand-written expectations and any stubs. When an original runner
+   exists, run it on the same input stream. Where it covers only subroutines,
+   name those routines and keep full-program equivalence open.
+2. **Specify tick boundaries.** Record initial RAM, settings, random seed,
+   input polarity and interrupts. Define exactly when inputs latch, queued
+   work drains and outputs are sampled. Log an action number and a tick number
+   separately. Start/reset and test probes may consume no game tick.
+3. **Make separate traces.** Cover immediate play, cold boot through attract
+   and paid start, two players and turn changes, death, saved state, level
+   transitions, intermissions, game over and warm restart where applicable.
+   Add boundary seeds, unusual simultaneous inputs, known original bugs and
+   the busiest scene. Record any injected state or skipped startup sequence.
+4. **Serialize a stable snapshot.** Use a versioned schema with named fields,
+   fixed widths and explicit byte order. Include actors, timers, direction,
+   random state, score, queues, map, tile and color planes, sprite attributes
+   and audio state where applicable. Compare defined fields or logical offsets.
+   Keep compiler padding, host pointers and scratch bytes out of snapshots.
+   Capture ordered I/O events separately when intermediate writes matter.
+5. **Generate the host expectation twice.** Build the unchanged C with
+   Clang and GCC. Require identical record counts and byte streams. Preserve
+   the original-instruction expectations separately. Never update a failing
+   expectation from the implementation under test.
+6. **Run real target instructions.** Link the same core on each supported
+   CPU. Resolve entries and RAM via symbols. Load initialized bytes, clear
+   declared zero-filled regions and guard everything else. Feed the same
+   actions without resetting between ticks. Compare each return, trap,
+   scheduled snapshot and event stream. Check exact end of input and counts.
+   Run balanced, size and unguided builds. Report ticks and checkpoints
+   separately. Sparse snapshots cannot rule out differences between samples.
+7. **Find the first divergence.** Replay the failing prefix with a snapshot
+   after every tick from the last agreement. Report the first differing
+   field, index, expected and actual byte, input, mode and tick. Trace writes
+   to the first offending routine. Compare that routine with the original
+   instructions, minimize the case, add a regression and rerun every stream.
+8. **Check cost and delivery.** Record code, tables, initialized data, bulk
+   RAM, hot state, scratch and stack separately. Count instructions and actual
+   cycles or T-states. Include taken branches, page crossings and queued work.
+   Report mean, peak and overruns separately for active ticks, startup and
+   redraws. Boot the packaged image from a clean directory and test adapter
+   output and a second start. Identify emulator versus hardware evidence.
+
+Report the source revision, exact commands, compiler options, input and
+expected-stream hashes, original routines checked, tested domains, replay
+counts, exclusions and first open mismatch. A complete match on sampled
+replays is evidence for those traces. Reserve “identical” for the exact
+bytes or bounded behaviors independently compared.

@@ -38,12 +38,16 @@ meaningful fields, for example `advance_animation()` updating
 comments. Give real device registers and address-dependent tables symbolic
 names and document the hardware dependency.
 
-Keep the rules in one readable `.c` file with `<stdint.h>` and byte-sized
-locals. Keep library calls outside the core. Access a known file-scope
+Keep the rules in one readable `.c` file with `<stdint.h>`, the cc8b headers
+it uses and byte-sized locals. Add `<stddef.h>` only for a needed definition
+such as `offsetof`. Keep library calls outside the core. Access a known file-scope
 instance directly. Avoid passing a state pointer through every function or
 using a struct pointer where a byte index or a direct field suffices.
-Keep frequently accessed globals under 256 bytes and check the smaller
-zero-page allocation actually available on the X16.
+Use the [portable layout rules](../cc8b-c/SKILL.md#arrange-state-by-lifetime-and-access-pattern)
+and [example C prefix](../cc8b-c/SKILL.md#example-port-file-prefix).
+Make every path work in ordinary RAM. If the X16 adapter reserves space for
+`CC8B_HOT`, verify its linked addresses, interrupt ownership and startup
+clearing. Report hot state, frame storage and platform reservations separately.
 
 Use `/*@ prove(...); @*/` first, then `/*@ assert(...); @*/` if the bound
 requires a runtime check. Use `<eightbit_contracts.h>` for checked host and
@@ -53,7 +57,9 @@ Split substantial assembly translations among subagents by independent
 routine groups. Use [parallel translation and exhaustive tests](../cc8b-c/references/verification.md)
 to establish the shared state, test every bounded input domain against
 the original, and run each increment before integration. One integrator
-owns the shared file. Report partial coverage explicitly.
+owns the shared file. Follow the [whole-port replay procedure](../cc8b-c/references/verification.md#verify-a-whole-port-with-deterministic-replays)
+and compare the packaged X16 build at equivalent tick boundaries. Report
+original-instruction, host, native core and adapter coverage separately.
 Pass the same naming, state layout and measurement requirements to every
 translator. Review each contribution as C before integrating it. A working
 display alone cannot establish that the translation is complete.
@@ -66,6 +72,18 @@ and measure the complete X16 build on its own hardware budget.
 Record matched routines, inputs, state changes, code bytes, instruction
 counts and cycle costs. Account for tables and adapter code separately.
 Resolve material differences or record the specific gaps as unfinished.
+
+## Bind the shared operations to the X16
+
+Use the [compile-time device interface](../cc8b-c/SKILL.md#select-device-operations-at-build-time).
+Translate keys and controller buttons into the same action bits. Convert
+logical cells and poses to VERA tiles and sprite attributes when writing
+them. Map cues or timed voice changes to the chosen sound hardware.
+Keep register layouts, slot numbers and upload scheduling in the X16
+adapter. Use the core's logical state for gameplay queries. If original
+hardware reads affected gameplay, verify a faithful equivalent separately.
+Prefer direct writes or a small dirty list where those preserve timing.
+Measure the full input, rendering and audio path in the busiest scene.
 
 ## Build one complete interaction
 
