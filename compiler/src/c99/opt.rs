@@ -678,11 +678,19 @@ fn remove_dead_values(function: &mut Function) -> Result<(), String> {
         }
     }
     let mut index = 0;
-    function.instructions.retain(|inst| {
+    function.instructions.retain_mut(|inst| {
         let dead = destination(inst).is_some_and(|dst| {
             !escaped.contains(&dst) && edges[index].iter().all(|next| !live[*next].contains(&dst))
         });
         index += 1;
+        // A call can have observable effects even when no successor uses
+        // its result. Drop only the capture, using the same CFG liveness
+        // as ordinary definitions (an ID may be reassigned on another edge).
+        if dead {
+            if let Inst::Call { dst, .. } = inst {
+                *dst = None;
+            }
+        }
         !((pure(inst) && dead) || matches!(inst, Inst::Copy { dst, src } if dst == src))
     });
     Ok(())
@@ -931,6 +939,57 @@ fn compact(function: &mut Function) {
     });
 }
 
+/// Once all callers discard a private result, remove its construction in
+/// the callee too. Repeat for wrappers that just returned the next call.
+/// Each productive iteration permanently removes at least one result.
+fn discard_private_results(program: &mut Program) -> Result<(), String> {
+    if program.roots.is_empty() {
+        return Ok(());
+    }
+    loop {
+        let mut keep: HashSet<_> = program.roots.iter().cloned().collect();
+        for object in &program.objects {
+            keep.extend(object.relocations.iter().map(|r| r.symbol.clone()));
+        }
+        for inst in program.functions.iter().flat_map(|f| &f.instructions) {
+            match inst {
+                Inst::Address {
+                    address: Address::Global(name),
+                    ..
+                }
+                | Inst::Call {
+                    function: name,
+                    dst: Some(_),
+                    ..
+                } => {
+                    keep.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut changed = false;
+        for f in &mut program.functions {
+            if f.return_type.is_none() || keep.contains(&f.name) {
+                continue;
+            }
+            f.return_type = None;
+            for inst in &mut f.instructions {
+                if let Inst::Return(value) = inst {
+                    *value = None;
+                }
+            }
+            remove_dead_values(f)?;
+            remove_unread_local_stores(f);
+            compact(f);
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        shake(program);
+    }
+}
+
 fn simplify(program: &mut Program) -> Result<(), String> {
     for function in &mut program.functions {
         // A small repeated group removes chains exposed by earlier DCE without
@@ -967,7 +1026,7 @@ fn simplify(program: &mut Program) -> Result<(), String> {
         compact(function);
     }
     shake(program);
-    Ok(())
+    discard_private_results(program)
 }
 
 pub fn optimize(program: &mut Program) -> Result<(), String> {

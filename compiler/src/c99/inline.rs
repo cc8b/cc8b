@@ -162,6 +162,93 @@ fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Op
     }
 }
 
+/// Mutable value IDs and address-taken temporaries need a reaching-definition
+/// proof. Restrict constant arguments and direct parameter pointers to
+/// single definitions that cannot be written through aliases.
+fn unique_values(f: &Function) -> Vec<bool> {
+    let mut unique = vec![true; f.values.len()];
+    let mut seen = escaped_values(f);
+    for dst in f.instructions.iter().filter_map(destination) {
+        unique[dst] = seen.insert(dst);
+    }
+    unique
+}
+
+/// A range-checked leaf can be a single load or store at a constant call
+/// site. Try that path on a private copy, leaving dynamic calls untouched.
+/// Never substitute a parameter whose address can escape or be modified.
+fn specialize(f: &Function, args: &[ValueId], constants: &[Option<u32>]) -> Option<Function> {
+    if !args.iter().any(|&arg| constants[arg].is_some()) {
+        return None;
+    }
+    let unique = unique_values(f);
+    let mut params = vec![None; f.locals.len()];
+    for (&local, &arg) in f.params.iter().zip(args) {
+        if !f.locals[local].volatile {
+            params[local] = constants[arg];
+        }
+    }
+    let mut pointers = vec![None; f.values.len()];
+    for inst in &f.instructions {
+        if let Inst::Address {
+            dst,
+            address: Address::Local(local),
+        } = *inst
+        {
+            if unique[dst] {
+                pointers[dst] = Some(local);
+            } else {
+                params[local] = None;
+            }
+        }
+    }
+    for inst in &f.instructions {
+        if let Inst::Load {
+            dst,
+            address,
+            volatile: false,
+        } = *inst
+        {
+            if pointers[address].is_some_and(|id| f.locals[id].size == f.values[dst].size) {
+                continue;
+            }
+        }
+        for src in uses(inst) {
+            if let Some(local) = pointers[src] {
+                params[local] = None;
+            }
+        }
+    }
+    let mut leaf = f.clone();
+    for inst in &mut leaf.instructions {
+        if let Inst::Load {
+            dst,
+            address,
+            volatile: false,
+        } = *inst
+        {
+            if let Some(value) = pointers[address].and_then(|local| params[local]) {
+                *inst = Inst::Const { dst, value };
+            }
+        }
+    }
+    fold_block_locals(&mut leaf);
+    remove_unreachable(&mut leaf).ok()?;
+    remove_dead_values(&mut leaf).ok()?;
+    compact(&mut leaf);
+    // compact drops jumps to the following labels. Require a single
+    // fallthrough path before dropping those labels and cloning its body.
+    if leaf
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Inst::Branch { .. } | Inst::Jump(_)))
+    {
+        return None;
+    }
+    leaf.instructions.retain(|i| !matches!(i, Inst::Label(_)));
+    (candidate(&leaf) && cheap_to_duplicate(&leaf)).then_some(leaf)
+}
+
 /// One deterministic round. The caller runs simplification before another
 /// round, so newly exposed constants and copies affect the next decision.
 pub(super) fn inline(program: &mut Program) -> bool {
@@ -183,9 +270,41 @@ pub(super) fn inline(program: &mut Program) -> bool {
         })
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
+    let guarded: HashMap<_, _> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            !f.params.is_empty()
+                && f.instructions.len() <= 2 * MAX_BODY
+                && f.instructions
+                    .iter()
+                    .any(|i| matches!(i, Inst::Branch { .. }))
+                && !f
+                    .instructions
+                    .iter()
+                    .any(|i| matches!(i, Inst::Call { .. }))
+        })
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
     let mut changed = false;
     let mut program_growth = 0;
     for caller in &mut program.functions {
+        if !caller
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Call { .. }))
+        {
+            continue;
+        }
+        let unique = unique_values(caller);
+        let mut constants = vec![None; caller.values.len()];
+        for inst in &caller.instructions {
+            if let Inst::Const { dst, value } = *inst {
+                if unique[dst] && matches!(caller.values[dst].size, 1 | 2 | 4) {
+                    constants[dst] = Some(value);
+                }
+            }
+        }
         let mut growth = 0;
         let instructions = std::mem::take(&mut caller.instructions);
         for inst in instructions {
@@ -195,7 +314,10 @@ pub(super) fn inline(program: &mut Program) -> bool {
                 args,
             } = &inst
             {
-                if let Some(callee) = candidates.get(function) {
+                let specialized = guarded
+                    .get(function)
+                    .and_then(|f| specialize(f, args, &constants));
+                if let Some(callee) = candidates.get(function).or(specialized.as_ref()) {
                     let extra =
                         (callee.instructions.len() + callee.params.len() * 2).saturating_sub(1);
                     if growth + extra <= MAX_FUNCTION_GROWTH
