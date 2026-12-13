@@ -882,6 +882,69 @@ return 0;}}
     }
 }
 
+// The fused path writes the last byte first and uses X for the first byte.
+// Normal register allocation may keep the *last* byte in X. Check the exact
+// destination and the actual bus order, including indirect destinations.
+fn check_unfused_snapshot(program: Program, output: &str, width: usize) {
+    let assembly = c99::backend::emit(&program).unwrap();
+    let first = format!("stx __eb_obj_{output}+{width}");
+    let first_plus_zero = format!("{first}+0");
+    assert!(
+        !assembly
+            .lines()
+            .map(str::trim)
+            .any(|line| line == first || line == first_plus_zero),
+        "{assembly}"
+    );
+
+    let name = program.roots[0].clone();
+    let nargs = program.functions[0].params.len();
+    let mut n = Native::assembly(program, assembly, "");
+    let dst = if nargs == 2 {
+        BASE + width
+    } else {
+        usize::from(n.symbols[output]) + width
+    };
+    let bytes = &[0x81, 0x42, 0x23, 0x14][..width];
+    for src in [BASE, dst] {
+        n.cpu.memory[dst..dst + width].fill(0);
+        n.cpu.memory[src..src + width].copy_from_slice(bytes);
+        n.cpu.trace_user_memory(true);
+        n.call(&name, &name, &[src as u32, dst as u32][..nargs]);
+        let observed: Vec<_> =
+            n.cpu
+                .memory_accesses()
+                .iter()
+                .copied()
+                .filter(|event| {
+                    let address = usize::from(match *event {
+                        MemoryAccess::Read { address, .. }
+                        | MemoryAccess::Write { address, .. } => address,
+                    });
+                    (src..src + width).contains(&address) || (dst..dst + width).contains(&address)
+                })
+                .collect();
+        let expected: Vec<_> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| MemoryAccess::Read {
+                address: (src + i) as u16,
+                value,
+            })
+            .chain(
+                bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &value)| MemoryAccess::Write {
+                        address: (dst + i) as u16,
+                        value,
+                    }),
+            )
+            .collect();
+        assert_eq!(observed, expected, "{name} src={src:#x} dst={dst:#x}");
+    }
+}
+
 #[test]
 fn word_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
     for source in [
@@ -891,8 +954,7 @@ fn word_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
     ] {
         let source=format!("#include <stdint.h>\ntypedef struct {{uint8_t low,high;}} pair_t;pair_t snapshot_output[4];{source}");
         let p = c99::compile(&source, &[], &["word_snapshot".into()], true).unwrap();
-        let assembly = c99::backend::emit(&p).unwrap();
-        assert!(!assembly.contains("    stx "), "{source}\n{assembly}");
+        check_unfused_snapshot(p, "snapshot_output", 2);
     }
     let mut p = c99::compile(SNAPSHOT_C, &[], &["word_snapshot".into()], true).unwrap();
     let mut nonadjacent = p.clone();
@@ -900,9 +962,7 @@ fn word_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
     let store = f.instructions.windows(2).position(|pair| matches!((&pair[0], &pair[1]), (Inst::Load {dst,..}, Inst::Store {src,..}) if dst==src)).unwrap() + 1;
     f.instructions
         .splice(store..store, [Inst::Jump(999), Inst::Label(999)]);
-    assert!(!c99::backend::emit(&nonadjacent)
-        .unwrap()
-        .contains("    stx "));
+    check_unfused_snapshot(nonadjacent, "snapshot_output", 2);
     let f = &mut p.functions[0];
     let (at, value) = f
         .instructions
@@ -922,8 +982,7 @@ fn word_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
             address: Address::Value(value),
         },
     );
-    let assembly = c99::backend::emit(&p).unwrap();
-    assert!(!assembly.contains("    stx "), "{assembly}");
+    check_unfused_snapshot(p, "snapshot_output", 2);
 }
 
 const DWORD_SNAPSHOT_C: &str = r#"
@@ -1195,8 +1254,7 @@ fn dword_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
     ] {
         let source=format!("#include <stdint.h>\ntypedef struct {{uint8_t a,b,c,d;}} quad_t;quad_t dword_output[4];{body}");
         let p = c99::compile(&source, &[], &["dword_snapshot".into()], true).unwrap();
-        let assembly = c99::backend::emit(&p).unwrap();
-        assert!(!assembly.contains("    stx "), "{assembly}");
+        check_unfused_snapshot(p, "dword_output", 4);
     }
     let mut p = c99::compile(DWORD_SNAPSHOT_C, &[], &["dword_snapshot".into()], true).unwrap();
     let mut split = p.clone();
@@ -1204,7 +1262,7 @@ fn dword_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
     let at=f.instructions.windows(2).position(|pair|matches!((&pair[0],&pair[1]),(Inst::Load{dst,..},Inst::Store{src,..})if dst==src)).unwrap()+1;
     f.instructions
         .splice(at..at, [Inst::Jump(999), Inst::Label(999)]);
-    assert!(!c99::backend::emit(&split).unwrap().contains("    stx "));
+    check_unfused_snapshot(split, "dword_output", 4);
     let f = &mut p.functions[0];
     let (at, value) = f
         .instructions
@@ -1224,7 +1282,7 @@ fn dword_snapshot_rejects_volatile_unknown_destinations_and_escaped_values() {
             address: Address::Value(value),
         },
     );
-    assert!(!c99::backend::emit(&p).unwrap().contains("    stx "));
+    check_unfused_snapshot(p, "dword_output", 4);
 }
 
 fn block_copy_source(size: usize) -> String {
