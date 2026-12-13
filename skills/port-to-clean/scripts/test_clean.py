@@ -17,6 +17,7 @@ def document(rows):
               "\n\n### Hot variables\n\nThe sensor reading card_present matters on every tick."
               "\n\n### Read-only data\n\nThe lamp colors are fixed by the display."
             + "\n\n## Behavior\n\n### Entry\n\nThe gate at $0038 closes after two ticks."
+              "\n\n## Test interface\n\nThe replay calls card_tick and observes card_present."
               "\n\n## Checks\n\nPush the card fully into the slot. The gate opens."
               "\n\n## Verification\n\nCompare lamp timing with the original on each tick."
               "\n\n## Gotchas\n\nA held card counts only once."
@@ -99,19 +100,27 @@ class CleanTests(unittest.TestCase):
             clean.parse(self.text.replace(b"### Read-only data", b""))
 
     def test_excerpt(self):
-        data = self.text.replace(b"## Checks", b"### Other\n\nThe red lamp lights.\n\n## Checks")
+        data = self.text.replace(b"## Test interface", b"### Other\n\nThe red lamp lights.\n\n## Test interface")
         clean.parse(data)
         self.assertEqual(clean.excerpt(data, "Entry"),
                          "### Entry\n\nThe gate at $0038 closes after two ticks.\n")
         self.assertIn("### Other", clean.excerpt(data, "Behavior"))
-        self.assertNotIn("## Checks", clean.excerpt(data, "Behavior"))
+        self.assertNotIn("## Test interface", clean.excerpt(data, "Behavior"))
         self.assertTrue(clean.excerpt(data, "Limits").endswith("unknown.\n"))
         for title in ("Missing", "Entry"):
             with self.assertRaises(ValueError):
                 clean.excerpt(data.replace(b"### Other", b"### Entry"), title)
 
+    def test_interface_is_prose(self):
+        sentence = b"The replay calls card_tick and observes card_present."
+        self.assertIn(sentence.decode(), clean.excerpt(self.text, "Test interface"))
+        for snippet in (b"card_tick", b"card_tick, card_present", b"void card_tick(void).",
+                        b"The replay calls card_tick().", b"The flag is uint8_t card_present."):
+            with self.subTest(snippet=snippet), self.assertRaises(ValueError):
+                clean.parse(self.text.replace(sentence, snippet))
+
     def test_handoff_sections(self):
-        for title in (b"Checks", b"Verification", b"Gotchas"):
+        for title in (b"Test interface", b"Checks", b"Verification", b"Gotchas"):
             header = b"## " + title + b"\n"
             start = self.text.index(header)
             end = self.text.index(b"\n## ", start + len(header))

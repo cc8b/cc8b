@@ -8,7 +8,8 @@ from typing import NamedTuple
 import unicodedata
 from zipfile import BadZipFile, ZipFile
 
-SECTIONS = ("Sources", "Recommended names", "Behavior", "Checks", "Verification", "Gotchas", "Limits")
+SECTIONS = ("Sources", "Recommended names", "Behavior", "Test interface",
+            "Checks", "Verification", "Gotchas", "Limits")
 NAME_TOPICS = ("Function names", "Hot variables", "Read-only data")
 # Catch common leaks, including assembly listings with or without an address.
 # Natural language cannot be certified by a regular expression. Review is required.
@@ -146,7 +147,7 @@ def parse(data):
     require(tuple(sections) == SECTIONS, "expected section order: " + ", ".join(SECTIONS))
     require(tuple(names) == NAME_TOPICS and all(names.values()),
             "expected naming passages with prose in order: " + ", ".join(NAME_TOPICS))
-    for passage in names.values():
+    for passage in (*names.values(), sections["Test interface"]):
         require(re.search(r"[.!?](?: |$)", " ".join(passage)), "explain names in sentences")
     return parse_sources(sections["Sources"])
 

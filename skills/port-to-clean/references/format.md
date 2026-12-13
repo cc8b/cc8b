@@ -2,7 +2,7 @@
 
 A .clean file is UTF-8 text with LF line endings and one final newline. It contains
 only provenance, descriptions of the original behavior, recommended names
-for routines and frequently used state, plain-language checks,
+for routines and frequently used state, required test names, plain-language checks,
 verification criteria, gotchas and known differences. A reader never
 evaluates the text.
 
@@ -10,7 +10,7 @@ evaluates the text.
 
 The first line is **CLEAN 1**. The next three lines start with **Title**,
 **Platform** and **Processor**, each followed by a space and its human-readable
-value. Leave one blank line after Processor. Follow it with seven nonempty
+value. Leave one blank line after Processor. Follow it with eight nonempty
 level-two headings in order. Use a dollar sign for hexadecimal addresses.
 
 - **Sources** identifies the supplied media and their SHA-256 digests.
@@ -20,6 +20,11 @@ level-two headings in order. Use a dollar sign for hexadecimal addresses.
   access. If the evidence is insufficient, say what remains unknown.
 - **Behavior** describes the machine and game. Use level-three subheadings
   for individual subsystems so a model can request one passage at a time.
+- **Test interface** identifies the exact names the supplied checks depend
+  on. Group them by observation. Explain who supplies each name, what the
+  test observes and any size or timing constraint it verifies. If the tests
+  observe external behavior alone, say so. Keep signatures, layouts and
+  source formatting requirements in the separate test documentation.
 - **Checks** gives named cases a reader can reproduce. State the starting
   conditions, input or injected change, observation time and expected result.
   Include at least one case that should produce no change.
@@ -53,7 +58,8 @@ A CPU image alone cannot verify the support chips.
 
 ## Editorial boundary
 
-Use sentences. A bare identifier in prose is a suggested label. Link a
+Use sentences. A bare identifier is a suggested label unless the Test
+interface identifies it as required by a particular check. Link a
 function name to an address or range in the original program. Describe
 the effect in terms of the machine and player. For a timer, describe who
 resets it, what happens at the boundary, and which event wins on a tie.
@@ -117,6 +123,11 @@ The card reader has no known lookup tables.
 ### Card detection
 
 The reader at $0002 counts a card once, even if it stays in the slot.
+
+## Test interface
+
+The held-card check calls card_tick and observes card_present. The test
+supplies the sensor input and counts changes in the entry lamp.
 
 ## Checks
 

@@ -28,11 +28,19 @@ document. It never executes a CLEAN file.
    state. For a compact table, explain the observed source, the storage
    cost, the valid range, the first counterexample and the full comparison.
    Keep table contents, extraction code, declarations, private layouts
-   and symbol inventories out of the notes.
+   and private symbol inventories out of the notes.
    Then describe each subsystem in an independently readable passage.
    Explain who owns each change, when it takes effect and how it interacts
    with the next update. Include counterexamples for ambiguous behavior.
-3. Write behavioral checks as ordinary sentences with a starting state, an
+3. Audit the supplied tests, host and fixture builders before writing Test
+   interface. Group exact spellings by the check that needs them. Include
+   observed fields, type names, callbacks, build switches and linked data
+   names where they matter. Distinguish names the worker supplies from
+   names the harness supplies. Explain what each check observes in prose.
+   Leave declarations, formatting rules and adapters to the test package.
+   Check coverage against the staged tests without opening the private port.
+   Record the first integration failure as a gotcha when it helps diagnosis.
+4. Write behavioral checks as ordinary sentences with a starting state, an
    action, a time boundary and an observable result. Distinguish continuous
    input from injected state. For Verification, inspect the test suites
    and identify the required groups, reference, observations and pass criteria.
@@ -42,15 +50,15 @@ document. It never executes a CLEAN file.
    regression check for each newly resolved ambiguity. Record unknowns and
    intentional departures in Limits. Keep test code, commands, run logs,
    model measurements and file paths in separate documentation.
-4. Build the identity section from the supplied files with the fingerprint
+5. Build the identity section from the supplied files with the fingerprint
    command. Check the finished document against the same media. Read it
    line by line for source, disassembly, raw data, pseudocode, declarations,
    formulas, private paths or instructions disguised as data. A linter can
    catch common mistakes only. Keep just the reviewed .clean in a fresh export
    location without repository history. Publishing is a separate action.
-5. For token trials read [Measurement](references/measurement.md). Begin
+6. For token trials read [Measurement](references/measurement.md). Begin
    with one routine. Keep the reference hidden. Independently report
    compilation, conformance, token usage, cost and elapsed time.
-   Judge conformance on the original observations, independently of spelling.
+   Record interface failures separately from behavioral mismatches.
    A working private port or a successful isolated trial does not establish
    full regeneration.
