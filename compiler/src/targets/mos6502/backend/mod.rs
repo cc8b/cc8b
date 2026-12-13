@@ -40,18 +40,41 @@ pub use selection::image_stats;
 
 // The 65816 selector runs on the same byte-width stream. Only expose
 // the shared ABI, expression parser, size model and live-out facts.
-pub(in crate::targets) use abi::{call_inputs, return_live};
+pub(in crate::targets) use abi::return_live;
 pub(in crate::targets) use outline::expression as parse_operand;
 pub(in crate::targets) use register_flow::exposed_locals;
 pub(in crate::targets) use register_liveness::long_access_bytes;
 pub(in crate::targets) use selection::{instruction_bytes, measure};
 
-pub(in crate::targets) fn live_after(
-    lines: &[String],
-    inputs: &BTreeMap<String, crate::machine::StateSet>,
-    returns: crate::machine::StateSet,
-) -> Vec<crate::machine::StateSet> {
-    register_liveness::analyze(lines, &BTreeMap::new(), inputs, returns).live_out
+/// The allocator can keep a value across a call that preserves its register.
+/// Later instruction selection must use the same summaries as the winning
+/// image or it can incorrectly discard the definition before the call.
+#[derive(Default)]
+pub(in crate::targets) struct CallEffects {
+    inputs: BTreeMap<String, crate::machine::StateSet>,
+    summaries: BTreeMap<String, register_liveness::CallSummary>,
+}
+
+impl CallEffects {
+    pub(in crate::targets) fn live_after(
+        &self,
+        lines: &[String],
+        returns: crate::machine::StateSet,
+    ) -> Vec<crate::machine::StateSet> {
+        register_liveness::analyze_with_calls(
+            lines,
+            &BTreeMap::new(),
+            &self.inputs,
+            &self.summaries,
+            returns,
+        )
+        .live_out
+    }
+}
+
+pub(in crate::targets) struct Layout {
+    pub text: String,
+    pub calls: CallEffects,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,7 +699,7 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    emit_layout(program, options, profile, false, MosCpu::Nmos6502)
+    Ok(emit_layout(program, options, profile, false, MosCpu::Nmos6502)?.text)
 }
 
 /// Emit for the cc8b flat linker, which owns $40..$ef. Platform adapters
@@ -686,7 +709,7 @@ pub fn emit_flat_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    emit_layout(program, options, profile, true, MosCpu::Nmos6502)
+    Ok(emit_layout(program, options, profile, true, MosCpu::Nmos6502)?.text)
 }
 
 pub(in crate::targets) fn emit_layout(
@@ -695,9 +718,9 @@ pub(in crate::targets) fn emit_layout(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
-) -> Result<String, String> {
+) -> Result<Layout, String> {
     let selected = emit_selected(program, options, profile, flat, cpu)?;
-    if !options.switch_tables || !selected.contains("jmp (__eb_dst)") {
+    if !options.switch_tables || !selected.text.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
     let linear = emit_selected(
@@ -714,7 +737,7 @@ pub(in crate::targets) fn emit_layout(
     // final emitted images, including the gap before aligned RODATA, and keep
     // the conservative chain when exact accounting cannot be established.
     Ok(
-        if matches!((selection::image_bytes(&selected), selection::image_bytes(&linear)),
+        if matches!((selection::image_bytes(&selected.text), selection::image_bytes(&linear.text)),
         (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code && rom <= old_rom)
         {
             selected
@@ -730,7 +753,7 @@ fn emit_selected(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
-) -> Result<String, String> {
+) -> Result<Layout, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
         for inst in &function.instructions {
@@ -925,18 +948,27 @@ fn emit_selected(
     };
     // Outlining can lose a repeated sequence after a locally profitable
     // allocation. Keep the original complete image if that reverses the win.
-    let baseline = finish(&bodies);
-    if options.register_allocation
-        && call_preservation::optimize(program, &frames, &order, &call_inputs, &mut bodies)
-    {
-        let improved = finish(&bodies);
-        if matches!((selection::image_bytes(&improved), selection::image_bytes(&baseline)),
-            (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
+    let mut layout = Layout {
+        text: finish(&bodies),
+        calls: CallEffects {
+            inputs: call_inputs,
+            summaries: BTreeMap::new(),
+        },
+    };
+    if options.register_allocation {
+        if let Some(summaries) =
+            call_preservation::optimize(program, &frames, &order, &layout.calls.inputs, &mut bodies)
         {
-            return Ok(improved);
+            let improved = finish(&bodies);
+            if matches!((selection::image_bytes(&improved), selection::image_bytes(&layout.text)),
+                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
+            {
+                layout.text = improved;
+                layout.calls.summaries = summaries;
+            }
         }
     }
-    Ok(baseline)
+    Ok(layout)
 }
 // Keep the bank-safety proof and the emitted segment order in agreement.
 fn object_segment(object: &Object) -> &'static str {

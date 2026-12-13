@@ -133,3 +133,42 @@ fn mixed_callers_wrap_struct_fields_in_bank_zero() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn indirect_store_uses_the_same_index_across_a_preserving_call() {
+    // The two pointers must both use offset zero. The emulator enters
+    // with Y=$aa, so losing LDY before the first read redirects the write.
+    let source = r#"
+        #include <stdint.h>
+        volatile uint8_t port;
+        static void update_port(void) {
+            uint8_t x = port;
+            if (x < 4u) port = (uint8_t)(x ^ 0x81u);
+            else if (x == 7u) port = 19u;
+            else port = x + 1u;
+        }
+        void copy_flag(const uint8_t *src, uint8_t *dst) {
+            if (*src) {
+                update_port();
+                *dst = 7u;
+            }
+        }
+    "#;
+    for opt in ["-O0", "-O1"] {
+        let mut bus = Image::compile_source(opt, &["copy_flag"], source);
+        let copy = bus.routine("copy_flag", 2, 0);
+        let port = bus.symbols["port"];
+        for (value, updated) in [(1, 0x80), (7, 19), (0xff, 0)] {
+            for enabled in [0, 1] {
+                bus.memory[port] = value;
+                bus.memory[0xb000] = enabled;
+                bus.memory[0xb100..0xb200].fill(0xcc);
+                copy.run(&mut bus, 0xb000, 0xb100);
+                assert_eq!(bus.memory[port], if enabled == 0 { value } else { updated });
+                assert_eq!(bus.memory[0xb100], if enabled == 0 { 0xcc } else { 7 });
+                assert!(bus.memory[0xb101..0xb200].iter().all(|&b| b == 0xcc));
+            }
+        }
+    }
+}

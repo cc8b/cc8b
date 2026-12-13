@@ -12,7 +12,7 @@ use super::mos6502::backend::{self, EmitOptions, MosCpu};
 use crate::c99::ir::Program;
 use crate::machine::StateSet as S;
 use crate::profile::Profile;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub fn emit_65816_with_profile(
@@ -22,7 +22,8 @@ pub fn emit_65816_with_profile(
     flat: bool,
     optimize: bool,
 ) -> Result<String, String> {
-    let image = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
+    let backend::Layout { text: image, calls } =
+        backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
     if !optimize {
         return Ok(image);
     }
@@ -31,7 +32,6 @@ pub fn emit_65816_with_profile(
     let references = scale::references(&image);
     let mut block = Vec::new();
     let mut code = false;
-    let inputs = backend::call_inputs(program);
     let mut live = S::ALL;
     let mut private_storage = false;
     for line in image.lines() {
@@ -43,7 +43,7 @@ pub fn emit_65816_with_profile(
                 &mut out,
                 &block,
                 live,
-                &inputs,
+                &calls,
                 &offsets,
                 private_storage,
                 &references,
@@ -75,7 +75,7 @@ pub fn emit_65816_with_profile(
         &mut out,
         &block,
         live,
-        &inputs,
+        &calls,
         &offsets,
         private_storage,
         &references,
@@ -185,7 +185,7 @@ fn select(
     out: &mut String,
     lines: &[String],
     returns: S,
-    inputs: &BTreeMap<String, S>,
+    calls: &backend::CallEffects,
     offsets: &Offsets<'_>,
     private_storage: bool,
     references: &HashMap<&str, usize>,
@@ -202,7 +202,7 @@ fn select(
     };
     // Analyze the byte-width graph once. Each substitution preserves
     // all live state. A multiply may replace its entire private loop.
-    let live = backend::live_after(lines, inputs, returns);
+    let live = calls.live_after(lines, returns);
     let ops: Vec<_> = lines.iter().map(|line| parts(line)).collect();
     let short = short_jumps(lines);
     let binary = private_storage && !ops.iter().any(|(op, _)| matches!(*op, "sed" | "plp"));
@@ -292,7 +292,7 @@ mod tests {
             &mut output,
             &lines,
             returns,
-            &BTreeMap::new(),
+            &backend::CallEffects::default(),
             &frame_offsets(FRAME),
             ordinary,
             &scale::references(text),
@@ -466,6 +466,39 @@ mod tests {
         let read = "ldy #0\nlda (__eb_src),y\n";
         assert_eq!(rewrite(read, S::Z, true), "    lda (__eb_src)\n");
         assert_eq!(rewrite(read, S::Y, true), read);
+    }
+
+    #[test]
+    fn an_indirect_store_reuses_y_across_a_call_that_preserves_it() {
+        let source = r#"
+            #include <stdint.h>
+            volatile uint8_t port;
+            static void leaf(void) { port = (uint8_t)(port ^ 0x81u); }
+            void entry(const uint8_t *src, uint8_t *dst) {
+                if (*src) {
+                    leaf();
+                    *dst = 7u;
+                }
+            }
+        "#;
+        // Keep the call in the IR. The byte allocator removes the second
+        // LDY since leaf leaves Y alone. The 816 must retain the first.
+        let program = crate::c99::compile(source, &[], &["entry".into()], false).unwrap();
+        for flat in [false, true] {
+            let asm = emit_65816_with_profile(
+                &program,
+                EmitOptions::default(),
+                &Profile::default(),
+                flat,
+                true,
+            )
+            .unwrap();
+            let (_, entry) = asm.split_once("__eb_fn_entry:").unwrap();
+            let (before, after) = entry.split_once("jsr __eb_fn_leaf").unwrap();
+            assert!(after.contains("),y"), "{entry}");
+            assert!(before.contains("ldy #0"), "{entry}");
+            assert!(!after.contains("ldy"), "{entry}");
+        }
     }
 
     #[test]

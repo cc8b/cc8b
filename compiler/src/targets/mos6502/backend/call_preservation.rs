@@ -48,7 +48,7 @@ pub(super) fn optimize(
     order: &[usize],
     inputs: &BTreeMap<String, StateSet>,
     bodies: &mut [selection::Candidate],
-) -> bool {
+) -> Option<BTreeMap<String, CallSummary>> {
     let mut changed = false;
     let mut summaries = BTreeMap::new();
     for &id in order.iter().rev() {
@@ -126,7 +126,7 @@ pub(super) fn optimize(
         let summary = summarize(&live, &Facts::new(program, f, frame), frame.base);
         summaries.insert(name, summary);
     }
-    changed
+    changed.then_some(summaries)
 }
 
 #[cfg(test)]
