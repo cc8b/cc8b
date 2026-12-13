@@ -4,7 +4,7 @@
 mod support;
 use eightbit_c::c99;
 use std::{collections::HashMap, fs};
-use support::Cpu;
+use support::{Cpu, MemoryAccess};
 
 const SOURCE: &str = r#"
 #include <stdint.h>
@@ -22,6 +22,13 @@ uint16_t reused(uint8_t v) {
     return (uint16_t)((product + 0x3456u) ^ product);
 }
 uint16_t sign_extend(int8_t v) { return (uint16_t)((uint16_t)v << 2); }
+uint16_t left7(uint16_t v) { return (uint16_t)(v << 7); }
+uint16_t right7(uint16_t v) { return v >> 7; }
+int16_t signed7(int16_t v) { return v >> 7; }
+uint16_t volatile_left7(volatile uint16_t *p) { return (uint16_t)(*p << 7); }
+uint16_t volatile_right7(volatile uint16_t *p) { return *p >> 7; }
+uint16_t widen7(uint8_t v) { return (uint16_t)v << 7; }
+uint16_t extend7(int8_t v) { return (uint16_t)((uint16_t)v << 7); }
 "#;
 
 // Keep the offset in a zero-page scratch byte. Take the two upper bits of
@@ -55,6 +62,31 @@ hand_scaled:
     stx scaled__result+1
     rts
 hand_end:
+
+; One bit in the first byte and all eight in the other survive the shift.
+; Write each half of the ABI result as soon as it is available.
+.export hand_left7, hand_right7, shifts_end
+hand_left7:
+    lda left7__arg0+1
+    lsr a
+    lda left7__arg0
+    ror a
+    sta left7__result+1
+    lda #0
+    ror a
+    sta left7__result
+    rts
+hand_right7:
+    lda right7__arg0
+    asl a
+    lda right7__arg0+1
+    rol a
+    sta right7__result
+    lda #0
+    rol a
+    sta right7__result+1
+    rts
+shifts_end:
 "#;
 
 struct Native {
@@ -111,7 +143,10 @@ impl Native {
         if abi == "scaled" {
             self.cpu.memory[a] = input as u8;
             self.cpu.memory[usize::from(self.symbols["scaled__arg1"])] = (input >> 8) as u8;
-        } else if matches!(abi, "twice" | "reused" | "sign_extend") {
+        } else if matches!(
+            abi,
+            "twice" | "reused" | "sign_extend" | "widen7" | "extend7"
+        ) {
             self.cpu.memory[a] = input as u8;
         } else {
             self.cpu.memory[a..a + 2].copy_from_slice(&input.to_le_bytes());
@@ -170,5 +205,69 @@ fn exhaustive_word_shifts_and_widening_boundaries() {
         assert_eq!(native.run("twice", byte).0, byte << 1);
         assert_eq!(native.run("reused", byte).0, (product + 0x3456) ^ product);
         assert_eq!(native.run("sign_extend", byte).0, (byte as i8 as u16) << 2);
+        assert_eq!(native.run("widen7", byte).0, byte << 7);
+        assert_eq!(native.run("extend7", byte).0, (byte as i8 as u16) << 7);
+    }
+}
+
+#[test]
+fn seven_bit_word_shifts_match_hand_code_and_preserve_signed_right_shift() {
+    let mut native = Native::build(true);
+    for (name, end, hand, hand_end) in [
+        ("left7", "right7", "hand_left7", "hand_right7"),
+        ("right7", "signed7", "hand_right7", "shifts_end"),
+    ] {
+        // The allocator may hold each result byte in an index register
+        // before returning it, adding one transfer per byte.
+        let size = native.symbols[end] - native.symbols[name];
+        let reference = native.symbols[hand_end] - native.symbols[hand];
+        assert!(
+            size <= reference + 2,
+            "{name} {size} B vs hand {reference} B"
+        );
+        for word in 0..=u16::MAX {
+            let expected = if name == "left7" {
+                word << 7
+            } else {
+                word >> 7
+            };
+            let (value, steps, cycles) = native.run(name, word);
+            let (other, hand_steps, hand_cycles) = native.run(hand, word);
+            assert_eq!((value, other), (expected, expected), "{name}({word})");
+            assert!(steps <= hand_steps + 2 && cycles <= hand_cycles + 4);
+        }
+    }
+    for word in 0..=u16::MAX {
+        assert_eq!(native.run("signed7", word).0, ((word as i16) >> 7) as u16);
+    }
+}
+
+#[test]
+fn seven_bit_shifts_consume_a_single_volatile_word_snapshot() {
+    let mut native = Native::build(true);
+    native.cpu.allow_user_memory(0x80ff, 2).unwrap();
+    native.cpu.trace_user_memory(true);
+    for word in [0u16, 0x0180, 0x8001, 0xff7f, 0xffff] {
+        let [lo, hi] = word.to_le_bytes();
+        native.cpu.memory[0x80ff..=0x8100].copy_from_slice(&[lo, hi]);
+        for (name, expected) in [
+            ("volatile_left7", word << 7),
+            ("volatile_right7", word >> 7),
+        ] {
+            assert_eq!(native.run(name, 0x80ff).0, expected);
+            assert_eq!(
+                native.cpu.memory_accesses(),
+                [
+                    MemoryAccess::Read {
+                        address: 0x80ff,
+                        value: lo
+                    },
+                    MemoryAccess::Read {
+                        address: 0x8100,
+                        value: hi
+                    },
+                ]
+            );
+        }
     }
 }

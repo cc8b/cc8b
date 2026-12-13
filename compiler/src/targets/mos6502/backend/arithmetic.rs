@@ -556,8 +556,8 @@ impl Emitter<'_> {
         }
     }
 
-    /// Select a widened byte scaled by 2 or 4, optionally plus a constant
-    /// base and another zero-extended byte. A:X holds the completed word.
+    /// Select a widened byte scaled by 128, or by 2 or 4 with an optional
+    /// constant base and another zero-extended byte.
     /// Only consume adjacent single-use producers. A call, store, label or
     /// even an unrelated load ends the chain before it can affect an input.
     pub(super) fn widening_shift(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
@@ -594,13 +594,24 @@ impl Emitter<'_> {
         };
         let bits = self.scalar_constant(rhs)?;
         if lhs != word
-            || !(1..=2).contains(&bits)
+            || !matches!(bits, 1 | 2 | 7)
             || self.ty(dst) != ValueType::WORD
             || self.frame.known[dst].is_some()
         {
             return None;
         }
         end += 1;
+        if bits == 7 {
+            // The zero extension supplies a clear top bit. LSR leaves the
+            // high result in A and the one surviving low bit in carry.
+            self.line("lda", self.byte(index, 0));
+            self.line("lsr", "a");
+            self.line("sta", self.slot(dst, 1));
+            self.line("lda", "#0");
+            self.line("ror", "a");
+            self.line("sta", self.slot(dst, 0));
+            return Some(end);
+        }
         let addend = |i, value| match instructions.get(i) {
             Some(&Inst::Binary {
                 dst,
@@ -689,6 +700,27 @@ impl Emitter<'_> {
         signed: bool,
     ) {
         let size = usize::from(self.ty(dst).size);
+        // Shifting a word by seven moves one byte across the boundary
+        // and leaves a single bit in the other byte. Rotate in the opposite
+        // direction through carry instead of making seven trips around a
+        // loop. Read both input bytes before writing either colored slot.
+        // Arithmetic right shifts still need sign extension.
+        if size == 2 && count == 7 && (op == Binary::Shl || !signed) {
+            let (first, shift, rotate) = if op == Binary::Shl {
+                (1, "lsr", "ror")
+            } else {
+                (0, "asl", "rol")
+            };
+            self.line("lda", self.byte(lhs, first));
+            self.line(shift, "a");
+            self.line("lda", self.byte(lhs, 1 - first));
+            self.line(rotate, "a");
+            self.line("sta", self.slot(dst, first));
+            self.line("lda", "#0");
+            self.line(rotate, "a");
+            self.line("sta", self.slot(dst, 1 - first));
+            return;
+        }
         let bytes = (count / 8).min(size);
         if op == Binary::Shr && signed && bytes > 0 {
             let positive = self.fresh();
