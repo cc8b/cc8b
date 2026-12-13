@@ -14,6 +14,8 @@ use std::process::Command;
 mod far;
 #[path = "compiler/near.rs"]
 mod near;
+#[path = "compiler/width.rs"]
+mod width;
 
 const SOURCE: &str = r#"
 #include <stdint.h>

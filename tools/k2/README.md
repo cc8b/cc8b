@@ -85,5 +85,21 @@ The execution tests check every observed address, value and access order.
 See [Banked CPU memory](../../docs/tools/CC8B.md#banked-cpu-memory) for
 the C interface and host mapping.
 
+The [word arithmetic tests](tests/compiler/width.rs) compare native code
+with handwritten routines using the same direct-page argument and result
+slots. These measurements include the return and both width changes.
+
+| Operation | Code bytes | Instructions | CPU clocks |
+| --- | ---: | ---: | ---: |
+| Return a sum and a difference | 19 | 11 | 40 |
+| Return the first argument and its sum with the second | 14 | 8 | 30 |
+| Return a difference and the second argument | 16 | 9 | 34 |
+| Multiply a byte by 20 and return a word | 20 | 12 | 38 |
+
+The tests also combine 13 expressions in all 169 ordered pairs. Each
+pair runs on 400 input combinations, including signed boundaries, carries
+and borrows. The multiplication sweep varies the byte next to the input
+to check that it cannot leak into the product.
+
 `make test-k2-basic` additionally downloads the verified firmware if it is
 missing, runs the SuperBASIC keyboard test and saves `build/k2/boot.png`.

@@ -42,6 +42,7 @@ pub use selection::image_stats;
 // the shared ABI, expression parser, size model and live-out facts.
 pub(in crate::targets) use abi::{call_inputs, return_live};
 pub(in crate::targets) use outline::expression as parse_operand;
+pub(in crate::targets) use register_flow::exposed_locals;
 pub(in crate::targets) use register_liveness::long_access_bytes;
 pub(in crate::targets) use selection::{instruction_bytes, measure};
 

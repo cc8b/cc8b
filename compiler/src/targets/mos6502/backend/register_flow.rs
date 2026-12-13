@@ -32,17 +32,9 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
-/// Extend temporary eligibility to scalar-sized, private C locals/parameters.
-/// Exclusions are physical unions: a second alias cannot re-authorize an
-/// escaped/volatile/aggregate byte, or an ABI result coalesced with a local.
-/// Existing dead-store cleanup must continue to use its temporary-only set.
-pub(super) fn eligible_bytes(
-    private: &BTreeSet<usize>,
-    function: &Function,
-    frame: &Frame,
-) -> BTreeSet<usize> {
-    let mut eligible = private.clone();
-    let mut excluded = BTreeSet::new();
+/// Include locals accessed through volatile casts as well as escaped ones.
+/// The native accumulator selector needs the same exclusions as allocation.
+pub(in crate::targets) fn exposed_locals(function: &Function) -> std::collections::HashSet<usize> {
     let (mut escaped, origins) = crate::c99::opt::escaping_locals(function);
     // A cast can access an ordinary declaration through a volatile pointer.
     // Qualifying only the declaration would miss that observable access path.
@@ -69,6 +61,21 @@ pub(super) fn eligible_bytes(
             }
         }
     }
+    escaped
+}
+
+/// Extend temporary eligibility to scalar-sized, private C locals/parameters.
+/// Exclusions are physical unions: a second alias cannot re-authorize an
+/// escaped/volatile/aggregate byte, or an ABI result coalesced with a local.
+/// Existing dead-store cleanup must continue to use its temporary-only set.
+pub(super) fn eligible_bytes(
+    private: &BTreeSet<usize>,
+    function: &Function,
+    frame: &Frame,
+) -> BTreeSet<usize> {
+    let mut eligible = private.clone();
+    let mut excluded = BTreeSet::new();
+    let escaped = exposed_locals(function);
     for (local, &offset) in frame.locals.iter().enumerate() {
         let object = &function.locals[local];
         let bytes = frame.base + offset..frame.base + offset + usize::from(object.size);

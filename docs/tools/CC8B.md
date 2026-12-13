@@ -373,9 +373,12 @@ C pointers, linked objects and function calls still stay in bank zero.
 
 The backend shares the 6502 allocator, then uses register and flag liveness
 to select `STZ`, `BRA`, accumulator increment and decrement, and unindexed
-indirect operations. On suitable private pairs it widens A with `REP #$20`
-and restores byte mode with `SEP #$20`. Carry can flow between adjacent
-word operations. Public entry points and calls keep the same register widths.
+indirect operations. For adjacent word operations on private storage it
+widens A once with `REP #$20` and restores byte mode with `SEP #$20`. A
+single interval can include copies, arithmetic and logical operations.
+Carry flows between the words of a longer sum. Independent additions
+and subtractions each initialize carry inside the interval.
+Public entry points and calls keep the same register widths.
 Interrupt handlers must account for both accumulator widths. A 16-bit
 pointer plus an offset must wrap within the bank. The compiler uses indexed
 indirect addressing for a nonzero offset only when it can prove the whole

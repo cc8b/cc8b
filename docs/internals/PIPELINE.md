@@ -276,6 +276,32 @@ live until the memory access. A nonvolatile load can use its original storage
 directly only when no intervening write, call or control-flow edge changes the
 snapshot. Multi-byte load/store overlap keeps an explicit saved value.
 
+### Word arithmetic on MOS processors
+
+Both MOS targets implement a seven-bit logical word shift by moving a bit
+through carry in the opposite direction. For `x >> 7`, shifting the low
+byte left puts its top bit in carry. Rotating the high byte left then
+produces the low result byte and puts the remaining result bit in carry.
+Rotating a zero byte collects that bit. The signed right shift still
+propagates the sign.
+
+After allocation the [65816 selector](../../compiler/src/targets/w65816/width.rs)
+looks for runs of word calculations on private frame slots. It can keep a
+temporary in A when the byte code would split it across X and Y and immediately
+reassemble it. It checks register and flag liveness at the original instruction
+boundaries. In particular, a word operation tests all 16 bits for zero, while
+the last byte instruction tested just the high byte. A live byte zero flag
+prevents the rewrite. A copy alone cannot pay for both width changes on
+direct page, so it only joins a longer run.
+
+For an unsigned byte times a constant with two set bits, the
+[native multiplier](../../compiler/src/targets/w65816/scale.rs) can replace
+an eight-round loop with one word addition and shifts. For example, it
+computes `20 * x` as `((x << 2) + x) << 2`. The byte is zero-extended before
+the first shift, so even seven shifts leave carry clear for the addition.
+The selector checks both loop labels for outside references and keeps the
+original loop if the counter or the affected flags are still needed.
+
 ### Near pointers on the 65816
 
 The 65816 can carry an index into the next data bank. An ordinary cc8b

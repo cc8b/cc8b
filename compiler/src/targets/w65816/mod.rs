@@ -5,6 +5,8 @@
 //! Every label, call and return sees M=X=1. PBR, DBR and D are zero.
 //! E must be clear before the first call. Entry remains the loader's job.
 pub(in crate::targets) mod far;
+mod scale;
+mod width;
 
 use super::mos6502::backend::{self, EmitOptions, MosCpu};
 use crate::c99::ir::Program;
@@ -26,6 +28,7 @@ pub fn emit_65816_with_profile(
     }
     let mut out = String::with_capacity(image.len());
     let offsets = frame_offsets(&image);
+    let references = scale::references(&image);
     let mut block = Vec::new();
     let mut code = false;
     let inputs = backend::call_inputs(program);
@@ -36,7 +39,15 @@ pub fn emit_65816_with_profile(
         // Split before independently callable functions, shared helpers
         // and data. Unresolved edges are conservative register barriers.
         if text.starts_with(".segment ") || (text.ends_with(':') && text.starts_with("__eb_")) {
-            select(&mut out, &block, live, &inputs, &offsets, private_storage);
+            select(
+                &mut out,
+                &block,
+                live,
+                &inputs,
+                &offsets,
+                private_storage,
+                &references,
+            );
             block.clear();
             if text.starts_with(".segment ") {
                 code = text == ".segment \"CODE\"";
@@ -46,9 +57,13 @@ pub fn emit_65816_with_profile(
                 .and_then(|s| s.strip_suffix(':'));
             let function = name.and_then(|n| program.functions.iter().find(|f| f.name == n));
             live = function.map_or(S::ALL, |f| backend::return_live(program, f));
-            // A volatile local can share a frame with ordinary data over
-            // its lifetime. Keep byte order explicit throughout that routine.
-            private_storage = function.is_some_and(|f| !f.locals.iter().any(|l| l.volatile));
+            // Frame slots can be reused across lifetimes. Reject a whole
+            // routine if a local or temporary escapes or has a volatile alias.
+            private_storage = function.is_some_and(|f| {
+                !f.locals.iter().any(|l| l.volatile)
+                    && crate::c99::verify::escaped_values(f).is_empty()
+                    && backend::exposed_locals(f).is_empty()
+            });
         }
         if code {
             block.push(line.to_owned());
@@ -56,7 +71,15 @@ pub fn emit_65816_with_profile(
             writeln!(out, "{line}").unwrap();
         }
     }
-    select(&mut out, &block, live, &inputs, &offsets, private_storage);
+    select(
+        &mut out,
+        &block,
+        live,
+        &inputs,
+        &offsets,
+        private_storage,
+        &references,
+    );
     Ok(out)
 }
 
@@ -121,42 +144,7 @@ fn byte(arg: &str) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-// Only combine accesses to the compiler's own activation storage. The
-// observable order of global, volatile and indexed I/O stays unchanged.
-// A low-byte store must not have supplied either high-byte operand.
-fn word(lo: &str, hi: &str, dst: i64, offsets: &Offsets<'_>) -> Option<String> {
-    if let (Some(l), Some(h)) = (byte(lo), byte(hi)) {
-        return Some(format!("#${:04x}", u16::from_le_bytes([l, h])));
-    }
-    let first = frame_byte(lo, offsets)?;
-    (first + 1 != dst && frame_byte(hi, offsets)? == first + 1).then(|| lo.to_owned())
-}
-
 type Op<'a> = (&'a str, &'a str);
-
-/// A paired ALU operation costs six bytes even in direct page. REP/SEP
-/// cost four bytes, so a word operation still saves at least two bytes
-/// (one with an immediate). The high-byte carry flows to the next pair.
-fn wide(ops: &[Op<'_>], offsets: &Offsets<'_>) -> Option<String> {
-    let [("lda", l), (op, r), ("sta", dst), ("lda", h), (other, s), ("sta", end), ..] = ops else {
-        return None;
-    };
-    if op != other || !matches!(*op, "adc" | "sbc" | "and" | "eor" | "ora") {
-        return None;
-    }
-    let target = frame_byte(dst, offsets)?;
-    if frame_byte(end, offsets)? != target + 1 {
-        return None;
-    }
-    let lhs = word(l, h, target, offsets)?;
-    let rhs = word(r, s, target, offsets)?;
-    // Two immediate words would break even and the frontend normally
-    // folds them anyway. Compare against the shortest possible layout.
-    if lhs.starts_with('#') && rhs.starts_with('#') {
-        return None;
-    }
-    Some(format!("    lda {lhs}\n    {op} {rhs}\n    sta {dst}\n"))
-}
 
 /// Only shorten a jump if the original byte stream proves the displacement
 /// fits. Unknown directives break the proof. Every other rewrite shrinks or
@@ -200,6 +188,7 @@ fn select(
     inputs: &BTreeMap<String, S>,
     offsets: &Offsets<'_>,
     private_storage: bool,
+    references: &HashMap<&str, usize>,
 ) {
     if lines.is_empty() {
         return;
@@ -212,7 +201,7 @@ fn select(
         lines
     };
     // Analyze the byte-width graph once. Each substitution preserves
-    // all live state, and no substitution crosses a control boundary.
+    // all live state. A multiply may replace its entire private loop.
     let live = backend::live_after(lines, inputs, returns);
     let ops: Vec<_> = lines.iter().map(|line| parts(line)).collect();
     let short = short_jumps(lines);
@@ -221,46 +210,28 @@ fn select(
     while i < ops.len() {
         let tail = &ops[i..];
         let dead = |len: usize, flags: S| !live[i + len - 1].intersects(flags);
+        if binary {
+            if let Some(consumed) = scale::select(out, tail, &live[i..], offsets, references) {
+                i += consumed;
+                continue;
+            }
+            let consumed = width::select(out, tail, &live[i..], offsets);
+            if consumed != 0 {
+                i += consumed;
+                continue;
+            }
+        }
         // INC and DEC preserve C and V, unlike ADC and SBC. A carry
         // feeding another byte is live even if the final carry is dead.
         if let [(flag, ""), ("lda", src), (op, one), ..] = tail {
             if binary
                 && matches!((*flag, *op), ("clc", "adc") | ("sec", "sbc"))
                 && byte(one) == Some(1)
+                && dead(3, S::C | S::V)
             {
                 let change = if *op == "adc" { "inc" } else { "dec" };
-                if dead(3, S::C | S::V) {
-                    writeln!(out, "    lda {src}\n    {change} a").unwrap();
-                    i += 3;
-                    continue;
-                }
-                if tail.len() >= 7
-                    && byte(tail[5].1) == Some(0)
-                    && dead(7, S::A | S::Z | S::C | S::V)
-                    && wide(&tail[1..], offsets).is_some()
-                {
-                    let dst = tail[3].1;
-                    writeln!(out, "    rep #$20\n.a16\n    lda {src}\n    {change} a\n    sta {dst}\n    sep #$20\n.a8").unwrap();
-                    i += 7;
-                    continue;
-                }
-            }
-        }
-        if let Some(word) = private_storage.then(|| wide(tail, offsets)).flatten() {
-            // After narrowing, A contains the low byte. N is equivalent
-            // to the final high-byte sign, Z is a whole-word test.
-            if dead(6, S::A | S::Z) {
-                out.push_str("    rep #$20\n.a16\n");
-                out.push_str(&word);
-                i += 6;
-                while let Some(next) = wide(&ops[i..], offsets) {
-                    if live[i + 5].intersects(S::A | S::Z) {
-                        break;
-                    }
-                    out.push_str(&next);
-                    i += 6;
-                }
-                out.push_str("    sep #$20\n.a8\n");
+                writeln!(out, "    lda {src}\n    {change} a").unwrap();
+                i += 3;
                 continue;
             }
         }
@@ -324,6 +295,7 @@ mod tests {
             &BTreeMap::new(),
             &frame_offsets(FRAME),
             ordinary,
+            &scale::references(text),
         );
         output
     }
@@ -342,6 +314,101 @@ mod tests {
             true,
         );
         assert!(one.contains("adc #$1234"));
+    }
+
+    #[test]
+    fn share_width_across_carry_resets_and_consecutive_copies() {
+        let copy = "lda left\nsta out\nlda left+1\nsta out+1\n";
+        let sub = ADD.replace("adc", "sbc");
+        let text = rewrite(&format!("{copy}clc\n{ADD}sec\n{sub}rts"), S::D, true);
+        assert_eq!(text.matches("rep #$20").count(), 1);
+        assert_eq!(text.matches("sep #$20").count(), 1);
+        assert_eq!(text.matches("lda left").count(), 2);
+        assert!(text.contains("clc\n    adc right"));
+        assert!(text.contains("sec\n    sbc right"));
+        assert_eq!(rewrite(copy, S::D, true), copy);
+
+        // Moving one byte downward changes the original source's low
+        // byte. The following add has to reload it.
+        let overlap = "lda right\nsta left+1\nlda right+1\nsta right\n";
+        let input = format!("{overlap}clc\n{}", ADD.replace("left", "right"));
+        let result = rewrite(&input, S::D, true);
+        assert_eq!(result.matches("lda right").count(), 2);
+        for edge in ["join:", "jsr unknown", "sta $d000", "lda ($50),y", "nop"] {
+            let text = rewrite(&format!("{ADD}{edge}\n{ADD}"), S::D, true);
+            let before = text.split_once(edge).unwrap().0;
+            assert_eq!(
+                before.matches(".a16").count(),
+                before.matches(".a8").count()
+            );
+        }
+    }
+
+    #[test]
+    fn retain_the_temporary_in_a_only_for_dead_index_registers() {
+        let input = "clc\nlda left\nadc right\ntax\nlda left+1\nadc right+1\ntay\n\
+                     clc\ntxa\nadc #1\nsta out\ntya\nadc #0\nsta out+1\n";
+        let result = rewrite(input, S::D, true);
+        assert!(result.contains("adc right\n    inc a\n    sta out"));
+        assert!(!result.contains("tax"));
+        for flag in [S::A, S::X, S::Y, S::Z] {
+            assert_eq!(rewrite(input, flag, true), input);
+        }
+        for flag in [S::C, S::V] {
+            assert!(rewrite(input, flag, true).contains("adc #$0001"));
+        }
+        let swapped = input.replace("txa", "tya");
+        assert_eq!(rewrite(&swapped, S::D, true), swapped);
+    }
+
+    #[test]
+    fn keep_both_reads_through_a_volatile_cast_of_an_ordinary_parameter() {
+        let source = "#include <stdint.h>\nuint16_t twice(uint16_t a) {\n\
+                      return *(volatile uint16_t *)&a + *(volatile uint16_t *)&a; }";
+        let program = crate::c99::compile(source, &[], &["twice".into()], true).unwrap();
+        let asm = emit_65816_with_profile(
+            &program,
+            EmitOptions {
+                register_allocation: false,
+                ..Default::default()
+            },
+            &Profile::default(),
+            true,
+            true,
+        )
+        .unwrap();
+        for byte in [0, 1] {
+            assert_eq!(
+                asm.matches(&format!("lda twice__local0+{byte}")).count(),
+                2,
+                "{asm}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaling_requires_a_private_loop_and_dead_counter_and_flags() {
+        let input = "lda #20\nsta __eb_r\nlda #0\nldx #8\nlsr __eb_r\n\
+                     f__internal1:\nbcc f__internal2\nclc\nadc right\nf__internal2:\n\
+                     ror a\nror __eb_r\ndex\nbne f__internal1\nsta out+1\nlda __eb_r\nsta out\n";
+        let native = rewrite(input, S::A, true);
+        assert_eq!(native.matches("asl a").count(), 4);
+        assert!(native.contains("adc out"));
+        assert!(native.ends_with("sta __eb_r\n"));
+        for live in [S::C, S::N, S::Z, S::V, S::X] {
+            assert_eq!(rewrite(input, live, true), input);
+        }
+        for other in [
+            format!("jmp f__internal1\n{input}"),
+            format!("{input}.word f__internal2\n"),
+            input.replace("right", "device"),
+            input.replace("out+1", "left+1"),
+            input.replace("#20", "#23"),
+            input.replace("#8", "#7"),
+            input.replace("bcc f__internal2", "bcc f__internal1"),
+        ] {
+            assert!(!rewrite(&other, S::D, true).contains(".a16"), "{other}");
+        }
     }
 
     #[test]
