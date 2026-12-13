@@ -283,6 +283,12 @@ downstream proof. Use a real C branch for invalid inputs that must be handled
 in production. Reserve `assume` for a precondition independently guaranteed
 by every caller and exercise it with `--debug-contracts`.
 
+An assertion lets an unproven bound affect code generation on the path
+where the runtime check succeeds. Place it before the first use that needs
+the bound. In this example the 6502 can shift a single byte after checking
+the full word. Compare that arithmetic separately from the guard and the
+failure path when measuring bytes and clocks.
+
 ```c
 #include <stdint.h>
 

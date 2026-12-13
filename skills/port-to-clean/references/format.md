@@ -35,8 +35,12 @@ level-two headings in order. Use a dollar sign for hexadecimal addresses.
   Distinguish tests of original behavior from comparisons between builds.
   Include a short account of bounds checked in the reference port when
   available. Identify the routine or event, the units, the last valid
-  value and the first invalid one. Distinguish a compiler proof after a
-  guard from a debug assertion on state produced elsewhere. Preserve
+  value and the first invalid one. A proof needs evidence at that point.
+  A successful assertion establishes a bound for later code generation
+  even when the compiler cannot prove the original condition. Place it
+  before the first operation that needs the bound. An explicit cc8b
+  assertion comment can retain a guard in an optimized build. State
+  whether the source separately limits it to diagnostic builds. Preserve
   ordinary wraparound and valid one-past sentinels. Explain which switches
   enable diagnostics. Give observed changes in bytes and clocks only when
   measured. If the reference has no contracts, label proposals explicitly.

@@ -45,8 +45,12 @@ document. It never executes a CLEAN file.
    Have the evaluator report verified bounds from the private reference in
    plain language. Describe the operation, valid endpoints, the point at
    which the bound holds, legitimate wrap or sentinel cases and what fails
-   when the bound is wrong. Label new suggestions separately. Never copy
-   contract text or put the reference in the worker's context.
+   when the bound is wrong. Try a proof first. An assertion can give the
+   optimizer an unproven bound on the path after its runtime check. Identify
+   the first operation that can use it. Measure the cost of checking and
+   any savings in the following code separately. Label new suggestions
+   explicitly. Never copy contract text or put the reference in the
+   worker's context.
 4. Write behavioral checks as ordinary sentences with a starting state, an
    action, a time boundary and an observable result. Distinguish continuous
    input from injected state. For Verification, inspect the test suites
