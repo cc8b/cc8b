@@ -16,6 +16,12 @@
  * every event and gate edge in order, including events in the same tick.
  * Committing alone never restarts an oscillator or advances game time.
  *
+ * VOICE_PATCH selects a logical instrument for EB_WAVE_PATCH and sets
+ * its initial modulation depths. VOICE_MODULATION changes the depth of
+ * one input on that channel until another change or patch selection.
+ * IDs and depths are bytes. Zero depth disables that input. Neither
+ * operation triggers a note. An FM adapter maps inputs to operators.
+ *
  * Voice bindings stay optional here. A core may retain a readable voice
  * bank when EB_HW_VOICE_WRITE is absent. For fully optional voice and
  * graphics outputs include <cc8b_hw_output.h> instead. */
@@ -33,5 +39,11 @@
 #endif
 #ifndef EB_HW_AUDIO_COMMIT
 #define EB_HW_AUDIO_COMMIT() ((void)0)
+#endif
+#ifndef EB_HW_VOICE_PATCH
+#define EB_HW_VOICE_PATCH(channel, patch) ((void)0)
+#endif
+#ifndef EB_HW_VOICE_MODULATION
+#define EB_HW_VOICE_MODULATION(channel, modulator, depth) ((void)0)
 #endif
 #endif

@@ -386,6 +386,9 @@ fn optional_outputs_vanish_without_masking_inputs_or_storage() {
 #endif
 "#;
     let disconnected = r#"
+    EB_HW_DISPLAY_VBLANK(unused());
+    EB_HW_DISPLAY_LINE(unused());
+    EB_HW_DISPLAY_LINE_CANCEL();
     EB_HW_SPRITE_WRITE(0u, unused(), 2u, 3u, 4u);
     EB_HW_SPRITE_FLAGS(0u, unused());
     EB_HW_SPRITES_CLEAR();
@@ -396,6 +399,8 @@ fn optional_outputs_vanish_without_masking_inputs_or_storage() {
     EB_HW_AUDIO_VOLUME(unused());
     EB_HW_AUDIO_COMMIT();
     EB_HW_VOICE_WRITE(0u, unused(), 1u, 2u);
+    EB_HW_VOICE_PATCH(unused(), unused());
+    EB_HW_VOICE_MODULATION(unused(), unused(), unused());
     EB_HW_VOICE_PULSE(0u, unused());
     EB_HW_VOICE_ENVELOPE(0u, unused(), 0u, 0u, 0u);
     EB_HW_VOICE_GATE(0u, 0u);
@@ -433,19 +438,80 @@ fn optional_outputs_vanish_without_masking_inputs_or_storage() {
 }
 
 #[test]
-fn audio_cues_commands_and_gates_preserve_order_across_commits() {
+fn display_events_persist_and_cancel_independently_on_host_and_both_cpus() {
+    let body = include_str!("fixtures/display_events.c");
+    let expected = [
+        1, 2, 0, 0, // frame and line zero
+        1, 2, 0, 0, // both recur
+        1, 2, 44, 1, // replacement line 300
+        2, 44, 1, // frame disabled
+        1, // frame enabled, line cancelled
+    ];
+    run_devices(body, "display_tick", &[], |mem, address, _| {
+        let start = usize::from(address("display_events"));
+        let count = usize::from(mem[usize::from(address("display_count"))]);
+        assert_eq!(&mem[start..start + count], &expected);
+    });
+    check_host_events("display_events", &expected);
+}
+
+fn check_host_events(fixture: &str, expected: &[u8]) {
+    let dir = std::env::temp_dir().join(format!("cc8b-{fixture}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("events");
+    for cc in support::host_compilers() {
+        let status = std::process::Command::new(cc)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Iinclude",
+            ])
+            .arg(format!("tests/fixtures/{fixture}.c"))
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{cc}");
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{cc}");
+        assert_eq!(run.stdout, expected, "{cc}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn display_line_needs_a_matching_cancel_binding() {
+    for name in ["LINE", "LINE_CANCEL"] {
+        let partial = format!(
+            "#define EB_HW_DISPLAY_{name} adapter\n#include <cc8b_hw_display.h>\nvoid tick(void) {{}}"
+        );
+        assert!(c99::compile(&partial, &[], &[], true)
+            .unwrap_err()
+            .contains("Bind EB_HW_DISPLAY_LINE"));
+    }
+}
+
+#[test]
+fn audio_cues_patches_modulation_and_gates_preserve_order_across_commits() {
     let body = include_str!("fixtures/portable_audio.c");
+    let expected = [
+        0x6f, 0x10, 7, 1, 0x11, 2, 0, 0x11, 2, 0, // volume and cues
+        0x23, 1, 0x23, 1, 0x23, 0, // repeated and zero commands
+        0x42, 0, 0x32, 4, 0xcd, 0xab, 11, 0x42, 1, 0x70, // same-tick retrigger
+        0x81, 23, 0x91, 0, 255, // patch and modulation
+        0x31, 16, 0x34, 0x12, 13, 0x41, 1, 0x70, // note on
+        0x91, 0, 0, 0x50, 0x60, 0x70, // remove modulation without retrigger
+    ];
     run_devices(body, "audio_tick", &[], |memory, address, _| {
         let start = usize::from(address("sound_events"));
         let count = usize::from(memory[usize::from(address("sound_count"))]);
-        assert_eq!(
-            &memory[start..start + count],
-            &[
-                0x6f, 0x10, 7, 1, 0x11, 2, 0, 0x11, 2, 0, 0x23, 1, 0x23, 1, 0x23, 0, 0x42, 0, 0x32,
-                4, 0xcd, 0xab, 11, 0x42, 1, 0x70, 0x50, 0x60, 0x70,
-            ]
-        );
+        assert_eq!(&memory[start..start + count], &expected);
     });
+    check_host_events("portable_audio", &expected);
 }
 
 // Keep independent X/Y expansion, a full palette byte and bit 8 of X.

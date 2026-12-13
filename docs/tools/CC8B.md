@@ -96,6 +96,8 @@ binding block at the beginning of the translation unit.
 | `EB_HW_AUDIO_COMMAND(id, value)` | Publish each byte command in order, including duplicate commands and zeros. |
 | `EB_HW_AUDIO_VOLUME(level)`, `EB_HW_AUDIO_COMMIT()` | Set master gain in the source range, with zero silent. Publish the complete group of audio updates without advancing time or restarting oscillators. |
 | `EB_HW_VOICE_WRITE(channel, waveform, phase_step, volume)` | Present a logical voice at the declared tick. The source program defines pitch units, waveform identities and range. |
+| `EB_HW_VOICE_PATCH(channel, patch)` | Select an instrument by byte ID and restore its initial modulation depths. Use `EB_WAVE_PATCH` alone as the waveform. |
+| `EB_HW_VOICE_MODULATION(channel, modulator, depth)` | Change one patch input without triggering a new note. The input ID and depth are bytes. Zero depth disables that input. |
 | `EB_HW_KEY()` | Sample one held ASCII key or `EB_KEY_NONE`. Keep debounce and repeat in the rules. |
 | `EB_HW_SCROLL(region, x, y)` | Set the view origin in logical pixels within a region configured during setup. |
 | `EB_HW_SPRITE_FLAGS(slot, flags)` | Supply visibility, flips, independent doubling on X and Y, background priority and multicolor using `EB_SPRITE_*`. Zero hides the slot. Keep the full coordinate in the position argument and palette bits in the palette argument. |
@@ -124,6 +126,44 @@ default and a recording adapter, once overlapping and once separated. Check
 the collision result in both runs. Include positions crossing X = 255 and
 horizontal-only and vertical-only scaling.
 
+#### Frame and scanline events
+
+Bind display requests before including `<cc8b_hw.h>`. It includes
+[`<cc8b_hw_display.h>`](../../compiler/include/cc8b_hw_display.h), which
+can also be used on its own. These requests update the adapter's schedule.
+They never invoke the core while the request is being made.
+
+| Request | Effect |
+| --- | --- |
+| `EB_HW_DISPLAY_VBLANK(1u)` | Deliver one event at vertical blank each source frame until `EB_HW_DISPLAY_VBLANK(0u)`. |
+| `EB_HW_DISPLAY_LINE(line)` | Replace the recurring scanline event with the next and subsequent occurrences of the specified `uint16_t` source line. Line zero is valid. |
+| `EB_HW_DISPLAY_LINE_CANCEL()` | Cancel the scanline event and leave the frame event unchanged. |
+
+Bind the line request and cancellation together. The frame binding is
+independent. Unbound requests emit no code and skip argument evaluation.
+Keep required work such as advancing the game clock outside those arguments.
+
+The adapter maps source timing to its display and calls ordinary named
+core functions such as `on_vblank(void)` and `on_line(uint16_t line)` in
+source order. Export each independently called entry with `--entry`.
+The adapter owns interrupt setup, acknowledgement and dispatch. A C64
+adapter sharing one raster interrupt between these events schedules the
+next due event and delivers both when they coincide. Preserve the full
+line number when reprogramming it. A desktop adapter can drive the same
+calls from its frame loop.
+
+cc8b overlays function storage across calls. Never interrupt a running
+core call with another one. If an event arrives during a call, record it
+in the adapter and dispatch it at a safe boundary. For a time-critical
+split, prepare the register values ahead of time so the adapter can apply
+them on the required line. The [test adapter](../../compiler/tests/fixtures/display_events.c)
+exercises line zero, line 300 and independent cancellation.
+
+Advance the sequencer at the original clock rate. For example, a display
+split and a frame boundary may share one interrupt vector. If the source
+ticks music once per frame, only the frame boundary should advance it.
+An independent interrupt can refill the audio buffer.
+
 #### Sound events and continuous voices
 
 Use [`<cc8b_hw_audio.h>`](../../compiler/include/cc8b_hw_audio.h) after the
@@ -139,8 +179,17 @@ is a source-defined byte ID. Keep sample data, oscillator clocks, mixer
 configuration and register layouts in the adapter. Avoid triggering the
 same sound from both a polled request byte and a cue callback.
 
+For FM synthesis, keep the score and the meaning of each patch input in
+the portable source. The adapter maps an input to an operator or group of
+operators and sets their frequency ratios, routing and output levels. A
+simpler adapter can approximate a patch with a waveform or sample. Select
+the patch before the first note, then change modulation while holding the
+gate open. The setting persists across commits until changed or reset by
+another patch selection.
+
 The [audio example](../../compiler/tests/fixtures/portable_audio.c) records
-two identical cues and commands, a zero command, gate edges and two commits.
+repeated cues and commands, a zero command, gate edges and a held note
+whose modulation changes across commits.
 Its [native test](../../compiler/tests/platform_adapters.rs) checks the exact
 byte sequence on both targets. Recording only the final volume or gate loses
 a retrigger. Test clock and sample output separately in each real adapter.

@@ -39,6 +39,19 @@ static void gate(uint8_t channel, uint8_t on)
     send(on);
 }
 
+static void patch(uint8_t channel, uint8_t instrument)
+{
+    send(0x80u | channel);
+    send(instrument);
+}
+
+static void modulation(uint8_t channel, uint8_t modulator, uint8_t depth)
+{
+    send(0x90u | channel);
+    send(modulator);
+    send(depth);
+}
+
 #define EB_HW_AUDIO_PLAY play
 #define EB_HW_AUDIO_STOP(lane) send(0x50u | (lane))
 #define EB_HW_AUDIO_COMMAND command
@@ -46,6 +59,8 @@ static void gate(uint8_t channel, uint8_t on)
 #define EB_HW_AUDIO_COMMIT() send(0x70u)
 #define EB_HW_VOICE_WRITE voice
 #define EB_HW_VOICE_GATE gate
+#define EB_HW_VOICE_PATCH patch
+#define EB_HW_VOICE_MODULATION modulation
 #include <cc8b_hw_audio.h>
 
 /* Test a looping tune, repeated effects, a sequencer pulse, and a
@@ -61,10 +76,26 @@ void audio_tick(void)
     EB_HW_AUDIO_COMMAND(3u, 1u);
     EB_HW_AUDIO_COMMAND(3u, 0u);
     EB_HW_VOICE_GATE(2u, 0u);
-    EB_HW_VOICE_WRITE(2u, 4u, 0xabcdu, 11u);
+    EB_HW_VOICE_WRITE(2u, EB_WAVE_PULSE, 0xabcdu, 11u);
     EB_HW_VOICE_GATE(2u, 1u);
     EB_HW_AUDIO_COMMIT();
+    /* Change the timbre of a held FM note without a second key-on. */
+    EB_HW_VOICE_PATCH(1u, 23u);
+    EB_HW_VOICE_MODULATION(1u, 0u, 255u);
+    EB_HW_VOICE_WRITE(1u, EB_WAVE_PATCH, 0x1234u, 13u);
+    EB_HW_VOICE_GATE(1u, 1u);
+    EB_HW_AUDIO_COMMIT();
+    EB_HW_VOICE_MODULATION(1u, 0u, 0u);
     EB_HW_AUDIO_STOP(0u);
     EB_HW_AUDIO_VOLUME(0u);
     EB_HW_AUDIO_COMMIT();
 }
+
+#ifndef __EIGHTBIT__
+#include <stdio.h>
+int main(void)
+{
+    audio_tick();
+    return fwrite((const void *)sound_events, 1, sound_count, stdout) != sound_count;
+}
+#endif

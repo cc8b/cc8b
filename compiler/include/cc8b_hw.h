@@ -1,6 +1,7 @@
 #ifndef CC8B_HW_H
 #define CC8B_HW_H
 #include <stdint.h>
+#include <cc8b_hw_display.h>
 
 /* A compile-time vocabulary for a port's adapter. No device tables,
  * controller structs, runtime dispatch or storage are allocated here.
@@ -23,10 +24,15 @@
  * Optional operations for live changes. Configure the regions, graphics,
  * instruments and device timing in the adapter during setup.
  *
+ * EB_HW_DISPLAY_VBLANK(enabled)    request a frame event during blanking
+ * EB_HW_DISPLAY_LINE(line)         schedule a recurring source scanline
+ * EB_HW_DISPLAY_LINE_CANCEL()      stop the scanline events
  * EB_HW_KEY()                       held ASCII key, zero when released
  * EB_HW_SCROLL(region, x, y)        absolute view origin in logical pixels
  * EB_HW_SPRITE_FLAGS(slot, flags)   set all attributes for this slot
  * EB_HW_SPRITE_OVERLAP(group)       latched hits for slots group*8 .. +7
+ * EB_HW_VOICE_PATCH(channel, patch)
+ * EB_HW_VOICE_MODULATION(channel, modulator, depth)
  * EB_HW_VOICE_PULSE(channel, width)
  * EB_HW_VOICE_ENVELOPE(channel, attack, decay, sustain, release)
  * EB_HW_VOICE_GATE(channel, on)     ordered key-off (0) or key-on (1)
@@ -65,6 +71,15 @@
 #define EB_SPRITE_BEHIND_BG  0x20u
 #define EB_SPRITE_MULTICOLOR 0x40u
 #define EB_KEY_NONE          0x00u
+
+/* Combine oscillator bits for layered timbres, or use EB_WAVE_PATCH
+ * alone to play the selected instrument. VOICE_GATE controls note edges. */
+#define EB_WAVE_NONE         0x00u
+#define EB_WAVE_TRIANGLE     0x01u
+#define EB_WAVE_SAW          0x02u
+#define EB_WAVE_PULSE        0x04u
+#define EB_WAVE_NOISE        0x08u
+#define EB_WAVE_PATCH        0x10u
 
 /* Playback flags. Lane and cue IDs are source-defined bytes. */
 #define EB_AUDIO_ONCE        0x00u
