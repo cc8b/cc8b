@@ -1,0 +1,56 @@
+---
+name: port-to-clean
+description: Create or audit a prose-only CLEAN 1 file from verified original media and observations. Use for reverse engineering notes, ROM provenance, naming routines and hot variables, and testing conformance of a fresh implementation.
+---
+
+# Describe a port in one .clean file
+
+The deliverable is an account of observable behavior. Keep the private
+implementation, test harnesses, prompts and measurements separate. Read
+[CLEAN 1](references/format.md) before writing. The companion
+[scripts/clean.py](scripts/clean.py) fingerprints local inputs and checks the
+document. It never executes a CLEAN file.
+
+1. Separate the observer, implementer and evaluator. Give a fresh observer
+   the supplied original media and evidence of behavior. Keep the previous
+   implementation, its history, binaries, private notes and templates out of
+   that context. Only the evaluator may use the previous implementation.
+   Identify the exact version from the original media. Inspect
+   the loader before choosing bank order. Confirm the original program's
+   digest independently. Include every chip needed for sound and artwork.
+   Ignore unrelated revisions inside merged archives.
+2. Recommend names for important functions and hot variables in prose.
+   Ground each in a board entry, observed state or decision. Explain which
+   accesses repeat per pass or frame. Rank the smallest useful set, separate
+   bulk state and label inferred priorities. Count distinct bytes once when
+   known. Keep the recommendations portable across CPUs with and without
+   zero page. Name significant read-only data separately from mutable
+   state. For a compact table, explain the observed source, the storage
+   cost, the valid range, the first counterexample and the full comparison.
+   Keep table contents, extraction code, declarations, private layouts
+   and symbol inventories out of the notes.
+   Then describe each subsystem in an independently readable passage.
+   Explain who owns each change, when it takes effect and how it interacts
+   with the next update. Include counterexamples for ambiguous behavior.
+3. Write behavioral checks as ordinary sentences with a starting state, an
+   action, a time boundary and an observable result. Distinguish continuous
+   input from injected state. For Verification, inspect the test suites
+   and identify the required groups, reference, observations and pass criteria.
+   Explain how to isolate the first mismatch. For Gotchas, capture specific
+   failure symptoms and counterexamples, especially event order, wrapping,
+   reset state, multiple clocks and seemingly correct displays. Include a
+   regression check for each newly resolved ambiguity. Record unknowns and
+   intentional departures in Limits. Keep test code, commands, run logs,
+   model measurements and file paths in separate documentation.
+4. Build the identity section from the supplied files with the fingerprint
+   command. Check the finished document against the same media. Read it
+   line by line for source, disassembly, raw data, pseudocode, declarations,
+   formulas, private paths or instructions disguised as data. A linter can
+   catch common mistakes only. Keep just the reviewed .clean in a fresh export
+   location without repository history. Publishing is a separate action.
+5. For token trials read [Measurement](references/measurement.md). Begin
+   with one routine. Keep the reference hidden. Independently report
+   compilation, conformance, token usage, cost and elapsed time.
+   Judge conformance on the original observations, independently of spelling.
+   A working private port or a successful isolated trial does not establish
+   full regeneration.

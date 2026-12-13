@@ -29,6 +29,7 @@ test: test-tools
 	$(CARGO) test --release --manifest-path $(MANIFEST) --all-targets --no-fail-fast
 
 test-tools:
+	$(PYTHON) -B skills/port-to-clean/scripts/test_clean.py
 	$(PYTHON) -B tools/test_x16_budget.py
 	$(PYTHON) -B tools/test_x16_port_budget.py
 	$(PYTHON) -B tools/test_install_x16_emulator.py

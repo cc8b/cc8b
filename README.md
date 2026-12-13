@@ -16,6 +16,10 @@ The [cc8b C skill](skills/cc8b-c/SKILL.md) shows agents how to split
 the translation across workers and test each routine against the original.
 The [X16 porting skill](skills/port-x16/SKILL.md) guides the agent through
 hardware limits, performance measurements and tests of the native port.
+The [clean-room notes skill](skills/port-to-clean/SKILL.md) records observed
+behavior and original media hashes in a prose-only
+[.clean file](skills/port-to-clean/references/format.md). A fresh agent can
+use these notes alongside the original media and independent tests.
 
 cc8b optimizes aggressively for both speed and code size. In our
 [6502 benchmarks](docs/internals/BENCHMARKS.md#current-results), it matched

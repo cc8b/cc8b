@@ -1,0 +1,4 @@
+interface:
+  display_name: "Clean-room port notes"
+  short_description: "Write and verify prose-only clean-room port notes"
+  default_prompt: "Use $port-to-clean to prepare a reviewed .clean for this private port and check it against the original media."
