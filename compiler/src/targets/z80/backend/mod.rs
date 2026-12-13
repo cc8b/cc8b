@@ -342,19 +342,20 @@ fn select_rewrites(
         if reverted {
             continue;
         }
-        // Disjoint call paths share the arena: a larger individual frame may
-        // cost no resident RAM. Prune it only when the complete arena grows.
-        let ram_grows = match (candidate.cost(), baseline.cost()) {
-            (Some((_, ram)), Some((_, old_ram))) => ram > old_ram,
-            _ => return Ok((original, baseline)),
-        };
-        if ram_grows {
-            for (function, old) in optimized.functions.iter_mut().zip(&original.functions) {
-                if candidate
-                    .frames
-                    .get(&function.name)
-                    .zip(baseline.frames.get(&function.name))
-                    .is_none_or(|(new, old)| new > old)
+        // Disjoint call paths share storage. Recover the excess only from
+        // paths that exceed the budget, keeping rewrites that fit in slack.
+        if candidate.ram_bytes > baseline.ram_bytes {
+            let paths = layout::frame_path_sizes(&optimized, &candidate.frames)?;
+            let peak = paths.iter().copied().max().unwrap_or(0);
+            let budget = peak.saturating_sub(candidate.ram_bytes - baseline.ram_bytes);
+            for ((function, old), path) in optimized
+                .functions
+                .iter_mut()
+                .zip(&original.functions)
+                .zip(paths)
+            {
+                if path > budget
+                    && candidate.frames[&function.name] > baseline.frames[&function.name]
                 {
                     *function = old.clone();
                     reverted = true;

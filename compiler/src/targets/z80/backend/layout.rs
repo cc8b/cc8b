@@ -1,7 +1,7 @@
 //! Target-neutral static storage facts used by the initial Z80 emitter.
 use crate::c99::ir::*;
 use crate::c99::verify::{destination, escaped_values, successors, uses};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Known {
@@ -332,6 +332,38 @@ fn extent(frames: &[Frame]) -> usize {
         .unwrap_or(0)
 }
 
+/// Largest simultaneous frame footprint on a call path through each function.
+/// A shared callee can have a different amount of space above it on each path.
+/// Combine the deepest caller chain with the deepest chain below this function.
+pub(super) fn frame_path_sizes(
+    program: &Program,
+    sizes: &BTreeMap<String, usize>,
+) -> Result<Vec<usize>, String> {
+    let (graph, order) = call_order(program)?;
+    let mut frames = program
+        .functions
+        .iter()
+        .map(|f| Frame {
+            size: sizes[&f.name],
+            ..Frame::default()
+        })
+        .collect::<Vec<_>>();
+    place_frames(&mut frames, &graph, &order);
+    let mut paths = vec![0; frames.len()];
+    for id in order {
+        let below = graph[id]
+            .iter()
+            .map(|&child| paths[child])
+            .max()
+            .unwrap_or(0);
+        paths[id] = frames[id].size + below;
+    }
+    for (path, frame) in paths.iter_mut().zip(frames) {
+        *path += frame.base;
+    }
+    Ok(paths)
+}
+
 fn allocate_frames(
     program: &Program,
     isolate_aggregates: bool,
@@ -488,6 +520,32 @@ mod tests {
             values: vec![],
             instructions,
         }
+    }
+
+    #[test]
+    fn frame_pressure_counts_both_sides_of_a_shared_callee() {
+        let call = |name: &str| Inst::Call {
+            dst: None,
+            function: name.into(),
+            args: vec![],
+        };
+        let p = Program {
+            functions: vec![
+                function("small", vec![call("shared"), Inst::Return(None)]),
+                function("large", vec![call("shared"), Inst::Return(None)]),
+                function("shared", vec![call("leaf"), Inst::Return(None)]),
+                function("leaf", vec![Inst::Return(None)]),
+                function("other", vec![Inst::Return(None)]),
+            ],
+            ..Program::default()
+        };
+        let sizes = p
+            .functions
+            .iter()
+            .map(|f| f.name.clone())
+            .zip([2, 8, 4, 1, 6])
+            .collect();
+        assert_eq!(frame_path_sizes(&p, &sizes).unwrap(), [7, 13, 13, 13, 6]);
     }
 
     #[test]

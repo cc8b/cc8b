@@ -278,6 +278,14 @@ code. No claim of optimal code generation follows from enabling `-O`.
   Invalid counts produce zero even for signed right shift.
 - Pure expressions reuse captured typed values within a basic block, with
   semantic redefinition tracking and conservative call/write/volatile barriers.
+- Global and expression reuse can keep a temporary live longer. When RAM grows,
+  the [Z80 allocator](../../compiler/src/targets/z80/backend/layout.rs) measures
+  the largest simultaneous set of frames on a call path through each function.
+  It reverts growing frames on paths over budget and measures the full image
+  again. In the [two-function test](../../compiler/tests/z80_globals.rs), one
+  function can grow from 5 to 6 bytes of frame storage because a separate
+  13-byte frame already reserves that space. Growing the latter to 14 bytes
+  would increase RAM, so the compiler keeps its original body.
 - Bulk snapshot storage can be isolated from scalar slots within the original
   call-graph RAM budget; complete emitted CODE/BSS checks reject regressions.
 - Complete unpinned private bytes can occupy spare B/C/D/E/H/L registers across

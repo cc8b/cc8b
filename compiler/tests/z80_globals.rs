@@ -202,6 +202,11 @@ impl Native {
         self.cpu.add_code(&image, origin);
         image.len()
     }
+    fn used_ram(&self) -> u16 {
+        // The manifest's ram_bytes includes padding up to the page-aligned
+        // code origin. Compare actual storage, as the native cost guard does.
+        self.labels["__cc8b_ram_end"] - self.labels["__cc8b_ram_origin"]
+    }
     fn size(&self, name: &str) -> usize {
         let start = self.labels[&format!("__eb_fn_{name}")];
         let end = self
@@ -945,20 +950,18 @@ fn measured_global_reuse_falls_back_when_retained_snapshots_increase_native_cost
     let mut baseline = Native::program(&program, false);
     let mut retained = Native::program(&candidate, false);
     let mut delivered = Native::program(&program, true);
-    let ram = |n: &Native| {
-        field(
-            &fs::read_to_string(n.dir.join("program.json")).unwrap(),
-            "ram_bytes",
-        )
-    };
-    eprintln!("global reuse live-range candidate: CODE {}/{}/{}, RAM {}/{}/{} baseline/candidate/delivered",baseline.code,retained.code,delivered.code,ram(&baseline),ram(&retained),ram(&delivered));
+    eprintln!(
+        "global reuse live-range candidate: CODE {}/{}/{}, RAM {}/{}/{} baseline/candidate/delivered",
+        baseline.code, retained.code, delivered.code,
+        baseline.used_ram(), retained.used_ram(), delivered.used_ram()
+    );
     assert!(
-        retained.code > baseline.code || ram(&retained) > ram(&baseline),
+        retained.code > baseline.code || retained.used_ram() > baseline.used_ram(),
         "fixture no longer creates native cost pressure"
     );
     assert_eq!(
-        (delivered.code, ram(&delivered)),
-        (baseline.code, ram(&baseline))
+        (delivered.code, delivered.used_ram()),
+        (baseline.code, baseline.used_ram())
     );
     for seed in [0u32, 1, 127, 128, 255, 0x12345678, u32::MAX] {
         for n in [&mut baseline, &mut retained, &mut delivered] {
@@ -1047,6 +1050,7 @@ fn costly_function_does_not_veto_profitable_global_reuse_in_another_function() {
         new.size("meter") < old.size("meter"),
         "profitable meter rewrite must survive"
     );
+    assert!(new.used_ram() <= old.used_ram());
     assert!(new.code < old.code);
     eprintln!(
         "mixed global reuse CODE {} -> {}; meter {} -> {}, pressure {} -> {}",
