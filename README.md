@@ -52,7 +52,7 @@ toolchain that provides them for your target.
 Build the tools with Git, Make and stable Rust.
 
 ```sh
-git clone https://github.com/benjcooley/cc8b.git
+git clone https://github.com/cc8b/cc8b.git
 cd cc8b
 make
 export PATH="$PWD/compiler/target/release:$PATH"
