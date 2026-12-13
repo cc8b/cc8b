@@ -3,14 +3,15 @@
 A .clean file is UTF-8 text with LF line endings and one final newline. It contains
 only provenance, descriptions of the original behavior, recommended names
 for routines and frequently used state, required test names, plain-language checks,
-verification criteria, gotchas and known differences. A reader never
-evaluates the text.
+verification criteria, optional test controls, observed bugs, proposed
+corrections, known differences and a compact reconstruction trial result.
+A reader never evaluates the text.
 
 ## Structure
 
 The first line is **CLEAN 1**. The next three lines start with **Title**,
 **Platform** and **Processor**, each followed by a space and its human-readable
-value. Leave one blank line after Processor. Follow it with eight nonempty
+value. Leave one blank line after Processor. Follow it with nine nonempty
 level-two headings in order. Use a dollar sign for hexadecimal addresses.
 
 - **Sources** identifies the supplied media and their SHA-256 digests.
@@ -36,6 +37,8 @@ level-two headings in order. Use a dollar sign for hexadecimal addresses.
   for each. Give a boundary, a counterexample or a symptom that identifies
   the mistake. Keep this section useful to someone debugging a fresh port.
 - **Limits** separates verified facts, approximations and unknowns.
+- **Trial results** records the outcome and cost for the named target.
+  Use Untested until a full reconstruction trial has run.
 
 Each source line has four space-separated fields. The first is the role,
 the second is a filename, the third is the byte length in decimal and the
@@ -85,13 +88,84 @@ listings, pseudocode, step-by-step mechanical transcriptions, code fences, scrip
 patches, encoded materials, literal tables, artwork, prompts and private
 file paths. Numerical facts and hardware addresses belong in prose.
 Descriptions of test cases are appropriate. Executable tests, private
-reference digests, formatting rules and measurement records stay outside
+reference digests, formatting rules and detailed usage logs stay outside
 the document.
+
+## Trial results
+
+Put this section last. Older drafts without it remain readable. Each new
+export needs a result. For an untested target include only the two lines
+shown in the minimal example. After a trial use this order, followed by
+short prose describing the tests and limits. The following values are
+illustrative.
+
+~~~text
+## Trial results
+
+Target gate.c
+Result Passed
+Date 2026-01-01
+Model example-model
+Tested notes SHA-256 56c87c0b29aa492501288fa7a5cb3da932db31ff0108b721b1c07411d99ea9ae
+Total tokens 11,500
+New input 1,000
+Cached input 10,000
+Output 500
+Estimated cost USD 0.12
+Elapsed seconds 90
+
+One worker passed the held-card and reinsertion checks. The estimate
+covers worker usage only. The timed run used an earlier draft.
+~~~
+
+Use the bare target filename without a directory. The result is Passed,
+Failed or Incomplete for a measured attempt. Use the recorded model ID,
+calendar date and lowercase SHA-256 of the actual notes supplied. The
+digest identifies the input before adding these measurements. Label later
+edits explicitly. Count new input, cached input and output once each. The
+checker verifies the total. Use lowercase `unknown` for unavailable token
+counts, cost or time. Give the estimated cost in USD and distinguish it
+from a billed amount. Include retries through the first independent pass
+or the stopping point. See [Measurement](measurement.md).
+
+## Optional test controls and ROM fixes
+
+Use the following level-three passages when applicable. They can be read
+individually with the excerpt command. Keep suggestions outside **Test
+interface** so they cannot be mistaken for required names.
+
+- Under **Verification**, add **Optional test controls**. For each useful
+  shortcut give the key, an equivalent named agent action, the allowed
+  starting state, when it takes effect and a visible or measurable result.
+  Prefer a few actions that exercise real transitions, such as finishing a
+  stage, triggering a bonus or advancing one frame. Keep coin, start and
+  direction inputs available in ordinary builds. Label injected cases and
+  verify the ordinary path separately.
+- Under **Gotchas**, add **ROM bugs and optional fixes**. Identify the
+  revision and original entry, a small reproducer, the observed result,
+  and an unaffected case. Give each proposed correction a separate switch
+  and a precise expected difference. Explain how far the evidence extends.
+  Put suspected bugs and uncovered behavior in **Limits**. Port errors
+  need ordinary corrections and regression tests.
+
+In the companion build guide, recommend `#ifdef CC8B_TEST_KEYS` around
+the optional bindings, agent commands, state, strings and dispatch sites.
+Give each correction a distinct guard such as `#ifdef FIX_ENTRY_COUNT`.
+These are project conventions. Leave the symbols undefined by default.
+Defining one as zero still enables a presence guard. Test keys must never
+implicitly enable corrections. Keep compiler directives out of CLEAN text.
+
+Check a clean default build against the original observations. Inspect the
+preprocessed source and linked map for leftover shortcuts, alternate paths
+and storage. With controls enabled but idle, repeat the same input trace.
+Then compare a key press and its agent action at the same boundary. Test
+each fix alone against its changed case and unaffected control. Keep the
+original expected results for the default build.
 
 ## Minimal example
 
-The example identifies a fictional eight-byte file. Headings and identities
-are the only structural lines. The prose can wrap across lines.
+The example identifies a fictional eight-byte file. Keep each identity
+and trial field on a single line. The prose can wrap across lines.
 
 ~~~text
 CLEAN 1
@@ -134,7 +208,7 @@ supplies the sensor input and counts changes in the entry lamp.
 ### Held card
 
 Holding a card in the slot for ten seconds registers one entry. Removing
-and reinserting it registers a second entry.
+it for two ticks and reinserting it registers a second entry.
 
 ## Verification
 
@@ -142,14 +216,32 @@ Compare the entry lamp and counter against the original reader on every
 tick from power on through removal. Both must match, including the first
 tick after reinsertion. Check the first differing tick for a missed edge.
 
+### Optional test controls
+
+Only a test build with CC8B_TEST_KEYS would offer P for pause and period
+for step. While paused, one step advances the reader by one tick. The agent
+can request the same step. A held key must not advance it twice.
+
 ## Gotchas
 
 The lamp remains lit throughout a long read. Two entries with no dark
 tick between them reveal a repeated count even if the lamp looks right.
 
+### ROM bugs and optional fixes
+
+In the original at $0002, removal and reinsertion one tick apart lose
+the second entry. Two ticks apart count both. A proposed FIX_ENTRY_COUNT
+build would count both in either case. Default builds preserve the missed
+entry and omit the correction.
+
 ## Limits
 
 Power loss during a read is unverified.
+
+## Trial results
+
+Target gate.c
+Result Untested
 ~~~
 
 ## Commands
@@ -162,6 +254,7 @@ python3 -B scripts/clean.py fingerprint original.zip --program bank-a bank-b --s
 python3 -B scripts/clean.py check title.clean --rom original.zip --export new-directory
 python3 -B scripts/clean.py check title.clean --image board.rom
 python3 -B scripts/clean.py excerpt gate.clean "Card detection"
+python3 -B scripts/clean.py excerpt gate.clean "Trial results"
 ~~~
 
 For a single flat Program use the fingerprint command with the input path

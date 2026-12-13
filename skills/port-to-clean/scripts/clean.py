@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fingerprint original media and lint prose-only CLEAN 1 documents. No execution."""
 import argparse
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 
 SECTIONS = ("Sources", "Recommended names", "Behavior", "Test interface",
             "Checks", "Verification", "Gotchas", "Limits")
+TRIAL = "Trial results"
 NAME_TOPICS = ("Function names", "Hot variables", "Read-only data")
 # Catch common leaks, including assembly listings with or without an address.
 # Natural language cannot be certified by a regular expression. Review is required.
@@ -103,7 +105,34 @@ def prose(line, n):
         require(not re.search(pattern, line), f"line {n}: possible {reason}")
 
 
-def parse(data):
+def check_trial(lines):
+    """Only the target basename and the tested notes digest need prose exceptions."""
+    def field(index, key, pattern):
+        line = lines[index] if index < len(lines) else ""
+        match = re.fullmatch(re.escape(key) + " (" + pattern + ")", line)
+        require(match, f"expected trial field: {key}")
+        return match[1]
+
+    field(0, "Target", r"[a-zA-Z0-9_][a-zA-Z0-9_-]*\.c")
+    result = field(1, "Result", "Untested|Passed|Failed|Incomplete")
+    if result == "Untested":
+        require(len(lines) == 2, "an untested target has no trial measurements")
+        return
+    date.fromisoformat(field(2, "Date", r"[0-9]{4}-[0-9]{2}-[0-9]{2}"))
+    field(3, "Model", r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+    field(4, "Tested notes SHA-256", r"[0-9a-f]{64}")
+    counts = []
+    for i, name in enumerate(("Total tokens", "New input", "Cached input", "Output"), 5):
+        value = field(i, name, r"unknown|[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+")
+        counts.append(None if value == "unknown" else int(value.replace(",", "")))
+    if None not in counts:
+        require(counts[0] == sum(counts[1:]), "trial token counts do not add up")
+    field(9, "Estimated cost", r"unknown|USD [0-9]+(?:\.[0-9]+)?")
+    field(10, "Elapsed seconds", r"unknown|[0-9]+")
+    require(len(lines) > 11, "describe the trial scope and checks in prose")
+
+
+def parse(data, *, require_trial=False):
     text = data.decode("utf-8")
     require(text.endswith("\n") and not text.endswith("\n\n") and "\r" not in text,
             "expected LF and one final newline")
@@ -125,10 +154,14 @@ def parse(data):
             continue
         if line.startswith("## "):
             current = line[3:]
-            require(current not in sections and current in SECTIONS, f"line {n}: unexpected section")
+            require(current not in sections and current in (*SECTIONS, TRIAL), f"line {n}: unexpected section")
             sections[current] = []
         elif current == "Sources":
             sections[current].append(line)
+        elif current == TRIAL:
+            if len(sections[TRIAL]) not in (0, 4):
+                prose(line, n)
+            sections[TRIAL].append(line)
         elif line.startswith("### "):
             require(line[4:], f"line {n}: empty subheading")
             prose(line[4:], n)
@@ -142,13 +175,27 @@ def parse(data):
                 require(topic, f"line {n}: specify a naming topic first")
                 names[topic].append(line)
             sections[current].append(line)
-    for title in SECTIONS:
+    # Keep previously frozen drafts readable. New exports carry a result,
+    # even if the only honest status is Untested.
+    expected = SECTIONS
+    if require_trial:
+        require(TRIAL in sections, "include Trial results before export")
+    elif TRIAL not in sections and "Test interface" not in sections:
+        # The original trial predates both the interface and result passages.
+        expected = tuple(title for title in SECTIONS if title != "Test interface")
+    if TRIAL in sections:
+        require(tuple(sections)[-1] == TRIAL, "Trial results must come last")
+        check_trial(sections.pop(TRIAL))
+    for title in expected:
         require(sections.get(title), f"missing or empty section: {title}")
-    require(tuple(sections) == SECTIONS, "expected section order: " + ", ".join(SECTIONS))
+    require(tuple(sections) == expected, "expected section order: " + ", ".join(expected))
     require(tuple(names) == NAME_TOPICS and all(names.values()),
             "expected naming passages with prose in order: " + ", ".join(NAME_TOPICS))
-    for passage in (*names.values(), sections["Test interface"]):
+    for passage in names.values():
         require(re.search(r"[.!?](?: |$)", " ".join(passage)), "explain names in sentences")
+    if "Test interface" in sections:
+        require(re.search(r"[.!?](?: |$)", " ".join(sections["Test interface"])),
+                "explain test names in sentences")
     return parse_sources(sections["Sources"])
 
 
@@ -211,7 +258,7 @@ def main():
         require(args.notes.suffix == ".clean" and args.notes.is_file() and not args.notes.is_symlink(),
                 "expected a regular .clean file")
         data = args.notes.read_bytes()
-        rows = parse(data)
+        rows = parse(data, require_trial=bool(getattr(args, "export", None)))
         if args.action == "excerpt":
             print(excerpt(data, args.heading), end="")
             return

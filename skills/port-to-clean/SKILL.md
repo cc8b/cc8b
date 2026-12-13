@@ -6,7 +6,7 @@ description: Create or audit a prose-only CLEAN 1 file from verified original me
 # Describe a port in one .clean file
 
 The deliverable is an account of observable behavior. Keep the private
-implementation, test harnesses, prompts and measurements separate. Read
+implementation, test harnesses, prompts and detailed logs separate. Read
 [CLEAN 1](references/format.md) before writing. The companion
 [scripts/clean.py](scripts/clean.py) fingerprints local inputs and checks the
 document. It never executes a CLEAN file.
@@ -49,14 +49,27 @@ document. It never executes a CLEAN file.
    reset state, multiple clocks and seemingly correct displays. Include a
    regression check for each newly resolved ambiguity. Record unknowns and
    intentional departures in Limits. Keep test code, commands, run logs,
-   model measurements and file paths in separate documentation.
-5. Build the identity section from the supplied files with the fingerprint
+   detailed accounting and file paths in separate documentation.
+   In Verification, recommend **Optional test controls** for people and
+   agents to reach slow or rare cases quickly. Pair each key with the same
+   deterministic action for replay. In Gotchas, record **ROM bugs and
+   optional fixes** with original evidence and a control case. Preserve
+   original behavior by default. Give each correction its own opt-in build
+   switch, independent of test controls. Describe how to verify that default
+   builds omit both. Use bare switch names in the notes. See the
+   [format guide](references/format.md#optional-test-controls-and-rom-fixes).
+5. End every .clean with **Trial results**. Start with the target basename
+   and Untested. After an independent run, record the outcome, date, model,
+   digest of the exact notes supplied, token breakdown, estimated cost,
+   elapsed time and scope. Label earlier revisions and unknown values.
+   Keep the frozen inputs and itemized usage outside the export.
+6. Build the identity section from the supplied files with the fingerprint
    command. Check the finished document against the same media. Read it
    line by line for source, disassembly, raw data, pseudocode, declarations,
    formulas, private paths or instructions disguised as data. A linter can
    catch common mistakes only. Keep just the reviewed .clean in a fresh export
    location without repository history. Publishing is a separate action.
-6. For token trials read [Measurement](references/measurement.md). Begin
+7. For token trials read [Measurement](references/measurement.md). Begin
    with one routine. Keep the reference hidden. Independently report
    compilation, conformance, token usage, cost and elapsed time.
    Record interface failures separately from behavioral mismatches.

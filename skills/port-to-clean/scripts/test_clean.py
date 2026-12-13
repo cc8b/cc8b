@@ -21,7 +21,8 @@ def document(rows):
               "\n\n## Checks\n\nPush the card fully into the slot. The gate opens."
               "\n\n## Verification\n\nCompare lamp timing with the original on each tick."
               "\n\n## Gotchas\n\nA held card counts only once."
-              "\n\n## Limits\n\nThe timeout on a jammed gate remains unknown.\n").encode()
+              "\n\n## Limits\n\nThe timeout on a jammed gate remains unknown."
+              "\n\n## Trial results\n\nTarget gate.c\nResult Untested\n").encode()
 
 
 class CleanTests(unittest.TestCase):
@@ -79,10 +80,48 @@ class CleanTests(unittest.TestCase):
             with self.subTest(src=src), self.assertRaises(ValueError):
                 clean.parse(self.text.replace(src, dst))
 
-    def test_documented_example(self):
+    def test_documented_examples(self):
         spec = Path(__file__).resolve().parents[1] / "references/format.md"
-        example = spec.read_bytes().split(b"~~~text\n", 1)[1].split(b"~~~", 1)[0]
-        self.assertEqual(clean.parse(example)[0].digest, sha256(b"abcdefgh").hexdigest())
+        trial, example = [part.split(b"~~~", 1)[0]
+                          for part in spec.read_bytes().split(b"~~~text\n")[1:]]
+        self.assertEqual(clean.parse(example, require_trial=True)[0].digest,
+                         sha256(b"abcdefgh").hexdigest())
+        self.assertIn("CC8B_TEST_KEYS", clean.excerpt(example, "Optional test controls"))
+        self.assertIn("FIX_ENTRY_COUNT", clean.excerpt(example, "ROM bugs and optional fixes"))
+        self.assertIn(sha256(example).hexdigest().encode(), trial)
+        measured = example.split(b"## Trial results")[0] + trial
+        clean.parse(measured, require_trial=True)
+        self.assertIn("11,500", clean.excerpt(measured, "Trial results"))
+        self.assertNotIn("gate.c", clean.excerpt(measured, "Limits"))
+        for old, new in [(b"Target gate.c", b"Target ../gate.c"),
+                         (b"Model example-model", b"Model example()"),
+                         (b"Result Passed", b"Result Untested"),
+                         (b"Date 2026-01-01", b"Date 2026-02-30"),
+                         (b"Tested notes SHA-256 ", b"Tested notes SHA-256 z"),
+                         (b"11,500", b"12,000"), (b"10,000", b"10,00"),
+                         (b"New input 1,000\n", b""), (b"USD 0.12", b"USD -1"),
+                         (b"Elapsed seconds 90", b"Elapsed seconds 90\n#include <stdio.h>"),
+                         (b"CC8B_TEST_KEYS", b"#ifdef CC8B_TEST_KEYS"),
+                         (b"FIX_ENTRY_COUNT", b"#ifdef FIX_ENTRY_COUNT")]:
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                clean.parse(measured.replace(old, new))
+        partial = measured.replace(b"Result Passed", b"Result Incomplete")
+        clean.parse(partial.replace(b"10,000", b"unknown").replace(b"USD 0.12", b"unknown"))
+
+    def test_unmarked_draft_is_readable_but_not_exportable(self):
+        draft = self.text.split(b"\n## Trial results")[0]
+        clean.parse(draft)
+        early = draft[:draft.index(b"## Test interface")] + draft[draft.index(b"## Checks"):]
+        clean.parse(early)
+        with self.assertRaisesRegex(ValueError, "Trial results"):
+            clean.parse(early, require_trial=True)
+        self.path.write_bytes(draft)
+        export = self.root / "unmarked"
+        run = subprocess.run([sys.executable, "-B", clean.__file__, "check", self.path,
+                              "--rom", self.rom, "--export", export], capture_output=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"Trial results", run.stderr)
+        self.assertFalse(export.exists())
 
     def test_names_in_prose(self):
         clean.parse(self.text)

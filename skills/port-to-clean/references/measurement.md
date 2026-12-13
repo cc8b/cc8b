@@ -20,9 +20,18 @@ time limit and token budget. Only one receives the notes. Start the clock
 before presenting the task. Stop at the first passing run or agreed cap.
 Include failed attempts, tools, questions, repairs and all worker sessions.
 Save input, cached input and output counts as supplied by the model runner,
-elapsed time, cost, settings and first mismatch outside the notes. If the
+elapsed time, cost, settings and first mismatch in the private report. If the
 provider omits usage, mark it unknown. Never substitute a tokenizer estimate
 for billed usage. Report any human intervention.
+
+Copy a compact [Trial results](format.md#trial-results) summary into the
+title's .clean file. Use the SHA-256 of the frozen file the worker received,
+including any earlier result it contained. Never edit the frozen copy.
+State whether later edits have been tested. Keep full-game results distinct
+from pilots. Count cached input once, and include reasoning in output only
+once. Note whose usage was measured, the pricing basis and any excluded
+work. Keep billing identifiers, request logs and private source hashes out
+of the summary.
 
 Verify both candidates with the same original-instruction oracle or observed
 replays. Vary hidden inputs, reset memory and check all observed side effects.
