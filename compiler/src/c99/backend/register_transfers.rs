@@ -1,8 +1,10 @@
 //! Select direct 6502 index-register operations after register allocation.
 //! Each replacement covers adjacent instructions, consumes only the original
-//! inputs and preserves the order and number of memory accesses.
+//! inputs and preserves the order and number of observable memory accesses.
+use super::super::peephole;
 use super::super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, StateSet};
+use std::collections::BTreeSet;
 
 fn direct(effect: &LineEffects) -> bool {
     // LDX/Y and STX/Y cannot use the same indexed or indirect modes as A.
@@ -30,7 +32,91 @@ pub(super) struct Output {
     pub cycles: usize,
 }
 
-pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Option<Output> {
+// Recover short register shuffles introduced while selecting the A/X word
+// ABI. Only bypass a private frame read. Keep the store until dead-store
+// elimination proves that no other use (including indirect addressing) needs it.
+fn reload(
+    lines: &[String],
+    analysis: &Analysis,
+    private: &BTreeSet<usize>,
+    i: usize,
+) -> Option<(usize, Vec<String>, usize)> {
+    use Opcode::*;
+    let e = &analysis.effects;
+    let nz = StateSet::N | StateSet::Z;
+    let stored = |a: usize, b: usize| {
+        e[a].operand == e[b].operand
+            && peephole::offset(&e[a].operand).is_some_and(|p| private.contains(&p))
+    };
+    // Low byte parked in X, high byte calculated in A. Park the low byte
+    // in Y instead so TAX can deliver the high byte directly to the caller.
+    if e[i].opcode == Some(Tax) {
+        let end = i + 5;
+        if e.get(end)?.opcode == Some(Ldx)
+            && !analysis.live_out[end].intersects(nz | StateSet::Y)
+            && e[i + 1].opcode == Some(Lda)
+            && direct(&e[i + 1])
+            && matches!(e[i + 2].opcode, Some(Adc | Sbc | And | Ora | Eor))
+            && direct(&e[i + 2])
+            && e[i + 3].opcode == Some(Sta)
+            && e[i + 4].opcode == Some(Txa)
+            && stored(i + 3, end)
+            && e[i..=end].iter().all(|op| op.known)
+        {
+            let mut new = vec!["    tay".to_string()];
+            new.extend_from_slice(&lines[i + 1..i + 4]);
+            new.extend(["    tax".to_string(), "    tya".to_string()]);
+            return Some((6, new, 1));
+        }
+        return None;
+    }
+    let store = e[i].opcode?;
+    if !matches!(store, Sta | Stx | Sty) {
+        return None;
+    }
+    for last in [i + 1, i + 2] {
+        let effect = e.get(last)?;
+        if !effect.known || !stored(i, last) {
+            continue;
+        }
+        let load = effect.opcode?;
+        let flags_live = analysis.live_out[last].intersects(nz);
+        // A middle load or transfer must preserve the new destination and
+        // must neither depend on its old value nor consume the previous N/Z.
+        if last == i + 2 {
+            let mid = &e[i + 1];
+            if flags_live
+                || !matches!(load, Ldx | Ldy)
+                || !matches!(mid.opcode, Some(Lda | Txa | Tya))
+                || mid.reads.intersects(effect.writes)
+                || mid.writes.intersects(effect.writes.without(nz))
+            {
+                continue;
+            }
+        }
+        let op = match (store, load) {
+            (Sta, Ldx) => Some(Tax),
+            (Sta, Ldy) => Some(Tay),
+            (Stx, Lda) => Some(Txa),
+            (Sty, Lda) => Some(Tya),
+            (Stx, Ldx) | (Sty, Ldy) if !flags_live => None,
+            _ => continue,
+        };
+        let mut new = vec![lines[i].clone()];
+        if let Some(op) = op {
+            new.push(format!("    {}", op.mnemonic()));
+        }
+        new.extend_from_slice(&lines[i + 1..last]);
+        return Some((last - i + 1, new, if op.is_some() { 1 } else { 2 }));
+    }
+    None
+}
+
+pub(super) fn optimize(
+    lines: &[String],
+    analysis: &Analysis,
+    private: &BTreeSet<usize>,
+) -> Option<Output> {
     use Opcode::*;
     let effects = &analysis.effects;
     if lines.len() != effects.len() || analysis.live_out.len() != lines.len() {
@@ -47,6 +133,16 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Option<Output> 
         let live = analysis.live_out[i + 1];
         if !a.known || !b.known {
             i += 1;
+            continue;
+        }
+        if let Some((length, replacement, saved)) = reload(lines, analysis, private, i) {
+            out.extend_from_slice(&lines[start..i]);
+            out.extend(replacement);
+            // Minimum savings even with a two-byte zero-page load.
+            bytes += saved;
+            cycles += 2 * saved - 1;
+            i += length;
+            start = i;
             continue;
         }
         let mut length = 2;
@@ -147,9 +243,52 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn run(input: &str, live: StateSet) -> Option<Output> {
+        run_with(input, live, &BTreeSet::new())
+    }
+
+    fn run_with(input: &str, live: StateSet, private: &BTreeSet<usize>) -> Option<Output> {
         let lines: Vec<String> = input.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), live);
-        optimize(&lines, &analysis)
+        optimize(&lines, &analysis, private)
+    }
+
+    #[test]
+    fn frame_forwarding_keeps_stores_and_obeys_flags_and_index_uses() {
+        let slots = BTreeSet::from([5]);
+        let nz = StateSet::N | StateSet::Z;
+        let run = |source: &str, live| {
+            run_with(source, live, &slots).map(|v| {
+                v.lines
+                    .iter()
+                    .map(|s| s.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        };
+        let swap = "tax\nlda hi\nadc #4\nsta __eb_frames+5\ntxa\nldx __eb_frames+5";
+        assert_eq!(
+            run(swap, StateSet::A | StateSet::X).unwrap(),
+            "tay\nlda hi\nadc #4\nsta __eb_frames+5\ntax\ntya"
+        );
+        for live in [StateSet::Y, StateSet::N, StateSet::Z] {
+            assert_eq!(run(swap, live), None);
+        }
+        let pair = "sta __eb_frames+5\ntya\nldx __eb_frames+5";
+        assert_eq!(
+            run(pair, StateSet::ALL.without(nz)).unwrap(),
+            "sta __eb_frames+5\ntax\ntya"
+        );
+        assert_eq!(run(pair, nz), None);
+        for invalid in [
+            pair.replace("tya", "txa"),
+            pair.replace("tya", "lda table,x"),
+            pair.replace("+5", "+6"),
+            pair.replace("__eb_frames+5", "port"),
+            pair.replace("tya", "join:"),
+            swap.replace("lda hi", "lda table,y"),
+        ] {
+            assert_eq!(run(&invalid, StateSet::EMPTY), None, "{invalid}");
+        }
     }
 
     #[test]

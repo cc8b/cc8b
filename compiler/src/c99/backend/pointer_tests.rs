@@ -1,6 +1,10 @@
 use super::*;
 
 fn emitter_test(test: impl FnOnce(&mut Emitter<'_>)) {
+    with_indirect_bytes(BTreeSet::new(), test);
+}
+
+fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut Emitter<'_>)) {
     let program = Program::default();
     let function = Function {
         name: "pointers".into(),
@@ -16,6 +20,7 @@ fn emitter_test(test: impl FnOnce(&mut Emitter<'_>)) {
         instructions: vec![],
     };
     let frame = Frame {
+        indirect_bytes,
         operand_maxima: vec![],
         base: 16,
         size: 16,
@@ -42,6 +47,23 @@ fn emitter_test(test: impl FnOnce(&mut Emitter<'_>)) {
         global_write: false,
     };
     test(&mut emitter);
+}
+
+#[test]
+fn direct_pointer_needs_both_bytes_until_the_last_read() {
+    // Value 0 and result 1 alias the same physical pair at 20..22. A
+    // low-byte result store must not retarget the next indirect read.
+    with_indirect_bytes(BTreeSet::from([16, 17, 20, 21]), |e| {
+        assert_eq!(e.indirect_pointer(0, "__eb_src", Some(1)), "__eb_src");
+        assert_eq!(e.indirect_pointer(2, "__eb_src", Some(1)), "__eb_frames+16");
+        assert_eq!(e.indirect_pointer(0, "__eb_dst", None), "__eb_frames+20");
+        assert_eq!(e.indirect_pointer(3, "__eb_src", None), "__eb_src");
+    });
+    for bytes in [BTreeSet::from([16]), BTreeSet::from([17])] {
+        with_indirect_bytes(bytes, |e| {
+            assert_eq!(e.indirect_pointer(2, "__eb_src", Some(1)), "__eb_src");
+        });
+    }
 }
 
 #[test]

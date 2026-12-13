@@ -83,6 +83,9 @@ struct Frame {
     known: Vec<Option<Known>>,
     /// Converged IR facts are independent of layout and frame refinement.
     operand_maxima: Vec<[Option<u32>; 2]>,
+    /// Non-escaping, ordinary physical bytes in the flat zero-page overlay.
+    /// Empty for custom adapters and overlays that must stay in main RAM.
+    indirect_bytes: BTreeSet<usize>,
     result: usize,
     size: usize,
     base: usize,
@@ -788,7 +791,7 @@ fn emit_selected(
     }
     let conservative_frames = frames(program)?;
     let proven_stores = global_writes::plans(program, &conservative_frames);
-    let (frames, order) = refine_frames(program, conservative_frames, &proven_stores)?;
+    let (mut frames, order) = refine_frames(program, conservative_frames, &proven_stores)?;
     let mut out = String::from(
         "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
     );
@@ -808,6 +811,16 @@ fn emit_selected(
     // aliases, array addresses and public argument offsets stay contiguous.
     out.push_str(".segment \"BSS\"\n");
     if flat && align(zp_used, 4) + size <= super::link::ZP_BYTES {
+        // The flat target can dereference a pointer right in its frame.
+        // Make this layout explicit even if its source is reassembled
+        // without the flat link driver's normal preamble.
+        if options.register_allocation {
+            for (f, frame) in program.functions.iter().zip(&mut frames) {
+                frame.indirect_bytes =
+                    register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
+            }
+            out.push_str(".ifndef CC8B_ZP_FRAMES\nCC8B_ZP_FRAMES = 1\n.endif\n");
+        }
         out.push_str(".ifdef CC8B_ZP_FRAMES\n.segment \"ZEROPAGE\"\n.endif\n");
     }
     writeln!(out, ".align 4\n__eb_frames: .res {size}").unwrap();
@@ -1173,6 +1186,36 @@ impl Emitter<'_> {
         }
     }
 
+    /// Keep the ordinary scratch snapshot for a deferred address or an
+    /// exposed pointer. For a multi-byte load, the result can be colored
+    /// over the pointer, destroying it before the next indexed read.
+    fn indirect_pointer(
+        &mut self,
+        value: ValueId,
+        preferred: &'static str,
+        result: Option<ValueId>,
+    ) -> String {
+        if !self.frame.indirect_bytes.is_empty()
+            && matches!(self.frame.known[value], None | Some(Known::Storage(_)))
+            && self.ty(value).size == 2
+        {
+            if let Some(low) = self.frame_byte(&self.byte(value, 0)) {
+                let clobbered = result.is_some_and(|dst| {
+                    let width = usize::from(self.ty(dst).size);
+                    let start = self.frame.base + self.frame.values[dst].expect("load result");
+                    width > 1 && start < low + 2 && low < start + width - 1
+                });
+                if !clobbered
+                    && self.frame.indirect_bytes.contains(&low)
+                    && self.frame.indirect_bytes.contains(&(low + 1))
+                {
+                    return format!("__eb_frames+{low}");
+                }
+            }
+        }
+        self.memory_pointer(value, preferred).to_owned()
+    }
+
     fn memory_pointer(&mut self, value: ValueId, preferred: &'static str) -> &'static str {
         // A deferred offset requires CLC/ADC. Its carry effect cannot simply
         // disappear, so initially cache only plain two-byte pointer copies.
@@ -1417,7 +1460,7 @@ impl Emitter<'_> {
             }
         } else {
             let (base, offset) = self.indexed_address(address, size);
-            let pointer = self.memory_pointer(base, "__eb_src");
+            let pointer = self.indirect_pointer(base, "__eb_src", Some(dst));
             self.line("ldy", format!("#{offset}"));
             for b in 0..usize::from(size) {
                 self.line("lda", format!("({pointer}),y"));
@@ -1458,7 +1501,7 @@ impl Emitter<'_> {
             } else {
                 // Both paths immediately overwrite A/NZ with LDY/LDA. Reusing
                 // the pointer therefore need not reconstruct the setup's A.
-                let pointer = self.memory_pointer(base, "__eb_dst");
+                let pointer = self.indirect_pointer(base, "__eb_dst", None);
                 self.line("ldy", format!("#{offset}"));
                 for b in 0..usize::from(size) {
                     self.line("lda", self.byte(src, b));
@@ -1615,6 +1658,10 @@ impl Emitter<'_> {
             }
             if self.snapshot_store(position, &uses) {
                 skip = Some(position + 1);
+                continue;
+            }
+            if let Some(end) = self.widening_shift(position, &uses) {
+                skip_until = end;
                 continue;
             }
             if self.result_placement(position, &uses) {

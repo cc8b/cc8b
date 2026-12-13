@@ -7,7 +7,7 @@ fn parsed(line: &str) -> (&str, &str) {
     line.split_once(char::is_whitespace)
         .map_or((line, ""), |(a, b)| (a, b.trim()))
 }
-fn offset(operand: &str) -> Option<usize> {
+pub(super) fn offset(operand: &str) -> Option<usize> {
     operand
         .strip_prefix("__eb_frames+")?
         .split('+')
@@ -327,6 +327,19 @@ fn dead_stores(
     let mut next = vec![vec![]; n];
     for (i, line) in lines.iter().enumerate() {
         let (op, operand) = parsed(line);
+        // Both indexed loads and stores read the two bytes of a direct
+        // zero-page frame pointer before accessing the target byte.
+        if let Some(low) = operand
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix("),y"))
+            .and_then(offset)
+        {
+            for byte in [low, low + 1] {
+                if let Some(&id) = ids.get(&byte) {
+                    bit_set(&mut used[i], id);
+                }
+            }
+        }
         if let Some(id) = offset(operand)
             .and_then(|address| ids.get(&address))
             .copied()

@@ -461,28 +461,29 @@ impl Emitter<'_> {
         width: usize,
         accumulator: bool,
     ) {
-        if accumulator {
-            if op == Binary::Shl {
-                self.line("asl", "a");
-            } else if signed {
-                self.line("cmp", "#$80");
-                self.line("ror", "a");
-            } else {
-                self.line("lsr", "a");
-            }
-        } else if op == Binary::Shl {
-            self.line("asl", self.slot(dst, start));
+        let edge = if op == Binary::Shl {
+            start
+        } else {
+            start + width - 1
+        };
+        let first = if accumulator {
+            "a".to_owned()
+        } else {
+            self.slot(dst, edge)
+        };
+        if op == Binary::Shl {
+            self.line("asl", first);
             for byte in start + 1..start + width {
                 self.line("rol", self.slot(dst, byte));
             }
         } else {
             let high = start + width - 1;
             if signed {
-                self.line("lda", self.slot(dst, high));
+                debug_assert!(accumulator);
                 self.line("cmp", "#$80");
-                self.line("ror", self.slot(dst, high));
+                self.line("ror", first);
             } else {
-                self.line("lsr", self.slot(dst, high));
+                self.line("lsr", first);
             }
             for byte in (start..high).rev() {
                 self.line("ror", self.slot(dst, byte));
@@ -501,12 +502,22 @@ impl Emitter<'_> {
         width: usize,
         count: Option<usize>,
     ) {
-        let accumulator = width == 1;
+        // Keep the first byte in A across consecutive shifts. The rotate
+        // chain leaves A intact. Signed right shifts then need no per-pass
+        // reload to reproduce the sign in carry. Two word shifts also fit
+        // inline without a counter or backward branch.
+        let double_word_step = width == 2 && count == Some(2);
+        let accumulator = width == 1 || (signed && op == Binary::Shr) || double_word_step;
+        let edge = if op == Binary::Shl {
+            start
+        } else {
+            start + width - 1
+        };
         if accumulator {
-            self.line("lda", self.slot(dst, start));
+            self.line("lda", self.slot(dst, edge));
         }
         // Move the sole surviving bit through carry. LDA leaves C intact.
-        if accumulator && count == Some(7) && (op == Binary::Shl || !signed) {
+        if width == 1 && count == Some(7) && (op == Binary::Shl || !signed) {
             self.line(if op == Binary::Shl { "lsr" } else { "asl" }, "a");
             self.line("lda", "#0");
             self.line(if op == Binary::Shl { "ror" } else { "rol" }, "a");
@@ -518,7 +529,9 @@ impl Emitter<'_> {
         // its loop cost. Signed right shifts also need CMP to seed carry;
         // retain their existing threshold rather than growing those bodies.
         if count.is_some_and(|n| {
-            n == 1 || (accumulator && (n <= 3 || (n <= 6 && (op == Binary::Shl || !signed))))
+            n == 1
+                || double_word_step
+                || (width == 1 && (n <= 3 || (n <= 6 && (op == Binary::Shl || !signed))))
         }) {
             for _ in 0..count.unwrap() {
                 self.shift_step(dst, op, signed, start, width, accumulator);
@@ -539,8 +552,132 @@ impl Emitter<'_> {
             self.label(&done);
         }
         if accumulator {
-            self.line("sta", self.slot(dst, start));
+            self.line("sta", self.slot(dst, edge));
         }
+    }
+
+    /// Select a widened byte scaled by 2 or 4, optionally plus a constant
+    /// base and another zero-extended byte. A:X holds the completed word.
+    /// Only consume adjacent single-use producers. A call, store, label or
+    /// even an unrelated load ends the chain before it can affect an input.
+    pub(super) fn widening_shift(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+        let instructions = &self.function.instructions;
+        let widen = |i| match instructions.get(i) {
+            Some(&Inst::Cast {
+                dst,
+                src,
+                boolean: false,
+            }) if self.ty(src) == ValueType::BYTE
+                && self.ty(dst) == ValueType::WORD
+                && uses[dst] == 1
+                && self.frame.known[dst].is_none() =>
+            {
+                Some((dst, src))
+            }
+            _ => None,
+        };
+        let (word, index) = widen(at)?;
+        let mut end = at + 1;
+        // Only rematerialized constants have no code or storage to preserve.
+        while let Some(&Inst::Const { dst, .. }) = instructions.get(end) {
+            self.scalar_constant(dst)?;
+            end += 1;
+        }
+        let &Inst::Binary {
+            dst,
+            op: Binary::Shl,
+            lhs,
+            rhs,
+        } = instructions.get(end)?
+        else {
+            return None;
+        };
+        let bits = self.scalar_constant(rhs)?;
+        if lhs != word
+            || !(1..=2).contains(&bits)
+            || self.ty(dst) != ValueType::WORD
+            || self.frame.known[dst].is_some()
+        {
+            return None;
+        }
+        end += 1;
+        let addend = |i, value| match instructions.get(i) {
+            Some(&Inst::Binary {
+                dst,
+                op: Binary::Add,
+                lhs,
+                rhs,
+            }) if uses[value] == 1
+                && (lhs == value || rhs == value)
+                && self.ty(dst) == ValueType::WORD
+                && self.frame.known[dst].is_none() =>
+            {
+                Some((dst, if lhs == value { rhs } else { lhs }))
+            }
+            _ => None,
+        };
+        let mut result = dst;
+        let mut base = 0u16;
+        let mut offset = None;
+        if let Some((sum, other)) = addend(end, result) {
+            if let Some(n) = self.scalar_constant(other) {
+                base = n as u16;
+                result = sum;
+                end += 1;
+            }
+        }
+        if let Some((extra, byte)) = widen(end) {
+            if let Some((sum, other)) = addend(end + 1, result) {
+                if other == extra {
+                    offset = Some(byte);
+                    result = sum;
+                    end += 2;
+                }
+            }
+        }
+        let returning = uses[result] == 1
+            && matches!(instructions.get(end), Some(Inst::Return(Some(v))) if *v == result)
+            && self.function.return_type == Some(ValueType::WORD);
+        // A shifted-out bit contributes 2^remaining to the high byte.
+        // Load the high part of the base once, then accumulate each carry
+        // independently. INX wraps just like the high byte of a word add.
+        self.line("lda", self.byte(index, 0));
+        self.line("ldx", format!("#${:02x}", base >> 8));
+        for remaining in (0..bits).rev() {
+            self.line("asl", "a");
+            self.add_carry_to_x(1 << remaining);
+        }
+        if base & 255 != 0 {
+            self.line("clc", "");
+            self.line("adc", format!("#${:02x}", base & 255));
+            self.add_carry_to_x(1);
+        }
+        if let Some(byte) = offset {
+            self.line("clc", "");
+            self.line("adc", self.byte(byte, 0));
+            self.add_carry_to_x(1);
+        }
+        if returning {
+            if abi::register_result(self.program, self.function).is_none() {
+                self.line("sta", format!("{}__result+0", self.function.name));
+                self.line("stx", format!("{}__result+1", self.function.name));
+            }
+            self.line("rts", "");
+            end += 1;
+        } else {
+            self.line("sta", self.slot(result, 0));
+            self.line("stx", self.slot(result, 1));
+        }
+        Some(end)
+    }
+
+    fn add_carry_to_x(&mut self, weight: usize) {
+        let done = self.fresh();
+        self.line("bcc", &done);
+        for _ in 0..weight {
+            self.line("inx", "");
+        }
+        self.label(&done);
     }
 
     fn constant_shift(
@@ -872,9 +1009,17 @@ impl Emitter<'_> {
                 } else if op == Binary::Sub {
                     self.line("sec", "");
                 }
+                // An immediately preceding shift may already have the
+                // nonconstant operand in A. Keep it on the load side so
+                // elimination can retain it and use an immediate ALU op.
+                let (load, argument) = if op != Binary::Sub && self.scalar_constant(lhs).is_some() {
+                    (rhs, lhs)
+                } else {
+                    (lhs, rhs)
+                };
                 for b in 0..usize::from(self.ty(dst).size) {
-                    self.line("lda", self.byte(lhs, b));
-                    self.line(opcode, self.byte(rhs, b));
+                    self.line("lda", self.byte(load, b));
+                    self.line(opcode, self.byte(argument, b));
                     self.line("sta", self.slot(dst, b));
                 }
             }

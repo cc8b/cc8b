@@ -79,7 +79,7 @@ impl Emitter<'_> {
             )
         } else {
             let (base, offset) = self.indexed_address(source, width as u16);
-            let pointer = self.memory_pointer(base, "__eb_src");
+            let pointer = self.indirect_pointer(base, "__eb_src", Some(dst));
             self.line("ldy", format!("#{offset}"));
             (vec![format!("({pointer}),y"); width], true)
         };
@@ -148,6 +148,7 @@ mod tests {
         // determines whether a local can safely receive the snapshot.
         for local in 4..=12 {
             let frame = Frame {
+                indirect_bytes: BTreeSet::new(),
                 operand_maxima: vec![],
                 base: 16,
                 size: 32,

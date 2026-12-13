@@ -177,7 +177,7 @@ pub(super) fn emit(
             if dead.stats.instructions_removed == 0 {
                 // Reuse the current CFG. The next iteration recomputes
                 // liveness after a transfer or comparison is folded.
-                let Some(folded) = transfers::optimize(&lines, &live) else {
+                let Some(folded) = transfers::optimize(&lines, &live, &private) else {
                     break;
                 };
                 writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
