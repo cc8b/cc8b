@@ -9,6 +9,7 @@ assembler and disassembler live in [compiler/](../compiler/).
 | Before packaging an X16 build | [check_x16_budget.py](check_x16_budget.py) compares the cc8b link manifest with `od65` object sections, checks alignment and reserves adapter space. | [test_x16_budget.py](test_x16_budget.py) |
 | After choosing a machine layout | [x16_port_budget.py](x16_port_budget.py) checks resident memory, bank use, PRG loading, tick time and VERA memory from layout manifests and measurements. | [test_x16_port_budget.py](test_x16_port_budget.py) |
 | Install an optional X16 test environment | [install_x16_emulator.py](install_x16_emulator.py) builds a pinned emulator and runs its CPU smoke test. | [test_install_x16_emulator.py](test_install_x16_emulator.py) |
+| Run a Wildbits K2 program | [k2emu](k2/README.md) boots the K2 MMU firmware or cold-loads a PGZ built from a cc8b image. | `make test-k2` and `make test-k2-basic` |
 
 Run `make test-tools` for both budget suites and the offline installer tests.
 See the [X16 guide](../docs/x16/README.md#3-budget-the-whole-machine) for a

@@ -1,0 +1,8 @@
+[package]
+name = "cc8b-65816-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+m65c816 = "0.2.4"

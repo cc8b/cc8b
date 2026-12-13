@@ -7,7 +7,7 @@ instructions, CPU registers and addressing modes for each target.
 
 Write the shared logic in one standard `.c` file. Test it on your desktop
 with GCC or Clang, then use cc8b to compile the same source to native
-**6502** or **Z80** code. Keep machine-specific I/O in a small adapter.
+**6502**, **65816** or **Z80** code. Keep machine-specific I/O in a small adapter.
 
 We built these tools for **advanced coding agents**. An agent can use
 `da8b` to disassemble a program, verify the listing byte for byte with
@@ -62,6 +62,12 @@ For X16 development, run `make emulator` to install the optional
 [emulator and system firmware](tools/x16_compat/README.md) in `emulator/`.
 Keep external projects in independent checkouts under `ports/`. Git
 ignores both directories. The tools build and test without them.
+
+For the Wildbits K2, `make k2` clones the
+[Rust emulator](https://github.com/benjcooley/wildbitsk2-emu) into
+`emulators/wildbitsk2-emu/` and boots the verified firmware. The checkout
+stays independent of cc8b. `make k2-probe` runs a [standalone C example](tools/k2/README.md)
+in both CPU modes without downloading firmware.
 
 ## What makes cc8b different?
 
@@ -291,6 +297,7 @@ root. These commands use only the bundled C source.
 ```sh
 mkdir -p build
 cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o build/kernels.asm
+cc8b --target 65816 --entry average compiler/examples/byte_kernels.c -o build/average-65816.asm
 cc8b --target z80 --entry average compiler/examples/byte_kernels.c -o build/average-z80.asm
 da8b --list-targets
 ```
@@ -304,7 +311,7 @@ Without Make, use `cargo build --release --manifest-path compiler/Cargo.toml --b
 ## What’s included
 
 - [cc8b](docs/tools/CC8B.md) is an optimizing compiler written in Rust for
-  a byte-oriented C subset. It generates native 6502 and Z80 code.
+  a byte-oriented C subset. It generates native 6502, 65816 and Z80 code.
 - [da8b and as8b](docs/tools/DA8B.md) handle disassembly and assembly.
   Their processor registry is independent of the C backends. The target
   listing distinguishes implemented processors from planned ones.

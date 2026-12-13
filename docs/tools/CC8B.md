@@ -1,8 +1,8 @@
 # cc8b
 
 A C-subset compiler written from the ground up in Rust. It has its own lexer,
-parser, typed intermediate representation, optimizer, and native NMOS 6502
-and Z80 code generators. It does not invoke an existing C compiler to generate
+parser, typed intermediate representation, optimizer, and native NMOS 6502,
+W65C816 and Z80 code generators. It does not invoke an existing C compiler to generate
 target code. The initial [Z80 target](Z80.md) shares the whole-program frontend
 and semantic optimizations; its machine optimizations are less mature.
 The [compiler internals](../internals/README.md) describe these optimizations
@@ -55,7 +55,7 @@ Use `#ifdef EB_HW_ACTIONS` to check whether a binding exists. For a numeric
 option use `#if defined(COMMANDER_X16) && COMMANDER_X16`. A definition of
 `0` still satisfies `#ifdef`. The bare command-line option
 `-DCOMMANDER_X16` supplies `1`. Choose the machine explicitly in the build
-because a CPU target alone cannot identify it. Both native targets define
+because a CPU target alone cannot identify it. All native targets define
 `__EIGHTBIT__` in whole-program mode.
 
 ## Intrinsics
@@ -334,21 +334,55 @@ The compiler executable is `compiler/target/debug/cc8b`; building with
 `--release` produces `compiler/target/release/cc8b`.
 
 The compiler itself has no third-party crate dependencies. It emits ca65-format
-6502 assembly or Pasmo-format Z80 assembly. Native integration tests require
+6502 or 65816 assembly and Pasmo-format Z80 assembly. Native integration tests require
 ca65/ld65 and Pasmo respectively, plus GCC and Clang for host comparisons.
 The examples include `<stdint.h>` and use `uint8_t`, `uint16_t`, and `int16_t`.
 They are ordinary C source files that GCC and Clang can compile unchanged.
 Standard interfaces keep their required types (`int main`, `size_t`, and
 library argument types); data storage and arithmetic have explicit widths.
 
-`--target 6502` selects the default backend. `--target z80` selects native Z80
-and automatically uses the whole-program frontend. Use `-O0` to inspect
+`--target 6502` selects the default backend. `--target z80` and `--target 65816`
+automatically use the whole-program frontend. Use `-O0` to inspect
 unoptimized IR lowering; the normal
 optimized path performs the currently implemented safe transformations.
 In the default kernel path, `--stats` reports instruction bytes, static instruction
 counts, zero-page usage and cycle counts for
 branch-free generated functions. Data-dependent paths require execution-based
 measurement; no single fixed cycle count is claimed for them.
+
+## Native 65816 target
+
+```sh
+make cc8b
+mkdir -p build
+compiler/target/release/cc8b --target 65816 --link --stats --entry tile_index \
+  compiler/examples/byte_kernels.c -o build/tile-65816.bin
+```
+
+The aliases `65c816` and `w65c816` select the same CPU. The frontend defines
+`__CC8B_65816__` as 1 and reads the `"65816"` section of an embedded profile.
+The link manifest identifies this target as `w65c816`.
+
+The first ABI uses **bank zero and 16-bit near pointers**. Enter in native
+mode with E clear, M and X set, decimal mode clear and the direct page,
+data bank and program bank all zero. Keep the stack in page one. Exported
+routines take static arguments and return through the result slots recorded
+in the manifest. Calls use `JSR` and `RTS`. The loader owns initialization.
+There are no far pointers or cross-bank calls.
+
+The backend shares the 6502 allocator, then uses register and flag liveness
+to select `STZ`, `BRA`, accumulator increment and decrement, and unindexed
+indirect operations. On suitable private pairs it widens A with `REP #$20`
+and restores byte mode with `SEP #$20`. Carry can flow between adjacent
+word operations. Public entry points and calls keep the same register widths.
+Interrupt handlers must account for both accumulator widths. A 16-bit
+pointer plus an offset must wrap within the bank. The compiler uses indexed
+indirect addressing for a nonzero offset only when it can prove the whole
+access stays in bounds. Volatile byte transfers remain ordered.
+
+Use `make test-k2` to execute generated code and compare its costs against
+handwritten routines. The [Wildbits K2 guide](../../tools/k2/README.md)
+covers startup and loading the linked output as a PGZ.
 
 ## Complete native programs
 
@@ -363,9 +397,9 @@ cargo run --manifest-path compiler/Cargo.toml --bin cc8b -- \
 ```
 
 Omit `--link` and select an `.asm` output to use a platform-specific linker.
-For 6502, `--link` invokes `ca65`, `od65` and `ld65`; for Z80, our Rust layout
-and validation layer invokes Pasmo. Neither invokes a C compiler.
-Its flat layout is a callable core, without a reset handler or OS loader.
+For 6502 and 65816, `--link` invokes `ca65`, `od65` and `ld65`. For Z80,
+the Rust layout and validation layer invokes Pasmo. The flat layout is a
+callable core, without a reset handler or OS loader.
 
 ```sh
 cargo run --manifest-path compiler/Cargo.toml --bin cc8b -- \
@@ -398,7 +432,7 @@ Proven readonly aggregate copies avoid intermediate snapshots; unknown or
 volatile copies retain them. `--no-aggregate-copy` disables this optimization
 for comparisons, and `-O0` disables it in the CLI.
 
-Both whole-program backends can share repeated straight-line instruction
+All whole-program backends can share repeated straight-line instruction
 sequences. An applicable [embedded profile](#embedded-profiles) enables
 outlining automatically at `-O1`. Use `--outline` to request sharing even
 without a profile. Sharing can slow down frequently executed paths.
@@ -407,7 +441,7 @@ including its return when present.
 
 | CPU | Ordinary leaf call | Jump to a leaf at a return |
 | --- | ---: | ---: |
-| 6502 | 12 cycles | 3 cycles |
+| 6502 or 65816 | 12 cycles | 3 cycles |
 | Z80 | 27 T-states | 10 T-states |
 
 An ordinary call adds two executed instructions and two bytes of temporary
@@ -416,7 +450,7 @@ address. The compiler checks the stack bound. Reserve the complete target stack
 page, including inactive bytes. If a program inspects those bytes, pass
 `--no-profile` and omit `--outline` to keep outlining disabled.
 
-Both backends can share sequences that contain direct calls. They also
+All backends can share sequences that contain direct calls. They also
 recognize cold switch tables whose cases all resume at one continuation.
 Calling the dispatcher once lets a table entry point directly to a callee.
 The compiler checks the table entries, incoming edges and available stack
@@ -556,7 +590,7 @@ it affects. For example, if repeated calls in `tick` cost too much on the
 ```
 
 Optimized whole-program builds use the target's profile automatically when
-at least one listed function is reachable. Z80 always uses whole-program
+at least one listed function is reachable. Z80 and 65816 always use whole-program
 mode. On 6502, select `--whole-program` explicitly. A comment never changes
 the kernel ABI. Build the same source for both CPUs with the same entry points.
 
