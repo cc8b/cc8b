@@ -338,6 +338,26 @@ pub(super) fn analyze_with_calls(
     summaries: &BTreeMap<String, CallSummary>,
     return_live: StateSet,
 ) -> Analysis {
+    analyze_fragment(
+        lines,
+        indirect_edges,
+        call_inputs,
+        summaries,
+        return_live,
+        return_live,
+    )
+}
+
+/// A fragment can end in the middle of a function. Its fallthrough edge
+/// can require different state from an actual RTS elsewhere in the graph.
+pub(super) fn analyze_fragment(
+    lines: &[String],
+    indirect_edges: &BTreeMap<String, Vec<String>>,
+    call_inputs: &BTreeMap<String, StateSet>,
+    summaries: &BTreeMap<String, CallSummary>,
+    return_live: StateSet,
+    fallthrough_live: StateSet,
+) -> Analysis {
     let n = lines.len();
     let mut effects: Vec<_> = lines
         .iter()
@@ -410,7 +430,7 @@ pub(super) fn analyze_with_calls(
                     if index + 1 < n {
                         targets.push(index + 1);
                     } else {
-                        external[index] |= return_live;
+                        external[index] |= fallthrough_live;
                     }
                 }
             }
@@ -418,7 +438,7 @@ pub(super) fn analyze_with_calls(
                 if index + 1 < n {
                     targets.push(index + 1);
                 } else {
-                    external[index] = return_live;
+                    external[index] = fallthrough_live;
                 }
             }
         }
@@ -553,6 +573,23 @@ mod tests {
         assert!(result.live_out[0].contains(State::A));
         assert!(!result.live_in[0].contains(State::A));
         assert!(!result.live_in[0].contains(State::X));
+    }
+
+    #[test]
+    fn fallthrough_state_is_independent_of_the_return_abi() {
+        for last in ["sta first", "beq done", "jsr leaf"] {
+            let lines = ["done:", "rts", "other:", last].map(str::to_owned);
+            let result = analyze_fragment(
+                &lines,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                StateSet::D,
+                StateSet::ALL,
+            );
+            assert_eq!(result.live_out[1], StateSet::D);
+            assert_eq!(result.live_out[3], StateSet::ALL, "{last}");
+        }
     }
 
     #[test]

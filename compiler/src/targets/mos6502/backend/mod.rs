@@ -60,13 +60,15 @@ impl CallEffects {
         &self,
         lines: &[String],
         returns: crate::machine::StateSet,
+        fallthrough: crate::machine::StateSet,
     ) -> Vec<crate::machine::StateSet> {
-        register_liveness::analyze_with_calls(
+        register_liveness::analyze_fragment(
             lines,
             &BTreeMap::new(),
             &self.inputs,
             &self.summaries,
             returns,
+            fallthrough,
         )
         .live_out
     }

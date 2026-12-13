@@ -36,13 +36,14 @@ pub fn emit_65816_with_profile(
     let mut private_storage = false;
     for line in image.lines() {
         let text = line.trim();
-        // Split before independently callable functions, shared helpers
-        // and data. Unresolved edges are conservative register barriers.
+        // A shared suffix can be both a call target and the continuation
+        // of the preceding function. Only an actual RTS obeys that function's
+        // return ABI. Preserve all state on fallthrough into the next fragment.
         if text.starts_with(".segment ") || (text.ends_with(':') && text.starts_with("__eb_")) {
             select(
                 &mut out,
                 &block,
-                live,
+                (live, S::ALL),
                 &calls,
                 &offsets,
                 private_storage,
@@ -74,7 +75,7 @@ pub fn emit_65816_with_profile(
     select(
         &mut out,
         &block,
-        live,
+        (live, S::ALL),
         &calls,
         &offsets,
         private_storage,
@@ -184,7 +185,7 @@ fn short_jumps(lines: &[String]) -> Vec<bool> {
 fn select(
     out: &mut String,
     lines: &[String],
-    returns: S,
+    (returns, fallthrough): (S, S),
     calls: &backend::CallEffects,
     offsets: &Offsets<'_>,
     private_storage: bool,
@@ -202,7 +203,7 @@ fn select(
     };
     // Analyze the byte-width graph once. Each substitution preserves
     // all live state. A multiply may replace its entire private loop.
-    let live = calls.live_after(lines, returns);
+    let live = calls.live_after(lines, returns, fallthrough);
     let ops: Vec<_> = lines.iter().map(|line| parts(line)).collect();
     let short = short_jumps(lines);
     let binary = private_storage && !ops.iter().any(|(op, _)| matches!(*op, "sed" | "plp"));
@@ -291,7 +292,7 @@ mod tests {
         select(
             &mut output,
             &lines,
-            returns,
+            (returns, returns),
             &backend::CallEffects::default(),
             &frame_offsets(FRAME),
             ordinary,
@@ -466,6 +467,39 @@ mod tests {
         let read = "ldy #0\nlda (__eb_src),y\n";
         assert_eq!(rewrite(read, S::Z, true), "    lda (__eb_src)\n");
         assert_eq!(rewrite(read, S::Y, true), read);
+    }
+
+    #[test]
+    fn zero_survives_fallthrough_into_a_shared_store() {
+        let source = r#"
+            #include <stdint.h>
+            uint8_t left, right, shared, gate;
+            void reset_left(void) { gate = 1; left = 0; shared = 0; }
+            void reset_right(void) { right = 0; shared = 0; }
+        "#;
+        let roots = ["reset_left".into(), "reset_right".into()];
+        let program = crate::c99::compile(source, &[], &roots, true).unwrap();
+        for flat in [false, true] {
+            let asm = emit_65816_with_profile(
+                &program,
+                EmitOptions {
+                    outline: true,
+                    ..Default::default()
+                },
+                &Profile::default(),
+                flat,
+                true,
+            )
+            .unwrap();
+            let (_, entry) = asm.split_once("__eb_fn_reset_left:").unwrap();
+            let (before, tail) = entry.split_once("__eb_suffix_").unwrap();
+            assert!(tail.contains("sta __eb_obj_shared"), "{entry}");
+            // STZ would leave A = 1 from the gate write for the shared STA.
+            assert!(
+                before.contains("lda #$00\n    sta __eb_obj_left"),
+                "{entry}"
+            );
+        }
     }
 
     #[test]
