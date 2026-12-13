@@ -5,13 +5,13 @@ The two levels share correctness tests but have different information and
 different jobs. A collection of textual assembly rewrites is not a substitute
 for either level.
 
-There are two implemented compilation paths. The default scalar/kernel path
-uses the original typed SSA/CFG IR and competing instruction-selection plans.
-`--whole-program` uses the memory-aware C frontend and native static-call ABI in
-`compiler/src/c99/`. Both can emit 6502 instructions; `--target z80` uses the
-whole-program path with native lowering in `compiler/src/z80/`. Both targets emit native code.
-Their optimizer features are currently different, so enabling whole-program
-mode does not imply that every scalar search or contract feature applies there.
+The [processor directories](../../compiler/src/targets/README.md) contain
+instruction selection, CPU-specific assembly and disassembly, and linking.
+The default [6502 scalar path](../../compiler/src/targets/mos6502/kernel/mod.rs)
+uses the typed SSA/CFG IR and competing instruction-selection plans.
+`--whole-program` selects the [memory-aware C frontend](../../compiler/src/c99/).
+This path produces native code for 6502, 65816 and Z80. Selecting 65816 or
+Z80 implies whole-program mode. Search and contract support depend on the path.
 
 ## Scalar/kernel stages
 
@@ -810,7 +810,7 @@ deoptimization machinery, or a runtime interpreter. Speculation here means tryin
 different translations and discarding losers. A speculative value assumption
 would instead need a proof or an explicit runtime guard and fallback.
 
-The first evolutionary implementation is `compiler/src/search.rs`. Its genome controls
+The first evolutionary implementation is `compiler/src/targets/mos6502/search.rs`. Its genome controls
 topological scheduling of pure SSA instructions and operand order for Add, Mul,
 And, Or, and Xor. A ready list preserves all dependencies, and ABI parameter
 order remains fixed. It uses a population of up to 16 candidates, tournament

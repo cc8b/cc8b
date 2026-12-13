@@ -4,7 +4,8 @@
 //! with the 6502. Select the final widths only once those passes are done.
 //! Every label, call and return sees M=X=1. PBR, DBR and D are zero.
 //! E must be clear before the first call. Entry remains the loader's job.
-use super::{abi, emit_layout, outline, register_liveness, selection, EmitOptions, Program};
+use super::mos6502::backend::{self, EmitOptions, MosCpu};
+use crate::c99::ir::Program;
 use crate::machine::StateSet as S;
 use crate::profile::Profile;
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +18,7 @@ pub fn emit_65816_with_profile(
     flat: bool,
     optimize: bool,
 ) -> Result<String, String> {
-    let image = emit_layout(program, options, profile, flat, super::MosCpu::W65C816)?;
+    let image = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
     if !optimize {
         return Ok(image);
     }
@@ -25,7 +26,7 @@ pub fn emit_65816_with_profile(
     let offsets = frame_offsets(&image);
     let mut block = Vec::new();
     let mut code = false;
-    let inputs = abi::call_inputs(program);
+    let inputs = backend::call_inputs(program);
     let mut live = S::ALL;
     let mut private_storage = false;
     for line in image.lines() {
@@ -42,7 +43,7 @@ pub fn emit_65816_with_profile(
                 .strip_prefix("__eb_fn_")
                 .and_then(|s| s.strip_suffix(':'));
             let function = name.and_then(|n| program.functions.iter().find(|f| f.name == n));
-            live = function.map_or(S::ALL, |f| abi::return_live(program, f));
+            live = function.map_or(S::ALL, |f| backend::return_live(program, f));
             // A volatile local can share a frame with ordinary data over
             // its lifetime. Keep byte order explicit throughout that routine.
             private_storage = function.is_some_and(|f| !f.locals.iter().any(|l| l.volatile));
@@ -59,7 +60,7 @@ pub fn emit_65816_with_profile(
 
 pub fn image_stats_65816(assembly: &str) -> Option<(usize, usize, usize)> {
     let mut wide = false;
-    selection::measure(assembly, |line| {
+    backend::measure(assembly, |line| {
         let (op, arg) = parts(line);
         match op {
             ".a16" | ".a8" => {
@@ -68,11 +69,11 @@ pub fn image_stats_65816(assembly: &str) -> Option<(usize, usize, usize)> {
             }
             "rep" | "sep" | "bra" => Some(2),
             "inc" | "dec" if arg == "a" => Some(1),
-            "stz" => selection::instruction_bytes(&format!("sta {arg}")),
+            "stz" => backend::instruction_bytes(&format!("sta {arg}")),
             "lda" | "adc" | "sbc" | "eor" | "and" | "ora" if wide && arg.starts_with('#') => {
                 Some(3)
             }
-            _ => selection::instruction_bytes(line),
+            _ => backend::instruction_bytes(line),
         }
     })
 }
@@ -100,7 +101,7 @@ fn frame_byte(arg: &str, offsets: &Offsets<'_>) -> Option<i64> {
     if arg.starts_with('(') {
         return None;
     }
-    let (name, n) = outline::expression(arg)?;
+    let (name, n) = backend::parse_operand(arg)?;
     // Model each two-byte pointer separately. Gaps in this coordinate
     // space prevent merging the end of one allocation with another.
     match name?.as_str() {
@@ -111,7 +112,7 @@ fn frame_byte(arg: &str, offsets: &Offsets<'_>) -> Option<i64> {
 }
 
 fn byte(arg: &str) -> Option<u8> {
-    let (name, value) = outline::expression(arg.strip_prefix('#')?)?;
+    let (name, value) = backend::parse_operand(arg.strip_prefix('#')?)?;
     if name.is_some() {
         return None;
     }
@@ -168,7 +169,7 @@ fn short_jumps(lines: &[String]) -> Vec<bool> {
         if let Some(label) = code.strip_suffix(':') {
             labels.insert(label, (section, pc));
         } else if !code.is_empty() {
-            if let Some(width) = selection::instruction_bytes(code) {
+            if let Some(width) = backend::instruction_bytes(code) {
                 pc += width as isize;
             } else {
                 section += 1;
@@ -203,14 +204,14 @@ fn select(
     }
     // Analyze the byte-width graph once. Each substitution preserves
     // all live state, and no substitution crosses a control boundary.
-    let live = register_liveness::analyze(lines, &BTreeMap::new(), inputs, returns);
+    let live = backend::live_after(lines, inputs, returns);
     let ops: Vec<_> = lines.iter().map(|line| parts(line)).collect();
     let short = short_jumps(lines);
     let binary = private_storage && !ops.iter().any(|(op, _)| matches!(*op, "sed" | "plp"));
     let mut i = 0;
     while i < ops.len() {
         let tail = &ops[i..];
-        let dead = |len: usize, flags: S| !live.live_out[i + len - 1].intersects(flags);
+        let dead = |len: usize, flags: S| !live[i + len - 1].intersects(flags);
         // INC and DEC preserve C and V, unlike ADC and SBC. A carry
         // feeding another byte is live even if the final carry is dead.
         if let [(flag, ""), ("lda", src), (op, one), ..] = tail {
@@ -244,7 +245,7 @@ fn select(
                 out.push_str(&word);
                 i += 6;
                 while let Some(next) = wide(&ops[i..], offsets) {
-                    if live.live_out[i + 5].intersects(S::A | S::Z) {
+                    if live[i + 5].intersects(S::A | S::Z) {
                         break;
                     }
                     out.push_str(&next);

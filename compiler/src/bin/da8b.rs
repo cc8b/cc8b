@@ -7,9 +7,9 @@ mod asm_target;
 use asm_target::{select as cpu, Flat16 as Cpu};
 #[path = "../da8b/flow.rs"]
 mod flow;
-#[path = "../da8b/mos6502.rs"]
+#[path = "../targets/mos6502/disassemble.rs"]
 mod mos6502;
-#[path = "../da8b/z80.rs"]
+#[path = "../targets/z80/disassemble.rs"]
 mod z80;
 
 use std::collections::{BTreeMap, BTreeSet};

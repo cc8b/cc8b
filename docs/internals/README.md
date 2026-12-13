@@ -3,9 +3,11 @@
 Start with the [compilation pipeline](PIPELINE.md) to trace a C expression
 from parsing through optimization, register allocation and assembly.
 The default 6502 path can compare several instruction sequences for a
-small function. With `--whole-program`, the 6502 and Z80 backends share
+small function. With `--whole-program`, the 6502, 65816 and Z80 backends share
 a [C frontend](../../compiler/src/c99/) that tracks memory operations and
-calls before each backend chooses instructions for its CPU.
+calls before each backend chooses instructions for its CPU. The
+[processor directory guide](../../compiler/src/targets/README.md) lists the
+compiler, assembler, disassembler and linker files for each CPU.
 
 Use the [cc8b guide](../tools/CC8B.md) for build options and the
 [explorer](../tools/EXPLORER.md) to compare generated code. For an existing

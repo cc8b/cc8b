@@ -1,11 +1,10 @@
 //! Whole-program native C compilation. Unlike the kernel path, this path owns
 //! aggregate storage and a call ABI, and never executes an interpreter at run
 //! time. Its conservative first passes share machine-code correctness tests.
-pub mod backend;
+pub use crate::targets::mos6502::{backend, link};
 pub(crate) mod byte_loop;
 pub mod frontend;
 pub mod ir;
-pub mod link;
 pub mod opt;
 pub(crate) mod ordering;
 pub mod preprocess;

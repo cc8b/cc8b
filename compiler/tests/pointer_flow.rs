@@ -4,11 +4,11 @@
 #![allow(dead_code)]
 use eightbit_c::c99::ir::{Function, Inst, Local, Object, Program, ValueType};
 pub use eightbit_c::machine;
-#[path = "../src/c99/backend/pointer_flow.rs"]
+#[path = "../src/targets/mos6502/backend/pointer_flow.rs"]
 mod pointer_flow;
-#[path = "../src/c99/backend/register_alloc.rs"]
+#[path = "../src/targets/mos6502/backend/register_alloc.rs"]
 mod register_alloc;
-#[path = "../src/c99/backend/register_liveness.rs"]
+#[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
 use machine::StateSet;

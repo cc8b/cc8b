@@ -1,5 +1,5 @@
 //! Word-spill prototype: full-value and hardware-pair interference checks.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_support/mod.rs"]
 mod z80_support;

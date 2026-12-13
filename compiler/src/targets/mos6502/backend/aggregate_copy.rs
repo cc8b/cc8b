@@ -462,7 +462,7 @@ pub(super) fn plans(
     if candidates.is_empty() {
         return BTreeMap::new();
     }
-    let Ok(edges) = super::super::verify::successors(function) else {
+    let Ok(edges) = crate::c99::verify::successors(function) else {
         return BTreeMap::new();
     };
     let context = Context {

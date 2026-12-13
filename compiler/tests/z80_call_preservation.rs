@@ -1,6 +1,6 @@
 //! Callee summaries describe selected native bodies, including every exit.
 //! Compare live caller snapshots, public memory order, hosts and hand kernels.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_ir_support/mod.rs"]
 mod support;

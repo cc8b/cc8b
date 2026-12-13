@@ -6,7 +6,7 @@ use crate::machine::StateSet;
 /// Physical inputs are part of the selected native ABI, not properties that
 /// can be inferred from a JSR opcode. Helpers omitted from this map retain the
 /// machine model's conservative all-register input contract.
-pub(super) fn call_inputs(program: &Program) -> BTreeMap<String, StateSet> {
+pub(in crate::targets) fn call_inputs(program: &Program) -> BTreeMap<String, StateSet> {
     program
         .functions
         .iter()
@@ -26,7 +26,7 @@ pub(super) fn call_inputs(program: &Program) -> BTreeMap<String, StateSet> {
         .collect()
 }
 
-pub(super) fn return_live(program: &Program, function: &Function) -> StateSet {
+pub(in crate::targets) fn return_live(program: &Program, function: &Function) -> StateSet {
     // Binary mode must also survive return to the caller.
     StateSet::D
         | match register_result(program, function) {

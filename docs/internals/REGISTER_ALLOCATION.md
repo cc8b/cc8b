@@ -65,7 +65,7 @@ references. Small-kernel matches do not establish a global optimum.
 
 ## CPU constraints
 
-[`backend/register_liveness.rs`](../../compiler/src/c99/backend/register_liveness.rs) bridges emitted instructions to the shared
+[`backend/register_liveness.rs`](../../compiler/src/targets/mos6502/backend/register_liveness.rs) bridges emitted instructions to the shared
 `machine::Instruction::effects` model. It computes a fixed point over direct
 branches, loops, joins, and recorded switch destinations. It tracks A, X, Y,
 individual flags, and stack state. Unknown instructions or destinations fail
@@ -89,7 +89,7 @@ home because the NMOS 6502 has no ADC X/Y instruction.
 
 ## Values across branches and loops
 
-[`backend/pointer_flow.rs`](../../compiler/src/c99/backend/pointer_flow.rs) first tracks must-equality between reserved source/
+[`backend/pointer_flow.rs`](../../compiler/src/targets/mos6502/backend/pointer_flow.rs) first tracks must-equality between reserved source/
 destination pointer bytes and eligible private frame bytes or stable immediate
 expressions. Joins intersect these relations, and physical frame writes remove
 every affected identity. Calls, unknown writes and indirect transfers clear the
@@ -99,7 +99,7 @@ its immediately preceding private/immediate LDA can also disappear when A, N
 and Z are all dead afterward. This does not extend cached user-memory values
 across control flow. Work limits reject the optimization conservatively.
 
-[`backend/register_flow.rs`](../../compiler/src/c99/backend/register_flow.rs) tracks relations between A and physical private
+[`backend/register_flow.rs`](../../compiler/src/targets/mos6502/backend/register_flow.rs) tracks relations between A and physical private
 bytes, intersecting them at CFG joins. Different paths can put different values
 in A and the same local while retaining their equality. It does not identify a
 loop value by its static definition ID. A separate must-analysis checks that
@@ -130,7 +130,7 @@ Returned pointers and global memory contents acquire no new facts.
 
 ## Ordinary global loads
 
-After register allocation and dead-CPU cleanup, [`backend/register_globals.rs`](../../compiler/src/c99/backend/register_globals.rs)
+After register allocation and dead-CPU cleanup, [`backend/register_globals.rs`](../../compiler/src/targets/mos6502/backend/register_globals.rs)
 can remove a redundant direct LDA from an allocated global when A already holds
 that exact byte. This needs explicit ordinary-access metadata from raw emission;
 a global symbol by itself does not prove that a volatile cast was absent. Any
@@ -148,7 +148,7 @@ ordinary reads may disappear. Metadata is stripped before outlining.
 
 ## Promoting bytes to X/Y
 
-[`backend/register_promotion.rs`](../../compiler/src/c99/backend/register_promotion.rs) follows accumulator retention with physical-byte
+[`backend/register_promotion.rs`](../../compiler/src/targets/mos6502/backend/register_promotion.rs) follows accumulator retention with physical-byte
 CFG liveness. An accepted byte has one X or Y home wherever its value is live,
 including backedges and joins with different reaching stores. It replaces only
 LDA/STA/INC/DEC references with TXA/TAX/INX/DEX or the Y equivalents. A live-in
@@ -172,7 +172,7 @@ a complete allocator.
 
 ## Accumulator-aware operand selection
 
-[`backend/register_select.rs`](../../compiler/src/c99/backend/register_select.rs) tracks exact captured value identities in A and
+[`backend/register_select.rs`](../../compiler/src/targets/mos6502/backend/register_select.rs) tracks exact captured value identities in A and
 private frame bytes, plus known byte constants. For ADC/AND/ORA/EOR it compares
 the current order with the commuted order when A already holds the right
 operand. The bounded lookahead crosses only blanks/comments, NOP and CLC/SEC;
@@ -210,7 +210,7 @@ reservations.
 
 ## CPU constants across control flow
 
-[`backend/register_constants.rs`](../../compiler/src/c99/backend/register_constants.rs) runs after block-local allocation and before
+[`backend/register_constants.rs`](../../compiler/src/targets/mos6502/backend/register_constants.rs) runs after block-local allocation and before
 the dead-CPU rounds. Its bounded worklist retains exact A/X/Y byte constants
 only when all reachable predecessors agree, including loop backedges. Entry
 registers begin unknown; calls and unknown effects discard facts. Immediate
@@ -227,7 +227,7 @@ before the dead-CPU stages consume the result.
 
 ## Dead CPU computations and terminal calls
 
-[`backend/register_dead.rs`](../../compiler/src/c99/backend/register_dead.rs) uses the same CFG liveness to remove a known
+[`backend/register_dead.rs`](../../compiler/src/targets/mos6502/backend/register_dead.rs) uses the same CFG liveness to remove a known
 fallthrough instruction only when every register and flag it writes is dead
 and its memory effect is empty. It preserves even unused user/volatile reads,
 all stores/RMW, stack operations, control flow, NOP and unknown instructions.

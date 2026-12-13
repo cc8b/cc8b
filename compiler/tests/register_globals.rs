@@ -3,11 +3,11 @@
 #![allow(dead_code)]
 pub use eightbit_c::c99::ir::{Function, Inst, Program};
 pub use eightbit_c::machine;
-#[path = "../src/c99/backend/register_alloc.rs"]
+#[path = "../src/targets/mos6502/backend/register_alloc.rs"]
 mod register_alloc;
-#[path = "../src/c99/backend/register_globals.rs"]
+#[path = "../src/targets/mos6502/backend/register_globals.rs"]
 mod register_globals;
-#[path = "../src/c99/backend/register_liveness.rs"]
+#[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
 

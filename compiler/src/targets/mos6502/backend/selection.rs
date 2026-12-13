@@ -252,7 +252,7 @@ impl Candidate {
 /// Size the native addressing mode, including ca65's zero-page selection.
 /// Absolute,Y accumulator operations have no zero-page encoding; only LDX/STX
 /// can use zero-page,Y. Counting those as two bytes would bias the table trial.
-pub(super) fn instruction_bytes(code: &str) -> Option<usize> {
+pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
     let (op, operand) = code
         .split_once(char::is_whitespace)
         .map_or((code, ""), |(op, operand)| (op, operand.trim()));
@@ -403,7 +403,7 @@ pub fn image_stats(text: &str) -> Option<(usize, usize, usize)> {
 
 /// Each CPU supplies its own instruction widths. Sections and linker
 /// alignment follow the same near-memory layout.
-pub(super) fn measure(
+pub(in crate::targets) fn measure(
     text: &str,
     mut width: impl FnMut(&str) -> Option<usize>,
 ) -> Option<(usize, usize, usize)> {

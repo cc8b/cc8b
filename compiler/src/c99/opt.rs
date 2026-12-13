@@ -154,7 +154,7 @@ struct SavedLocal {
     value: ValueId,
 }
 
-pub(super) fn escaping_locals(function: &Function) -> (HashSet<LocalId>, Vec<HashSet<LocalId>>) {
+pub(crate) fn escaping_locals(function: &Function) -> (HashSet<LocalId>, Vec<HashSet<LocalId>>) {
     let mut origins = vec![HashSet::new(); function.values.len()];
     // Union all definitions, including mutable join temporaries. A local is
     // private only when every use of every derived address remains accounted

@@ -1,4 +1,5 @@
-use eightbit_c::{compile_with_options, mos6502, search, CompileOptions};
+use eightbit_c::targets::{mos6502, w65816, z80};
+use eightbit_c::{compile_with_options, search, CompileOptions};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -109,7 +110,7 @@ struct Options {
     profile: ProfileMode,
     register_allocation: bool,
     register_abi: bool,
-    z80_passes: eightbit_c::z80::backend::EmitOptions,
+    z80_passes: z80::backend::EmitOptions,
     aggregate_copy: bool,
     defines: Vec<(String, String)>,
     link: bool,
@@ -141,7 +142,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut profile = ProfileMode::Auto;
     let mut register_allocation = true;
     let mut register_abi = true;
-    let mut z80_passes = eightbit_c::z80::backend::EmitOptions::default();
+    let mut z80_passes = z80::backend::EmitOptions::default();
     let mut aggregate_copy = true;
     let mut defines = Vec::new();
     let mut link = false;
@@ -424,7 +425,7 @@ fn run(options: Options) -> Result<(), String> {
         fs::read_to_string(&options.input).map_err(|error| format!("{}: {error}", options.input))?
     };
     if options.whole_program {
-        use eightbit_c::c99::backend;
+        use mos6502::backend;
         let program = eightbit_c::c99::compile_with_options(
             &source,
             &options.defines,
@@ -462,7 +463,7 @@ fn run(options: Options) -> Result<(), String> {
                     switch_tables: options.optimize && options.z80_passes.switch_tables,
                 };
                 if options.target == Target::W65C816 {
-                    backend::emit_65816_with_profile(
+                    w65816::emit_65816_with_profile(
                         &program,
                         passes,
                         &profile,
@@ -481,11 +482,10 @@ fn run(options: Options) -> Result<(), String> {
                 passes.cfg_registers = options.register_allocation;
                 passes.call_preservation &= passes.cfg_registers;
                 if !options.optimize {
-                    passes = eightbit_c::z80::backend::EmitOptions::for_optimization(false);
+                    passes = z80::backend::EmitOptions::for_optimization(false);
                 }
                 passes.outline = outline;
-                let native =
-                    eightbit_c::z80::backend::emit_with_profile(&program, passes, &profile)?;
+                let native = z80::backend::emit_with_profile(&program, passes, &profile)?;
                 if options.stats {
                     if let Some(costs) = native.function_costs() {
                         for (name, cost) in costs {
@@ -509,7 +509,7 @@ fn run(options: Options) -> Result<(), String> {
         let report_size = |linked_bytes: Option<usize>| {
             let stats = match options.target {
                 Target::Mos6502 => backend::image_stats(&assembly),
-                Target::W65C816 => backend::image_stats_65816(&assembly),
+                Target::W65C816 => w65816::image_stats_65816(&assembly),
                 Target::Z80 => None, // Reported by the Z80 emitter above.
             };
             if let Some((estimate, _, count)) = stats {
@@ -531,7 +531,7 @@ fn run(options: Options) -> Result<(), String> {
         if options.link {
             let report = match options.target {
                 Target::Mos6502 | Target::W65C816 => {
-                    let (report, bytes) = eightbit_c::c99::link::build_with_size(
+                    let (report, bytes) = mos6502::link::build_with_size(
                         &assembly,
                         Path::new(&options.output),
                         &program.roots,
@@ -541,11 +541,9 @@ fn run(options: Options) -> Result<(), String> {
                     }
                     report
                 }
-                Target::Z80 => eightbit_c::z80::link::build(
-                    &assembly,
-                    Path::new(&options.output),
-                    &program.roots,
-                )?,
+                Target::Z80 => {
+                    z80::link::build(&assembly, Path::new(&options.output), &program.roots)?
+                }
             };
             eprintln!("{report}");
             return Ok(());

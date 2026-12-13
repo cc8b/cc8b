@@ -20,7 +20,7 @@ fn split(line: &str) -> (&str, &str) {
         .map_or((line.trim(), ""), |(a, b)| (a, b.trim()))
 }
 
-pub(super) fn expression(text: &str) -> Option<(Option<String>, i64)> {
+pub(in crate::targets) fn expression(text: &str) -> Option<(Option<String>, i64)> {
     let mut text = text.trim();
     while text.starts_with('(') && text.ends_with(')') {
         text = &text[1..text.len() - 1];

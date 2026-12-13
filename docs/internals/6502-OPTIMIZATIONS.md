@@ -14,7 +14,7 @@ is implied. Use the original NMOS instruction set for portable output.
   of X and Y and the final flags. Exclude address-taken or volatile storage.
   The hand-written example below saves 22 bytes and 32 cycles per occurrence.
 - [ ] **Share cold argument setup that ends in a call.** In
-  `c99/backend/outline.rs`, try grouping identical immediate loads and a
+  `targets/mos6502/backend/outline.rs`, try grouping identical immediate loads and a
   direct `JSR`. Replace each site with a `JSR` to one copy of the setup
   ending in `JMP callee`. This costs three extra cycles per execution and
   uses the original return address. A trial link with 13 groups and 113

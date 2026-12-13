@@ -410,7 +410,7 @@ fn function_plan(
 }
 
 fn eligible_parameters(program: &Program, f: &Function) -> Vec<bool> {
-    let (escaped, origins) = super::super::opt::escaping_locals(f);
+    let (escaped, origins) = crate::c99::opt::escaping_locals(f);
     f.params
         .iter()
         .map(|&local| {
@@ -471,7 +471,7 @@ pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTree
                 *arg = None;
             }
         }
-        let escaped = super::super::opt::escaping_locals(function).0;
+        let escaped = crate::c99::opt::escaping_locals(function).0;
         let tracked: Vec<_> = function
             .locals
             .iter()

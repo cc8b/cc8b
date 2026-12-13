@@ -6,16 +6,16 @@ mod asm_target;
 use asm_target::{select as cpu, Flat16 as Cpu};
 #[path = "../as8b/assemble.rs"]
 mod assemble;
-#[path = "../as8b/mos6502.rs"]
+#[path = "../targets/mos6502/assemble.rs"]
 mod mos6502;
-#[path = "../as8b/z80.rs"]
+#[path = "../targets/z80/assemble.rs"]
 mod z80;
 
 #[cfg(test)]
-#[path = "../da8b/mos6502.rs"]
+#[path = "../targets/mos6502/disassemble.rs"]
 mod mos_decoder;
 #[cfg(test)]
-#[path = "../da8b/z80.rs"]
+#[path = "../targets/z80/disassemble.rs"]
 mod z80_decoder;
 
 use std::{

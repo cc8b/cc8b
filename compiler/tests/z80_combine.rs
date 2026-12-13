@@ -1,6 +1,6 @@
 //! Native differential execution of instruction combining, independent of C
 //! lowering. Raw, previous-pass, and combined code share the same bus contract.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_support/mod.rs"]
 mod z80_support;

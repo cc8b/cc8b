@@ -43,7 +43,7 @@ pub(super) fn eligible_bytes(
 ) -> BTreeSet<usize> {
     let mut eligible = private.clone();
     let mut excluded = BTreeSet::new();
-    let (mut escaped, origins) = super::super::opt::escaping_locals(function);
+    let (mut escaped, origins) = crate::c99::opt::escaping_locals(function);
     // A cast can access an ordinary declaration through a volatile pointer.
     // Qualifying only the declaration would miss that observable access path.
     for inst in &function.instructions {

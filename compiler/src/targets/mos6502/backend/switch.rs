@@ -317,7 +317,7 @@ pub(super) fn plans(
         definitions: vec![None; f.values.len()],
         counts: vec![0; f.values.len()],
         escaped: BTreeSet::new(),
-        escaped_locals: super::super::opt::escaping_locals(f)
+        escaped_locals: crate::c99::opt::escaping_locals(f)
             .0
             .into_iter()
             .collect(),

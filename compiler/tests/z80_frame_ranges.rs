@@ -2,7 +2,7 @@
 //! every pointer in the function is bounded. The last byte of user memory
 //! borders the first byte of the spill area, making width mistakes observable.
 #[allow(dead_code)]
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 mod z80_support;
 use std::collections::{BTreeMap, BTreeSet};

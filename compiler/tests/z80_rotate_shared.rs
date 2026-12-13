@@ -1,6 +1,6 @@
 //! Execute the exact emitted shared body. Test it independently of the
 //! profitability trial that chooses between complete linked images.
-#[path = "../src/z80/backend/rotate_shared.rs"]
+#[path = "../src/targets/z80/backend/rotate_shared.rs"]
 mod rotate_shared;
 #[path = "z80_support/mod.rs"]
 mod z80_support;

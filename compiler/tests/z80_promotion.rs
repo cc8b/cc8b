@@ -1,5 +1,5 @@
 //! Native differential tests for private-byte hardware register allocation.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_support/mod.rs"]
 mod z80_support;

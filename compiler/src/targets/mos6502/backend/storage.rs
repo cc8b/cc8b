@@ -17,7 +17,7 @@ impl<'a> GlobalStores<'a> {
     pub(super) fn new(function: &'a Function, stores: &'a [bool]) -> Self {
         let mut eligible = vec![false; function.locals.len()];
         if stores.iter().any(|&proved| proved) {
-            let escaped = super::super::opt::escaping_locals(function).0;
+            let escaped = crate::c99::opt::escaping_locals(function).0;
             for (id, local) in function.locals.iter().enumerate() {
                 eligible[id] = !local.volatile && !escaped.contains(&id);
             }

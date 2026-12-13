@@ -1,6 +1,6 @@
 //! Byte update selection against raw Z80, independent handwritten routines,
 //! complete flag-byte observations, and ordinary host C compilers.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_support/mod.rs"]
 mod z80_support;

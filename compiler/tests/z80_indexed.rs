@@ -3,7 +3,7 @@
 //! 168-171. https://www.zilog.com/docs/z80/um0080.pdf
 //! Accessible mirror used for verification:
 //! https://www.homecomputermuseum.nl/wp-content/uploads/2025/02/Z80_CPU_Users_Manual_2016.pdf
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_ir_support/mod.rs"]
 mod support;

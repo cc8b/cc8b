@@ -1,5 +1,5 @@
 //! Measured two-access IX windows versus unchanged HL code and hand assembly.
-#[path = "../src/z80/backend/machine.rs"]
+#[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
 #[path = "z80_support/mod.rs"]
 mod support;

@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn scheduling_reduces_live_word_storage_in_the_example() {
-        let p = compile(include_str!("../examples/search_kernels.c"), true).unwrap();
+        let p = compile(include_str!("../../../examples/search_kernels.c"), true).unwrap();
         let output = optimize_program(
             &p,
             &Options {

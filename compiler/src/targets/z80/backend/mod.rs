@@ -6,30 +6,18 @@
 use crate::c99::{ir::*, verify};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
-#[path = "backend/abi.rs"]
 mod abi;
-#[path = "backend/cast.rs"]
 mod cast;
-#[path = "backend/layout.rs"]
 mod layout;
-#[path = "backend/machine.rs"]
 mod machine;
 pub use machine::timing::FunctionCost;
-#[path = "backend/finish.rs"]
 mod finish;
-#[path = "backend/hoist.rs"]
 mod hoist;
-#[path = "backend/outline.rs"]
 mod outline;
-#[path = "backend/private.rs"]
 mod private;
-#[path = "backend/rotate.rs"]
 mod rotate;
-#[path = "backend/rotate_shared.rs"]
 mod rotate_shared;
-#[path = "backend/suffix.rs"]
 mod suffix;
-#[path = "backend/switch.rs"]
 mod switch;
 use layout::{Frame, Known};
 

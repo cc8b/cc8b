@@ -6,15 +6,16 @@ pub mod contracts;
 mod dispatch;
 pub mod ir;
 pub mod lexer;
-pub mod machine;
-pub mod mos6502;
 pub mod opt;
 mod outline;
 pub mod parser;
 pub mod pipeline;
 pub mod profile;
-pub mod search;
-pub mod z80;
+pub mod targets;
+
+// Keep the established library entry points available to adapters.
+pub use targets::mos6502::{machine, search};
+pub use targets::{mos6502, w65816, z80};
 
 use std::fmt;
 

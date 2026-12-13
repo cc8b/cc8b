@@ -1,70 +1,54 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
-use super::ir::*;
+use crate::c99::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
-#[path = "backend/abi.rs"]
 mod abi;
-#[path = "backend/addressing.rs"]
 mod addressing;
-#[path = "backend/aggregate_copy.rs"]
 mod aggregate_copy;
-#[path = "backend/arithmetic.rs"]
 mod arithmetic;
-#[path = "backend/byte_update.rs"]
 mod byte_update;
-#[path = "backend/call_preservation.rs"]
 mod call_preservation;
-#[path = "backend/finish.rs"]
 mod finish;
-#[path = "backend/global_writes.rs"]
 mod global_writes;
-#[path = "backend/helpers.rs"]
 mod helpers;
-#[path = "backend/outline.rs"]
 mod outline;
-#[path = "backend/peephole.rs"]
 mod peephole;
-#[path = "backend/pointer_flow.rs"]
 mod pointer_flow;
 #[cfg(test)]
-#[path = "backend/pointer_tests.rs"]
 mod pointer_tests;
-#[path = "backend/register_alloc.rs"]
 mod register_alloc;
-#[path = "backend/register_constants.rs"]
 mod register_constants;
-#[path = "backend/register_dead.rs"]
 mod register_dead;
-#[path = "backend/register_flow.rs"]
 mod register_flow;
-#[path = "backend/register_globals.rs"]
 mod register_globals;
-#[path = "backend/register_liveness.rs"]
 mod register_liveness;
-#[path = "backend/register_promotion.rs"]
 mod register_promotion;
-#[path = "backend/register_select.rs"]
 mod register_select;
-#[path = "backend/result_placement.rs"]
 mod result_placement;
-#[path = "backend/rotate.rs"]
 mod rotate;
-#[path = "backend/selection.rs"]
 mod selection;
-#[path = "backend/suffix.rs"]
-mod suffix;
-#[path = "backend/video.rs"]
-mod video;
-pub use selection::image_stats;
-#[path = "backend/w65816.rs"]
-mod w65816;
-pub use w65816::{emit_65816_with_profile, image_stats_65816};
-#[path = "backend/snapshot_store.rs"]
 mod snapshot_store;
-#[path = "backend/storage.rs"]
 mod storage;
-#[path = "backend/switch.rs"]
+mod suffix;
 mod switch;
+mod video;
+
+pub use crate::targets::w65816::{emit_65816_with_profile, image_stats_65816};
+pub use selection::image_stats;
+
+// The 65816 selector runs on the same byte-width stream. Only expose
+// the shared ABI, expression parser, size model and live-out facts.
+pub(in crate::targets) use abi::{call_inputs, return_live};
+pub(in crate::targets) use outline::expression as parse_operand;
+pub(in crate::targets) use selection::{instruction_bytes, measure};
+
+pub(in crate::targets) fn live_after(
+    lines: &[String],
+    inputs: &BTreeMap<String, crate::machine::StateSet>,
+    returns: crate::machine::StateSet,
+) -> Vec<crate::machine::StateSet> {
+    register_liveness::analyze(lines, &BTreeMap::new(), inputs, returns).live_out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
@@ -80,7 +64,7 @@ enum Known {
     ByteIndex(ValueId),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum MosCpu {
+pub(in crate::targets) enum MosCpu {
     #[default]
     Nmos6502,
     W65C816,
@@ -189,7 +173,7 @@ fn global_symbol(program: &Program, name: &str) -> String {
 }
 #[cfg(test)]
 fn known_values(f: &Function, program: &Program) -> Vec<Option<Known>> {
-    let bounds = super::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    let bounds = crate::c99::range::unsigned_operand_maxima(f, program).unwrap_or_default();
     known_values_with_global_stores(f, program, &[], &bounds)
 }
 fn known_values_with_global_stores(
@@ -431,7 +415,7 @@ fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
     if f.params.contains(&local)
         || f.locals[local].volatile
         || f.locals[local].size != result.size
-        || super::opt::escaping_locals(f).0.contains(&local)
+        || crate::c99::opt::escaping_locals(f).0.contains(&local)
     {
         return None;
     }
@@ -439,7 +423,7 @@ fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
 }
 
 fn frame(f: &Function, program: &Program) -> Result<Frame, String> {
-    let bounds = super::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    let bounds = crate::c99::range::unsigned_operand_maxima(f, program).unwrap_or_default();
     frame_with_stores(f, program, &[], bounds)
 }
 fn frame_with_stores(
@@ -733,7 +717,7 @@ pub fn emit_flat_with_profile(
     emit_layout(program, options, profile, true, MosCpu::Nmos6502)
 }
 
-fn emit_layout(
+pub(in crate::targets) fn emit_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
@@ -1608,8 +1592,8 @@ impl Emitter<'_> {
         self.line("lda", format!("#>({name})"));
         self.line("sta", self.slot(dst, 1));
     }
-    fn byte_loop(&mut self, plan: &super::byte_loop::Plan<'_>) {
-        use super::byte_loop::{Destination, Slice, Source};
+    fn byte_loop(&mut self, plan: &crate::c99::byte_loop::Plan<'_>) {
+        use crate::c99::byte_loop::{Destination, Slice, Source};
         let addr = |s: Slice| format!("__eb_obj_{}+{},x", s.name, s.offset);
         // A descending loop saves CPX. Overlapping regions must retain the
         // source loop's forward read/write order, including propagation.
@@ -1688,7 +1672,7 @@ impl Emitter<'_> {
             }
         }
         let transfers = if coalesce_aggregates {
-            super::byte_loop::plans(self.program, self.function)
+            crate::c99::byte_loop::plans(self.program, self.function)
         } else {
             BTreeMap::new()
         };

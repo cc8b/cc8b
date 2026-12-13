@@ -25,7 +25,7 @@ impl Layout for Frame {
     }
 
     fn private_locals(&self, function: &Function) -> BTreeSet<usize> {
-        let (escaped, origins) = super::super::opt::escaping_locals(function);
+        let (escaped, origins) = crate::c99::opt::escaping_locals(function);
         let mut private: BTreeSet<_> = function
             .locals
             .iter()

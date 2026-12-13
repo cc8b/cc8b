@@ -3,9 +3,9 @@
 //! each input be compared against both its original code and handwritten code.
 #![allow(dead_code)]
 pub use eightbit_c::machine;
-#[path = "../src/c99/backend/register_constants.rs"]
+#[path = "../src/targets/mos6502/backend/register_constants.rs"]
 mod register_constants;
-#[path = "../src/c99/backend/register_liveness.rs"]
+#[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
 
