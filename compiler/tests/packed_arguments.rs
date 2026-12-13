@@ -464,8 +464,10 @@ fn repeated_constants_are_profitable_only_after_the_four_site_threshold() {
                     .collect::<Vec<_>>()
                     .join(",");
                 let last = widths.len() - 1;
+                // Keep the arguments constant but the branch dynamic. Otherwise
+                // specialization folds the entire call before ABI selection.
                 let body = format!(
-                    "if((p0&1u)!=0u)return (uint8_t)(p0^p{last});return (uint8_t)(p0+p{last});"
+                    "if(mode!=0u)return (uint8_t)(p0^p{last});return (uint8_t)(p0+p{last}+1u);"
                 );
                 let args = widths
                     .iter()
@@ -482,9 +484,9 @@ fn repeated_constants_are_profitable_only_after_the_four_site_threshold() {
                     .map(|i| format!("port[{i}]=leaf({args});"))
                     .collect::<String>();
                 let source = format!(
-                    "#include <stdint.h>\nvolatile uint8_t port[4];\nstatic uint8_t leaf({parameters}){{{body}}}\nvoid invoke(void){{{calls}}}\n"
+                    "#include <stdint.h>\nvolatile uint8_t port[4]; volatile uint8_t mode;\nstatic uint8_t leaf({parameters}){{{body}}}\nvoid invoke(void){{{calls}}}\n"
                 );
-                let n = Native::source(&source, &["invoke".into()], true, "");
+                let mut n = Native::source(&source, &["invoke".into()], true, "");
                 assert_eq!(n.assembly.matches("jsr __eb_fn_leaf").count(), sites);
                 let abi = c99::backend::emit_with_options(
                     &n.program,
@@ -502,6 +504,21 @@ fn repeated_constants_are_profitable_only_after_the_four_site_threshold() {
                     .take(3)
                     .collect::<Vec<_>>();
                 assert_eq!(prologue[0].contains("sta leaf__local0+0"), sites == 4);
+                let port = usize::from(n.symbols["port"]);
+                let mode = usize::from(n.symbols["mode"]);
+                let sum = (constant as u8).wrapping_mul(2).wrapping_add(1);
+                for (flag, result) in [(0, sum), (1, 0)] {
+                    n.cpu.memory[mode] = flag;
+                    n.cpu.memory[port..port + 4].fill(0x5a);
+                    n.call("invoke", "invoke", &[]);
+                    let mut expected = [0x5a; 4];
+                    expected[..sites].fill(result);
+                    assert_eq!(
+                        &n.cpu.memory[port..port + 4],
+                        &expected,
+                        "{widths:?} {sites} sites, constant {constant}, mode {flag}"
+                    );
+                }
                 if let Some(old) = old_source(&source, "invoke") {
                     if sites == 4 {
                         assert!(
