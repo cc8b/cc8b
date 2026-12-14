@@ -11,6 +11,31 @@ Work from the source listing and observed state transitions. A desktop
 implementation can help test the translation. Verify its differences with the
 original before borrowing its abstractions.
 
+## Keep original-program evidence local
+
+Apply this rule to every agent, even in a private repository. Commit only
+clean-room tests and information. Put tests that run the original program,
+inspect its memory or disassembly, or compare against its internals in the
+title's Git-ignored `tests/original/`. Keep their helpers, register snapshots,
+extracted tables, fixtures, traces and diagnostics there too. Never put that
+material in comments, generated files or handoffs. Keep supplied media and
+private implementations out of Git. A private trial can receive the agreed
+media separately. Tests may use the port's normal asset loader.
+
+Write the shareable tests independently from the observable behavior in
+the reviewed `.clean` notes. Use named actions, synthetic inputs and results
+visible through the port interface. A replay comparing host and target
+builds of the port is suitable. A replay that needs original instructions or
+a dump is local. Split mixed tests before staging. Keep media
+identity (name, size and digest) separate from implementation details.
+
+Before each commit, check `git check-ignore -v --no-index` on a private file,
+inspect `git ls-files` and `git diff --cached`, and run the shared suite in
+a fresh export without the private tests. Ignore rules cannot untrack an
+indexed file. Preserve the local copy when removing it from the index.
+Use an explicit allowlist for handoffs. Run private comparisons separately
+and report their scope without publishing the underlying evidence.
+
 ## Recover the meaning before writing C
 
 Every port must read like C written by someone who understands the program.
@@ -40,7 +65,7 @@ array standing in for the program's variables.
 ## Map the original and divide the work
 
 Identify the source CPU, entry points, bank map, data tables, shared state,
-interrupts and timing. Keep raw and annotated listings. Verify the raw bytes
+interrupts and timing. Keep raw and annotated listings locally. Verify the raw bytes
 by assembling them again. Check intentional overlapping instructions and
 computed jumps before deciding routine boundaries.
 

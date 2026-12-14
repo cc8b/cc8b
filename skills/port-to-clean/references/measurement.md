@@ -48,6 +48,11 @@ a requirement. Keep every helpful passage that shortens time to conformance
 across repeat trials. If the trial needed information missing from the notes,
 describe the observed interaction or a counterexample, never the fix in code.
 
+Original-program checks run only in the evaluator's private checkout. Keep
+them and their fixtures in ignored `tests/original/` directories. Give the
+worker only independently reviewed clean-room checks. Confirm that an export
+cannot follow a link or copy a directory into local reference material.
+
 ## Bounds and target execution
 
 The evaluator inventories existing proof and assertion sites in the

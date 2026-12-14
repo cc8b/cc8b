@@ -11,6 +11,14 @@ implementation, test harnesses, prompts and detailed logs separate. Read
 [scripts/clean.py](scripts/clean.py) fingerprints local inputs and checks the
 document. It never executes a CLEAN file.
 
+Follow the [clean-room boundary](../cc8b-c/SKILL.md#keep-original-program-evidence-local)
+for every agent and checkpoint. Commit only clean-room tests and information.
+Keep all tests of the original program, their helpers and fixtures in the
+title's Git-ignored `tests/original/`.
+Keep original code, raw data, dumps and traces out of commits and handoffs.
+Test the port separately with named inputs and observable outcomes. Check
+the staged files and verify a fresh export before committing.
+
 1. Separate the observer, implementer and evaluator. Give a fresh observer
    the supplied original media and evidence of behavior. Keep the previous
    implementation, its history, binaries, private notes and templates out of

@@ -10,6 +10,14 @@ question, give a recommendation and the evidence for it. For implementation,
 continue into a working, tested slice where the available sources permit it.
 An existing project's conventions take priority over this example layout.
 
+Follow the [clean-room boundary](../cc8b-c/SKILL.md#keep-original-program-evidence-local)
+for every agent and checkpoint. Commit only clean-room tests and information.
+Keep all tests of the original program, their helpers and fixtures in the
+title's Git-ignored `tests/original/`.
+Keep original code, raw data, dumps and traces out of commits and handoffs.
+Test the port separately with named inputs and observable outcomes. Check
+the staged files and verify a fresh export before committing.
+
 ## Decide what will run well
 
 Read [Target fit](references/target-fit.md) before committing to an approach.

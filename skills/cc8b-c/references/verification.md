@@ -1,5 +1,11 @@
 # Parallel translation and exhaustive tests
 
+Use the [clean-room boundary](../SKILL.md#keep-original-program-evidence-local)
+throughout. The listing, execution harness, memory map and reference evidence
+in the following procedure belong in ignored local storage. For every agent,
+separate tests of the original in `tests/original/` from independent port
+checks. Only the clean-room tests and information may enter the repository.
+
 ## Split at verified boundaries
 
 1. Run the original first. Record its revision or hash, CPU mode, bank,
