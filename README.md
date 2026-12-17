@@ -67,11 +67,34 @@ For X16 development, run `make emulator` to install the optional
 Keep external projects in independent checkouts under `ports/`. Git
 ignores both directories. The tools build and test without them.
 
-For the Wildbits K2, `make k2` clones the
+For the Wildbits K2, `make k2-run` clones the
 [Rust emulator](https://github.com/benjcooley/wildbitsk2-emu) into
 `emulators/wildbitsk2-emu/` and boots the verified firmware. The checkout
 stays independent of cc8b. `make k2-probe` runs a [standalone C example](tools/k2/README.md)
 in both CPU modes without downloading firmware.
+
+### Build and test directories
+
+With a compatible checkout in `ports/`, run `make ports` to list its targets.
+`make all` builds the tools and every supported package. The compiler tools
+stay under `compiler/target/release/`. Git ignores both `build/` and `work/`.
+
+| Command | Output |
+| --- | --- |
+| `make x16`, `make k2`, `make c64` | One folder per program with launch notes and required files under `build/<platform>/` |
+| `make sdl` | Standalone desktop executables for all three operating systems |
+| `make windows`, `make mac`, `make linux` | One executable per program under `build/windows/`, `build/mac/` or `build/linux/` |
+| `make build/PLATFORM/PORT` | One program for the selected platform |
+| `make test/PORT` | Local checks in `work/` |
+
+The ports checkout describes the SDKs and local inputs for each target.
+The complete desktop build uses macOS for the universal Mac executable,
+MinGW-w64 for Windows and a local Docker installation for Linux.
+
+`make clean-work` removes the disposable `work/` directory, including
+intermediate files, test builds and captures. `make clean-build` removes
+the packages. `make clean` removes both directories. Move any saves you want
+to keep outside these directories before cleaning.
 
 ## What makes cc8b different?
 
@@ -299,14 +322,14 @@ After the [quick start](#quick-start), try these examples from the repository
 root. These commands use only the bundled C source.
 
 ```sh
-mkdir -p build
-cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o build/kernels.asm
-cc8b --target 65816 --entry average compiler/examples/byte_kernels.c -o build/average-65816.asm
-cc8b --target z80 --entry average compiler/examples/byte_kernels.c -o build/average-z80.asm
+mkdir -p work
+cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o work/kernels.asm
+cc8b --target 65816 --entry average compiler/examples/byte_kernels.c -o work/average-65816.asm
+cc8b --target z80 --entry average compiler/examples/byte_kernels.c -o work/average-z80.asm
 da8b --list-targets
 ```
 
-Look for `_average` in `build/kernels.asm` to see the seven-byte routine
+Look for `_average` in `work/kernels.asm` to see the seven-byte routine
 above. The `--stats` output reports which implementation cc8b chose, how
 many alternatives it considered and what the result costs.
 

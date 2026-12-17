@@ -1,6 +1,6 @@
 # Run cc8b code on the Wildbits K2
 
-From the cc8b root, run `make k2` to boot SuperBASIC. The first invocation
+From the cc8b root, run `make k2-run` to boot SuperBASIC. The first invocation
 clones [wildbitsk2-emu](https://github.com/benjcooley/wildbitsk2-emu) into
 `emulators/wildbitsk2-emu/` and downloads verified local firmware. The
 emulator is an independent Git checkout. Pass `K2_DIR=/path/to/checkout`
@@ -14,7 +14,7 @@ Rust, Make and Python 3. For Linux build dependencies, see the
 
 ```sh
 make k2-probe
-emulators/wildbitsk2-emu/target/release/k2emu build/k2/probe-65816.pgz
+emulators/wildbitsk2-emu/target/release/k2emu work/k2/probe-65816.pgz
 ```
 
 The [C example](examples/probe.c) initializes its own text palette, glyphs
@@ -22,7 +22,7 @@ and screen. A marker alternates between `*` and `+` below the title. The
 [runner](examples/probe.py) builds both the 6502 and native 65816 versions
 and checks that the marker changes in each. It also checks the 65816
 assembly for word mode and both absolute long and indirect long loads and
-stores. The PGZ files and screenshots land in `build/k2/`. This test needs
+stores. The PGZ files and screenshots land in `work/k2/`. This test needs
 no firmware.
 
 The 65816 version also displays **K2+** above the heartbeat. It writes
@@ -39,12 +39,12 @@ pass the same name to the packager.
 
 ```sh
 make cc8b k2emu
-mkdir -p build/k2
+mkdir -p work/k2
 compiler/target/release/cc8b --target 65816 --link --entry k2_probe \
-    tools/k2/examples/probe.c -o build/k2/demo.bin
-python3 -B tools/k2/pack.py build/k2/demo.bin --entry k2_probe
-emulators/wildbitsk2-emu/target/release/k2emu build/k2/demo.pgz \
-    --frames 24 --expect "K2+" --text --png build/k2/demo.png
+    tools/k2/examples/probe.c -o work/k2/demo.bin
+python3 -B tools/k2/pack.py work/k2/demo.bin --entry k2_probe
+emulators/wildbitsk2-emu/target/release/k2emu work/k2/demo.pgz \
+    --frames 24 --expect "K2+" --text --png work/k2/demo.png
 ```
 
 The [packager](pack.py) uses the adjacent cc8b link manifest, copies
@@ -102,4 +102,4 @@ and borrows. The multiplication sweep varies the byte next to the input
 to check that it cannot leak into the product.
 
 `make test-k2-basic` additionally downloads the verified firmware if it is
-missing, runs the SuperBASIC keyboard test and saves `build/k2/boot.png`.
+missing, runs the SuperBASIC keyboard test and saves `work/k2/boot.png`.

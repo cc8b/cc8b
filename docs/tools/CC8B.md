@@ -323,10 +323,10 @@ No bank callback is needed in that configuration.
 
 ```sh
 cargo build --manifest-path compiler/Cargo.toml
-mkdir -p build
+mkdir -p work
 cargo run --manifest-path compiler/Cargo.toml -- \
-  compiler/examples/byte_kernels.c -o build/byte_kernels.asm --stats
-ca65 build/byte_kernels.asm -o build/byte_kernels.o
+  compiler/examples/byte_kernels.c -o work/byte_kernels.asm --stats
+ca65 work/byte_kernels.asm -o work/byte_kernels.o
 cargo test --manifest-path compiler/Cargo.toml
 ```
 
@@ -354,9 +354,9 @@ measurement; no single fixed cycle count is claimed for them.
 
 ```sh
 make cc8b
-mkdir -p build
+mkdir -p work
 compiler/target/release/cc8b --target 65816 --link --stats --entry tile_index \
-  compiler/examples/byte_kernels.c -o build/tile-65816.bin
+  compiler/examples/byte_kernels.c -o work/tile-65816.bin
 ```
 
 The aliases `65c816` and `w65c816` select the same CPU. The frontend defines
@@ -433,10 +433,10 @@ To link just the `tile_index` routine from the bundled
 [byte kernels](../../compiler/examples/byte_kernels.c), select it as the entry point.
 
 ```sh
-mkdir -p build
+mkdir -p work
 cargo run --manifest-path compiler/Cargo.toml --bin cc8b -- \
   --whole-program --link -DNDEBUG --entry tile_index \
-  compiler/examples/byte_kernels.c build/tile-6502.bin
+  compiler/examples/byte_kernels.c work/tile-6502.bin
 ```
 
 Omit `--link` and select an `.asm` output to use a platform-specific linker.
@@ -447,7 +447,7 @@ callable core, without a reset handler or OS loader.
 ```sh
 cargo run --manifest-path compiler/Cargo.toml --bin cc8b -- \
   --target z80 --link --entry tile_index \
-  compiler/examples/byte_kernels.c build/tile-z80.bin
+  compiler/examples/byte_kernels.c work/tile-z80.bin
 ```
 
 Z80 preserves static argument/result records for exported and address-escaped
@@ -638,10 +638,10 @@ mode. On 6502, select `--whole-program` explicitly. A comment never changes
 the kernel ABI. Build the same source for both CPUs with the same entry points.
 
 ```sh
-mkdir -p build
+mkdir -p work
 for cpu in 6502 z80; do
     compiler/target/release/cc8b --whole-program --target "$cpu" \
-        --stats --link program.c -o "build/program-$cpu.bin"
+        --stats --link program.c -o "work/program-$cpu.bin"
 done
 ```
 
@@ -685,7 +685,7 @@ observed executions. Pass the same entry points as the release build.
 
 ```sh
 cargo run --release --manifest-path compiler/Cargo.toml --example train_profile -- \
-    6502 program.c build/hot-functions.csv boot tick
+    6502 program.c work/hot-functions.csv boot tick
 ```
 
 By default the trainer protects functions covering 80% of exclusive time
@@ -711,7 +711,7 @@ commutative-operand choices, retaining the best final machine code:
 ```sh
 cargo run --release --manifest-path compiler/Cargo.toml -- \
   --search size --search-budget 512 --seed 42 --stats \
-  compiler/examples/byte_kernels.c -o build/byte_kernels.asm
+  compiler/examples/byte_kernels.c -o work/byte_kernels.asm
 ```
 
 Use `--search speed` to prioritize known cycles. The budget counts backend
@@ -730,7 +730,7 @@ Select callback/library roots explicitly to remove unused definitions:
 
 ```sh
 cargo run --manifest-path compiler/Cargo.toml -- \
-  --entry animate --stats compiler/examples/control_flow.c -o build/animate.asm
+  --entry animate --stats compiler/examples/control_flow.c -o work/animate.asm
 ```
 
 `--entry` is repeatable. `--keep-all-functions` exports every definition.

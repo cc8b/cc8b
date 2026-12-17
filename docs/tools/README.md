@@ -6,7 +6,7 @@ The examples use the default Cargo output directory.
 ```sh
 make
 export PATH="$PWD/compiler/target/release:$PATH"
-mkdir -p build
+mkdir -p work
 ```
 
 Use `make test` for the Rust suites and Python utility checks. Use `make test-c`
@@ -19,8 +19,8 @@ Compile the [sample byte routines](../../compiler/examples/byte_kernels.c)
 to assembly. Both commands work without an external assembler.
 
 ```sh
-cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o build/kernels-6502.asm
-cc8b --target z80 --entry tile_index compiler/examples/byte_kernels.c -o build/tile-z80.asm
+cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o work/kernels-6502.asm
+cc8b --target z80 --entry tile_index compiler/examples/byte_kernels.c -o work/tile-z80.asm
 ```
 
 Run `eightbit-explorer` and open [127.0.0.1:8765](http://127.0.0.1:8765).
@@ -43,10 +43,10 @@ listing so the assembler can select it automatically. A successful `cmp`
 prints nothing.
 
 ```sh
-printf '\311' > build/return.bin
-da8b --target z80 build/return.bin -o build/return.asm
-as8b build/return.asm -o build/return-rebuilt.bin
-cmp build/return.bin build/return-rebuilt.bin
+printf '\311' > work/return.bin
+da8b --target z80 work/return.bin -o work/return.asm
+as8b work/return.asm -o work/return-rebuilt.bin
+cmp work/return.bin work/return-rebuilt.bin
 ```
 
 See [da8b and as8b](DA8B.md) for instruction syntax, Commodore `.prg` round

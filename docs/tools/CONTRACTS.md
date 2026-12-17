@@ -89,9 +89,9 @@ produce diagnostics instead of disappearing silently.
 Run the examples from the repository root.
 
 ```sh
-mkdir -p build
+mkdir -p work
 cargo run --manifest-path compiler/Cargo.toml -- \
-  --debug-contracts compiler/examples/contracts.c -o build/contracts-debug.asm
+  --debug-contracts compiler/examples/contracts.c -o work/contracts-debug.asm
 ```
 
 The option is independent of `-O0`/`-O1`. A surviving guard evaluates the original
@@ -111,10 +111,10 @@ Ordinary GCC and Clang ignore annotation comments. Emit an instrumented copy
 when host debug checks are wanted:
 
 ```sh
-mkdir -p build
+mkdir -p work
 cargo run --manifest-path compiler/Cargo.toml -- \
-  --emit-checked-c compiler/examples/contracts.c -o build/contracts-checked.c
-clang -std=c99 -Wall -Wextra -Werror -c build/contracts-checked.c -o build/contracts-checked.o
+  --emit-checked-c compiler/examples/contracts.c -o work/contracts-checked.c
+clang -std=c99 -Wall -Wextra -Werror -c work/contracts-checked.c -o work/contracts-checked.o
 ```
 
 The CLI validates proof obligations first, then replaces the comments with

@@ -13,7 +13,7 @@ assembler and disassembler live in [compiler/](../compiler/).
 
 Run `make test-tools` for both budget suites and the offline installer tests.
 See the [X16 guide](../docs/x16/README.md#3-budget-the-whole-machine) for a
-worked budget. For a packaged program, `python3 tools/x16_port_budget.py --build build/x16`
+worked budget. For a packaged program, `python3 tools/x16_port_budget.py --build work/x16`
 reads manifests in that directory. Use `--manifest path/to/layout.json`
 for one file. Supply the actual frequency with `--tick-rate` when it differs
 from the 60 Hz default.

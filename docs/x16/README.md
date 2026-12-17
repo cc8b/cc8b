@@ -84,14 +84,14 @@ the host and link a callable 6502 image.
 
 ```sh
 make cc8b
-mkdir -p build
-cc -std=c99 -c compiler/examples/byte_kernels.c -o build/byte-kernels.o
+mkdir -p work
+cc -std=c99 -c compiler/examples/byte_kernels.c -o work/byte-kernels.o
 compiler/target/release/cc8b \
   --target 6502 --whole-program --link -DNDEBUG --entry tile_index \
-  compiler/examples/byte_kernels.c build/tile-6502.bin
+  compiler/examples/byte_kernels.c work/tile-6502.bin
 ```
 
-Inspect `exports.tile_index.entry` and `code_bytes` in `build/tile-6502.json`.
+Inspect `exports.tile_index.entry` and `code_bytes` in `work/tile-6502.json`.
 One test build placed the entry at `$0300` and used 53 bytes of code.
 The flat binary exercises the compiler and linker. A bootable X16 PRG also
 needs a load address, startup code, a hardware adapter and a way to load

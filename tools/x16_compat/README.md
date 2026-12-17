@@ -13,10 +13,10 @@ From the repository root, choose a command.
 make emulator
 
 # Keep a second, unmodified upstream build in a separate folder.
-python3 tools/install_x16_emulator.py --upstream-only --dest build/x16-stock
+python3 tools/install_x16_emulator.py --upstream-only --dest work/x16-stock
 
 # Supply a compatible system ROM of your own instead of downloading r49.
-python3 tools/install_x16_emulator.py --rom /path/to/rom.bin --dest build/x16-custom
+python3 tools/install_x16_emulator.py --rom /path/to/rom.bin --dest work/x16-custom
 ```
 
 The default output goes into the ignored `emulator/` directory. The installer

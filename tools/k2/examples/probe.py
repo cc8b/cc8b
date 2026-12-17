@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[3]
-BUILD = ROOT / "build/k2"
+BUILD = ROOT / "work/k2"
 TITLE = "CC8B / F256K2"
 
 

@@ -19,11 +19,11 @@ with `export PATH="$(dirname "$(rustup which rustc)"):$PATH"`.
 cargo build --release --manifest-path compiler/Cargo.toml --bin da8b --bin as8b
 export PATH="$PWD/compiler/target/release:$PATH"
 da8b --list-targets
-mkdir -p build
-printf '\315\004\100\311\074\311\004\100' > build/counter.bin
-da8b --target z80 --origin 0x4000 --raw build/counter.bin -o build/counter.raw.asm
-as8b build/counter.raw.asm -o build/counter-rebuilt.bin
-cmp build/counter.bin build/counter-rebuilt.bin
+mkdir -p work
+printf '\315\004\100\311\074\311\004\100' > work/counter.bin
+da8b --target z80 --origin 0x4000 --raw work/counter.bin -o work/counter.raw.asm
+as8b work/counter.raw.asm -o work/counter-rebuilt.bin
+cmp work/counter.bin work/counter-rebuilt.bin
 ```
 
 A successful `cmp` produces no output. [Add labels and a table](#control-flow)
@@ -113,10 +113,10 @@ annotated listing also rebuilds byte for byte.
 ```sh
 da8b --target z80 --origin 0x4000 --entry 0x4000 \
     --label 0x4004=increment --comment '0x4004=Advance the counter in A' \
-    --table 0x4006:1 --functions build/counter.tsv \
-    build/counter.bin -o build/counter.asm
-as8b build/counter.asm -o build/counter-labelled.bin
-cmp build/counter.bin build/counter-labelled.bin
+    --table 0x4006:1 --functions work/counter.tsv \
+    work/counter.bin -o work/counter.asm
+as8b work/counter.asm -o work/counter-labelled.bin
+cmp work/counter.bin work/counter-labelled.bin
 ```
 
 The default root is the load address. Supply repeated `--entry` and `--label`

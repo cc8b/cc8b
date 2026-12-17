@@ -8,7 +8,7 @@ can implement exactly the same function.
 
 ## A small worked comparison
 
-Save this example as `build/step.c` after creating `build/`. It advances a
+Save this example as `work/step.c` after creating `work/`. It advances a
 four-bit phase held in one byte. The mask defines wraparound even for a
 starting byte outside the ordinary phase range.
 
@@ -25,7 +25,7 @@ void advance(void) {
 }
 ```
 
-Use this independent Z80 listing as `build/reference.asm`. The addresses are
+Use this independent Z80 listing as `work/reference.asm`. The addresses are
 for this example's default layout. Recheck them after any layout change.
 
 ```asm
@@ -44,10 +44,10 @@ Run from the cc8b checkout. Linking uses Pasmo for Z80 and ca65/ld65 for
 ```sh
 make
 export PATH="$PWD/compiler/target/release:$PATH"
-as8b build/reference.asm -o build/reference.bin
-cc8b --target z80 --whole-program -O1 --entry advance --link build/step.c -o build/z80.bin
-cmp build/reference.bin build/z80.bin
-cc8b --target 6502 --whole-program -O1 --entry advance --link build/step.c -o build/6502.bin
+as8b work/reference.asm -o work/reference.bin
+cc8b --target z80 --whole-program -O1 --entry advance --link work/step.c -o work/z80.bin
+cmp work/reference.bin work/z80.bin
+cc8b --target 6502 --whole-program -O1 --entry advance --link work/step.c -o work/6502.bin
 ```
 
 The example measures **10 bytes** of Z80 code and **12 bytes** of 6502
@@ -59,7 +59,7 @@ ordinary translation needs independent [execution tests](verification.md).
 
 ### Run the complete byte domain on the host
 
-Save the following separate harness as `build/check.c`. It computes the
+Save the following separate harness as `work/check.c`. It computes the
 expected result in a wider type, independently of the original bit mask.
 The 16-bit loop counter terminates after 255.
 
@@ -85,8 +85,8 @@ is GNU GCC on machines that install a Clang alias.
 ```sh
 set -e
 for host in clang gcc; do
-    "$host" -std=c99 -O2 -Icompiler/include build/step.c build/check.c -o "build/check-$host"
-    "build/check-$host"
+    "$host" -std=c99 -O2 -Icompiler/include work/step.c work/check.c -o "work/check-$host"
+    "work/check-$host"
 done
 ```
 
