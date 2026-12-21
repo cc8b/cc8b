@@ -243,6 +243,10 @@ nor an FPGA recreation of the original machine.
   <em>A native build compiled with cc8b, captured in the Commander X16 emulator.</em>
 </p>
 
+This game builds to any platform. When built for the MAME platform it reproduces the game with an entirely new
+rom which **fits into 16K and runs on the same hardware as the original, looks and plays like the original but 
+with an entirely different set of instructions/code**.
+
 [Porting workflow](docs/PORTING.md) · [Tool guides](docs/tools/README.md) ·
 [Compiler internals](docs/internals/README.md) · [Porting skills](skills/)
 
