@@ -8,17 +8,6 @@
 //! that the final increment sets Z. Observable uses keep the C index.
 use super::*;
 
-fn operands<'a>(line: &'a Line, op: &str) -> Option<&'a [String]> {
-    match line {
-        Line::Op(name, args) if name == op => Some(args),
-        _ => None,
-    }
-}
-
-fn jump(line: &Line) -> Option<&[String]> {
-    operands(line, "jr").or_else(|| operands(line, "jp"))
-}
-
 fn stride_pair<'a>(stride: &'a Line, advance: &Line) -> Option<&'a str> {
     let [pair, constant] = operands(stride, "ld")? else {
         return None;

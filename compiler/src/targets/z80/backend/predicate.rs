@@ -5,13 +5,6 @@
 //! register assignment and every surviving use of its result is visible.
 use super::*;
 
-fn op<'a>(line: &'a Line, name: &str) -> Option<&'a [String]> {
-    match line {
-        Line::Op(code, args) if code == name => Some(args),
-        _ => None,
-    }
-}
-
 /// A register substituted for the literal zero must have one definition,
 /// reached on every path to every use. All transfers inside a candidate
 /// are direct local jumps, so no branch may bypass that definition.
@@ -19,7 +12,7 @@ fn zero_seed(body: &[Line], effects: &[InstructionEffects], reg: &str) -> Option
     let mask = register_mask(reg);
     let mut writes = (0..body.len()).filter(|&at| effects[at].write.registers & mask != 0);
     let seed = writes.next()?;
-    if writes.next().is_some() || op(&body[seed], "ld")? != [reg, "0"] {
+    if writes.next().is_some() || operands(&body[seed], "ld")? != [reg, "0"] {
         return None;
     }
     let edges = successors(body);
@@ -44,10 +37,10 @@ impl<'a> Predicate<'a> {
         let [prefix @ .., load, rotate, ret] = body else {
             return None;
         };
-        let [dst, zero] = op(load, "ld")? else {
+        let [dst, zero] = operands(load, "ld")? else {
             return None;
         };
-        if dst != "a" || !op(rotate, "rla")?.is_empty() || !op(ret, "ret")?.is_empty() {
+        if dst != "a" || !operands(rotate, "rla")?.is_empty() || !operands(ret, "ret")?.is_empty() {
             return None;
         }
         let labels: BTreeMap<_, _> = body
@@ -71,11 +64,11 @@ impl<'a> Predicate<'a> {
                 Line::Op(name, args)
                     if name == "push"
                         && args == &["hl"]
-                        && op(prefix.get(at + 1)?, "pop")? == ["ix"] => {}
+                        && operands(prefix.get(at + 1)?, "pop")? == ["ix"] => {}
                 Line::Op(name, args)
                     if name == "pop"
                         && args == &["ix"]
-                        && op(prefix.get(at.checked_sub(1)?)?, "push")? == ["hl"] => {}
+                        && operands(prefix.get(at.checked_sub(1)?)?, "push")? == ["hl"] => {}
                 Line::Op(name, args)
                     if name == "ret"
                         && matches!(args.as_slice(), [cc] if matches!(cc.as_str(), "c" | "nc" | "z" | "nz")) =>
@@ -108,16 +101,18 @@ impl<'a> Predicate<'a> {
         let (live, effects) = instruction_liveness(body, &slots, &MachineOptions::default());
         let mut omit = BTreeSet::new();
         for (at, line) in prefix.iter().enumerate() {
-            if op(line, "ret").is_none() {
+            if operands(line, "ret").is_none() {
                 continue;
             }
             let prev = at.checked_sub(1)?;
             if &body[prev] == load {
                 omit.insert(prev);
-            } else if op(&body[prev], "ret").is_none() {
+            } else if operands(&body[prev], "ret").is_none() {
                 return None;
             }
-            if op(&body[at + 1], "ret").is_none() && live[at].registers & register_mask("a") != 0 {
+            if operands(&body[at + 1], "ret").is_none()
+                && live[at].registers & register_mask("a") != 0
+            {
                 return None;
             }
         }
@@ -245,20 +240,20 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
             }
             keep = keep.min(entry + 1 + offset);
         }
-        let operands = match line {
+        let args = match line {
             Line::Op(_, args) | Line::IndirectJump(args) => args,
             _ => continue,
         };
-        if !operands.iter().any(|s| s.contains(name)) {
+        if !args.iter().any(|s| s.contains(name)) {
             continue;
         }
         let [call, test, branch] = lines.get(at..at + 3)? else {
             return None;
         };
-        if op(call, "call")? != [name] || op(test, "or")? != ["a"] {
+        if operands(call, "call")? != [name] || operands(test, "or")? != ["a"] {
             return None;
         }
-        let [cc, target] = op(branch, "jr").or_else(|| op(branch, "jp"))? else {
+        let [cc, target] = operands(branch, "jr").or_else(|| operands(branch, "jp"))? else {
             return None;
         };
         if !matches!(cc.as_str(), "z" | "nz") || !target.starts_with("__eb_label_") {
@@ -283,7 +278,7 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     // At link time a caller can itself be an outlined helper, including
     // one whose caller consumes flags. Treat every return as observable.
     for (line, effect) in lines.iter().zip(&mut effects) {
-        if op(line, "ret").is_some() {
+        if operands(line, "ret").is_some() {
             effect.read = CombineLive {
                 registers: REGISTERS,
                 flags: u8::MAX,
@@ -355,14 +350,7 @@ fn forward_registers(lines: &[Line]) -> Option<Vec<Line>> {
     (size(&forwarded)? < size(lines)? && relative_ranges_valid(&forwarded)).then_some(forwarded)
 }
 
-pub(in super::super) fn apply(code: &str, private: &BTreeSet<&str>) -> Option<String> {
-    if private.is_empty() || code.contains("__eb_label_inlined_") {
-        return None;
-    }
-    let mut lines: Vec<_> = code.lines().map(Line::parse).collect();
-    if !complete_dispatches(&lines) {
-        return None;
-    }
+pub(super) fn inline(lines: &mut Vec<Line>, private: &BTreeSet<&str>) -> bool {
     let mut changed = false;
     for name in private {
         let target = format!("__eb_fn_{name}");
@@ -372,16 +360,17 @@ pub(in super::super) fn apply(code: &str, private: &BTreeSet<&str>) -> Option<St
         else {
             continue;
         };
-        if let Some(result) = attempt(&lines, index, &target) {
-            lines = result;
+        if let Some(result) = attempt(lines, index, &target) {
+            *lines = result;
             changed = true;
         }
     }
-    if !changed {
-        return None;
+    if changed {
+        if let Some(forwarded) = forward_registers(lines) {
+            *lines = forwarded;
+        }
     }
-    let lines = forward_registers(&lines).unwrap_or(lines);
-    Some(lines.iter().map(|l| l.text() + "\n").collect())
+    changed
 }
 
 #[cfg(test)]
@@ -410,7 +399,7 @@ __eb_fn_below:
     ret";
 
     fn rewrite(code: &str) -> Option<String> {
-        apply(code, &BTreeSet::from(["below"]))
+        private_bytes(code, &BTreeSet::from(["below"]))
     }
 
     #[test]
@@ -419,7 +408,7 @@ __eb_fn_below:
         assert!(!reduced.contains("__eb_fn_below"));
         assert!(!reduced.contains("ld d,0"));
         assert!(reduced.contains("jr nc,__eb_label_skip"));
-        assert!(apply(SOURCE, &BTreeSet::new()).is_none());
+        assert!(private_bytes(SOURCE, &BTreeSet::new()).is_none());
         for invalid in [
             SOURCE.replace("or a", "and 1"),
             SOURCE.replace("jr z", "jr c"),

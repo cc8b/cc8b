@@ -258,7 +258,7 @@ fn select_image(
                 .filter(|f| program.is_private(f) && f.return_type.is_some_and(|ty| ty.size == 1))
                 .map(|f| f.name.as_str())
                 .collect();
-            if let Some(faster) = machine::predicate::apply(code, &predicates) {
+            if let Some(faster) = machine::private_bytes(code, &predicates) {
                 output.assembly = output.assembly.replacen(code, &faster, 1);
             }
         }

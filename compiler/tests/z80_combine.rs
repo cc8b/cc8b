@@ -717,6 +717,127 @@ fn conditional_zero_return_preserves_continuation_flags_and_live_values() {
     assert!(!effect.contains("ret z\n"), "{effect}");
 }
 
+// Find the first enabled sample below the threshold. The hit takes a
+// tail exit, while the exhausted path uses a normal call to the same sink.
+const RECORD_SCAN: &str = "__eb_fn_find:
+    ld hl,0x91f9
+    ld a,248
+    ld de,2
+__eb_label_head:
+    bit 0,(hl)
+    jr z,__eb_label_next
+    ld e,a
+    push hl
+    pop ix
+    ld a,(ix+1)
+    ld b,a
+    ld a,(INPUT)
+    ld c,a
+    ld a,b
+    cp c
+    jr nc,__eb_label_miss
+    ld a,e
+    add a,8
+    jp __eb_fn_report
+__eb_label_miss:
+    ld a,e
+    ld e,2
+__eb_label_next:
+    add hl,de
+    inc a
+    jr nz,__eb_label_head
+    ld a,255
+    call __eb_fn_report
+    ret
+__eb_fn_report:
+    ld (OUTPUT),a
+    ret\n";
+
+#[test]
+fn countdown_preserves_indices_and_ordered_reads_across_page_boundaries() {
+    let fixture = Fixture::new();
+    let private = BTreeSet::from(["find"]);
+    for n in [8usize, 256] {
+        let source = RECORD_SCAN
+            .replace("ld a,248", &format!("ld a,{}", 256 - n))
+            .replace("add a,8", &format!("add a,{}", n % 256));
+        let selected = machine::private_bytes(&source, &private).unwrap();
+        assert!(selected.contains("djnz __eb_label_head"), "{selected}");
+        let (mut old, bytes) = fixture.assemble("scan", &source, &Slots::new());
+        let (mut new, size) = fixture.assemble("count", &selected, &Slots::new());
+        assert!(size < bytes);
+        old.trace(0x91f9, 2 * n);
+        new.trace(0x91f9, 2 * n);
+        let mut cycles = [0u64; 2];
+        let mut check = |limit: u8, rows: &[u8]| {
+            for (i, cpu) in [&mut old, &mut new].into_iter().enumerate() {
+                cpu.memory[0x91f9..0x91f9 + rows.len()].copy_from_slice(rows);
+                run(cpu, 0x4000, &[limit]);
+                cycles[i] += cpu.cycles;
+            }
+            equal(&old, &new);
+            let first = rows
+                .chunks_exact(2)
+                .position(|r| r[0] & 1 != 0 && r[1] < limit);
+            assert_eq!(new.memory[0x9010], first.unwrap_or(255) as u8);
+            assert!(new.cycles < old.cycles);
+        };
+        if n == 8 {
+            for active in 0..=u8::MAX {
+                for accepted in 0..=u8::MAX {
+                    let rows: [u8; 16] = std::array::from_fn(|i| {
+                        let mask = 1 << (i / 2);
+                        if i % 2 == 0 {
+                            u8::from(active & mask != 0)
+                        } else {
+                            128 - u8::from(accepted & mask != 0)
+                        }
+                    });
+                    check(128, &rows);
+                }
+            }
+        } else {
+            let mut rows = [0; 512];
+            check(255, &rows);
+            for i in 0..256 {
+                rows[2 * i] = 1;
+                check(1, &rows);
+                rows[2 * i] = 0;
+            }
+        }
+        println!("scan {n} records, {bytes} -> {size} bytes, {cycles:?} clocks");
+    }
+}
+
+#[test]
+fn countdown_requires_dead_scratch_bytes_and_private_loop_edges() {
+    let private = BTreeSet::from(["find"]);
+    assert!(machine::private_bytes(RECORD_SCAN, &BTreeSet::from(["report"])).is_none());
+    for (old, new) in [
+        ("ld a,255", "ld a,b"),
+        ("ld a,255", "ld a,c"),
+        ("ld a,255", "ld (OUTPUT+1),a\nld a,255"),
+        ("ld a,255", "adc a,0"),
+        ("ld a,255", "ret nz\nld a,255"),
+        ("ld (OUTPUT),a", "ld a,e\nld (OUTPUT),a"),
+        ("ld (OUTPUT),a", "ld a,b\nld (OUTPUT),a"),
+        ("call __eb_fn_report", "call unknown"),
+        ("push hl", "push bc\npop bc\npush hl"),
+        ("push hl", "ld d,a\npush hl"),
+        ("ld a,(INPUT)", "ld a,e"),
+        ("ld a,(INPUT)", "call unknown\nld a,(INPUT)"),
+        ("ld e,2", "ld e,3"),
+        ("add a,8", "add a,8\nret c"),
+        ("ld a,255", "jr z,__eb_label_miss\nld a,255"),
+        ("ld hl,0x91f9", "ld hl,__eb_label_miss"),
+        ("ld hl,0x91f9", "jr z,__eb_label_head\nld hl,0x91f9"),
+    ] {
+        let source = RECORD_SCAN.replace(old, new);
+        assert_ne!(source, RECORD_SCAN);
+        assert!(machine::private_bytes(&source, &private).is_none(), "{new}");
+    }
+}
+
 #[test]
 fn fused_predicates_preserve_both_exits_and_ordered_reads() {
     // The second call branches on success. A scratch byte is dead after
@@ -763,7 +884,7 @@ __eb_label_return:
     ld a,d
     rla
     ret\n";
-    let fused = machine::predicate::apply(source, &BTreeSet::from(["test"])).unwrap();
+    let fused = machine::private_bytes(source, &BTreeSet::from(["test"])).unwrap();
     assert_eq!(fused.matches("ld d,0").count(), 1, "{fused}");
     assert!(!fused.contains("call"), "{fused}");
     let fixture = Fixture::new();
@@ -776,7 +897,7 @@ __eb_label_return:
         "djnz __eb_label_loop\n    call __eb_fn_low\n    ld (OUTPUT+2),a\n    ret",
     )
         + "__eb_fn_low:\n    ld d,0\n    ld a,(hl)\n    cp 101\n    jp __eb_label_return\n";
-    let inlined = machine::predicate::apply(&shared, &BTreeSet::from(["test"])).unwrap();
+    let inlined = machine::private_bytes(&shared, &BTreeSet::from(["test"])).unwrap();
     assert!(!inlined.contains("call __eb_fn_test"));
     let (mut original_tail, _) = fixture.assemble("shared", &shared, &Slots::new());
     let (mut kept_tail, _) = fixture.assemble("shared-fused", &inlined, &Slots::new());

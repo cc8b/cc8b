@@ -3,13 +3,6 @@
 //! Keep both data reads in order and restore the OR flags if observed.
 use super::*;
 
-fn operands<'a>(line: &'a Line, op: &str) -> Option<&'a [String]> {
-    match line {
-        Line::Op(name, args) if name == op => Some(args),
-        _ => None,
-    }
-}
-
 fn matches_op(line: &Line, op: &str, args: &[&str]) -> bool {
     operands(line, op).is_some_and(|actual| actual == args)
 }

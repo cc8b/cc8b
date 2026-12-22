@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) mod block_search;
 #[path = "compact.rs"]
 mod compact;
+#[path = "countdown.rs"]
+mod countdown;
 #[path = "flags.rs"]
 mod flags;
 #[path = "hot_words.rs"]
@@ -25,7 +27,7 @@ mod local_spills;
 #[path = "loop_spills.rs"]
 mod loop_spills;
 #[path = "predicate.rs"]
-pub(super) mod predicate;
+mod predicate;
 #[path = "promote.rs"]
 mod promote;
 #[path = "recompute.rs"]
@@ -140,6 +142,17 @@ impl Line {
             }
         }
     }
+}
+
+fn operands<'a>(line: &'a Line, op: &str) -> Option<&'a [String]> {
+    match line {
+        Line::Op(name, args) if name == op => Some(args),
+        _ => None,
+    }
+}
+
+fn jump(line: &Line) -> Option<&[String]> {
+    operands(line, "jr").or_else(|| operands(line, "jp"))
 }
 
 fn memory(operand: &str) -> Option<&str> {
@@ -1332,15 +1345,19 @@ fn forward_from_entries(
     output
 }
 
-fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
-    let labels: BTreeMap<_, _> = lines
+fn label_indices(lines: &[Line]) -> BTreeMap<&str, usize> {
+    lines
         .iter()
         .enumerate()
         .filter_map(|(i, line)| match line {
             Line::Label(name) => Some((name.as_str(), i)),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
+    let labels = label_indices(lines);
     lines
         .iter()
         .enumerate()
@@ -1369,6 +1386,25 @@ fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
             next
         })
         .collect()
+}
+
+/// Link-time passes on private byte-returning functions. Inlining a
+/// predicate can expose a scratch register for a surrounding counted loop.
+pub(super) fn private_bytes(code: &str, private: &BTreeSet<&str>) -> Option<String> {
+    if private.is_empty() || code.contains("__eb_label_inlined_") {
+        return None;
+    }
+    let mut lines: Vec<_> = code.lines().map(Line::parse).collect();
+    if !complete_dispatches(&lines) {
+        return None;
+    }
+    let inlined = predicate::inline(&mut lines, private);
+    if let Some(scans) = countdown::apply(&lines, private) {
+        lines = scans;
+    } else if !inlined {
+        return None;
+    }
+    Some(lines.iter().map(|line| line.text() + "\n").collect())
 }
 
 fn reaches_self_while_active(start: usize, edges: &[Vec<usize>], active: &[bool]) -> bool {
