@@ -1718,9 +1718,17 @@ impl Emitter<'_> {
     fn load(&mut self, dst: ValueId, address: ValueId) {
         let size = self.ty(dst).size;
         if let Some((base, index)) = self.absolute_index(address) {
+            // Known::Indexed proved the full access lies inside this object.
+            // A named local can also use this addressing mode but can alias
+            // frame storage, so only annotate allocated global objects.
+            let global = base
+                .split_once('+')
+                .and_then(|(name, _)| name.strip_prefix("__eb_obj_"))
+                .is_some_and(|name| self.program.objects.iter().any(|o| o.name == name));
+            let marker = if global { " ; cc8b:global-load" } else { "" };
             self.line("ldy", self.byte(index, 0));
             for byte in 0..usize::from(size) {
-                self.line("lda", format!("{base}+{byte},y"));
+                self.line("lda", format!("{base}+{byte},y{marker}"));
                 self.line("sta", self.slot(dst, byte));
             }
             return;

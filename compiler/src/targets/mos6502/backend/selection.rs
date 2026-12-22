@@ -42,34 +42,32 @@ pub(super) fn emit(
     let mut text = peephole::optimize(&annotated, f, frame, &switches.edges);
     if options.register_allocation {
         let private = register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
-        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
-        let mut live = register_liveness::analyze(
-            &lines,
-            &switches.edges,
-            call_inputs,
-            abi::return_live(program, f),
-        );
+        // Every edit can change line indices, register uses and CFG edges.
+        // Recompute the same analysis from each newly selected listing.
+        let analyze = |lines: &[String]| {
+            register_liveness::analyze(
+                lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            )
+        };
+        let listing = |text: &str| {
+            let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+            let live = analyze(&lines);
+            (lines, live)
+        };
+        let (mut lines, mut live) = listing(&text);
         if let Some(folded) = register_distance::optimize(&lines, &live, program, f, frame) {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            live = analyze(&lines);
         }
         if let Some(rotated) = register_loops::optimize(&lines, &live, &private, program, f, frame)
         {
             text = rotated;
-            lines = text.lines().map(str::to_owned).collect();
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            (lines, live) = listing(&text);
         }
         let pointers = pointer_flow::optimize(&lines, &private, &live, program, f, frame);
         if pointers.stats.stores_removed != 0 {
@@ -80,13 +78,37 @@ pub(super) fn emit(
                 stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&pointers.lines.join("\n"), f, frame, &switches.edges);
-            lines = text.lines().map(str::to_owned).collect();
-            live = register_liveness::analyze(
-                &lines,
+            (lines, live) = listing(&text);
+        }
+        let promote = |stage,
+                       out: &mut String,
+                       lines: &[String],
+                       live: &register_liveness::Analysis,
+                       eligible: &BTreeSet<usize>| {
+            if eligible.is_empty() {
+                return None;
+            }
+            let plan = register_promotion::optimize(lines, eligible, live, program, f, frame);
+            let stats = plan.stats;
+            if stats.bytes_promoted == 0 {
+                return None;
+            }
+            writeln!(out,
+                "; register-{stage} {}: {} bytes in X/Y, {} instructions replaced, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.bytes_promoted, stats.instructions_replaced,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            Some(peephole::optimize(
+                &plan.lines.join("\n"),
+                f,
+                frame,
                 &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            ))
+        };
+        let indices = register_promotion::index_bytes(&live, &private, program, f, frame);
+        if let Some(promoted) = promote("indices", &mut out, &lines, &live, &indices) {
+            text = promoted;
+            (lines, live) = listing(&text);
         }
         let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
         if retained.stats.loads_removed != 0 || retained.stats.stores_removed != 0 {
@@ -96,13 +118,7 @@ pub(super) fn emit(
                 f.name, stats.loads_removed, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&retained.lines.join("\n"), f, frame, &switches.edges);
-            lines = text.lines().map(str::to_owned).collect();
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            (lines, live) = listing(&text);
         }
         if let Some(pairs) =
             register_flow::pairs::optimize(&lines, &private, &live, program, f, frame)
@@ -113,30 +129,11 @@ pub(super) fn emit(
                 f.name, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&pairs.lines.join("\n"), f, frame, &switches.edges);
-            lines = text.lines().map(str::to_owned).collect();
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            (lines, live) = listing(&text);
         }
-        let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
-        if promoted.stats.bytes_promoted != 0 {
-            let stats = promoted.stats;
-            writeln!(out,
-                "; register-promotion {}: {} bytes in X/Y, {} instructions replaced, {} bytes and {} static cycles saved before cleanup/outlining",
-                f.name, stats.bytes_promoted, stats.instructions_replaced,
-                stats.bytes_saved, stats.cycles_saved,
-            ).unwrap();
-            text = peephole::optimize(&promoted.lines.join("\n"), f, frame, &switches.edges);
-            lines = text.lines().map(str::to_owned).collect();
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+        if let Some(promoted) = promote("promotion", &mut out, &lines, &live, &private) {
+            text = promoted;
+            (lines, live) = listing(&text);
         }
         let selected = register_select::optimize(&lines, &private, &live, program, f, frame);
         if selected.stats.commuted_operations != 0 {
@@ -147,15 +144,7 @@ pub(super) fn emit(
                 stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&selected.lines.join("\n"), f, frame, &switches.edges);
-            lines = text.lines().map(str::to_owned).collect();
-            // Selection and cleanup change both line indices and physical
-            // register uses. Never allocate using the earlier graph.
-            live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            (lines, live) = listing(&text);
         }
         let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
         if allocated.stats.allocated_ranges != 0 {
@@ -167,13 +156,7 @@ pub(super) fn emit(
             ).unwrap();
             text = peephole::optimize(&allocated.lines.join("\n"), f, frame, &switches.edges);
         }
-        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
-        let live = register_liveness::analyze(
-            &lines,
-            &switches.edges,
-            call_inputs,
-            abi::return_live(program, f),
-        );
+        let (lines, live) = listing(&text);
         let constants = register_constants::optimize(&lines, &live);
         if constants.stats.bytes_saved != 0 {
             let stats = constants.stats;
@@ -188,13 +171,7 @@ pub(super) fn emit(
         // the actual machine CFG after each round; keep this bounded even
         // for very large input functions. Observable accesses stay put.
         for _ in 0..4 {
-            let lines: Vec<_> = text.lines().map(str::to_owned).collect();
-            let live = register_liveness::analyze(
-                &lines,
-                &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
-            );
+            let (lines, live) = listing(&text);
             let dead = register_dead::optimize(&lines, &live);
             if dead.stats.instructions_removed == 0 {
                 // Reuse the current CFG. The next iteration recomputes
@@ -214,13 +191,7 @@ pub(super) fn emit(
             ).unwrap();
             text = peephole::optimize(&dead.lines.join("\n"), f, frame, &switches.edges);
         }
-        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
-        let live = register_liveness::analyze(
-            &lines,
-            &switches.edges,
-            call_inputs,
-            abi::return_live(program, f),
-        );
+        let (lines, live) = listing(&text);
         let globals = register_globals::optimize(&lines, &live, program, f, frame);
         if globals.stats.loads_removed != 0 {
             let stats = globals.stats;
@@ -231,12 +202,12 @@ pub(super) fn emit(
             text = peephole::optimize(&globals.lines.join("\n"), f, frame, &switches.edges);
         }
     }
-    // The trusted store annotation is consumed by machine analysis only.
-    // Remove it before outlining so it neither inhibits matching nor
-    // becomes part of instruction/relocation spelling.
+    // Machine analysis has consumed the trusted access annotations.
+    // Remove them before instruction matching and relocation.
     out.push_str(
         &text
             .replace(" ; cc8b:global-store", "")
+            .replace(" ; cc8b:global-load", "")
             .replace(" ; cc8b:ordinary-global-load", "")
             .replace(" ; cc8b:ordinary-global-store", ""),
     );

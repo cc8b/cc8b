@@ -29,10 +29,10 @@ pub(super) struct LineEffects {
     /// This is deliberately stronger than a register clobber: an allocator
     /// which defers a private store must also respect memory observations.
     pub barrier: bool,
-    /// Trusted emitter metadata: this STA writes wholly inside an allocated
-    /// global object, so it cannot observe/change compiler frame storage.
-    /// It does not establish disjointness between any two user pointers.
-    pub global_write: bool,
+    /// The emitter proved the complete access is inside an allocated
+    /// global object. This excludes aliases with compiler frame storage.
+    /// It does not prove ordinary access or disjointness of user pointers.
+    pub global_access: bool,
     pub isolated_call: bool,
 }
 
@@ -47,7 +47,7 @@ impl LineEffects {
             flow: Flow::Next,
             known: true,
             barrier,
-            global_write: false,
+            global_access: false,
             isolated_call: false,
         }
     }
@@ -227,10 +227,9 @@ fn operand(op: Opcode, text: &str) -> Option<(Operand, StateSet, bool)> {
     })
 }
 
-/// Only compiler-produced pointer cells and global indexed destinations use
-/// this internal marker. Keep unsupported or malformed forms conservative;
-/// in particular a marker on a numeric address never asserts a memory map.
-fn global_store_operand(text: &str) -> bool {
+/// Only compiler-produced pointer cells and indexed global operands can
+/// carry these markers. Numeric addresses never imply a memory map.
+fn global_access_operand(text: &str) -> bool {
     if matches!(text, "(__eb_src),y" | "(__eb_dst),y") {
         return true;
     }
@@ -279,11 +278,14 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
         return LineEffects::unknown();
     };
     let effects = Instruction { opcode, operand }.effects();
-    let global_write = opcode == Opcode::Sta
-        && line
-            .split_once(';')
-            .is_some_and(|(_, comment)| comment.trim() == "cc8b:global-store")
-        && global_store_operand(&argument);
+    let marker = line.split_once(';').map(|(_, comment)| comment.trim());
+    let global_access = match (opcode, marker) {
+        (Opcode::Sta, Some("cc8b:global-store")) => global_access_operand(&argument),
+        (Opcode::Lda, Some("cc8b:global-load")) => {
+            argument.starts_with("__eb_obj_") && global_access_operand(&argument)
+        }
+        _ => false,
+    };
     let reads = if opcode == Opcode::Jsr {
         // SP is read by JSR itself even if the callee has no register inputs.
         call_inputs
@@ -301,8 +303,8 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
         memory: effects.memory,
         flow: effects.flow,
         known: true,
-        barrier: memory_barrier && !global_write || effects.flow != Flow::Next,
-        global_write,
+        barrier: memory_barrier && !global_access || effects.flow != Flow::Next,
+        global_access,
         isolated_call: false,
     }
 }
@@ -500,7 +502,13 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_compiler_global_store_markers_preserve_private_memory() {
+    fn only_exact_compiler_global_access_markers_preserve_private_memory() {
+        let read = run(
+            "lda __eb_obj_data+21+0,y ; cc8b:global-load",
+            StateSet::EMPTY,
+        );
+        assert!(read.effects[0].global_access);
+        assert!(read.effects[0].reads.contains(State::Y));
         for target in [
             "(__eb_src),y",
             "(__eb_dst),y",
@@ -510,7 +518,7 @@ mod tests {
             let source = format!("sta {target} ; cc8b:global-store");
             let effects = &run(&source, StateSet::EMPTY).effects[0];
             assert!(
-                effects.known && effects.global_write && !effects.barrier,
+                effects.known && effects.global_access && !effects.barrier,
                 "{source}"
             );
             assert_eq!(effects.memory, MemoryEffect::Unknown);
@@ -524,6 +532,14 @@ mod tests {
         }
         for source in [
             "sta (__eb_dst),y",
+            "lda __eb_obj_data+21+0,y",
+            "lda __eb_obj_data+21+0,y ; cc8b:global-load extra",
+            "lda (__eb_dst),y ; cc8b:global-load",
+            "lda $8000,y ; cc8b:global-load",
+            "ldx __eb_obj_data,y ; cc8b:global-load",
+            "sta __eb_obj_data,y ; cc8b:global-load",
+            "lda __eb_frames+1,y ; cc8b:global-load",
+            "lda __eb_obj_data+,y ; cc8b:global-load",
             "sta (__eb_dst),y ; prefix cc8b:global-store",
             "sta (__eb_dst),y ; cc8b:global-store extra",
             "sta (__eb_dst),y ; cc8b:global-store;",
@@ -541,7 +557,7 @@ mod tests {
             "label: ; cc8b:global-store",
         ] {
             assert!(
-                !run(source, StateSet::EMPTY).effects[0].global_write,
+                !run(source, StateSet::EMPTY).effects[0].global_access,
                 "{source}"
             );
         }

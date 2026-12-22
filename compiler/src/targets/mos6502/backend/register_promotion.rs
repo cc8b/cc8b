@@ -72,6 +72,7 @@ fn a_flags(analysis: &Analysis) -> Vec<bool> {
 #[derive(Clone)]
 struct Candidate {
     references: Vec<usize>,
+    index: Option<State>,
     live_in: Vec<bool>,
     live_out: Vec<bool>,
     operand: String,
@@ -99,16 +100,28 @@ fn candidate(
     }) {
         return None;
     }
-    if references.iter().any(|&at| {
-        let e = &analysis.effects[at];
-        !matches!(
-            e.opcode,
-            Some(Opcode::Lda | Opcode::Sta | Opcode::Inc | Opcode::Dec)
-        ) || e.opcode == Some(Opcode::Sta)
-            && !flags[at]
-            && analysis.live_out[at].intersects(StateSet::N | StateSet::Z)
-    }) {
-        return None;
+    let mut index = None;
+    let mut reloads = 0;
+    for &at in references {
+        let flags_live = analysis.live_out[at].intersects(StateSet::N | StateSet::Z);
+        match analysis.effects[at].opcode {
+            Some(Opcode::Lda | Opcode::Inc | Opcode::Dec) => {}
+            Some(Opcode::Sta) if flags[at] || !flags_live => {}
+            Some(op @ (Opcode::Ldx | Opcode::Ldy)) if !flags_live => {
+                // Elide the reload only if the value can reside in that
+                // exact register. Its original N/Z result will be lost.
+                let register = if op == Opcode::Ldx {
+                    State::X
+                } else {
+                    State::Y
+                };
+                if *index.get_or_insert(register) != register {
+                    return None;
+                }
+                reloads += 1;
+            }
+            _ => return None,
+        }
     }
     let n = analysis.effects.len();
     let mut used = vec![false; n];
@@ -117,7 +130,7 @@ fn candidate(
         let same = locations[at] == Some(Location::Frame(byte));
         let opcode = analysis.effects[at].opcode;
         used[at] = same && opcode != Some(Opcode::Sta);
-        defined[at] = same && opcode != Some(Opcode::Lda);
+        defined[at] = same && matches!(opcode, Some(Opcode::Sta | Opcode::Inc | Opcode::Dec));
     }
     let mut live_in = vec![false; n];
     let mut live_out = live_in.clone();
@@ -173,28 +186,58 @@ fn candidate(
     if entry != 0 && analysis.live_in[0].intersects(StateSet::N | StateSet::Z) {
         return None;
     }
-    let bytes = references.len() * 2;
-    let cycles: usize = references
-        .iter()
-        .map(|&at| {
-            if matches!(analysis.effects[at].opcode, Some(Opcode::Inc | Opcode::Dec)) {
-                4
-            } else {
-                2
-            }
-        })
-        .sum();
+    let bytes = references.len() * 2 + reloads;
+    let cycles = 2 * reloads
+        + references
+            .iter()
+            .map(|&at| {
+                if matches!(analysis.effects[at].opcode, Some(Opcode::Inc | Opcode::Dec)) {
+                    4
+                } else {
+                    2
+                }
+            })
+            .sum::<usize>();
     if bytes <= entry * 3 || cycles < entry * 4 {
         return None;
     }
     Some(Candidate {
         references: references.to_vec(),
+        index,
         live_in,
         live_out,
         operand: format!("__eb_frames+{byte}"),
         bytes_saved: bytes - entry * 3,
         cycles_saved: cycles - entry * 4,
     })
+}
+
+/// Consider indexed uses before local forwarding can turn the first reload
+/// into TAX/TAY. Other bytes still benefit from the usual later pass.
+pub(super) fn index_bytes(
+    analysis: &Analysis,
+    eligible: &BTreeSet<usize>,
+    program: &Program,
+    function: &Function,
+    frame: &Frame,
+) -> BTreeSet<usize> {
+    let mut facts = None;
+    analysis
+        .effects
+        .iter()
+        .filter_map(|effect| {
+            if !matches!(effect.opcode, Some(Opcode::Ldx | Opcode::Ldy))
+                || effect.operand.starts_with('#')
+            {
+                return None;
+            }
+            let facts = facts.get_or_insert_with(|| Facts::new(program, function, frame));
+            match facts.access(effect) {
+                Some(Location::Frame(byte)) if eligible.contains(&byte) => Some(byte),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn optimize(
@@ -267,15 +310,33 @@ pub(super) fn optimize(
         let active =
             |at: usize| plan.live_in[at] || plan.live_out[at] || reference_set.contains(&at);
         let Some(register) = [State::X, State::Y].into_iter().find(|&register| {
+            if plan.index.is_some_and(|required| required != register)
+                || plan.live_in[0] && analysis.live_in[0].contains(register)
+            {
+                return false;
+            }
             (0..n).all(|at| {
-                !active(at) || {
-                    let effect = &analysis.effects[at];
-                    !reserved[at].contains(register)
-                        && !effect.reads.contains(register)
-                        && !effect.writes.contains(register)
-                        && !analysis.live_in[at].contains(register)
-                        && !analysis.live_out[at].contains(register)
+                if !active(at) {
+                    return true;
                 }
+                if reserved[at].contains(register) {
+                    return false;
+                }
+                let effect = &analysis.effects[at];
+                if reference_set.contains(&at) {
+                    // An inserted register definition must not overwrite
+                    // an unrelated live index. A removed reload already
+                    // has exactly the right value from the last definition.
+                    return match effect.opcode {
+                        Some(Opcode::Sta | Opcode::Inc | Opcode::Dec) => {
+                            !analysis.live_out[at].contains(register)
+                        }
+                        _ => true,
+                    };
+                }
+                // Existing reads are unchanged. Only an original overwrite
+                // can invalidate the promoted value before its next use.
+                !effect.writes.contains(register)
             })
         }) else {
             continue;
@@ -300,6 +361,10 @@ pub(super) fn optimize(
         for &at in &plan.references {
             let opcode = match analysis.effects[at].opcode {
                 Some(Opcode::Lda) => from,
+                Some(Opcode::Ldx | Opcode::Ldy) => {
+                    output.lines[at].clear();
+                    continue;
+                }
                 Some(Opcode::Sta) => to,
                 Some(Opcode::Inc) => inc,
                 Some(Opcode::Dec) => dec,
@@ -314,6 +379,7 @@ pub(super) fn optimize(
     }
     // Calls enter at the function label, so entry loads belong after that label.
     output.lines.splice(1..1, entry_loads);
+    output.lines.retain(|line| !line.is_empty());
     output
 }
 
@@ -424,6 +490,37 @@ mod tests {
             .bytes_promoted,
             0
         );
+    }
+
+    #[test]
+    fn promote_only_into_the_index_used_by_every_reload() {
+        let body = "lda #7\nsta test__local1\nloop:\nldy test__local1\n\
+                    lda __eb_obj_data+1,y ; cc8b:global-load\nsta test__result\n\
+                    dec test__local1\nbne loop\nlda test__local1\nrts";
+        for (index, transfer, step) in [("y", "tay", "dey"), ("x", "tax", "dex")] {
+            let body = body
+                .replace("ldy ", &format!("ld{index} "))
+                .replace(",y", &format!(",{index}"));
+            let output = run(&body, StateSet::A);
+            assert_eq!(output.stats.bytes_promoted, 1);
+            assert!(output.lines.iter().any(|line| line.trim() == transfer));
+            assert!(output.lines.iter().any(|line| line.trim() == step));
+            assert!(!output
+                .lines
+                .iter()
+                .any(|line| line.contains("test__local1")));
+        }
+        for bad in [
+            body.replace(" ; cc8b:global-load", ""),
+            body.replace("loop:", "sty test__result\nloop:"),
+            body.replace("loop:", "loop:\niny"),
+            body.replace("loop:", "loop:\nldx test__local1"),
+            body.replace("lda __eb_obj", "beq loop\nlda __eb_obj"),
+            body.replace("dec test", "jsr unknown\ndec test"),
+            body.replace("bne loop", "bne loop\nsty test__result"),
+        ] {
+            assert_eq!(run(&bad, StateSet::A).stats.bytes_promoted, 0, "{bad}");
+        }
     }
 
     #[test]

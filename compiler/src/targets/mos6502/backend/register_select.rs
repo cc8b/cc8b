@@ -119,7 +119,7 @@ impl Values {
                     let value = self.accumulator.unwrap_or_else(|| self.fresh());
                     self.accumulator = Some(value);
                     self.memory.insert(byte, value);
-                } else if !effect.global_write {
+                } else if !effect.global_access {
                     self.memory.clear();
                 }
             }

@@ -96,7 +96,7 @@ impl Facts {
     /// access is isolated only if *every* unsigned index stays inside one
     /// allocated global. Indirect stores require separate emitter evidence.
     pub(super) fn access(&self, effect: &LineEffects) -> Option<Location> {
-        if effect.global_write {
+        if effect.global_access {
             return Some(Location::Other);
         }
         let writes = memory_writes(effect.opcode);

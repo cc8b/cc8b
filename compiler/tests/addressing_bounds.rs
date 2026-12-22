@@ -698,3 +698,50 @@ fn unsigned_distance_uses_one_subtraction_for_both_orders() {
     );
     assert!(image.code <= 60, "{} bytes", image.code);
 }
+
+#[path = "support/parallel_search.rs"]
+mod parallel_search;
+
+#[test]
+fn parallel_arrays_retry_duplicate_keys_without_extra_reads() {
+    let p = c99::compile(parallel_search::SOURCE, &[], &["run".into()], true).unwrap();
+    let assembly =
+        c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+            .unwrap();
+    let mut image = Native::link(&p, assembly, "");
+    let rows = parallel_search::data();
+    let start = usize::from(image.symbols["data"]);
+    let result = usize::from(image.symbols["result"]);
+    image.cpu.memory[start..start + rows.len()].copy_from_slice(&rows);
+    image.cpu.trace_user_memory(true);
+    let (clocks, peak) = parallel_search::exercise(|key, value, expected, reads| {
+        image.call("run", "run", &[key.into(), value.into()]);
+        assert_eq!(image.cpu.memory[result], expected);
+        let accesses = image.cpu.memory_accesses();
+        assert_eq!(accesses.len(), reads.len() + 1);
+        for (&access, &offset) in accesses.iter().zip(reads) {
+            assert_eq!(
+                access,
+                MemoryAccess::Read {
+                    address: (start + offset) as u16,
+                    value: rows[offset]
+                }
+            );
+        }
+        assert_eq!(
+            accesses[reads.len()],
+            MemoryAccess::Write {
+                address: result as u16,
+                value: expected
+            }
+        );
+        image.cpu.last_cycles()
+    });
+    // Before index promotion the rotated scan took 59 bytes, over
+    // 37 million clocks for the sweep, and up to 613 for a single search.
+    assert!(image.code <= 52 && clocks <= 32_000_000 && peak <= 525);
+    println!(
+        "NMOS parallel search: {} bytes, {clocks} clocks, peak {peak}",
+        image.code
+    );
+}

@@ -119,7 +119,7 @@ fn access(effect: &LineEffects, facts: &Facts) -> Access {
         cell,
         immediate,
         writes,
-        bounded: !matches!(cell, Cell::Unknown) || effect.global_write,
+        bounded: !matches!(cell, Cell::Unknown) || effect.global_access,
     }
 }
 fn transfer(

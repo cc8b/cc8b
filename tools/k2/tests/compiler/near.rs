@@ -249,3 +249,37 @@ fn unsigned_distance_uses_one_subtraction_for_both_orders() {
     }
     assert!(image.code.len() <= 52, "{} bytes", image.code.len());
 }
+
+#[path = "../../../../compiler/tests/support/parallel_search.rs"]
+mod parallel_search;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn parallel_arrays_retry_duplicate_keys_without_extra_reads() {
+    let mut image = Image::compile_source("-O1", &["run"], parallel_search::SOURCE);
+    let rows = parallel_search::data();
+    let start = image.symbols["data"];
+    let result = image.symbols["result"];
+    image.trace = start..start + rows.len();
+    image.memory[image.trace.clone()].copy_from_slice(&rows);
+    let (clocks, peak) = parallel_search::exercise(|key, value, expected, reads| {
+        image.memory[image.symbols["run__arg0"]] = key;
+        image.memory[image.symbols["run__arg1"]] = value;
+        image.execute(image.symbols["run"] as u16, key ^ value, |cpu, bus| {
+            cpu.step(bus)
+        });
+        assert_eq!(image.memory[result], expected);
+        assert_eq!(image.accesses.len(), reads.len());
+        for (&access, &offset) in image.accesses.iter().zip(reads) {
+            assert_eq!(access, ('R', (start + offset) as u32, rows[offset]));
+        }
+        image.cost.1
+    });
+    // Before index promotion the rotated scan took 59 bytes, over
+    // 37 million clocks for the sweep, and up to 613 for a single search.
+    assert!(image.code.len() <= 52 && clocks <= 32_000_000 && peak <= 525);
+    println!(
+        "W65C816 parallel search: {} bytes, {clocks} clocks, peak {peak}",
+        image.code.len()
+    );
+}
