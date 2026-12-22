@@ -243,7 +243,7 @@ fn unsigned_byte_distances_share_the_subtraction_after_c_lowering() {
     let program = eightbit_c::c99::compile(source, &[], &["run".into()], true).unwrap();
     // The outline pipeline also trials inlining. Folding a redundant load
     // into SUB too early hides the common suffix in that trial alone.
-    for (outline, bytes, clocks) in [(false, 52, 222), (true, 46, 183)] {
+    for (outline, bytes, clocks) in [(false, 51, 222), (true, 46, 183)] {
         let options = z80::backend::EmitOptions {
             outline,
             ..Default::default()

@@ -31,6 +31,7 @@ Options:
   --no-instruction-combine  Disable Z80 instruction/address combining
   --no-copy-coalescing  Disable Z80 proven contiguous copy coalescing
   --no-address-retention  Disable Z80 private-memory and pointer retention
+  --no-block-search       Disable Z80 CPIR selection for byte searches
   --no-memory-updates  Disable Z80 native memory update selection
   --no-rotate-fusion  Disable Z80 rotate/store/outgoing-bit fusion
   --no-branch-fusion  Disable Z80 conditional fallthrough folding
@@ -183,6 +184,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--no-instruction-combine" => z80_passes.instruction_combine = false,
             "--no-copy-coalescing" => z80_passes.copy_coalescing = false,
             "--no-address-retention" => z80_passes.address_retention = false,
+            "--no-block-search" => z80_passes.block_search = false,
             "--no-memory-updates" => z80_passes.memory_updates = false,
             "--no-rotate-fusion" => z80_passes.rotate_fusion = false,
             "--no-branch-fusion" => z80_passes.branch_fusion = false,
@@ -296,6 +298,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             || !z80_passes.instruction_combine
             || !z80_passes.copy_coalescing
             || !z80_passes.address_retention
+            || !z80_passes.block_search
             || !z80_passes.memory_updates
             || !z80_passes.rotate_fusion
             || !z80_passes.branch_fusion
@@ -312,7 +315,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             || !z80_passes.flag_reuse
             || !z80_passes.call_preservation)
     {
-        return Err("--no-private-locals, --no-register-arithmetic, --no-instruction-combine, --no-copy-coalescing, --no-address-retention, --no-memory-updates, --no-rotate-fusion, --no-branch-fusion, --no-global-reuse, --no-variable-shifts, --no-expression-reuse, --no-aggregate-isolation, --no-spill-promotion, --no-spill-webs, --no-indexed-addressing, --no-indexed-trials, --no-aggregate-returns, --no-word-promotion, --no-flag-reuse and --no-call-preservation are Z80-only options".into());
+        return Err("--no-private-locals, --no-register-arithmetic, --no-instruction-combine, --no-copy-coalescing, --no-address-retention, --no-block-search, --no-memory-updates, --no-rotate-fusion, --no-branch-fusion, --no-global-reuse, --no-variable-shifts, --no-expression-reuse, --no-aggregate-isolation, --no-spill-promotion, --no-spill-webs, --no-indexed-addressing, --no-indexed-trials, --no-aggregate-returns, --no-word-promotion, --no-flag-reuse and --no-call-preservation are Z80-only options".into());
     }
     if search_tuning && search_objective.is_none() {
         return Err("--search-budget and --seed require --search size or --search speed".into());
@@ -851,6 +854,7 @@ mod tests {
             "--no-instruction-combine",
             "--no-copy-coalescing",
             "--no-address-retention",
+            "--no-block-search",
             "--no-memory-updates",
             "--no-rotate-fusion",
             "--no-branch-fusion",
@@ -883,6 +887,7 @@ mod tests {
                 passes.instruction_combine,
                 passes.copy_coalescing,
                 passes.address_retention,
+                passes.block_search,
                 passes.memory_updates,
                 passes.rotate_fusion,
                 passes.branch_fusion,

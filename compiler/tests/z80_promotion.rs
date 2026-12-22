@@ -97,10 +97,35 @@ fn options(enabled: bool) -> machine::MachineOptions {
     }
 }
 
+fn search_images(source: &str) -> (support::Native, support::Native) {
+    use eightbit_c::{c99, z80::backend::EmitOptions};
+    use support::Native;
+    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
+    let build = |block_search| {
+        Native::program(
+            &program,
+            EmitOptions {
+                block_search,
+                ..Default::default()
+            },
+        )
+    };
+    let (scalar, block) = (build(false), build(true));
+    assert_eq!(scalar.bss, block.bss);
+    assert_eq!(cpir_count(&scalar), 0);
+    (scalar, block)
+}
+
+fn cpir_count(image: &support::Native) -> usize {
+    fs::read_to_string(image.dir.join("program.asm"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.trim() == "cpir")
+        .count()
+}
+
 #[test]
 fn search_retains_the_key_across_misses_and_matched_records() {
-    use eightbit_c::c99;
-    use support::Native;
     let source = r#"
         #include <stdint.h>
         typedef uint8_t u8;
@@ -115,29 +140,134 @@ fn search_retains_the_key_across_misses_and_matched_records() {
         u8 result;
         void run(u8 key, u8 value) { result = find(key, value); }
     "#;
-    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
-    let mut image = Native::program(&program, Default::default());
-    let data = image.region("data", 63);
-    for i in 0..21 {
-        data[i] = i as u8 % 13;
-        data[21 + i] = i as u8 * 7;
-        data[42 + i] = 255 - i as u8 * 7;
+    let (mut scalar, mut block) = search_images(source);
+    assert_eq!(cpir_count(&block), 1);
+    for image in [&mut scalar, &mut block] {
+        image.cpu.trace(image.labels["data"], 63);
+        let data = image.region("data", 63);
+        for i in 0..21 {
+            data[i] = i as u8 % 13;
+            data[21 + i] = i as u8 * 7;
+            data[42 + i] = 255 - i as u8 * 7;
+        }
     }
-    // Duplicate keys exercise both the first and a later matching record.
+    // Duplicate keys exercise the secondary predicate and its retry.
+    let mut cycles = [0u64; 2];
     let mut peak = 0;
-    for key in (0u8..=13).chain([255]) {
+    for key in 0u8..=255 {
         for value in 0u8..=255 {
             let expected = (0u8..21)
                 .find(|&i| i % 13 == key && (i * 7 == value || 255 - i * 7 == value))
                 .unwrap_or(21);
-            image.call("run", &[key.into(), value.into()]);
-            assert_eq!(image.data("result", 1)[0], expected, "{key}, {value}");
-            peak = peak.max(image.cpu.cycles);
+            for (index, image) in [&mut scalar, &mut block].into_iter().enumerate() {
+                image.call("run", &[key.into(), value.into()]);
+                assert_eq!(image.data("result", 1)[0], expected, "{key}, {value}");
+                cycles[index] += image.cpu.cycles;
+            }
+            assert_eq!(block.cpu.accesses, scalar.cpu.accesses, "{key}, {value}");
+            peak = peak.max(scalar.cpu.cycles);
         }
     }
     // A temporary for the indirect comparison used to force a key reload.
-    assert!(image.code <= 62, "{} bytes", image.code);
+    assert!(scalar.code <= 62, "{} bytes", scalar.code);
     assert!(peak <= 1800, "{peak} cycles");
+    // Most keys here are absent. Charge setup to the full sweep, including
+    // the first-byte hits that cost more, and require at least a 50% saving.
+    assert!(block.code <= scalar.code + 16, "{} bytes", block.code);
+    assert!(cycles[1] * 2 <= cycles[0], "{cycles:?}");
+}
+
+#[test]
+fn bounded_searches_read_only_the_prefix_through_the_first_accepted_key() {
+    use z80_support::Access::Read;
+    let source = r#"
+        #include <stdint.h>
+        typedef uint8_t u8;
+        u8 keys[COUNT], weights[COUNT];
+        u8 find_key(u8 key) {
+            for (u8 i = 0; i < COUNT; ++i)
+                if (keys[i] == key) return i;
+            return COUNT;
+        }
+        u8 select_key(u8 key, u8 minimum) {
+            for (u8 i = 0; i < COUNT; ++i) {
+                if (keys[i] != key) continue;
+                if (weights[i] >= minimum) return i;
+            }
+            return COUNT;
+        }
+        u8 empty(void) {
+            for (u8 i = 0; i < COUNT; ++i)
+                if (!keys[i]) return i;
+            return COUNT;
+        }
+        u8 result;
+        void run(u8 key, u8 minimum, u8 mode) {
+            if (mode == 1) result = find_key(key);
+            else if (mode == 2) result = select_key(key, minimum);
+            else result = empty();
+        }
+    "#;
+    for len in [7usize, 8, 48, 255] {
+        let (mut scalar, mut block) = search_images(&source.replace("COUNT", &len.to_string()));
+        if len == 48 {
+            // Runtime key, filtered key with retry, and zero sentinel.
+            assert_eq!(cpir_count(&block), 3);
+        }
+        for image in [&mut scalar, &mut block] {
+            image.cpu.trace(image.labels["keys"], len);
+            image.cpu.trace(image.labels["weights"], len);
+        }
+        // Exercise each possible first hit and a miss. On the filtered scan,
+        // every third key also matches but its weight falls below the cutoff.
+        for hit in 0..=len {
+            let key = (hit as u8).wrapping_mul(17);
+            let minimum = (hit as u8).max(1);
+            for mode in 0u8..=2 {
+                let target = if mode == 0 { 0 } else { key };
+                let mut keys = vec![target.wrapping_add(1); len];
+                let mut weights = vec![minimum - 1; len];
+                if mode == 2 {
+                    for k in keys.iter_mut().step_by(3) {
+                        *k = target;
+                    }
+                }
+                keys[hit..].fill(target);
+                weights[hit..].fill(minimum);
+                let mut reads = Vec::new();
+                let expected = (0..len)
+                    .find(|&i| {
+                        reads.push(Read {
+                            address: scalar.labels["keys"] + i as u16,
+                            value: keys[i],
+                        });
+                        if keys[i] != target {
+                            return false;
+                        }
+                        if mode != 2 {
+                            return true;
+                        }
+                        reads.push(Read {
+                            address: scalar.labels["weights"] + i as u16,
+                            value: weights[i],
+                        });
+                        weights[i] >= minimum
+                    })
+                    .unwrap_or(len);
+                for image in [&mut scalar, &mut block] {
+                    image.region("keys", len).copy_from_slice(&keys);
+                    image.region("weights", len).copy_from_slice(&weights);
+                    image.call("run", &[key.into(), minimum.into(), mode.into()]);
+                    assert_eq!(
+                        image.data("result", 1)[0],
+                        expected as u8,
+                        "{len}/{mode}/{hit}"
+                    );
+                    assert_eq!(image.cpu.accesses, reads, "{len}/{mode}/{hit}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

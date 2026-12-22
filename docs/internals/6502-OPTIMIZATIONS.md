@@ -53,6 +53,15 @@ image for each CPU before marking an item complete.
   Move only private spills past the test. Check the first and last records,
   early returns, aliases, live flags and the final index. Compare ordered
   reads and cycles for all 65,536 activity masks of a 16-record scan.
+- [ ] **Use the zero flag to test the end of a counted scan.** Compare
+  an ordinary increment and bound test with starting at the negative
+  bound and incrementing to zero. Prove the exact trip count, the width
+  of the increment and the required exit state. A private counter may
+  keep the adjusted value only if every user of the original index is
+  known and gets the original value. Check aliases, calls, live flags
+  and all exits. Price the conversion separately for sparse and dense
+  lists. Converting in both directions on every active record can cost
+  more than the removed comparison.
 - [ ] **Save an index only on paths that overwrite it.** Use the same
   private lifetime proof for register promotion and call preservation as
   the [Z80 stack pass](../../compiler/src/targets/z80/backend/stack_spills.rs).
@@ -70,6 +79,20 @@ image for each CPU before marking an item complete.
   [Z80 loop pass](../../compiler/src/targets/z80/backend/recompute.rs)
   keeps a zero-extended index through each backedge. Verify that an 8-bit
   step on the 65816 still wraps at 256 after width selection.
+- [ ] **Keep the search index in Y across retries.** The
+  [Z80 block search](../../compiler/src/targets/z80/backend/block_search.rs)
+  skips mismatches with CPIR. On the 6502 and 65816, try INY and CPY
+  with one indexed read per key. Return the index with TYA. Only omit
+  the initial bound check when a first iteration is certain. Require
+  an invariant base, a private loop entry and a dead or restored Y on
+  exit. Check page crossings and both index widths. Measure rare and
+  frequent rejections by the secondary test separately.
+- [ ] **Shorten conditional zero returns.** Compare branching to a
+  shared zero return with branching around a local RTS. An LDA of zero
+  preserves carry but changes N and Z. Check which flags the branch and
+  continuation read, prove A dead on the continuation and account for
+  branch reach and page crossings. On the 65816 check accumulator width.
+  Exercise equal operands and both extremes of unsigned byte order.
 - [ ] **Fold a temporary into an indexed ALU operand.** Check for a dead
   byte temporary where CMP or another byte operation can read the source
   directly. Preserve the operand order, carry input and all live flags.
@@ -205,15 +228,33 @@ key and value pairs. Each image returned the first match or 21.
 
 | CPU | Linked bytes | Mean clocks | Peak clocks |
 | --- | ---: | ---: | ---: |
-| Z80 | 62 | 1,619.96 | 1,795 |
+| Z80 with `--no-block-search` | 62 | 1,619.96 | 1,795 |
+| Z80 | 75 | 645.87 | 1,030 |
 | 6502 | 65 | 659.68 | 704 |
 | 65816 | 61 | 657.68 | 702 |
 
-The Z80 keeps the key in B and compares directly against `(HL)`. This
-reduced mean clocks from 1,888.20 and improved every input. Both other
-targets already use indexed loads. They reload Y before each coordinate
-and increment a memory slot on a miss. Try keeping Y live through the
-backedge, testing the bound with CPY and returning the index with TYA.
+The scalar Z80 loop keeps the key in B and compares against `(HL)`.
+CPIR improved 65,532 inputs and cost more on four. Most keys in this
+fixture are absent. The 6502 and 65816 already use indexed loads. They
+reload Y before each coordinate and increment a memory slot on a miss.
+
+For a second workload, use the 48-byte case from
+[`bounded_searches_read_only_the_prefix_through_the_first_accepted_key`](../../compiler/tests/z80_promotion.rs).
+Set the minimum to 100. Try all 256 keys and each first accepted index
+from 0 through 48 inclusive, with 48 indicating a miss. Give earlier
+records weight 99 and the remaining records weight 100. Vary how often
+an earlier record matches the key but fails the weight test. Each row
+reports mean clocks over 12,544 calls to `run` in mode 2.
+
+| Earlier matching keys | Z80 scalar | Z80 CPIR | 6502 | 65816 |
+| --- | ---: | ---: | ---: | ---: |
+| None | 1,977.02 | 839.29 | 780.51 | 778.51 |
+| Every third, starting at zero | 2,443.31 | 2,279.78 | 872.10 | 870.10 |
+| All | 3,321.02 | 4,989.65 | 1,044.51 | 1,042.51 |
+
+If every key matches, the Z80 pays setup again after every rejected
+record. A compile-time proof of the loop bounds establishes correctness.
+Profitability depends on the data.
 
 ## Two-coordinate bounds test
 
@@ -225,7 +266,7 @@ answers. The call from the harness is excluded on all three CPUs.
 
 | CPU | Bytes | Mean clocks | Peak | Bytes with `--outline` | Mean clocks | Peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Z80 | 52 | 199.57 | 222 | 46 | 164.55 | 183 |
+| Z80 | 51 | 198.58 | 222 | 46 | 164.55 | 183 |
 | 6502 | 92 | 100.37 | 112 | 88 | 100.37 | 112 |
 | 65816 | 90 | 100.37 | 112 | 86 | 100.37 | 112 |
 

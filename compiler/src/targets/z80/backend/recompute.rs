@@ -259,7 +259,7 @@ pub(super) fn carry_index(
 
 /// Every path through the latch must have executed the extension. Include
 /// dispatch tables and address operands, not just direct jumps.
-fn single_entry(lines: &[Line], head: usize, back: usize, label: &str) -> bool {
+pub(super) fn single_entry(lines: &[Line], head: usize, back: usize, label: &str) -> bool {
     let mut interior = BTreeSet::new();
     for line in &lines[head + 1..back] {
         if let Line::Label(name) = line {

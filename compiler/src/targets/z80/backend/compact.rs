@@ -679,9 +679,39 @@ fn indirect_alu(
     Some((at + 1, patch))
 }
 
-/// Commutative ALU (`add`, `adc`, `and`, `or`, `xor`) and Z-only `cp` shuffles:
+/// On the branch around a zero return, LD A,0 can precede the test
+/// without changing its flags. The continuation must discard A. Leave
+/// the label in place so any other incoming paths bypass the new code.
+fn zero_return_condition<'a>(lines: &'a [Line], live: &[CombineLive]) -> Option<&'a str> {
+    let [Line::Op(jump, args), Line::Op(clear, a), Line::Op(ret, none), Line::Label(label), ..] =
+        lines
+    else {
+        return None;
+    };
+    if matches!(jump.as_str(), "jr" | "jp")
+        && args.len() == 2
+        && &args[1] == label
+        && clear == "xor"
+        && a == &["a"]
+        && ret == "ret"
+        && none.is_empty()
+        && live[0].registers & register_mask("a") == 0
+    {
+        Some(&args[0])
+    } else {
+        None
+    }
+}
+
+fn zero_return(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
+    let skip = zero_return_condition(lines, live)?;
+    let zero = Line::Op("ld".into(), vec!["a".into(), "0".into()]);
+    Some((3, vec![zero, op("ret", inverse_condition(skip)?)]))
+}
+
+/// Commutative ALU and comparison shuffles:
 /// `LD r,A / LD A,X / OP r` -> `OP X` when `r` is dead (or `LD r,A / OP X` when `r` is live).
-fn commutative_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
+fn shuffled_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
     let [first, second, Line::Op(alu, args), ..] = lines else {
         return None;
     };
@@ -700,6 +730,16 @@ fn commutative_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<L
         || indexed_address(x).is_some();
     if !valid_x {
         return None;
+    }
+    // X < A skips the return. Comparing A with X instead lets RET C
+    // and RET Z cover the two failure cases, including equality at 255.
+    if alu == "cp"
+        && live[2].registers & register_mask(r) == 0
+        && zero_return_condition(&lines[3..], &live[3..]) == Some("c")
+        && live[3].flags == 0
+    {
+        let zero = Line::Op("ld".into(), vec!["a".into(), "0".into()]);
+        return Some((6, vec![op("cp", x), zero, op("ret", "c"), op("ret", "z")]));
     }
     let ok = matches!(alu.as_str(), "add" | "adc" | "and" | "or" | "xor")
         || (alu == "cp"
@@ -1251,7 +1291,8 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
             .or_else(|| memory_inc_dec(rest, state))
             .or_else(|| post_inc_test(rest, state))
             .or_else(|| indirect_alu(rest, state, slots))
-            .or_else(|| commutative_alu(rest, state))
+            .or_else(|| shuffled_alu(rest, state))
+            .or_else(|| zero_return(rest, state))
             .or_else(|| constant_diamond(rest, state))
         {
             out.append(&mut patch);

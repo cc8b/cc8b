@@ -93,6 +93,8 @@ pub struct EmitOptions {
     pub instruction_combine: bool,
     pub copy_coalescing: bool,
     pub address_retention: bool,
+    /// Use CPIR for bounded byte searches, including searches with a retry.
+    pub block_search: bool,
     pub memory_updates: bool,
     pub rotate_fusion: bool,
     pub branch_fusion: bool,
@@ -129,6 +131,7 @@ impl EmitOptions {
             instruction_combine: enabled,
             copy_coalescing: enabled,
             address_retention: enabled,
+            block_search: enabled,
             memory_updates: enabled,
             rotate_fusion: enabled,
             branch_fusion: enabled,
@@ -171,6 +174,29 @@ pub fn emit_with_profile(
 }
 
 fn select_program(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    cache: TrialCache,
+) -> Result<NativeOutput, String> {
+    let mut output = select_layout(program, options, profile, cache)?;
+    if options.block_search && options.address_retention && options.instruction_combine {
+        if let Some(code) = output.code() {
+            let byte_results = program
+                .functions
+                .iter()
+                .filter(|f| f.return_type.is_some_and(|ty| ty.size == 1))
+                .map(|f| f.name.as_str())
+                .collect();
+            if let Some(faster) = machine::block_search::apply(code, &byte_results) {
+                output.assembly = output.assembly.replacen(code, &faster, 1);
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn select_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
@@ -1169,6 +1195,7 @@ fn emit_placed(
             cfg_registers: options.cfg_registers,
             instruction_combine: options.instruction_combine,
             address_retention: options.address_retention,
+            block_search: options.block_search,
             memory_updates: options.memory_updates,
             branch_fusion: options.branch_fusion,
             spill_promotion: options.spill_promotion,

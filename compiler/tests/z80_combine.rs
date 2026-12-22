@@ -593,6 +593,74 @@ fn late_compare_folds_test_all_bytes_and_reject_live_results() {
 }
 
 #[test]
+fn reversed_comparison_returns_zero_for_every_unsigned_failure() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let source = "ld hl,(INPUT)\nld a,h\nadd a,5\nld c,a\nld a,l\ncp c\n\
+                  jr c,__eb_label_pass\nxor a\nret\n\
+                  __eb_label_pass:\nld a,(INPUT+2)\nret\n";
+    let mut opts = options(true);
+    opts.return_registers.insert("a".into());
+    let code = machine::clean_with_options(source, &slots, &BTreeSet::new(), &opts);
+    assert!(
+        code.contains("cp l\n") && code.contains("ret z\n"),
+        "{code}"
+    );
+    let (mut raw, before) = fixture.assemble("return-raw", source, &slots);
+    let (mut result, after) = fixture.assemble("return-folded", &code, &slots);
+    assert_eq!(before - after, 2, "{code}");
+    for pair in 0..=u16::MAX {
+        let [lhs, byte] = pair.to_le_bytes();
+        let rhs = byte.wrapping_add(5);
+        for cpu in [&mut raw, &mut result] {
+            run(cpu, 0x4000, &[lhs, byte, 37]);
+            assert_eq!(cpu.a, if lhs < rhs { 37 } else { 0 });
+        }
+        // In particular the third input must only be read on success.
+        equal(&raw, &result);
+        let saved = match lhs.cmp(&rhs) {
+            std::cmp::Ordering::Less => 3,
+            std::cmp::Ordering::Equal => 6,
+            std::cmp::Ordering::Greater => 11,
+        };
+        assert_eq!(raw.cycles - result.cycles, saved);
+    }
+}
+
+#[test]
+fn conditional_zero_return_preserves_continuation_flags_and_live_values() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let mut opts = options(true);
+    opts.return_registers.insert("a".into());
+    let fold = |text: &str| machine::clean_with_options(text, &slots, &BTreeSet::new(), &opts);
+    let source = "ld a,(INPUT)\ncp 23\njr nz,__eb_label_pass\nxor a\nret\n\
+                  __eb_label_pass:\nld a,(INPUT+1)\nadc a,0\nret\n";
+    let code = fold(source);
+    assert!(code.contains("ret z\n"), "{code}");
+    let (mut raw, before) = fixture.assemble("zero-raw", source, &slots);
+    let (mut result, after) = fixture.assemble("zero-folded", &code, &slots);
+    assert_eq!(before - after, 1);
+    for input in 0..=u8::MAX {
+        for cpu in [&mut raw, &mut result] {
+            run(cpu, 0x4000, &[input, 42]);
+        }
+        equal(&raw, &result);
+        assert_eq!(raw.a, result.a);
+    }
+    let test = "ld hl,(INPUT)\nld a,h\nadd a,5\nld c,a\nld a,l\ncp c\n\
+                jr c,__eb_label_pass\nxor a\nret\n__eb_label_pass:\n";
+    for use_live in ["ld a,c", "ld a,h\nadc a,0", "ld (OUTPUT),a"] {
+        let selected = fold(&format!("{test}{use_live}\nret\n"));
+        assert!(!selected.contains("cp l\n"), "{selected}");
+    }
+    let live_a = fold(&format!("{test}ld (OUTPUT),a\nret\n"));
+    assert!(!live_a.contains("ret nc\n"), "{live_a}");
+    let effect = fold(&source.replace("xor a", "ld (OUTPUT),a\nxor a"));
+    assert!(!effect.contains("ret z\n"), "{effect}");
+}
+
+#[test]
 fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
     let slots = Slots::new();
     let source = "ld b,a\nld a,(INPUT)\nld c,a\nld a,b\ncp c\n";

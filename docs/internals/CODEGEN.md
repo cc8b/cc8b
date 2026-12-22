@@ -281,7 +281,7 @@ code. No claim of optimal code generation follows from enabling `-O`.
   of them into a memory operand. Doing this in both the caller and the
   inlining trial exposes the same subtraction on both paths. The
   [C regression](../../compiler/tests/z80_arithmetic.rs) checks the
-  two-coordinate bounds test at 52 bytes and 222 peak T-states without
+  two-coordinate bounds test at 51 bytes and 222 peak T-states without
   outlining, and 46 bytes and 183 peak T-states with outlining.
 - [Guarded record scans](../../compiler/src/targets/z80/backend/loop_spills.rs)
   can keep a byte index in A and a pointer in HL across a bit test or
@@ -306,6 +306,28 @@ code. No claim of optimal code generation follows from enabling `-O`.
   can reverse CP when only equality is observable and A is dead.
   [Native tests](../../compiler/tests/z80_combine.rs) check both pairs,
   page crossings, early exits, live flags and all byte pairs for equality.
+- [Bounded byte searches](../../compiler/src/targets/z80/backend/block_search.rs)
+  can use CPIR when an unsigned index starts at zero, steps by one and
+  returns the nonzero byte bound on exhaustion. The loop must have one
+  entry. CPIR reads through the first matching byte. Its Z flag separates
+  a last-byte hit from a miss, even though BC is zero in both cases.
+  The first matching index is `bound - 1 - C`.
+  A plain pointer scan is selected before the compiler computes register
+  preservation because CPIR consumes BC. For a search with a second test,
+  the compiler keeps that test and its retry path. It proves that D stays
+  zero and that A, HL and flags are dead on a match, restores BC on both
+  exits and rechecks relative branch reach. This form requires at least
+  eight entries. It runs after layout selection so its setup cost cannot
+  bias register allocation toward a loop with spills. Many rejected key
+  matches can make repeated setup expensive. Use `--no-block-search` for
+  a scalar comparison. The [search tests](../../compiler/tests/z80_promotion.rs)
+  compare results and the order of reads, including retries and misses.
+- [Conditional zero returns](../../compiler/src/targets/z80/backend/compact.rs)
+  can load zero with LD before a conditional RET when the continuation
+  discards A. LD preserves the flags that choose the exit. Reversing a
+  preceding unsigned comparison also requires a dead temporary and dead
+  flags on the continuation. RET C followed by RET Z includes equality
+  without incrementing a potentially maximal byte.
 
 - Constant/address rematerialization, conservative temporary RAM liveness
   coloring, call-graph frame overlay, native word register operations, block

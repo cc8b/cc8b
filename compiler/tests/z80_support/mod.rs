@@ -46,7 +46,7 @@ pub struct Cpu {
     pub profile_cycles: Option<Box<[u64]>>,
     /// Completed instructions at each opcode PC, including each block repeat.
     pub profile_hits: Option<Box<[u64]>>,
-    /// Taken direct JR/JP, DJNZ and repeating LDIR/LDDR edges. Unconditional
+    /// Taken direct JR/JP, DJNZ and repeating block edges. Unconditional
     /// jumps always count. Calls, returns and indirect jumps are excluded.
     pub profile_taken: Option<Box<[u64]>>,
     profiling_enabled: bool,
@@ -357,6 +357,16 @@ impl Cpu {
             | if (before ^ self.a) & 16 != 0 { H } else { 0 }
             | u8::from(carry);
     }
+    // One block iteration per CPU step, including the prefix fetch on repeats.
+    fn finish_block(&mut self, repeat: bool) {
+        if repeat {
+            let start = self.pc.wrapping_sub(2);
+            self.direct_jump(start, start);
+            self.cycles += 21;
+        } else {
+            self.cycles += 16;
+        }
+    }
     fn extended(&mut self) -> Result<(), String> {
         let op = self.fetch()?;
         if op & 0xcf == 0x43 {
@@ -426,13 +436,26 @@ impl Cpu {
                     | if self.bc() != 0 { PV } else { 0 }
                     | (sum & 8)
                     | ((sum & 2) << 4);
-                if op & 16 != 0 && self.bc() != 0 {
-                    let start = self.pc.wrapping_sub(2);
-                    self.direct_jump(start, start);
-                    self.cycles += 21;
-                } else {
-                    self.cycles += 16;
-                }
+                self.finish_block(op & 16 != 0 && self.bc() != 0);
+            }
+            0xb1 => {
+                // CPIR preserves A and carry. P/V indicates remaining bytes,
+                // even if this comparison succeeded and the search stops.
+                let value = self.read(self.hl());
+                self.set_hl(self.hl().wrapping_add(1));
+                self.set_bc(self.bc().wrapping_sub(1));
+                let diff = self.a.wrapping_sub(value);
+                let half = (self.a & 15) < (value & 15);
+                let adjusted = diff.wrapping_sub(u8::from(half));
+                self.f = (self.f & C)
+                    | N
+                    | (diff & S)
+                    | if diff == 0 { Z } else { 0 }
+                    | if half { H } else { 0 }
+                    | if self.bc() != 0 { PV } else { 0 }
+                    | (adjusted & 8)
+                    | ((adjusted & 2) << 4);
+                self.finish_block(diff != 0 && self.bc() != 0);
             }
             _ => return Err(format!("unsupported ED opcode {op:02x}")),
         }
@@ -1096,6 +1119,64 @@ mod tests {
                 ]
             );
         }
+    }
+    #[test]
+    fn cpir_stops_at_first_match_or_exhaustion_and_preserves_carry() {
+        for (count, key, reads, flags) in [
+            (4, 0x21, 1, N | Z | PV),
+            (4, 0x10, 2, N | Z | PV),
+            (2, 0x10, 2, N | Z),
+            (1, 0x10, 1, N | H | S),
+            (4, 0x80, 4, N),
+        ] {
+            for carry in [0, C] {
+                let mut cpu = Cpu::new(&[0xed, 0xb1], 0x4000);
+                let data = [0x21, 0x10, 0x10, 0x20];
+                cpu.memory[0x9000..0x9004].copy_from_slice(&data);
+                cpu.trace(0x9000, data.len());
+                cpu.set_hl(0x9000);
+                cpu.set_de(0x1234);
+                cpu.set_bc(count);
+                cpu.a = key;
+                cpu.f = S | Z | H | PV | carry;
+                for i in 0..reads {
+                    cpu.step().unwrap();
+                    assert_eq!(cpu.pc, if i + 1 == reads { 0x4002 } else { 0x4000 });
+                }
+                assert_eq!(cpu.bc(), count - reads);
+                assert_eq!(cpu.hl(), 0x9000 + reads);
+                assert_eq!((cpu.a, cpu.de()), (key, 0x1234));
+                assert_eq!(cpu.f & 0xd7, flags | carry);
+                assert_eq!(cpu.cycles, 21 * u64::from(reads - 1) + 16);
+                let expected = (0..reads)
+                    .map(|i| Access::Read {
+                        address: 0x9000 + i,
+                        value: data[usize::from(i)],
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(cpu.accesses, expected);
+            }
+        }
+    }
+    #[test]
+    fn cpir_zero_count_wraps_through_the_address_space_and_profiles_each_read() {
+        let mut cpu = Cpu::new(&[0xed, 0xb1], 0x4000);
+        cpu.enable_profile(true);
+        cpu.set_hl(0xffff);
+        cpu.set_bc(0);
+        // The initial memory pattern and the two instruction bytes exclude zero.
+        cpu.a = 0;
+        cpu.step().unwrap();
+        assert_eq!((cpu.hl(), cpu.bc(), cpu.pc), (0, 0xffff, 0x4000));
+        assert_eq!(cpu.f & 0xd7, N | H | PV);
+        for _ in 1..65536 {
+            cpu.step().unwrap();
+        }
+        assert_eq!((cpu.hl(), cpu.bc(), cpu.pc), (0xffff, 0, 0x4002));
+        assert_eq!(cpu.f & 0xd7, N | H);
+        assert_eq!(cpu.profile_hits.unwrap()[0x4000], 65536);
+        assert_eq!(cpu.profile_taken.unwrap()[0x4000], 65535);
+        assert_eq!(cpu.profile_cycles.unwrap()[0x4000], 21 * 65535 + 16);
     }
     #[test]
     fn hardcoded_cb_shift_rotate_and_bit_operations() {

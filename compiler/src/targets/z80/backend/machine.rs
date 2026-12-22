@@ -6,6 +6,8 @@
 //! the ordinary-load pass may eliminate redundant user reads after checking
 //! alias and volatility barriers. Bulk instruction operands remain pinned.
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "block_search.rs"]
+pub(super) mod block_search;
 #[path = "compact.rs"]
 mod compact;
 #[path = "flags.rs"]
@@ -65,6 +67,7 @@ pub(super) struct MachineOptions {
     /// register/dataflow pass remains a reproducible comparison baseline.
     pub instruction_combine: bool,
     pub address_retention: bool,
+    pub block_search: bool,
     pub memory_updates: bool,
     pub branch_fusion: bool,
     pub spill_promotion: bool,
@@ -1712,6 +1715,11 @@ fn register_effects(
             register_mask("de") | register_mask("hl"),
             true,
         ),
+        "cpir" => (
+            register_mask("a") | register_mask("bc") | register_mask("hl"),
+            register_mask("bc") | register_mask("hl"),
+            false,
+        ),
         "ldir" | "lddr" | "ldi" | "ldd" => (
             NORMAL_REGISTERS,
             NORMAL_REGISTERS & !register_mask("a"),
@@ -1814,7 +1822,7 @@ fn flag_effects(line: &Line) -> (u8, u8) {
         "cpl" => (0, H | N),
         "scf" => (0, H | N | C),
         "ccf" => (C, H | N | C),
-        "bit" => (0, FLAGS & !C),
+        "bit" | "cpir" => (0, FLAGS & !C),
         "set" | "res" => (0, 0),
         "ldir" | "lddr" | "ldi" | "ldd" => (0, H | N | P),
         _ => (FLAGS, 0),
@@ -1850,7 +1858,7 @@ fn combine_flag_effects(line: &Line) -> (u8, u8) {
         let xy_written = match op.as_str() {
             "add" | "adc" | "sbc" | "sub" | "and" | "or" | "xor" | "cp" | "neg" | "rl" | "rr"
             | "rlc" | "rrc" | "sla" | "sra" | "srl" | "rla" | "rra" | "rlca" | "rrca" | "daa"
-            | "cpl" | "scf" | "ccf" | "bit" | "ldir" | "lddr" | "ldi" | "ldd" => true,
+            | "cpl" | "scf" | "ccf" | "bit" | "cpir" | "ldir" | "lddr" | "ldi" | "ldd" => true,
             "inc" | "dec" => !args.first().is_some_and(|s| pair(s).is_some() || s == "sp"),
             "pop" => args == &["af"],
             "call" => true,
@@ -2499,7 +2507,7 @@ pub(super) fn bytes(line: &Line) -> Option<usize> {
             .last()
             .filter(|name| reg8(name).is_some() || name.as_str() == "(hl)")
             .map(|_| 2),
-        "neg" | "ldir" | "lddr" | "ldi" | "ldd" => Some(2),
+        "neg" | "cpir" | "ldir" | "lddr" | "ldi" | "ldd" => Some(2),
         "dw" => Some(args.len() * 2),
         "db" if args.iter().all(|arg| {
             arg.split_once('-').is_some_and(|(a, b)| {
@@ -2722,6 +2730,8 @@ pub(super) fn finish_transfers(
         recompute::apply(body, &slots, options).filter(|patch| relative_ranges_valid(patch))
     });
     let lines = recomputed.as_deref().or(scan.as_deref()).unwrap_or(lines);
+    let search = block_search::pointer(lines, options);
+    let lines = search.as_deref().unwrap_or(lines);
     let indexed = recompute::carry_index(lines, values, pinned, options);
     let lines = indexed.as_deref().unwrap_or(lines);
     let walked = walk::apply(lines, values, pinned, options);
@@ -2736,6 +2746,7 @@ pub(super) fn finish_transfers(
         .or(paired)
         .or(walked)
         .or(indexed)
+        .or(search)
         .or(recomputed)
         .or(scan)
         .or(distances)
