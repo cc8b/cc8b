@@ -1,10 +1,68 @@
-//! Construct widened integers in register pairs before publishing snapshots.
-//! Byte-to-word conversions frequently feed address arithmetic. Keeping the
-//! result in HL lets the machine pass reuse it directly instead of storing two
-//! individual bytes and immediately reloading the same word.
-use super::Emitter;
+//! Construct conversions in registers before publishing the result.
+use super::{Emitter, Inst, Known};
 
 impl Emitter<'_> {
+    /// Fuse a single-use right shift with its adjacent truncation. All eight
+    /// result bits must come from the source, so sign extension is immaterial.
+    /// Read the already evaluated value, never a second copy of its producer.
+    pub(super) fn shifted_byte(
+        &mut self,
+        at: usize,
+        result: usize,
+        lhs: usize,
+        rhs: usize,
+    ) -> bool {
+        let Some(&Inst::Cast {
+            dst,
+            src,
+            boolean: false,
+        }) = self.function.instructions.get(at + 1)
+        else {
+            return false;
+        };
+        let Some(Known::Constant(count)) = self.frame.known[rhs] else {
+            return false;
+        };
+        let byte = count as usize / 8;
+        let bits = count % 8;
+        if src != result
+            || self.size(dst) != 1
+            || bits == 0
+            || byte + 1 >= self.size(lhs)
+            || (byte != 0 && matches!(self.frame.known[lhs], Some(Known::Address(..))))
+        {
+            return false;
+        }
+        self.load_pair_at(lhs, "hl", byte);
+        match bits {
+            1 => {
+                self.line("ld", "a,h");
+                self.line("rrca", "");
+                self.line("ld", "a,l");
+                self.line("rra", "");
+            }
+            7 => {
+                self.line("ld", "a,l");
+                self.line("rlca", "");
+                self.line("ld", "a,h");
+                self.line("rla", "");
+            }
+            _ => {
+                // Select the upper 8-k bits of L and lower k bits of H.
+                // Rotating that byte right k places puts both in position.
+                self.line("ld", "a,l");
+                self.line("xor", "h");
+                self.line("and", (u8::MAX << bits).to_string());
+                self.line("xor", "h");
+                for _ in 0..bits.min(8 - bits) {
+                    self.line(if bits <= 4 { "rrca" } else { "rlca" }, "");
+                }
+            }
+        }
+        self.store_a(dst, 0);
+        true
+    }
+
     pub(super) fn cast(&mut self, dst: usize, src: usize, boolean: bool) {
         if boolean {
             self.normalize(dst, src, false);

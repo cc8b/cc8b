@@ -958,6 +958,46 @@ fn absolute_address_cancellation_requires_a_proven_base_and_dead_scratch_and_fla
 }
 
 #[test]
+fn repeated_displacements_keep_a_running_address_across_ordered_stores() {
+    let slots = BTreeMap::from([("index".to_owned(), (0x1010, 2))]);
+    let config = machine::MachineOptions {
+        isolated_frame: true,
+        address_retention: true,
+        ..options(true)
+    };
+    let fixture = Fixture::new();
+    for (base, stride) in [(0, 8), (16, -8)] {
+        let mut source = String::from("ld hl,(INPUT)\nld a,(INPUT+2)\nld (index),hl\n");
+        for k in 0..3 {
+            if k > 0 {
+                source.push_str("ld hl,(index)\n");
+            }
+            source.push_str(&format!(
+                "ld de,OUTPUT+{}\nadd hl,de\nld (hl),a\ninc a\n",
+                base + k * stride
+            ));
+        }
+        source.push_str("ret\n");
+        let (code, _) =
+            machine::stack_spills::apply(&source, &slots, &BTreeSet::new(), 2, &config).unwrap();
+        assert!(!code.contains("push") && !code.contains("pop"), "{code}");
+        assert_eq!(code.matches("ld de,").count(), 2, "{code}");
+        let (mut raw, before) = fixture.assemble("raw", &source, &slots);
+        let (mut fast, after) = fixture.assemble("fast", &code, &slots);
+        assert!(after < before);
+        for index in -8i16..8 {
+            for byte in 0..=255 {
+                let [lo, hi] = index.to_le_bytes();
+                run(&mut raw, 0x4000, &[lo, hi, byte]);
+                run(&mut fast, 0x4000, &[lo, hi, byte]);
+                equal(&raw, &fast);
+                assert!(fast.cycles < raw.cycles);
+            }
+        }
+    }
+}
+
+#[test]
 fn page_bases_preserve_index_carries_and_require_dead_flags_and_scratch() {
     let fixture = Fixture::new();
     let slots = Slots::new();

@@ -538,6 +538,9 @@ pub(in super::super) fn apply(
         return None;
     }
     if options.instruction_combine {
+        if let Some(patch) = recompute::chain_offsets(&output, &slots, options) {
+            output = patch;
+        }
         if let Some(patch) = shift_in::apply(&output, &slots, options) {
             if relative_ranges_valid(&patch) {
                 output = patch;

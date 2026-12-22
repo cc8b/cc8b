@@ -17,6 +17,99 @@ fn reloads_hl(line: &Line) -> bool {
         && matches!(args.as_slice(), [dst, src] if dst == "hl" && memory(src).is_some()))
 }
 
+/// Recognize HL += constant, including a relocatable object plus an offset.
+fn displacement(lines: &[Line]) -> Option<(&str, KnownWord)> {
+    let [Line::Op(load, args), Line::Op(add, sum), ..] = lines else {
+        return None;
+    };
+    let [pair, value] = args.as_slice() else {
+        return None;
+    };
+    if load != "ld"
+        || !matches!(pair.as_str(), "bc" | "de")
+        || register_mask(value) != 0
+        || add != "add"
+        || sum != &["hl", pair.as_str()]
+    {
+        return None;
+    }
+    Some((pair, KnownWord::parse(value)?))
+}
+
+/// After spill selection, several accesses to base[index + k] can each
+/// save index on the stack. Keep the first effective address and add only
+/// the difference between displacements. Work backwards so a later save
+/// can disappear before examining its predecessor.
+pub(super) fn chain_offsets(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> Option<Vec<Line>> {
+    if !slots.retain_private {
+        return None;
+    }
+    let mut facts = None;
+    let mut edits = BTreeMap::new();
+    for (start, line) in lines.iter().enumerate().rev() {
+        if !matches!(line, Line::Op(op, args) if op == "push" && args == &["hl"]) {
+            continue;
+        }
+        let Some((_, base)) = displacement(&lines[start + 1..]) else {
+            continue;
+        };
+        let (live, effects) =
+            facts.get_or_insert_with(|| instruction_liveness(lines, slots, options));
+        let mut end = start + 3;
+        while let Some(Line::Op(op, args)) = lines.get(end) {
+            if !matches!(
+                op.as_str(),
+                "ld" | "inc" | "dec" | "add" | "sub" | "and" | "or" | "xor" | "cp"
+            ) || args.iter().any(|a| matches!(a.as_str(), "sp" | "(sp)"))
+                || effects[end].write.registers & register_mask("hl") != 0
+                || bytes(&lines[end]).is_none()
+            {
+                break;
+            }
+            end += 1;
+        }
+        if !matches!(lines.get(end), Some(Line::Op(op, args)) if op == "pop" && args == &["hl"]) {
+            continue;
+        }
+        let next = end + 1 + usize::from(matches!(edits.get(&(end + 1)), Some(None)));
+        let Some((pair, target)) = displacement(&lines[next..]) else {
+            continue;
+        };
+        let after = live[next + 1];
+        if after.registers & register_mask(pair) != 0
+            || after.flags & effects[next + 1].write.flags != 0
+        {
+            continue;
+        }
+        let delta = match (base, target) {
+            (KnownWord::Number(a), KnownWord::Number(b)) => b.wrapping_sub(a),
+            (KnownWord::Address(x, a), KnownWord::Address(y, b)) if x == y => b.wrapping_sub(a),
+            _ => continue,
+        };
+        edits.insert(start, None);
+        edits.insert(end, None);
+        edits.insert(
+            next,
+            Some(Line::Op("ld".into(), vec![pair.into(), delta.to_string()])),
+        );
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let output: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| edits.remove(&at).unwrap_or_else(|| Some(line.clone())))
+        .collect();
+    // Consecutive equal strides can use one load of the scratch pair.
+    let output = forward(&output, slots);
+    relative_ranges_valid(&output).then_some(output)
+}
+
 #[derive(Default)]
 struct Sums {
     values: BTreeMap<(Word, Word), Word>,
@@ -283,6 +376,46 @@ pub(super) fn single_entry(lines: &[Line], head: usize, back: usize, label: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_offsets_require_a_balanced_path_common_base_and_dead_effects() {
+        let rewrite = |source: &str| {
+            let lines: Vec<_> = source.lines().map(Line::parse).collect();
+            let options = MachineOptions {
+                address_retention: true,
+                isolated_frame: true,
+                ..Default::default()
+            };
+            let values = BTreeMap::new();
+            let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+            chain_offsets(&lines, &slots, &options)
+        };
+        let body = "push hl\nld de,arr\nadd hl,de\nld a,(hl)\npop hl\nld bc,arr+32\nadd hl,bc\nret";
+        assert!(rewrite(body).is_some());
+        for changed in [
+            body.replace("arr+32", "other+32"),
+            body.replace("pop hl", "pop ix"),
+            body.replace("ret", "ret c\nret"),
+            body.replace("ret", "ld a,c\nret"),
+            body.replace("ret", "push af\npop bc\nret"),
+        ] {
+            assert!(rewrite(&changed).is_none(), "{changed}");
+        }
+        for barrier in [
+            "join:",
+            "inc l",
+            "ld h,(hl)",
+            "call side",
+            "ld (addr),sp",
+            "push af",
+            "ret z",
+        ] {
+            assert!(
+                rewrite(&body.replace("pop hl", &format!("{barrier}\npop hl"))).is_none(),
+                "{barrier}"
+            );
+        }
+    }
 
     fn reuse(source: &str) -> Option<Vec<Line>> {
         let lines: Vec<_> = source.lines().map(Line::parse).collect();

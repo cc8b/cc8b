@@ -3154,6 +3154,15 @@ impl Emitter<'_> {
                 }
             }
             if let Inst::Binary { dst, op, lhs, rhs } = inst {
+                if self.register_arithmetic
+                    && *op == Binary::Shr
+                    && uses[*dst] == 1
+                    && !escaped.contains(dst)
+                    && self.shifted_byte(at, *dst, *lhs, *rhs)
+                {
+                    skip = Some(at + 1);
+                    continue;
+                }
                 if uses[*dst] == 1
                     && !escaped.contains(dst)
                     && matches!(

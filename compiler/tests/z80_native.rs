@@ -1163,6 +1163,61 @@ for(op=0;op<18u;++op){putvalue(z_dword(a,b,op,count));}
 }
 
 #[test]
+fn shifted_bytes_take_bits_from_both_source_bytes_without_a_word_loop() {
+    let mut source = String::from("#include <stdint.h>\n");
+    let mut cases = Vec::new();
+    for (ty, offset) in [
+        ("uint16_t", 0),
+        ("int16_t", 0),
+        ("uint32_t", 8),
+        ("int32_t", 16),
+    ] {
+        for bits in 1..8 {
+            let count = offset + bits;
+            let name = format!("extract_{ty}_{count}");
+            source.push_str(&format!(
+                "uint8_t {name}({ty} v) {{ return (uint8_t)(v >> {count}); }}\n"
+            ));
+            cases.push((name, offset, count));
+        }
+    }
+    let roots = cases
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect::<Vec<_>>();
+    let program = c99::compile(&source, &[], &roots, true).unwrap();
+    let assembly = z80::backend::emit(&program).unwrap();
+    assert!(!assembly.contains("djnz"), "{assembly}");
+    let mut native = Native::from_program(&program, "byte-slices");
+    for (name, offset, count) in cases {
+        for word in 0..=u32::from(u16::MAX) {
+            let input = (word << offset) | (0xa55a_3cc3 & !(0xffff << offset));
+            let expected = (input >> count) & 255;
+            assert_eq!(native.call(&name, &[input]), expected, "{name}({input:#x})");
+        }
+    }
+}
+
+#[test]
+fn shifts_used_as_booleans_or_kept_at_full_width_retain_the_high_bits() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t any_set(uint16_t x) { return (_Bool)(x >> 4); }
+        uint16_t both(uint16_t x) {
+            uint16_t v = x >> 4;
+            uint8_t lo = (uint8_t)v;
+            return v + lo;
+        }
+    "#;
+    let mut native = Native::from_source(source, &["any_set", "both"], true);
+    for x in 0..=u32::from(u16::MAX) {
+        let v = x >> 4;
+        assert_eq!(native.call("any_set", &[x]), u32::from(v != 0));
+        assert_eq!(native.call("both", &[x]), v + (v & 255));
+    }
+}
+
+#[test]
 fn constant_shift_lowerings_match_hosts_for_each_width_and_in_place_result() {
     use c99::ir::{Address, Binary, Function, Inst, Local, Program, ValueType};
     const SHIFTS: &[u8] = &[0, 1, 7, 8, 9, 15, 16, 24, 31];

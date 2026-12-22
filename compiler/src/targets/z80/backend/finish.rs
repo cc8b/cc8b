@@ -4,6 +4,13 @@
 use super::machine::{bytes, Line};
 use std::collections::HashMap;
 
+fn falls_through_to(lines: &[&str], target: &str) -> bool {
+    lines
+        .iter()
+        .map_while(|s| s.strip_suffix(':'))
+        .any(|label| label == target)
+}
+
 // A branch around a single call or tail jump tests exactly the opposite
 // condition. No other edge may enter the skipped instruction.
 fn conditional(lines: &[&str]) -> Option<String> {
@@ -26,11 +33,7 @@ fn conditional(lines: &[&str]) -> Option<String> {
     {
         return None;
     }
-    lines[2..]
-        .iter()
-        .take_while(|s| s.ends_with(':'))
-        .any(|s| s.strip_suffix(':') == Some(dest))
-        .then(|| format!("    {op} {inverse},{target}"))
+    falls_through_to(&lines[2..], dest).then(|| format!("    {op} {inverse},{target}"))
 }
 
 pub(super) fn terminal(s: &str) -> bool {
@@ -103,6 +106,15 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
         if dead && line.trim() == "ret" {
             saved += 1;
             continue;
+        }
+        // Merging tails can leave several labels on the next instruction.
+        // Keep interprocedural tail edges explicit for stack accounting.
+        if let Some(("jr" | "jp", args)) = line.trim().split_once(' ') {
+            let dest = args.rsplit(',').next()?;
+            if dest.starts_with("__eb_label_") && falls_through_to(&raw[i + 1..], dest) {
+                saved += bytes(&Line::parse(line))?;
+                continue;
+            }
         }
         if let Some(replacement) = conditional(&raw[i..]) {
             let target = replacement.split_once(',')?.1;
@@ -230,6 +242,22 @@ mod tests {
             .unwrap()
             .contains("jr nz,"));
         assert!(optimize(&backward(127), &Profile::default()).is_none());
+    }
+    #[test]
+    fn remove_direct_jumps_across_label_aliases_only() {
+        let labels = "__eb_label_a:\n__eb_label_b:\n    ret\n";
+        for jump in ["jr ", "jp ", "jr nz,", "jp c,"] {
+            let body = wrap(&format!("    {jump}__eb_label_b\n{labels}"));
+            assert_eq!(optimize(&body, &Profile::default()).unwrap(), wrap(labels));
+        }
+        for keep in [
+            "djnz __eb_label_b",
+            "call __eb_label_b",
+            "jr __eb_label_b\n    inc b",
+        ] {
+            let body = wrap(&format!("    {keep}\n{labels}"));
+            assert!(optimize(&body, &Profile::default()).is_none());
+        }
     }
     #[test]
     fn skip_one_call_or_jump_inverts_only_a_single_entry_path() {
