@@ -414,6 +414,44 @@ fn repeated_value_definitions_keep_each_update_and_snapshot() {
 }
 
 #[test]
+fn word_steps_propagate_only_a_real_carry_or_borrow() {
+    let source = r#"
+        #include <stdint.h>
+        uint16_t cells[4];
+        volatile uint16_t device;
+        void forward(void) { cells[0] += 21u; }
+        void backward(void) { cells[0] -= 255u; }
+        void wide(void) { cells[0] += 257u; }
+        void signal(void) { device += 21u; }
+        void from_base(void) { cells[0] = (uint16_t)(cells + 3); }
+    "#;
+    let program = c99::compile(source, &[], &[], true).unwrap();
+    let mut native = Native::program(program);
+    for (name, op) in [("forward", "inc"), ("backward", "dec")] {
+        let body = native.body(name);
+        assert!(body.contains(&format!("{op} __eb_obj_cells+1")), "{body}");
+    }
+    for name in ["signal", "wide"] {
+        let body = native.body(name);
+        assert!(!body.contains("    inc "), "{body}");
+    }
+    let at = native.address("test_cells");
+    let read =
+        |native: &Native| u16::from_le_bytes([native.cpu.memory[at], native.cpu.memory[at + 1]]);
+    for value in 0..=u16::MAX {
+        native.cpu.memory[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        native.call("forward", &[], 0);
+        assert_eq!(read(&native), value.wrapping_add(21));
+        native.call("backward", &[], 0);
+        assert_eq!(read(&native), value.wrapping_sub(234));
+    }
+    let body = native.body("from_base");
+    assert!(!body.contains("    adc "), "{body}");
+    native.call("from_base", &[], 0);
+    assert_eq!(read(&native), at as u16 + 6);
+}
+
+#[test]
 fn addresses_outside_real_mutable_objects_are_not_rmw_targets() {
     // These deliberate out-of-object/read-only accesses are never executed.
     // They guard the backend's proof boundary for arbitrary direct IR/C input.

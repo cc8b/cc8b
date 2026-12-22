@@ -1084,6 +1084,11 @@ fn emit_selected(
                 }
             }
             finish::optimize(&code).unwrap_or(code)
+        } else if options.register_allocation {
+            // Inlining and register allocation shorten branches even in
+            // speed builds. Leave size-only placement and BRA substitutes
+            // to the outliner.
+            finish::simplify_jumps(&assembly).unwrap_or(assembly)
         } else {
             assembly
         }

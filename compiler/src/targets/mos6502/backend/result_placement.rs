@@ -111,7 +111,10 @@ impl Emitter<'_> {
             return false;
         };
         let width = usize::from(self.ty(dst).size);
-        if uses[dst] != 1
+        // A folded address already includes its displacement. Lowering
+        // its original ADD here would redo the linker's work at runtime.
+        if self.frame.known[dst].is_some()
+            || uses[dst] != 1
             || !matches!(width, 1 | 2 | 4)
             || self.ty(lhs).size != self.ty(dst).size
             || self.ty(rhs).size != self.ty(dst).size

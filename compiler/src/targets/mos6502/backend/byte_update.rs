@@ -24,50 +24,31 @@ impl Emitter<'_> {
         {
             return false;
         }
-        let (source, one, opcode) = match op {
-            Binary::Add if self.frame.known[*lhs] == Some(Known::Constant(1)) => {
+        let (source, step, opcode) = match op {
+            Binary::Add if matches!(self.frame.known[*lhs], Some(Known::Constant(_))) => {
                 (*rhs, *lhs, "inc")
             }
             Binary::Add => (*lhs, *rhs, "inc"),
             Binary::Sub => (*lhs, *rhs, "dec"),
             _ => return false,
         };
+        let Some(Known::Constant(amount @ 1..=255)) = self.frame.known[step] else {
+            return false;
+        };
         if usize::from(self.ty(source).size) != width
-            || usize::from(self.ty(one).size) != width
-            || (width != 1 && (self.ty(source).signed || self.ty(one).signed))
-            || self.frame.known[one] != Some(Known::Constant(1))
+            || usize::from(self.ty(step).size) != width
+            || (width != 1 && (self.ty(source).signed || self.ty(step).signed))
+            || (amount != 1 && width != 2)
         {
             return false;
         }
-        let Some(Known::Address(name, offset)) = &self.frame.known[*address] else {
+        let Some(storage) = self.placement_store(*address, width) else {
             return false;
         };
         // Known::Storage exists only for a nonvolatile load whose snapshot
         // remains unchanged through this store. Requiring the same exact
         // object/addend also excludes a saved postfix value and alias writes.
-        let storage = if *offset == 0 {
-            name.clone()
-        } else {
-            format!("{name}{offset:+}")
-        };
         if self.frame.known[source] != Some(Known::Storage(storage.clone())) {
-            return false;
-        }
-        let end = usize::try_from(*offset)
-            .ok()
-            .and_then(|offset| offset.checked_add(width));
-        let ordinary = end.is_some_and(|end| {
-            self.program.objects.iter().any(|object| {
-                !object.read_only
-                    && *name == global_symbol(self.program, &object.name)
-                    && end <= object.data.len()
-            }) || self.function.locals.iter().enumerate().any(|(id, local)| {
-                !local.volatile
-                    && *name == local_symbol(self.function, id)
-                    && end <= usize::from(local.size)
-            })
-        });
-        if !ordinary {
             return false;
         }
         // The arithmetic result has no observer except the immediately
@@ -76,6 +57,18 @@ impl Emitter<'_> {
         // memory-result ABI promises neither A nor flags across entries.
         if width == 1 {
             self.line(opcode, storage);
+        } else if amount != 1 {
+            // A byte stride changes the high byte of a word by at most
+            // one. STA preserves the carry or inverted borrow from A.
+            let add = *op == Binary::Add;
+            let done = self.fresh();
+            self.line(if add { "clc" } else { "sec" }, "");
+            self.line("lda", &storage);
+            self.line(if add { "adc" } else { "sbc" }, format!("#{amount}"));
+            self.line("sta", &storage);
+            self.line(if add { "bcc" } else { "bcs" }, &done);
+            self.line(opcode, format!("{storage}+1"));
+            self.label(&done);
         } else if opcode == "inc" {
             let done = self.fresh();
             for byte in 0..width {
