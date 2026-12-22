@@ -906,6 +906,53 @@ fn indirect_alu_preserves_operands_flags_and_ordered_reads() {
 }
 
 #[test]
+fn folded_distance_can_read_an_ordinary_global_before_the_indirect_operand() {
+    let opts = machine::MachineOptions {
+        address_retention: true,
+        spill_webs: true,
+        branch_fusion: true,
+        ordinary_loads: true,
+        global_sizes: BTreeMap::from([("__eb_obj_origin".into(), 1)]).into(),
+        ..options(true)
+    };
+    let slots = Slots::new();
+    let header = "__eb_obj_origin equ INPUT\nld ix,INPUT+3\n";
+    let body = "ld b,(ix-2)\nld a,(__eb_obj_origin)\nld c,b\ncp b\n\
+                jr nc,__eb_label_ordered\nld c,a\nld a,b\njr __eb_label_join\n\
+                __eb_label_ordered:\n__eb_label_join:\nsub c\nld (OUTPUT),a\nret\n";
+    let fold = |opts: &machine::MachineOptions| {
+        machine::finish_transfers(body, &slots, &BTreeSet::new(), opts).unwrap()
+    };
+    let code = fold(&opts);
+    assert!(
+        code.contains("sub (ix-2)") && code.contains("neg\n"),
+        "{code}"
+    );
+    let mut ordered = opts.clone();
+    ordered.ordinary_loads = false;
+    assert!(!fold(&ordered).contains("sub (ix-2)"));
+    let mut unknown = opts.clone();
+    unknown.global_sizes = Default::default();
+    assert!(!fold(&unknown).contains("sub (ix-2)"));
+
+    let fixture = Fixture::new();
+    let (mut raw, _) = fixture.assemble("distance-memory", &format!("{header}{body}"), &slots);
+    let (mut folded, _) = fixture.assemble("distance-folded", &format!("{header}{code}"), &slots);
+    for x in [0, 1, 127, 128, 254, 255] {
+        for y in 0..=255 {
+            for cpu in [&mut raw, &mut folded] {
+                run(cpu, 0x4000, &[x, y]);
+            }
+            // Both reads are ordinary. The new instruction selects the
+            // second address as the arithmetic operand.
+            raw.accesses.swap(0, 1);
+            equal(&raw, &folded);
+            assert_eq!(folded.memory[0x9010], x.abs_diff(y));
+        }
+    }
+}
+
+#[test]
 fn indirect_alu_rejects_exposed_loads_and_register_interference() {
     let slots = Slots::from([("saved".into(), (0x1000, 1))]);
     let opts = machine::MachineOptions {

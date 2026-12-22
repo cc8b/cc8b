@@ -282,9 +282,12 @@ fn bounded_fills_count_bytes_and_pages_without_destination_reads() {
         }
     "#;
     for (ty, limit, byte_loop) in [
+        ("uint8_t", 15u16, true),
+        ("uint8_t", 16, true),
         ("uint8_t", 255u16, true),
         ("uint16_t", 256, true),
         ("uint16_t", 257, false),
+        ("uint16_t", 512, false),
         ("uint16_t", 768, false),
     ] {
         let source = source.replace("uint16_t n", &format!("{ty} n"));
@@ -301,6 +304,11 @@ fn bounded_fills_count_bytes_and_pages_without_destination_reads() {
         let assembly = z80::backend::emit(&program).unwrap();
         assert!(assembly.contains("djnz "), "{assembly}");
         assert_eq!(
+            assembly.matches("ld (hl),c").count(),
+            if limit < 16 { 1 } else { 2 },
+            "{assembly}"
+        );
+        assert_eq!(
             !assembly.contains("dec de"),
             byte_loop,
             "{limit}: {assembly}"
@@ -313,6 +321,14 @@ fn bounded_fills_count_bytes_and_pages_without_destination_reads() {
             image.call("fill", &[count.into(), value.into()]);
             let expected = if count <= limit { count } else { 0 };
             assert_eq!(image.cpu.accesses.len(), usize::from(expected), "{count}");
+            if expected >= 128 {
+                // A pair of sequential stores takes 39 clocks including DJNZ.
+                // Allow setup, return, and the branch to the last odd byte.
+                assert!(
+                    image.cpu.cycles <= 20 * u64::from(expected) + 200,
+                    "{assembly}"
+                );
+            }
             for (i, access) in image.cpu.accesses.iter().enumerate() {
                 assert_eq!(
                     *access,

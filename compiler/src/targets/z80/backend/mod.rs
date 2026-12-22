@@ -3102,6 +3102,14 @@ impl Emitter<'_> {
     ) {
         let single_run = bounds.is_some_and(|n| n.fits_byte_counter());
         let check_zero = bounds.is_none_or(|n| n.min == 0);
+        // One fewer DJNZ per pair saves 13 clocks. Keep short fills
+        // compact and avoid the shift and extra branch on their hot path.
+        let paired = bounds.is_some_and(|n| n.max >= 16);
+        let outer = if paired {
+            bounds.is_none_or(|n| n.max > 512)
+        } else {
+            !single_run
+        };
         let done = self.fresh();
         let repeat = self.fresh();
         self.load_a(value, 0);
@@ -3114,6 +3122,12 @@ impl Emitter<'_> {
                 self.line("or", "a");
                 self.line("jp", format!("z,{done}"));
             }
+            if paired {
+                // A zero low byte for a proven count of 256 becomes 255.
+                self.line("dec", "b");
+                self.line("srl", "b");
+                self.line("inc", "b");
+            }
         } else {
             self.load_pair(count, "de");
             if check_zero {
@@ -3121,19 +3135,36 @@ impl Emitter<'_> {
                 self.line("or", "e");
                 self.line("jp", format!("z,{done}"));
             }
-            // Split n > 0 into 1 + high(n - 1) runs. The first writes
-            // 1 + low(n - 1) bytes. Subsequent runs begin at B=0.
+            // The low byte counts iterations in the first run. Subsequent
+            // runs begin at B=0 and execute exactly 256 iterations.
             self.line("dec", "de");
+            if paired {
+                self.line("srl", "d");
+                self.line("rr", "e");
+            }
             self.line("ld", "b,e");
             self.line("inc", "b");
-            self.line("inc", "d");
+            if outer {
+                self.line("inc", "d");
+            }
+        }
+        // floor((n - 1) / 2) + 1 iterations. Carry holds bit zero of
+        // n - 1 across INC, so an odd count skips the first store.
+        let last = self.fresh();
+        if paired {
+            self.line("jp", format!("nc,{last}"));
         }
         // Never read back the destination, even for a full page.
         self.label(&repeat);
+        if paired {
+            self.line("ld", "(hl),c");
+            self.line("inc", "hl");
+            self.label(&last);
+        }
         self.line("ld", "(hl),c");
         self.line("inc", "hl");
         self.line("djnz", &repeat);
-        if !single_run {
+        if outer {
             self.line("dec", "d");
             self.line("jp", format!("nz,{repeat}"));
         }

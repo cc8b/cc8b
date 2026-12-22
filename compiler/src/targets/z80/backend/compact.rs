@@ -722,6 +722,7 @@ fn indirect_alu(
     lines: &[Line],
     live: &[CombineLive],
     slots: &Slots<'_>,
+    ordinary_loads: bool,
 ) -> Option<(usize, Vec<Line>)> {
     let (tmp @ ("b" | "c" | "d" | "e"), src) = ld(lines.first()?)? else {
         return None;
@@ -733,7 +734,14 @@ fn indirect_alu(
     if let Some(("a", input)) = ld(lines.get(at)?) {
         let private = slots.retain_private
             && slot_access(&lines[at], slots).is_some_and(|a| !slots.pinned(a.at, a.width));
-        if !(private || (reg8(input).is_some() && input != tmp) || number(input).is_some()) {
+        // This exchanges the order of two reads. A named byte of a
+        // declared object is eligible only in a nonvolatile function.
+        let global = ordinary_loads && slots.global_access(&lines[at]);
+        if !(private
+            || global
+            || (reg8(input).is_some() && input != tmp)
+            || number(input).is_some())
+        {
             return None;
         }
         at += 1;
@@ -1380,7 +1388,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
             .or_else(|| indirect_pair(rest, state))
             .or_else(|| memory_inc_dec(rest, state))
             .or_else(|| post_inc_test(rest, state))
-            .or_else(|| indirect_alu(rest, state, slots))
+            .or_else(|| indirect_alu(rest, state, slots, options.ordinary_loads))
             .or_else(|| shuffled_alu(rest, state))
             .or_else(|| conditional_return(rest, state))
             .or_else(|| constant_diamond(rest, state))

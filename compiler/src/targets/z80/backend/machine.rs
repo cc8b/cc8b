@@ -2805,6 +2805,18 @@ pub(super) fn finish_transfers(
     let lines = strided.as_deref().unwrap_or(lines);
     let walked = walk::apply(lines, values, pinned, options);
     let lines = walked.as_deref().unwrap_or(lines);
+    // Splitting a loop or folding a distance can leave an unused scratch
+    // register and expose a direct ALU operand. Recheck before pairing any
+    // private byte slots, while their original widths are still available.
+    let cleanup = (options.spill_webs
+        && (scan.is_some() || distances.is_some() || walked.is_some()))
+    .then(|| {
+        let slots = Slots::with_options(values, pinned, lines, options);
+        let live = eliminate_register_writes(lines, &slots, options);
+        compact::apply(&live, &slots, options)
+    })
+    .filter(|patch| patch.len() < lines.len() && relative_ranges_valid(patch));
+    let lines = cleanup.as_deref().unwrap_or(lines);
     let paired = compact::pair_transfers(lines, values, pinned, options);
     let updated = if options.memory_updates {
         update::reuse_addresses(paired.as_deref().unwrap_or(lines), values, pinned, options)
@@ -2813,6 +2825,7 @@ pub(super) fn finish_transfers(
     };
     let folded = updated
         .or(paired)
+        .or(cleanup)
         .or(walked)
         .or(strided)
         .or(indexed)
