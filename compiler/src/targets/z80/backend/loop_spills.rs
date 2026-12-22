@@ -156,6 +156,31 @@ impl Scan<'_> {
             .then_some(name)
     }
 
+    /// Short-circuit guards can share a 'continue' block with the active
+    /// path. Only the guard can skip the reloads. Follow its empty forward
+    /// blocks to the actual latch, leaving all other predecessors intact.
+    fn latch(&self, target: &str, guard: usize) -> Option<usize> {
+        let mut at = *self.labels.get(target)?;
+        if at <= guard {
+            return None;
+        }
+        loop {
+            let next = self.lines.get(at + 1)?;
+            if matches!(next, Line::Label(_)) {
+                at += 1;
+                continue;
+            }
+            let Some([label]) = jump(next) else {
+                return Some(at);
+            };
+            let to = *self.labels.get(label.as_str())?;
+            if to <= at {
+                return None;
+            }
+            at = to;
+        }
+    }
+
     /// Count only branches from the guard and its body. A second entry,
     /// including a label used as data, could bring in an unbiased index.
     /// No side exit may expose the changed slot or pass flags to an
@@ -320,10 +345,7 @@ impl Scan<'_> {
             return None;
         };
         let done = *self.labels.get(done.as_str())?;
-        let latch = *self.labels.get(restore.as_str())?;
-        if latch <= head + 6 {
-            return None;
-        }
+        let latch = self.latch(restore, head + 6)?;
         // A preceding pass may already carry the cursor through the body
         // in HL. In that case only the index needs a shorter live range.
         let restore_label = &self.lines[latch];
@@ -459,13 +481,12 @@ impl Scan<'_> {
         let [when, restore] = jump(skip)? else {
             return None;
         };
-        let latch = *self.labels.get(restore.as_str())?;
+        let latch = self.latch(restore, head + 9)?;
         let [restore_label, reload_index, count, store, back] = self.lines.get(latch..latch + 5)?
         else {
             return None;
         };
-        if latch <= head + 9
-            || operands(count, "inc")? != ["a"]
+        if operands(count, "inc")? != ["a"]
             || store != save_index
             || jump(back)? != [header.as_str()]
         {

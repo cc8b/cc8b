@@ -593,6 +593,52 @@ fn guarded_walk_keeps_cursor_and_count_live_only_on_the_skip_edge() {
 }
 
 #[test]
+fn only_the_skip_edge_bypasses_a_shared_continue_block() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    let mut abi = walk_options();
+    abi.return_registers.insert("a".into());
+    for (name, source, target) in [
+        ("pre", PRE_INCREMENT, "__eb_label_latch"),
+        ("post", WALK, "__eb_label_next"),
+    ] {
+        let block = |jump: &str| {
+            source.replace(
+                &format!("{target}:"),
+                &format!("{target}:\n    {jump}\n__eb_label_alias:\n__eb_label_restore:"),
+            )
+        };
+        let optimize = |src: &str| machine::finish_transfers(src, &storage, &BTreeSet::new(), &abi);
+        for other in [
+            "jr z,__eb_label_restore",
+            "ld (OUTPUT),a\n    jr __eb_label_restore",
+            &format!("jr {target}"),
+        ] {
+            assert!(optimize(&block(other)).is_none(), "{name}: {other}");
+        }
+        let original = block("jp __eb_label_alias");
+        let code = optimize(&original).unwrap();
+        assert!(code.contains("_advance"), "{code}");
+        let (mut raw, old) =
+            fixture.assemble(&format!("skip-{name}"), &(original + HELPER), &storage);
+        let (mut opt, new) = fixture.assemble(&format!("moved-{name}"), &(code + HELPER), &storage);
+        assert!(new < old);
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, record) in input.chunks_exact_mut(3).enumerate() {
+                record[0] = u8::from(mask & (1 << i) != 0);
+                record[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert_eq!(opt.a, raw.a);
+            assert!(opt.cycles < raw.cycles, "{name}, mask {mask}");
+        }
+    }
+}
+
+#[test]
 fn a_preserved_byte_does_not_displace_the_cursor_on_skipped_records() {
     let fixture = Fixture::new();
     let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
