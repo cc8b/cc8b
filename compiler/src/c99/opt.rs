@@ -5,6 +5,9 @@ use super::ir::*;
 use super::verify::{destination, escaped_values, reachable_indices, successors, uses, verify};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[path = "field_args.rs"]
+mod field_args;
+pub(crate) use field_args::deferred_fields;
 #[path = "inline.rs"]
 mod inline;
 #[path = "loops.rs"]

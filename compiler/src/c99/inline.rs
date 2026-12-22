@@ -3,10 +3,10 @@
 //! are C value snapshots, not aliases for expressions in the caller.
 use super::*;
 
-const MAX_BODY: usize = 24;
-const MAX_LOCAL_BYTES: usize = 32;
-const MAX_FUNCTION_GROWTH: usize = 128;
-const MAX_PROGRAM_GROWTH: usize = 2048;
+pub(super) const MAX_BODY: usize = 24;
+pub(super) const MAX_LOCAL_BYTES: usize = 32;
+pub(super) const MAX_FUNCTION_GROWTH: usize = 128;
+pub(super) const MAX_PROGRAM_GROWTH: usize = 2048;
 
 fn candidate(function: &Function) -> bool {
     let Some((Inst::Return(_), body)) = function.instructions.split_last() else {
@@ -208,9 +208,7 @@ fn specialize(f: &Function, args: &[ValueId], constants: &[Option<u32>]) -> Opti
     (candidate(&leaf) && cheap_to_duplicate(&leaf)).then_some(leaf)
 }
 
-/// One deterministic round. The caller runs simplification before another
-/// round, so newly exposed constants and copies affect the next decision.
-pub(super) fn inline(program: &mut Program) -> bool {
+pub(super) fn call_counts(program: &Program) -> HashMap<&str, usize> {
     let mut calls = HashMap::<&str, usize>::new();
     for function in &program.functions {
         for inst in &function.instructions {
@@ -219,6 +217,13 @@ pub(super) fn inline(program: &mut Program) -> bool {
             }
         }
     }
+    calls
+}
+
+/// One deterministic round. The caller runs simplification before another
+/// round, so newly exposed constants and copies affect the next decision.
+pub(super) fn inline(program: &mut Program) -> bool {
+    let calls = call_counts(program);
     let candidates: HashMap<_, _> = program
         .functions
         .iter()

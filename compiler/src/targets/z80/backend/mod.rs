@@ -178,7 +178,58 @@ fn select_program(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    cache: TrialCache,
+    mut cache: TrialCache,
+) -> Result<NativeOutput, String> {
+    let candidate = if options.register_abi && options.branch_fusion && options.address_retention {
+        crate::c99::opt::deferred_fields(program, &mut cache.proofs, profile)
+    } else {
+        None
+    };
+    let Some(candidate) = candidate else {
+        return select_image(program, options, profile, &mut cache);
+    };
+    let Ok(trial) = select_image(&candidate.program, options, profile, &mut cache) else {
+        return select_image(program, options, profile, &mut cache);
+    };
+    if cache
+        .rom
+        .as_ref()
+        .is_some_and(|rom| trial.ram_bytes > rom.ram.len())
+    {
+        return select_image(program, options, profile, &mut cache);
+    }
+    if !options.outline {
+        return Ok(trial);
+    }
+
+    // Price both linked images. A new call graph can change spill placement
+    // or sharing in other functions. Charge at most one extra body per hot
+    // shared predicate. A single-use specialization has no growth allowance.
+    let baseline = select_image(program, options, profile, &mut cache)?;
+    let allowance = baseline
+        .function_code_sizes()
+        .map(|sizes| {
+            candidate
+                .duplicated
+                .iter()
+                .filter_map(|name| sizes.get(name))
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    if matches!((trial.image_cost(&candidate.program), baseline.image_cost(program)),
+        (Some((bytes, ram)), Some((old, old_ram))) if bytes <= old + allowance && ram <= old_ram)
+    {
+        Ok(trial)
+    } else {
+        Ok(baseline)
+    }
+}
+
+fn select_image(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
     let mut output = select_layout(program, options, profile, cache)?;
     if options.block_search && options.address_retention && options.instruction_combine {
@@ -219,12 +270,12 @@ fn select_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    mut cache: TrialCache,
+    cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
-    let mut selected = select_dispatch(program, options, &mut cache)?;
+    let mut selected = select_dispatch(program, options, cache)?;
     let loop_trial =
         if options.cfg_registers && options.private_locals && options.register_arithmetic {
-            selected.with_loops(&mut cache)?
+            selected.with_loops(cache)?
         } else {
             None
         };
@@ -232,7 +283,7 @@ fn select_layout(
         if let Some(trial) = loop_trial {
             selected = selected.prefer(trial);
         }
-        return Ok(selected.forwarded(&mut cache).unwrap_or(selected).output);
+        return Ok(selected.forwarded(cache).unwrap_or(selected).output);
     }
 
     let mut best = selected.output.clone().outlined(profile);
@@ -248,9 +299,9 @@ fn select_layout(
     if options.cfg_registers {
         let mut inline_base = program.clone();
         if let Some(shared) = crate::c99::merge::candidate(program, profile) {
-            if let Ok(mut trial) = select_dispatch(&shared, options, &mut cache) {
+            if let Ok(mut trial) = select_dispatch(&shared, options, cache) {
                 if options.private_locals && options.register_arithmetic {
-                    if let Ok(Some(lt)) = trial.with_loops(&mut cache) {
+                    if let Ok(Some(lt)) = trial.with_loops(cache) {
                         let lt_img = lt.output.clone().outlined(profile);
                         let tr_img = trial.output.clone().outlined(profile);
                         if matches!((lt_img.image_cost(&lt.program), tr_img.image_cost(&shared)),
@@ -273,10 +324,10 @@ fn select_layout(
             }
         }
         if options.private_locals {
-            if let Ok(Some(inlined)) = inline::optimize(&inline_base, options, &mut cache) {
-                if let Ok(mut trial) = select_dispatch(&inlined.program, options, &mut cache) {
+            if let Ok(Some(inlined)) = inline::optimize(&inline_base, options, cache) {
+                if let Ok(mut trial) = select_dispatch(&inlined.program, options, cache) {
                     if options.register_arithmetic {
-                        if let Ok(Some(lt)) = trial.with_loops(&mut cache) {
+                        if let Ok(Some(lt)) = trial.with_loops(cache) {
                             let lt_img = lt.output.clone().outlined(profile);
                             let tr_img = trial.output.clone().outlined(profile);
                             if matches!((lt_img.image_cost(&lt.program), tr_img.image_cost(&trial.program)),
@@ -301,7 +352,7 @@ fn select_layout(
 
     // Removing even a single instruction can break a sequence shared by
     // many callers. Price both outlined images with the same profile.
-    if let Some(trial) = selected.forwarded(&mut cache) {
+    if let Some(trial) = selected.forwarded(cache) {
         let image = trial.output.clone().outlined(profile);
         if matches!((image.image_cost(&selected.program), best.image_cost(&selected.program)),
             (Some((new, ram)), Some((old, old_ram))) if new < old && ram <= old_ram)
@@ -313,7 +364,7 @@ fn select_layout(
 
     // Only retry the winning IR and ABI. Frame addresses participate in
     // instruction selection, so changing equates after emission is unsafe.
-    if let Some(trial) = selected.share_frames(&mut cache) {
+    if let Some(trial) = selected.share_frames(cache) {
         let image = trial.outlined(profile);
         if matches!((image.image_cost(&selected.program), best.image_cost(&selected.program)),
             (Some((new, ram)), Some((old, old_ram))) if new < old && ram <= old_ram)

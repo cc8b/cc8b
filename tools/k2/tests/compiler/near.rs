@@ -535,3 +535,26 @@ fn shifted_bytes_preserve_all_volatile_reads_full_results_and_sign_bits() {
         }
     }
 }
+
+#[path = "../../../../compiler/tests/support/field_args.rs"]
+mod field_args;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn short_circuit_arguments_read_each_required_field_once() {
+    let mut image = Image::compile_source("-O1", &["read_packet"], field_args::SOURCE);
+    let clocks = field_args::exercise(|index, data, reads, result| {
+        check_indirect_call(
+            &mut image,
+            "read_packet",
+            "packets",
+            index,
+            data,
+            reads,
+            result,
+        )
+    });
+    println!("65816 short circuit {} bytes {clocks:?}", image.code.len());
+    assert!(image.code.len() < 83);
+    field_args::check_cost(clocks, [87_046, 63_715, 34_462]);
+}

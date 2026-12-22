@@ -879,10 +879,37 @@ pub(in crate::targets) fn emit_layout(
     cpu: MosCpu,
 ) -> Result<Layout, String> {
     let mut proofs = ProofCache::default();
+    if options.register_allocation {
+        if let Some(candidate) = crate::c99::opt::deferred_fields(program, &mut proofs, profile) {
+            if let Ok(trial) =
+                emit_variants(&candidate.program, options, profile, flat, cpu, &mut proofs)
+            {
+                // Speed builds can trade bytes for fewer reads. Size builds
+                // and zero-page spills still require a smaller linked image.
+                if !options.outline && trial.frame_spill.is_none() {
+                    return Ok(trial);
+                }
+                let mut best = emit_variants(program, options, profile, flat, cpu, &mut proofs)?;
+                best.consider(trial);
+                return Ok(best);
+            }
+        }
+    }
+    emit_variants(program, options, profile, flat, cpu, &mut proofs)
+}
+
+fn emit_variants(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    flat: bool,
+    cpu: MosCpu,
+    proofs: &mut ProofCache,
+) -> Result<Layout, String> {
     // Forwarding and stride selection preserve the call graph and all
     // argument values. Merging bodies needs fresh parameter windows.
     let windows = if options.register_allocation {
-        global_writes::ProgramBounds::analyze(program, &mut proofs)
+        global_writes::ProgramBounds::analyze(program, proofs)
     } else {
         global_writes::ProgramBounds::default()
     };
@@ -906,7 +933,7 @@ pub(in crate::targets) fn emit_layout(
         costs.clone_from(&trial.body_bytes);
         best.consider(trial);
     }
-    if let Some(mut walks) = stride::candidate(program, &mut proofs) {
+    if let Some(mut walks) = stride::candidate(program, proofs) {
         if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
             // Forwarding can remove a pointer slot that is cheaper than
             // multiplying, or remove many more snapshots than a walk saves.
@@ -930,7 +957,7 @@ pub(in crate::targets) fn emit_layout(
             if let Ok(trial) = select(
                 &shared,
                 &empty,
-                &global_writes::ProgramBounds::analyze(&shared, &mut proofs),
+                &global_writes::ProgramBounds::analyze(&shared, proofs),
             ) {
                 best.consider(trial);
             }

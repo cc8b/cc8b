@@ -986,3 +986,36 @@ fn indirect_index_updates_bytes_and_words_in_both_frame_layouts() {
         );
     }
 }
+
+#[path = "support/field_args.rs"]
+mod field_args;
+
+#[test]
+fn short_circuit_arguments_read_each_required_field_once() {
+    let p = c99::compile(field_args::SOURCE, &[], &["read_packet".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = field_args::exercise(|index, data, reads, result| {
+            check_indirect_call(
+                &mut image,
+                "read_packet",
+                "packets",
+                index,
+                data,
+                reads,
+                result,
+            )
+        });
+        println!(
+            "6502 short circuit flat {flat} {} bytes {clocks:?}",
+            image.code
+        );
+        if flat {
+            assert!(image.code < 83);
+            field_args::check_cost(clocks, [87_046, 63_715, 34_462]);
+        } else {
+            assert!(image.code < 112);
+            field_args::check_cost(clocks, [108_410, 79_255, 42_877]);
+        }
+    }
+}

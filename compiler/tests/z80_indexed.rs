@@ -999,3 +999,33 @@ fn record_walks_preserve_every_element_across_early_exits_and_continues() {
         );
     }
 }
+
+#[path = "support/field_args.rs"]
+mod field_args;
+
+#[test]
+fn short_circuit_arguments_read_each_required_field_once() {
+    let p = c99::compile(field_args::SOURCE, &[], &["read_packet".into()], true).unwrap();
+    let mut image = Native::program(&p, Default::default());
+    let base = image.labels["packets"];
+    image.cpu.trace(base, 512);
+    let clocks = field_args::exercise(|index, data, reads, result| {
+        image.region("packets", data.len()).copy_from_slice(data);
+        assert_eq!(
+            image.call("read_packet", &[index.into()]),
+            u32::from(result)
+        );
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|&(_, addr, value)| Access::Read {
+                address: base + addr,
+                value,
+            })
+            .collect();
+        assert_eq!(image.cpu.accesses, expected);
+        image.cpu.cycles
+    });
+    println!("Z80 short circuit {} bytes {clocks:?}", image.code);
+    assert!(image.code < 47);
+    field_args::check_cost(clocks, [155_652, 116_550, 61_455]);
+}
