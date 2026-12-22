@@ -355,18 +355,12 @@ fn filenames_are_json_escaped_and_assembler_arguments_are_literal() {
     assert_eq!(fs::read(output).unwrap().len(), 7);
 }
 
-fn execute_restarts(plan: &eightbit_c::z80::backend::RestartLayout) -> z80_support::Cpu {
-    use std::fmt::Write;
+fn assemble_board(program: &str) -> z80_support::Cpu {
     use std::process::Command;
 
     let fixture = Fixture::new();
     let source = fixture.0.join("board.asm");
     let binary = fixture.output();
-    let mut program = String::from("    org 0\n");
-    for (address, body) in &plan.vectors {
-        write!(program, "    defs {address}-$,0\n{body}").unwrap();
-    }
-    write!(program, "    defs $40-$,0\n{}", plan.module).unwrap();
     fs::write(&source, program).unwrap();
     let result = Command::new(std::env::var_os("CC8B_PASMO").unwrap_or_else(|| "pasmo".into()))
         .arg("--bin")
@@ -380,7 +374,18 @@ fn execute_restarts(plan: &eightbit_c::z80::backend::RestartLayout) -> z80_suppo
         String::from_utf8_lossy(&result.stderr)
     );
     let image = fs::read(binary).unwrap();
-    let mut cpu = z80_support::Cpu::new(&image, 0);
+    z80_support::Cpu::new(&image, 0)
+}
+
+fn execute_restarts(plan: &eightbit_c::z80::backend::RestartLayout) -> z80_support::Cpu {
+    use std::fmt::Write;
+
+    let mut program = String::from("    org 0\n");
+    for (address, body) in &plan.vectors {
+        write!(program, "    defs {address}-$,0\n{body}").unwrap();
+    }
+    write!(program, "    defs $40-$,0\n{}", plan.module).unwrap();
+    let mut cpu = assemble_board(&program);
     cpu.call(0x40).unwrap();
     cpu
 }
@@ -695,6 +700,75 @@ fn fixed_window_read_cancels_only_the_matching_origin() {
     );
     let relocated = emit(0x8400);
     assert!(relocated.contains("add hl,"), "{relocated}");
+}
+
+#[test]
+fn page_offset_requires_a_proven_bound_at_the_final_ram_address() {
+    use eightbit_c::c99;
+    use eightbit_c::z80::backend::{emit_rom_module, emit_with_layout, EmitOptions, RomLayout};
+    use z80_support::Access;
+
+    let program = c99::compile(
+        "#include <stdint.h>\nuint8_t table[64];
+         uint8_t fetch(uint8_t i) { return table[(i & 31u) * 2u]; }",
+        &[],
+        &["fetch".into()],
+        true,
+    )
+    .unwrap();
+    let flat = emit_with_layout(&program, EmitOptions::default())
+        .unwrap()
+        .assembly;
+    assert!(
+        flat.contains("ld h,2") && !flat.contains("add hl,"),
+        "{flat}"
+    );
+
+    // Offset 62 reaches exactly the last byte of one page at $80c1.
+    // Moving the same object by one byte makes a low-byte add unsafe.
+    for (base, pinned, fits) in [
+        (0x80c1u16, true, true),
+        (0x80c2, true, false),
+        (0x8100, false, true),
+    ] {
+        let layout = if pinned {
+            RomLayout {
+                ram: 0x9000..0x9100,
+                fixed_bss: BTreeMap::from([("table".into(), base..base + 64)]),
+            }
+        } else {
+            RomLayout {
+                ram: base..base + 256,
+                fixed_bss: BTreeMap::new(),
+            }
+        };
+        let assembly = emit_rom_module(
+            &program,
+            EmitOptions::default(),
+            &Default::default(),
+            layout,
+        )
+        .unwrap()
+        .assembly;
+        assert_eq!(!assembly.contains("add hl,"), fits, "{assembly}");
+        let mut cpu = assemble_board(&format!(
+            "    org 0\n    ld a,($9300)\n    ld (__eb_arg_fetch_0),a\n    call __eb_fn_fetch\n    ld a,(__eb_result_fetch)\n    ret\n{assembly}"
+        ));
+        cpu.allow_memory(0x8000, 0x1400);
+        cpu.trace(base, 64);
+        for i in 0..64 {
+            cpu.memory[usize::from(base) + i] = (i as u8) ^ 0x5a;
+        }
+        for i in 0..=u8::MAX {
+            cpu.memory[0x9300] = i;
+            cpu.call(0).unwrap();
+            let offset = (i & 31) * 2;
+            let address = base + u16::from(offset);
+            let value = offset ^ 0x5a;
+            assert_eq!(cpu.accesses, [Access::Read { address, value }]);
+            assert_eq!(cpu.a, value);
+        }
+    }
 }
 
 #[test]

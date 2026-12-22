@@ -1460,30 +1460,33 @@ fn write_proof(
     // Non-recursive functions with strictly direct, unescaped local slots
     // retain local-slot bounds across Call/Fill because write_proof rejects
     // any function with an unsafe call or unbounded store/fill.
-    let bounds: Vec<_> = program
+    let mut bounds_for = |f: &Function, isolated: bool| {
+        let bucket = bounds_cache.entry(f.name.clone()).or_default();
+        if let Some((_, cached)) = bucket
+            .iter()
+            .find(|((prev, prev_iso), _)| *prev_iso == isolated && prev == f)
+        {
+            return cached.clone();
+        }
+        let computed = if isolated {
+            crate::c99::range::unsigned_bounds_with_isolated_locals(f, program)
+        } else {
+            crate::c99::range::unsigned_bounds(f, program)
+        }
+        .unwrap_or_default();
+        if bucket.len() >= 8 {
+            bucket.remove(0);
+        }
+        bucket.push(((f.clone(), isolated), computed.clone()));
+        computed
+    };
+    let mut bounds: Vec<_> = program
         .functions
         .iter()
         .map(|f| {
             let (defs, esc) = metadata(f);
             let isolated = is_non_recursive(&f.name) && bounded_local_accesses(f, &defs, &esc);
-            let bucket = bounds_cache.entry(f.name.clone()).or_default();
-            if let Some((_, cached)) = bucket
-                .iter()
-                .find(|((prev, prev_iso), _)| *prev_iso == isolated && prev == f)
-            {
-                return cached.clone();
-            }
-            let computed = if isolated {
-                crate::c99::range::unsigned_bounds_with_isolated_locals(f, program)
-            } else {
-                crate::c99::range::unsigned_bounds(f, program)
-            }
-            .unwrap_or_default();
-            if bucket.len() >= 8 {
-                bucket.remove(0);
-            }
-            bucket.push(((f.clone(), isolated), computed.clone()));
-            computed
+            bounds_for(f, isolated)
         })
         .collect();
     let walks: Vec<_> = program
@@ -1578,11 +1581,33 @@ fn write_proof(
             }
         }
         if next == safe {
+            // Local bounds may survive a call or fill only under the same
+            // write proof that just converged. Never export the optimistic
+            // local facts for a function rejected during that proof.
+            let operand_maxima = program
+                .functions
+                .iter()
+                .zip(bounds)
+                .filter(|(f, _)| safe.contains(&f.name))
+                .map(|(f, b)| (f.name.clone(), b.operands))
+                .collect();
             return Proof {
                 parameters: facts,
                 bounded: safe,
-                loads,
+                selection: SelectionFacts {
+                    loads,
+                    operand_maxima,
+                },
             };
+        }
+        // Rejected functions still contribute arguments to private
+        // callees in the next round. Their local bounds cannot survive
+        // an unproved call or fill. Reanalyze once, including backedges,
+        // before using *any* of their outgoing arguments again.
+        for (f, facts) in program.functions.iter().zip(&mut bounds) {
+            if safe.contains(&f.name) && !next.contains(&f.name) {
+                *facts = bounds_for(f, false);
+            }
         }
         safe = next;
     }
@@ -1591,7 +1616,14 @@ fn write_proof(
 struct Proof {
     parameters: Vec<Vec<Fact>>,
     bounded: BTreeSet<String>,
-    loads: BTreeMap<String, BTreeSet<usize>>,
+    selection: SelectionFacts,
+}
+
+/// Keep range and memory proofs attached to the exact program being
+/// lowered. A mutable value ID can have different bounds at each use.
+pub(super) struct SelectionFacts {
+    pub loads: BTreeMap<String, BTreeSet<usize>>,
+    pub operand_maxima: BTreeMap<String, Vec<[Option<u32>; 2]>>,
 }
 
 fn prove(
@@ -1697,15 +1729,15 @@ impl ProofCache {
         &mut self,
         program: &Program,
     ) -> &BTreeMap<String, BTreeSet<usize>> {
-        &self.get(program).loads
+        &self.get(program).selection.loads
     }
 
-    pub(super) fn bounded_loads_with_rom(
+    pub(super) fn selection_facts(
         &mut self,
         program: &Program,
         rom_ram: Option<&[std::ops::Range<u16>]>,
-    ) -> &BTreeMap<String, BTreeSet<usize>> {
-        &self.get_with_rom(program, rom_ram).loads
+    ) -> &SelectionFacts {
+        &self.get_with_rom(program, rom_ram).selection
     }
 }
 
@@ -2036,6 +2068,38 @@ mod tests {
     }
 
     #[test]
+    fn rejected_callers_cannot_forward_bounds_across_an_unknown_write() {
+        for (body, expected) in [
+            ("if (i >= 8u) return; fill(p);", false),
+            ("if (i >= 8u) return; fill(out);", true),
+            ("fill(p); if (i >= 8u) return;", true),
+        ] {
+            let src = format!(
+                "#include <stdint.h>\nuint8_t out[8];
+                 void fill(uint8_t *p) {{
+                     uint8_t j;
+                     for (j=0; j<2u; ++j) p[j]=9u;
+                 }}
+                 static void publish(uint8_t i) {{ out[i]=1u; }}
+                 void entry(uint8_t *p, uint8_t i) {{ {body} publish(i); }}"
+            );
+            let p = crate::c99::compile(&src, &[], &["entry".into()], true).unwrap();
+            let entry = p.functions.iter().find(|f| f.name == "entry").unwrap();
+            for name in ["fill", "publish"] {
+                assert!(entry
+                    .instructions
+                    .iter()
+                    .any(|i| matches!(i, Inst::Call { function, .. } if function == name)));
+            }
+            assert_eq!(
+                ProofCache::default().bounded_writes(&p).contains("publish"),
+                expected,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_guard_on_the_actual_word_index_can_bound_an_access() {
         for (body, expected) in [
             ("if (i < 512u) out[i] = 1u;", true),
@@ -2209,6 +2273,14 @@ mod tests {
                 cache.bounded_writes(&program).contains("entry"),
                 expected,
                 "source{source:?},scale{scale},extent{extent}"
+            );
+            assert_eq!(
+                cache
+                    .selection_facts(&program, None)
+                    .operand_maxima
+                    .contains_key("entry"),
+                expected,
+                "unbounded writes cannot justify preserving local offsets"
             );
         }
         for mode in 0..4 {
