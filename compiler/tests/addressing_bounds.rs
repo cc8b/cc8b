@@ -787,3 +787,46 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
         );
     }
 }
+
+#[path = "support/parameter_copy.rs"]
+mod parameter_copy;
+
+#[test]
+fn forward_copy_preserves_overlap_in_zero_page_and_main_ram_frames() {
+    let p = c99::compile(parameter_copy::SOURCE, &[], &["move_bytes".into()], true).unwrap();
+    for flat in [false, true] {
+        let mut image = if flat {
+            let assembly = c99::backend::emit_flat_with_profile(
+                &p,
+                EmitOptions::default(),
+                &Default::default(),
+            )
+            .unwrap();
+            Native::link(&p, assembly, "")
+        } else {
+            Native::new(&p, "")
+        };
+        let base = image.symbols["stream"];
+        image.cpu.trace_user_memory(true);
+        let clocks = parameter_copy::exercise(|start, data, expected| {
+            image.cpu.memory[base as usize..][..data.len()].copy_from_slice(data);
+            assert_eq!(image.call("move_bytes", "move_bytes", &[start.into()]), 48);
+            let accesses = image.cpu.memory_accesses().iter().filter_map(|&op| {
+                let (kind, address, value) = match op {
+                    MemoryAccess::Read { address, value } => ('R', address, value),
+                    MemoryAccess::Write { address, value } => ('W', address, value),
+                };
+                (base..base + 512)
+                    .contains(&address)
+                    .then(|| (kind, address - base, value))
+            });
+            assert!(accesses.eq(expected.iter().copied()), "start {start}");
+            image.cpu.last_cycles()
+        });
+        assert!(image.code <= if flat { 47 } else { 67 } && clocks < 240_000);
+        println!(
+            "NMOS forward copy, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+    }
+}

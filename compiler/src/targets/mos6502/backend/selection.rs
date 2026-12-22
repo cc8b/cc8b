@@ -15,8 +15,10 @@ pub(super) struct Candidate {
 
 #[derive(Clone, Copy)]
 pub(super) enum Variant<'a> {
-    Linear,
-    Tables,
+    Standard {
+        tables: bool,
+        transfers: &'a crate::c99::byte_loop::Plans<'a>,
+    },
     Cursor(&'a crate::c99::cursor::Plan),
 }
 
@@ -27,17 +29,14 @@ pub(super) fn choose(
     writes: &[bool],
     call_inputs: &BTreeMap<String, crate::machine::StateSet>,
     options: EmitOptions,
+    transfers: &crate::c99::byte_loop::Plans<'_>,
 ) -> Result<Candidate, String> {
     let lower =
         |layout: &Frame, variant| emit(program, f, layout, writes, call_inputs, options, variant);
-    let variant = if options.switch_tables {
-        Variant::Tables
-    } else {
-        Variant::Linear
-    };
-    let mut best = lower(frame, variant)?;
+    let standard = |tables| lower(frame, Variant::Standard { tables, transfers });
+    let mut best = standard(options.switch_tables)?;
     if !best.switches.tables.is_empty() {
-        let linear = lower(frame, Variant::Linear)?;
+        let linear = standard(false)?;
         // Equality dispatch introduces no arithmetic helpers. An unfamiliar
         // difference is not a size proof.
         if best.helpers != linear.helpers || !best.smaller_than(&linear) {

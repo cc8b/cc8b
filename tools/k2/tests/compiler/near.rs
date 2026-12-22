@@ -330,3 +330,33 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
         );
     }
 }
+
+#[path = "../../../../compiler/tests/support/parameter_copy.rs"]
+mod parameter_copy;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn forward_copy_preserves_overlap_and_returns_the_final_index() {
+    let mut image = Image::compile_source("-O1", &["move_bytes"], parameter_copy::SOURCE);
+    let base = image.symbols["stream"];
+    image.trace = base..base + 512;
+    let clocks = parameter_copy::exercise(|start, data, expected| {
+        image.memory[image.trace.clone()].copy_from_slice(data);
+        image.memory[image.symbols["move_bytes__arg0"]] = start;
+        image.execute(image.symbols["move_bytes"] as u16, start, |cpu, bus| {
+            cpu.step(bus)
+        });
+        assert_eq!(image.memory[image.symbols["move_bytes__result"]], 48);
+        let accesses = image
+            .accesses
+            .iter()
+            .map(|&(kind, addr, value)| (kind, addr as u16 - base as u16, value));
+        assert!(accesses.eq(expected.iter().copied()), "start {start}");
+        image.cost.1
+    });
+    assert!(image.code.len() <= 47 && clocks < 240_000);
+    println!(
+        "W65C816 forward copy, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+}

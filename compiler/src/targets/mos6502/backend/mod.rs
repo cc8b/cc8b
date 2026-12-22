@@ -1076,8 +1076,20 @@ fn emit_selected(
     let global_writes = global_writes::plans(program, &frames);
     let call_inputs = abi::call_inputs(program);
     let mut bodies = Vec::with_capacity(frames.len());
+    let mut transfer_proofs = ProofCache::default();
     for ((f, frame), writes) in program.functions.iter().zip(&frames).zip(&global_writes) {
-        let mut selected = selection::choose(program, f, frame, writes, &call_inputs, options)?;
+        let transfers = if options.aggregate_copy {
+            crate::c99::byte_loop::plans(program, f, |at| {
+                transfer_proofs
+                    .bounded_loads(program)
+                    .get(&f.name)
+                    .is_some_and(|set| set.contains(&at))
+            })
+        } else {
+            BTreeMap::new()
+        };
+        let mut selected =
+            selection::choose(program, f, frame, writes, &call_inputs, options, &transfers)?;
         helpers.append(&mut selected.helpers);
         indirect_edges.extend(selected.switches.edges.clone());
         bodies.push(selected);
@@ -1822,6 +1834,41 @@ impl Emitter<'_> {
         self.line("sta", self.slot(dst, 1));
     }
     fn byte_loop(&mut self, plan: &crate::c99::byte_loop::Plan<'_>) {
+        use crate::c99::byte_loop::{Destination, Source};
+        if let (Source::Parameter(id), Destination::Bytes(d)) = (plan.source, plan.dest) {
+            // The read window and the destination extent are both proved.
+            // Keep overlapping transfers forward, one read per write.
+            let at = self.frame.base + self.frame.locals[id];
+            let src = if self.frame.indirect_bytes.contains(&at)
+                && self.frame.indirect_bytes.contains(&(at + 1))
+            {
+                format!("__eb_frames+{at}")
+            } else {
+                let slot = local_symbol(self.function, id);
+                for byte in 0..2 {
+                    self.line("lda", format!("{slot}+{byte}"));
+                    self.line("sta", format!("__eb_src+{byte}"));
+                }
+                "__eb_src".to_owned()
+            };
+            let step = self.fresh();
+            self.line("ldy", "#0");
+            self.label(&step);
+            self.line("lda", format!("({src}),y"));
+            self.line("sta", format!("__eb_obj_{}+{},y", d.name, d.offset));
+            self.line("iny", "");
+            self.line("cpy", format!("#{}", plan.len));
+            self.line("bne", &step);
+        } else {
+            self.direct_byte_loop(plan);
+        }
+        if let Some((local, value)) = plan.write_back {
+            self.line("lda", format!("#{}", value));
+            self.line("sta", local_symbol(self.function, local));
+        }
+    }
+
+    fn direct_byte_loop(&mut self, plan: &crate::c99::byte_loop::Plan<'_>) {
         use crate::c99::byte_loop::{Destination, Slice, Source};
         let addr = |s: Slice| format!("__eb_obj_{}+{},x", s.name, s.offset);
         // A descending loop saves CPX. Overlapping regions must retain the
@@ -1832,6 +1879,7 @@ impl Emitter<'_> {
                     && (s.name != d.name || s.offset.abs_diff(d.offset) >= usize::from(plan.len))
             }
             (Destination::Bytes(_), Source::Fill(_)) => plan.len <= 128,
+            (_, Source::Parameter(_)) => unreachable!("indirect copy requires a named destination"),
             (Destination::Port(_) | Destination::Exchange(_), _) => false,
         };
         // Constant data to one port needs only a countdown, even above 128.
@@ -1877,10 +1925,6 @@ impl Emitter<'_> {
             self.line("inx", "");
             self.line("cpx", format!("#{}", plan.len));
             self.line("bne", &step);
-        }
-        if let Some((local, value)) = plan.write_back {
-            self.line("lda", format!("#{}", value));
-            self.line("sta", local_symbol(self.function, local));
         }
     }
 
@@ -1945,17 +1989,16 @@ impl Emitter<'_> {
         } else {
             BTreeMap::new()
         };
-        let transfers = if coalesce_aggregates {
-            crate::c99::byte_loop::plans(self.program, self.function)
-        } else {
-            BTreeMap::new()
+        let transfers = match variant {
+            selection::Variant::Standard { transfers, .. } => Some(transfers),
+            selection::Variant::Cursor(_) => None,
         };
         let aggregate_copies = if coalesce_aggregates {
             aggregate_copy::plans(self.program, self.function, self.frame, &uses)
         } else {
             BTreeMap::new()
         };
-        let switches = if matches!(variant, selection::Variant::Tables) {
+        let switches = if matches!(variant, selection::Variant::Standard { tables: true, .. }) {
             switch::plans(self.program, self.function, &self.frame.known, &uses)
         } else {
             BTreeMap::new()
@@ -1994,7 +2037,7 @@ impl Emitter<'_> {
                 skip_until = plan.end;
                 continue;
             }
-            if let Some(plan) = transfers.get(&position) {
+            if let Some(plan) = transfers.and_then(|plans| plans.get(&position)) {
                 self.byte_loop(plan);
                 skip_until = plan.end;
                 continue;

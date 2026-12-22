@@ -1,5 +1,6 @@
 //! Select a native byte transfer for a fixed forward loop over named objects
-//! or to one fixed volatile data port.
+//! or to one fixed volatile data port. Private pointer sources must have
+//! a complete object-bound proof for the original indexed load.
 //! Match the verified IR, including its byte promotions, after optimization.
 //! Keep the original activation layout. Only the two emitters skip the loop.
 use super::{ir::*, verify};
@@ -14,6 +15,7 @@ pub(crate) struct Slice<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Source<'a> {
     Bytes(Slice<'a>),
+    Parameter(LocalId),
     Fill(u8),
 }
 
@@ -33,22 +35,54 @@ pub(crate) struct Plan<'a> {
     pub write_back: Option<(LocalId, u8)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Buffer<'a> {
+    Named(Slice<'a>),
+    Parameter(LocalId),
+}
+
+impl<'a> Buffer<'a> {
+    fn named(self) -> Option<Slice<'a>> {
+        match self {
+            Self::Named(slice) => Some(slice),
+            Self::Parameter(_) => None,
+        }
+    }
+
+    fn offset(self, n: u32) -> Option<Self> {
+        if n == 0 {
+            return Some(self);
+        }
+        let mut s = self.named()?;
+        s.offset = s.offset.checked_add(n as usize)?;
+        Some(Self::Named(s))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Expr<'a> {
     CounterAddress,
-    Index,
+    ParameterAddress(LocalId),
+    Index(u32),
     Constant(u32),
-    Base(Slice<'a>),
-    Indexed(Slice<'a>),
-    Byte(Slice<'a>),
+    Base(Buffer<'a>),
+    Indexed(Buffer<'a>),
+    Byte(Buffer<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Counter {
+    local: LocalId,
+    last: u32,
 }
 
 // Account for every instruction, even unused reads. A copy must read one
 // byte and immediately assign that value, with no other observable effects.
 fn transfer<'a>(
     f: &'a Function,
-    counter: Option<LocalId>,
+    counter: Option<Counter>,
     body: &'a [Inst],
+    mut bounded_read: impl FnMut(usize) -> bool,
 ) -> Option<(Source<'a>, Destination<'a>)> {
     use Expr::*;
     let (store, code) = body.split_last()?;
@@ -72,7 +106,7 @@ fn transfer<'a>(
     let mut facts = HashMap::new();
     let mut reads = Vec::new();
     let mut exchange = None;
-    for inst in code {
+    for (at, inst) in code.iter().enumerate() {
         // A swap must capture both bytes before publishing either, then
         // store each snapshot to the opposite address in the original order.
         if let Inst::Store {
@@ -98,20 +132,34 @@ fn transfer<'a>(
             Inst::Address {
                 address: Address::Local(local),
                 ..
-            } if Some(*local) == counter => CounterAddress,
+            } if counter.is_some_and(|c| *local == c.local) => CounterAddress,
+            Inst::Address {
+                address: Address::Local(id),
+                ..
+            } if counter.is_some()
+                && f.params.contains(id)
+                && !f.locals[*id].volatile
+                && f.locals[*id].size == 2 =>
+            {
+                ParameterAddress(*id)
+            }
             Inst::Address {
                 address: Address::Global(name),
                 ..
-            } => Base(Slice { name, offset: 0 }),
+            } => Base(Buffer::Named(Slice { name, offset: 0 })),
             Inst::Const { value, .. } => Constant(*value),
             Inst::Load {
                 address,
                 volatile: false,
                 ..
-            } if ty == ValueType::BYTE => match get(*address)? {
-                CounterAddress => Index,
-                expr if reads.len() < 2 => {
+            } => match get(*address)? {
+                CounterAddress if ty == ValueType::BYTE => Index(0),
+                ParameterAddress(id) if ty == ValueType::WORD => Base(Buffer::Parameter(id)),
+                expr if ty == ValueType::BYTE && reads.len() < 2 => {
                     let slice = slice(expr)?;
+                    if matches!(slice, Buffer::Parameter(_)) && !bounded_read(at) {
+                        return None;
+                    }
                     reads.push((slice, dst));
                     Byte(slice)
                 }
@@ -121,35 +169,44 @@ fn transfer<'a>(
                 src,
                 boolean: false,
                 ..
-            } if ty == ValueType::WORD
-                && f.values[*src] == ValueType::BYTE
-                && matches!(get(*src), Some(Index)) =>
-            {
-                Index
+            } if ty == ValueType::WORD && f.values[*src] == ValueType::BYTE => {
+                let Index(n) = get(*src)? else {
+                    return None;
+                };
+                Index(n)
             }
             Inst::Binary {
                 op: Binary::Mul,
                 lhs,
                 rhs,
                 ..
-            } if matches!(
-                (get(*lhs)?, get(*rhs)?),
-                (Index, Constant(1)) | (Constant(1), Index)
-            ) =>
-            {
-                Index
-            }
+            } => match (get(*lhs)?, get(*rhs)?) {
+                (Index(n), Constant(1)) | (Constant(1), Index(n)) => Index(n),
+                _ => return None,
+            },
             Inst::Binary {
                 op: Binary::Add,
                 lhs,
                 rhs,
                 ..
-            } if ty.size == 2 => match (get(*lhs)?, get(*rhs)?) {
-                (Base(mut slice), Constant(n)) | (Constant(n), Base(mut slice)) => {
-                    slice.offset = slice.offset.checked_add(n as usize)?;
-                    Base(slice)
+            } => match (get(*lhs)?, get(*rhs)?) {
+                (Base(s), Constant(n)) | (Constant(n), Base(s)) if ty == ValueType::WORD => {
+                    Base(s.offset(n)?)
                 }
-                (Base(slice), Index) | (Index, Base(slice)) => Indexed(slice),
+                (Base(s), Index(n)) | (Index(n), Base(s)) if ty == ValueType::WORD => {
+                    Indexed(s.offset(n)?)
+                }
+                (Index(bias), Constant(n)) | (Constant(n), Index(bias)) => {
+                    // A byte subscript can wrap before it widens to a word.
+                    // Only fold a bias whose last index fits at this width.
+                    let next = bias.checked_add(n)?;
+                    let last = counter?.last.checked_add(next)?;
+                    match ty {
+                        ValueType::BYTE if last <= u32::from(u8::MAX) => Index(next),
+                        ValueType::WORD if last <= u32::from(u16::MAX) => Index(next),
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             },
             _ => return None,
@@ -159,7 +216,7 @@ fn transfer<'a>(
     // A fixed MMIO destination gets one store per iteration, never an
     // indexed, combined or read-modify-write access. No volatile loads.
     let dest = match (*facts.get(&address)?, volatile) {
-        (expr, false) => Destination::Bytes(slice(expr)?),
+        (expr, false) => Destination::Bytes(slice(expr)?.named()?),
         (Constant(a), true) if f.values[address] == ValueType::WORD => {
             Destination::Port(u16::try_from(a).ok()?)
         }
@@ -167,18 +224,28 @@ fn transfer<'a>(
     };
     if let Some(second) = exchange {
         let (first, saved) = reads[0];
+        let second = second.named()?;
         return (src == saved && matches!(dest,Destination::Bytes(s) if s==second))
-            .then_some((Source::Bytes(first), Destination::Exchange(second)));
+            .then_some((Source::Bytes(first.named()?), Destination::Exchange(second)));
     }
     let source = match *facts.get(&src)? {
-        Byte(slice) if reads.as_slice() == [(slice, src)] => Source::Bytes(slice),
+        Byte(buffer) if reads.as_slice() == [(buffer, src)] => match buffer {
+            Buffer::Named(s) => Source::Bytes(s),
+            Buffer::Parameter(id) if matches!(dest, Destination::Bytes(_)) => Source::Parameter(id),
+            _ => return None,
+        },
         Constant(n) if reads.is_empty() => Source::Fill(u8::try_from(n).ok()?),
         _ => return None,
     };
     Some((source, dest))
 }
 
-fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Plan<'a>> {
+fn recognize<'a>(
+    program: &Program,
+    f: &'a Function,
+    start: usize,
+    bounded_read: &mut impl FnMut(usize) -> bool,
+) -> Option<Plan<'a>> {
     use Inst::{Address as Addr, Binary as Bin, Branch, Const, Jump, Label as Mark, Load, Store};
     let code = &f.instructions;
     // The initialization must dominate every iteration, and the increment
@@ -270,7 +337,20 @@ fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Pla
     {
         return None;
     }
-    let (source, dest) = transfer(f, Some(*index), &code[first..latch])?;
+    let counter = Counter {
+        local: *index,
+        last: *hi - 1,
+    };
+    let (source, dest) = transfer(f, Some(counter), &code[first..latch], |at| {
+        bounded_read(first + at)
+    })?;
+    // The single pointer load may move to the preheader only if the
+    // index starts at zero and no iteration can modify its backing slot.
+    if matches!(source, Source::Parameter(_))
+        && (*lo != 0 || !program.is_private(f) || !super::copy::direct_locals(f))
+    {
+        return None;
+    }
     let end = latch + 7;
     let inside = start..end;
     let mut defined = HashSet::new();
@@ -336,11 +416,17 @@ fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Pla
     })
 }
 
-pub(crate) fn plans<'a>(program: &Program, f: &'a Function) -> BTreeMap<usize, Plan<'a>> {
+pub(crate) type Plans<'a> = BTreeMap<usize, Plan<'a>>;
+
+pub(crate) fn plans<'a>(
+    program: &Program,
+    f: &'a Function,
+    mut bounded_read: impl FnMut(usize) -> bool,
+) -> Plans<'a> {
     let mut result = BTreeMap::new();
     for (i, inst) in f.instructions.iter().enumerate() {
         if matches!(inst, Inst::Label(_)) && i >= 3 {
-            if let Some(plan) = recognize(program, f, i - 3) {
+            if let Some(plan) = recognize(program, f, i - 3, &mut bounded_read) {
                 result.insert(i - 3, plan);
             }
         }
@@ -350,3 +436,40 @@ pub(crate) fn plans<'a>(program: &Program, f: &'a Function) -> BTreeMap<usize, P
 }
 
 mod exchanges;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = include_str!("../../tests/fixtures/parameter_copy.c");
+
+    fn copies_parameter(source: &str, private: bool) -> bool {
+        let mut p = crate::c99::compile(source, &[], &["move_bytes".into()], true).unwrap();
+        if !private {
+            p.roots.push("transfer".into());
+        }
+        let f = p.functions.iter().find(|f| f.name == "transfer").unwrap();
+        let mut proofs = crate::c99::copy::ProofCache::default();
+        let reads = proofs.bounded_loads(&p).get(&f.name);
+        plans(&p, f, |at| reads.is_some_and(|set| set.contains(&at)))
+            .values()
+            .any(|plan| matches!(plan.source, Source::Parameter(_)))
+    }
+
+    #[test]
+    fn pointer_copy_requires_the_whole_read_window_and_an_unwrapped_destination() {
+        assert!(copies_parameter(SOURCE, true));
+        assert!(!copies_parameter(SOURCE, false));
+        // The last read for start == 255 is at index 302.
+        assert!(copies_parameter(&SOURCE.replace("[512]", "[303]"), true));
+        assert!(!copies_parameter(&SOURCE.replace("[512]", "[302]"), true));
+        for change in [
+            SOURCE.replace("193u + i", "(uint8_t)(209u + i)"),
+            SOURCE.replace("i = 0;", "i = 1;"),
+            SOURCE.replace("const uint8_t *src", "const volatile uint8_t *src"),
+            SOURCE.replace("uint8_t i;", "volatile uint8_t i;"),
+        ] {
+            assert!(!copies_parameter(&change, true), "{change}");
+        }
+    }
+}

@@ -51,7 +51,7 @@ impl Region {
             ) {
                 stores += 1;
                 if stores == 2 {
-                    let (source, dest) = transfer(f, None, &f.instructions[start..=at])?;
+                    let (source, dest) = transfer(f, None, &f.instructions[start..=at], |_| false)?;
                     let (Source::Bytes(a), Destination::Exchange(b)) = (source, dest) else {
                         return None;
                     };

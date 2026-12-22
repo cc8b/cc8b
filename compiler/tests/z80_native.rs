@@ -3086,3 +3086,31 @@ fn indexed_argument_reads_keep_order_and_feed_the_register_tuple() {
         assert!(trial.cpu.cycles < control.cpu.cycles);
     }
 }
+
+#[path = "support/parameter_copy.rs"]
+mod parameter_copy;
+
+#[test]
+fn forward_copy_preserves_overlap_and_returns_the_final_index() {
+    let p = c99::compile(parameter_copy::SOURCE, &[], &["move_bytes".into()], true).unwrap();
+    let assembly = z80::backend::emit(&p).unwrap();
+    assert!(assembly.contains("    ldir\n"), "{assembly}");
+    let mut image = Native::from_program(&p, "parameter-copy");
+    let base = image.symbols["stream"];
+    image.cpu.trace(base, 512);
+    let clocks = parameter_copy::exercise(|start, data, expected| {
+        image.cpu.memory[base as usize..][..data.len()].copy_from_slice(data);
+        assert_eq!(image.call("move_bytes", &[start.into()]), 48);
+        let accesses = image.cpu.accesses.iter().map(|&op| match op {
+            Access::Read { address, value } => ('R', address - base, value),
+            Access::Write { address, value } => ('W', address - base, value),
+        });
+        assert!(accesses.eq(expected.iter().copied()), "start {start}");
+        image.cpu.cycles
+    });
+    assert!(image.code_bytes <= 24 && clocks < 290_000);
+    println!(
+        "Z80 forward copy, {} bytes, {clocks} clocks",
+        image.code_bytes
+    );
+}

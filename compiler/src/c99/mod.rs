@@ -207,7 +207,7 @@ mod tests {
         );
         assert!(!code().any(|i| matches!(i, Inst::Fill { .. })));
         for f in &program.functions {
-            assert!(byte_loop::plans(&program, f).is_empty());
+            assert!(byte_loop::plans(&program, f, |_| false).is_empty());
         }
     }
 
