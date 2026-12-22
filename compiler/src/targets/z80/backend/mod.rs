@@ -1297,7 +1297,7 @@ fn emit_placed(
             && options.private_locals
             && machine_options.isolated_frame
         {
-            stride::plans(f, &frames[id])
+            stride::plans(program, f, &frames[id])
         } else {
             BTreeMap::new()
         };

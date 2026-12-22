@@ -4,6 +4,8 @@
 pub use crate::targets::mos6502::{backend, link};
 pub(crate) mod aggregate_copy;
 pub(crate) mod byte_loop;
+pub(crate) mod copy;
+pub(crate) mod cse;
 pub mod frontend;
 mod initializers;
 pub mod ir;
@@ -16,6 +18,7 @@ pub mod range;
 mod repetition;
 pub(crate) mod reroll;
 pub(crate) mod rotate_plan;
+pub(crate) mod stride;
 pub mod verify;
 
 pub fn compile(

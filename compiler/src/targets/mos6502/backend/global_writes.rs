@@ -5,11 +5,13 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Window {
-    before: u16,
-    after: u16,
+use crate::c99::copy::{ObjectWindow as Window, ParameterWindows};
+
+pub(super) struct BankBounds<'a> {
+    pub parameters: &'a ParameterWindows,
+    pub advances: &'a stride::Advances,
 }
+
 impl Window {
     fn shifted(self, offset: i64) -> Option<Self> {
         let before = i64::from(self.before) + offset;
@@ -81,6 +83,7 @@ struct Context<'a> {
     // Only the bank-boundary proof tracks pointer-valued local variables.
     // These occupy the tail of State::values, so all kills and CFG joins apply.
     tracked_locals: &'a [bool],
+    advances: Option<&'a BTreeMap<usize, Window>>,
 }
 
 /// A summary is contextual: a helper writing through its pointer argument is
@@ -127,6 +130,7 @@ impl CallSummaries<'_> {
             frame: &self.frames[id],
             inputs: &inputs,
             tracked_locals: &[],
+            advances: None,
         };
         let answer = function_plan(context, self, |_, _, _| {}).preserves;
         self.active.remove(&id);
@@ -286,7 +290,10 @@ impl Context<'_> {
                         if self.tracked_locals.get(local) == Some(&true) {
                             // A partial overwrite loses the whole pointer.
                             state.values[self.function.values.len() + local] = if width == 2 {
-                                self.value(state, *src)
+                                self.advances
+                                    .and_then(|updates| updates.get(&at))
+                                    .copied()
+                                    .or_else(|| self.value(state, *src))
                             } else {
                                 None
                             };
@@ -521,7 +528,11 @@ fn fixed_bss_stores<'a>(program: &'a Program, frames: &[Frame]) -> BTreeSet<(&'a
 /// order. A missing call site (unreachable code or exhausted CFG budget)
 /// leaves its callee pending, so no partial set of callers can justify it.
 /// Contextual clobber summaries never publish their own access proofs.
-pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTreeSet<ValueId>> {
+pub(super) fn bounded_accesses(
+    program: &Program,
+    frames: &[Frame],
+    windows: &BankBounds<'_>,
+) -> Vec<BTreeSet<ValueId>> {
     let mut summaries = call_summaries(program, frames);
     summaries.bss_stores = fixed_bss_stores(program, frames);
     let names = summaries.names.clone();
@@ -541,9 +552,15 @@ pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTree
         let mut args = inputs[id]
             .take()
             .unwrap_or_else(|| vec![None; function.params.len()]);
-        for (arg, eligible) in args.iter_mut().zip(&summaries.eligible[id]) {
+        // A rewritten induction can defeat local range propagation. The
+        // arguments still have the original all-callers guarantee. Keep
+        // the same eligibility, clobber and per-dereference checks below.
+        let known = windows.parameters.get(&function.name);
+        for (i, (arg, eligible)) in args.iter_mut().zip(&summaries.eligible[id]).enumerate() {
             if !eligible {
                 *arg = None;
+            } else if arg.is_none() {
+                *arg = known.and_then(|args| args.get(i)).copied().flatten();
             }
         }
         let escaped = crate::c99::opt::escaping_locals(function).0;
@@ -564,6 +581,7 @@ pub(super) fn bounded_accesses(program: &Program, frames: &[Frame]) -> Vec<BTree
             frame: &frames[id],
             inputs: &args,
             tracked_locals: &tracked,
+            advances: windows.advances.get(&function.name),
         };
         // A single address may be used repeatedly. Every dereference must
         // fit its entire width, even when an earlier use was narrower.
@@ -660,6 +678,7 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
                     frame,
                     inputs,
                     tracked_locals: &[],
+                    advances: None,
                 },
                 &mut summaries,
                 |_, _, _| {},
@@ -710,13 +729,47 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
             .iter()
             .position(|f| f.name == name)
             .unwrap();
-        bounded_accesses(program, &frames)[id]
+        bounded_accesses(
+            program,
+            &frames,
+            &BankBounds {
+                parameters: &ProofCache::default().parameter_windows(program),
+                advances: &Default::default(),
+            },
+        )[id]
             .iter()
             .map(|&address| match frames[id].known[address] {
                 Some(Known::Offset(_, offset)) => offset,
                 _ => 0,
             })
             .collect()
+    }
+
+    #[test]
+    fn argument_windows_intersect_objects_and_reject_unknown_callers() {
+        let mut proofs = ProofCache::default();
+        for (calls, expected) in [
+            (
+                "touch(data + 10u,n); touch(other + 59u,n);",
+                Some(Window {
+                    before: 10,
+                    after: 5,
+                }),
+            ),
+            ("touch(data + 10u,n); touch(unknown,n);", None),
+            ("touch(data + 10u,n); touch(other + 64u,n);", None),
+        ] {
+            let mut p = compile("p[1] = n;", calls);
+            let window = |proofs: &mut ProofCache, p: &Program| {
+                proofs
+                    .parameter_windows(p)
+                    .get("touch")
+                    .and_then(|args| args[0])
+            };
+            assert_eq!(window(&mut proofs, &p), expected, "{calls}");
+            p.roots.push("touch".into());
+            assert_eq!(window(&mut proofs, &p), None);
+        }
     }
 
     #[test]
@@ -897,7 +950,15 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
                 Some(Known::Offset(_, 1))
             ));
             assert_eq!(
-                bounded_accesses(&program, &frames)[id].contains(&address),
+                bounded_accesses(
+                    &program,
+                    &frames,
+                    &BankBounds {
+                        parameters: &ProofCache::default().parameter_windows(&program),
+                        advances: &Default::default()
+                    }
+                )[id]
+                    .contains(&address),
                 fits
             );
         }
@@ -932,6 +993,7 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
             frame: &frames[id],
             inputs: &[],
             tracked_locals: &[],
+            advances: None,
         };
         let mut state = State {
             parameters: vec![],

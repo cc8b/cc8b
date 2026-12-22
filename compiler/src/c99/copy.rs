@@ -1,4 +1,7 @@
-//! Coalesce repeated scalar copies without changing the shared C IR or 6502.
+//! Object bounds for native selection and optional scalar copy coalescing.
+//!
+//! The bounds proof is shared. Each target decides whether to use the
+//! copy plans and which instruction or calling convention implements one.
 //!
 //! The proof is deliberately local: source addresses share a readonly global
 //! base, every destination is within a proved mutable object, and addresses
@@ -183,11 +186,13 @@ fn bounded_local_accesses(f: &Function, definitions: &[usize], escaped: &BTreeSe
                 })
         })
 }
-fn private(program: &Program, f: &Function) -> bool {
-    !program.roots.contains(&f.name)
-        && !program.objects.iter().any(|o| o.relocations.iter().any(|r| r.symbol == f.name))
-        && !program.functions.iter().any(|caller| caller.instructions.iter().any(|i| matches!(i, Inst::Address { address: Address::Global(name), .. } if name == &f.name)))
+/// Only direct in-bounds accesses to locals. An address-taken IR
+/// snapshot could alias another byte of the active frame.
+pub(crate) fn direct_locals(f: &Function) -> bool {
+    let (definitions, escaped) = metadata(f);
+    escaped.is_empty() && bounded_local_accesses(f, &definitions, &escaped)
 }
+
 fn metadata(f: &Function) -> (Vec<usize>, BTreeSet<usize>) {
     let mut definitions = vec![0; f.values.len()];
     for i in &f.instructions {
@@ -930,7 +935,7 @@ fn parameter_facts_given_calls(
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                if private(program, f) {
+                if program.is_private(f) {
                     incoming[i].take().unwrap_or_else(|| unknown[i].clone())
                 } else {
                     unknown[i].clone()
@@ -1212,7 +1217,7 @@ fn transform(f: &mut Function, groups: Vec<Vec<CopyPiece>>) {
 
 /// Produce an independently owned program. The shared IR and input source stay
 /// unchanged. Fail-closed recognition never needs a speculative runtime guard.
-pub(super) fn optimize(program: &Program, cache: &mut ProofCache) -> Program {
+pub(crate) fn optimize(program: &Program, cache: &mut ProofCache) -> Program {
     let params = &cache.get(program).parameters;
     let objects = program
         .objects
@@ -1231,20 +1236,20 @@ pub(super) fn optimize(program: &Program, cache: &mut ProofCache) -> Program {
 /// 16-bit address arithmetic reaches overlapping memory. No memcpy/noalias
 /// assumption or readonly-object provenance is needed for that ordering.
 #[derive(Clone, Debug)]
-pub(super) struct ForwardCopy {
+pub(crate) struct ForwardCopy {
     pub source: ValueId,
     pub destination: ValueId,
     pub bytes: u16,
 }
 #[derive(Clone, Debug, Default)]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     pub copies: BTreeMap<usize, ForwardCopy>,
     pub updates: BTreeMap<usize, packed::Update>,
     pub skip: BTreeSet<usize>,
 }
 /// Plans refer to this exact program's instruction indexes. Build them after
 /// preprocessing and consume them without changing the IR again.
-pub(super) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeMap<String, Plan> {
+pub(crate) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeMap<String, Plan> {
     let params = &cache.get(program).parameters;
     let objects = program
         .objects
@@ -1369,6 +1374,9 @@ fn write_bounded(
             src,
             volatile,
         } => (*address, u32::from(analysis.f.values[*src].size), *volatile),
+        // The bank may be zero. Device activity can also invalidate
+        // ordinary RAM facts even if its own result is discarded.
+        Inst::FarStore { .. } | Inst::FarLoad { .. } | Inst::Vram { .. } => return false,
         Inst::Fill { address, count, .. } => (*address, analysis.values[*count].fact.max, false),
         _ => return true,
     };
@@ -1563,7 +1571,7 @@ fn write_proof(
             }
             let verified =
                 check_function(f, parameters, bounds, walks, &safe, &returns).or_else(|| {
-                    if !private(program, f) || tuples.is_empty() || tuples.len() > 32 {
+                    if !program.is_private(f) || tuples.is_empty() || tuples.len() > 32 {
                         return None;
                     }
                     let mut iter = tuples.iter();
@@ -1621,7 +1629,7 @@ struct Proof {
 
 /// Keep range and memory proofs attached to the exact program being
 /// lowered. A mutable value ID can have different bounds at each use.
-pub(super) struct SelectionFacts {
+pub(crate) struct SelectionFacts {
     pub loads: BTreeMap<String, BTreeSet<usize>>,
     pub operand_maxima: BTreeMap<String, Vec<[Option<u32>; 2]>>,
 }
@@ -1659,10 +1667,37 @@ struct CachedProof {
 /// a proof. Keep at most two snapshots per candidate in a normal trial
 /// (before and after copy coalescing), scoped to one compilation.
 #[derive(Default)]
-pub(super) struct ProofCache {
+pub(crate) struct ProofCache {
     entries: std::collections::VecDeque<CachedProof>,
     object_sizes: Vec<(String, usize)>,
     bounds_cache: BTreeMap<String, BoundsBucket>,
+}
+
+/// Minimum space from the start of the object to the pointer, and
+/// from the pointer to one past the object. Both are guaranteed for
+/// *every* call, even if different callers pass different objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ObjectWindow {
+    pub before: u16,
+    pub after: u16,
+}
+
+pub(crate) type ParameterWindows = BTreeMap<String, Vec<Option<ObjectWindow>>>;
+
+impl Bounds {
+    fn window(&self, sizes: &BTreeMap<&str, usize>) -> Option<ObjectWindow> {
+        let mut before = u16::MAX;
+        let mut after = u16::MAX;
+        for (name, &(lo, hi)) in &self.objects {
+            if lo > hi {
+                return None;
+            }
+            let remaining = sizes.get(name.as_str())?.checked_sub(hi as usize)?;
+            before = before.min(u16::try_from(lo).ok()?);
+            after = after.min(u16::try_from(remaining).ok()?);
+        }
+        (!self.objects.is_empty()).then_some(ObjectWindow { before, after })
+    }
 }
 
 impl ProofCache {
@@ -1706,15 +1741,42 @@ impl ProofCache {
         self.get_with_rom(program, None)
     }
 
+    /// Export only the interface, independent of temporary IDs or
+    /// instruction positions. A lowering that preserves the calls and
+    /// their argument values can retain this even after rewriting a loop.
+    pub(crate) fn parameter_windows(&mut self, program: &Program) -> ParameterWindows {
+        let sizes = program
+            .objects
+            .iter()
+            .filter(|o| !o.read_only)
+            .map(|o| (o.name.as_str(), o.data.len()))
+            .collect();
+        let proof = self.get(program);
+        program
+            .functions
+            .iter()
+            .zip(&proof.parameters)
+            .filter(|(f, _)| proof.bounded.contains(&f.name))
+            .filter_map(|(f, params)| {
+                let args: Vec<_> = params
+                    .iter()
+                    .map(|fact| fact.bounds.as_ref()?.window(&sizes))
+                    .collect();
+                args.iter()
+                    .any(Option::is_some)
+                    .then(|| (f.name.clone(), args))
+            })
+            .collect()
+    }
+
     /// Direct and transitive writes must stay inside declared mutable
     /// objects. Numeric and private-frame aliases, unknown pointer writes
     /// and wrapping readonly addresses fail closed, even across calls.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn bounded_writes(&mut self, program: &Program) -> BTreeSet<String> {
+    pub(crate) fn bounded_writes(&mut self, program: &Program) -> BTreeSet<String> {
         self.get(program).bounded.clone()
     }
 
-    pub(super) fn bounded_writes_with_rom(
+    pub(crate) fn bounded_writes_with_rom(
         &mut self,
         program: &Program,
         rom_ram: Option<&[std::ops::Range<u16>]>,
@@ -1725,14 +1787,14 @@ impl ProofCache {
     /// Instruction positions of nonvolatile reads disjoint from callee
     /// storage, computed with the same converged facts as bounded writes.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn bounded_loads(
+    pub(crate) fn bounded_loads(
         &mut self,
         program: &Program,
     ) -> &BTreeMap<String, BTreeSet<usize>> {
         &self.get(program).selection.loads
     }
 
-    pub(super) fn selection_facts(
+    pub(crate) fn selection_facts(
         &mut self,
         program: &Program,
         rom_ram: Option<&[std::ops::Range<u16>]>,

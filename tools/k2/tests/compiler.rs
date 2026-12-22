@@ -112,6 +112,7 @@ struct Image {
     zp: Range<usize>,
     symbols: BTreeMap<String, usize>,
     accesses: Vec<(char, u32, u8)>,
+    trace: Range<usize>,
     wide: bool,
     cost: (usize, u64),
 }
@@ -128,7 +129,7 @@ impl Bus for Image {
             "near read escaped bank zero at ${address:06x}"
         );
         let value = self.memory[address as usize];
-        if watched(address as usize) {
+        if watched(address as usize) || self.trace.contains(&(address as usize)) {
             self.accesses.push(('R', address, value));
         }
         value
@@ -136,7 +137,7 @@ impl Bus for Image {
 
     fn write(&mut self, address: u32, value: u8) {
         let index = address as usize;
-        if watched(index) {
+        if watched(index) || self.trace.contains(&index) {
             self.accesses.push(('W', address, value));
         } else {
             assert!(
@@ -230,6 +231,7 @@ impl Image {
             zp,
             symbols,
             accesses: Vec::new(),
+            trace: 0..0,
             wide: false,
             cost: (0, 0),
         }

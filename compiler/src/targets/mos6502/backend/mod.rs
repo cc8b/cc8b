@@ -1,4 +1,5 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
+use crate::c99::copy::{ParameterWindows, ProofCache};
 use crate::c99::ir::*;
 use crate::c99::verify::destination;
 use crate::targets::w65816::far;
@@ -32,6 +33,7 @@ mod rotate;
 mod selection;
 mod snapshot_store;
 mod storage;
+mod stride;
 mod suffix;
 mod switch;
 mod video;
@@ -78,6 +80,7 @@ impl CallEffects {
 pub(in crate::targets) struct Layout {
     pub text: String,
     pub calls: CallEffects,
+    body_bytes: Vec<Option<usize>>,
     frame_spill: Option<FrameSpill>,
 }
 
@@ -824,32 +827,72 @@ pub(in crate::targets) fn emit_layout(
     flat: bool,
     cpu: MosCpu,
 ) -> Result<Layout, String> {
-    let mut best = select_layout(program, options, profile, flat, cpu)?;
+    let mut proofs = ProofCache::default();
+    // The two 65816 trials below preserve the call graph and all argument
+    // values. Merging bodies does not and is confined to the NMOS backend.
+    let windows = if options.register_allocation && cpu == MosCpu::W65C816 {
+        proofs.parameter_windows(program)
+    } else {
+        ParameterWindows::default()
+    };
+    let select = |candidate: &Program, advances: &stride::Advances| {
+        let bounds = global_writes::BankBounds {
+            parameters: &windows,
+            advances,
+        };
+        select_layout(candidate, options, profile, flat, cpu, &bounds)
+    };
+    let empty = stride::Advances::new();
+    let mut best = select(program, &empty)?;
     if !options.register_allocation {
         return Ok(best);
     }
-    let mut consider = |candidate: &Program| {
-        let Ok(trial) = select_layout(candidate, options, profile, flat, cpu) else {
-            return;
-        };
-        // A longer lifetime or changed call graph can spill the entire
-        // overlay. Charge the final placement, including aligned tables.
-        if (trial.frame_spill.is_none() || best.frame_spill.is_some())
-            && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&best.text)),
-                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom < old_rom)
-        {
-            best = trial;
+    let forwarded = crate::c99::opt::forwarded_locals(program);
+    let mut costs = best.body_bytes.clone();
+    if let Some(trial) = forwarded.as_ref().and_then(|p| select(p, &empty).ok()) {
+        costs.clone_from(&trial.body_bytes);
+        best.consider(trial);
+    }
+    if let Some(mut walks) = stride::candidate(program, &mut proofs) {
+        if let Ok(trial) = select(&walks.program, &walks.advances) {
+            // Forwarding can remove a pointer slot that is cheaper than
+            // multiplying, or remove many more snapshots than a walk saves.
+            // Compare equivalent bodies before charging the final layout.
+            let mixed = stride::retain_smaller(
+                &mut walks,
+                forwarded.as_ref().unwrap_or(program),
+                &trial.body_bytes,
+                &costs,
+            );
+            best.consider(trial);
+            if mixed {
+                if let Ok(trial) = select(&walks.program, &walks.advances) {
+                    best.consider(trial);
+                }
+            }
         }
-    };
+    }
     if cpu == MosCpu::Nmos6502 && options.outline {
         if let Some(shared) = crate::c99::merge::candidate(program, profile) {
-            consider(&shared);
+            if let Ok(trial) = select(&shared, &empty) {
+                best.consider(trial);
+            }
         }
     }
-    if let Some(forwarded) = crate::c99::opt::forwarded_locals(program) {
-        consider(&forwarded);
-    }
     Ok(best)
+}
+
+impl Layout {
+    fn consider(&mut self, trial: Self) {
+        // A longer lifetime or changed call graph can spill the entire
+        // overlay. Charge the final placement, including aligned tables.
+        if (trial.frame_spill.is_none() || self.frame_spill.is_some())
+            && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&self.text)),
+                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom < old_rom)
+        {
+            *self = trial;
+        }
+    }
 }
 
 fn select_layout(
@@ -858,8 +901,9 @@ fn select_layout(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
+    windows: &global_writes::BankBounds<'_>,
 ) -> Result<Layout, String> {
-    let selected = emit_selected(program, options, profile, flat, cpu)?;
+    let selected = emit_selected(program, options, profile, flat, cpu, windows)?;
     if !options.switch_tables || !selected.text.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
@@ -872,6 +916,7 @@ fn select_layout(
         profile,
         flat,
         cpu,
+        windows,
     )?;
     // Outlining and section alignment can reverse a local win. Compare both
     // final emitted images, including the gap before aligned RODATA, and keep
@@ -893,6 +938,7 @@ fn emit_selected(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
+    windows: &global_writes::BankBounds<'_>,
 ) -> Result<Layout, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
@@ -931,7 +977,7 @@ fn emit_selected(
     let proven_stores = global_writes::plans(program, &conservative_frames);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_stores)?;
     if cpu == MosCpu::W65C816 {
-        let bounds = global_writes::bounded_accesses(program, &frames);
+        let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
             frame.cpu = cpu;
             frame.bounded_accesses = bounded;
@@ -1097,6 +1143,7 @@ fn emit_selected(
     // allocation. Keep the original complete image if that reverses the win.
     let mut layout = Layout {
         text: finish(&bodies),
+        body_bytes: bodies.iter().map(selection::Candidate::bytes).collect(),
         frame_spill: (flat && size > available).then_some(FrameSpill {
             required: size,
             available,

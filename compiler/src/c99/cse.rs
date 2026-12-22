@@ -1,4 +1,4 @@
-//! Target-local reuse of pure expressions within a basic block.
+//! Reuse of pure expressions within a basic block.
 //!
 //! Numbers identify captured bit patterns, not IR variable names. Every opaque
 //! definition receives a fresh number, and redefining a variable removes that
@@ -149,7 +149,10 @@ impl<'a> State<'a> {
 
     fn barrier(&self, inst: &Inst) -> bool {
         match inst {
-            Inst::Load { volatile: true, .. }
+            Inst::FarLoad { .. }
+            | Inst::FarStore { .. }
+            | Inst::Vram { .. }
+            | Inst::Load { volatile: true, .. }
             | Inst::Store { volatile: true, .. }
             | Inst::Call { .. } => true,
             Inst::Store { address, src, .. } => {
@@ -296,7 +299,16 @@ impl<'a> State<'a> {
     }
 
     fn step(&mut self, inst: &Inst) -> Option<Inst> {
-        if self.barrier(inst) {
+        if matches!(
+            inst,
+            Inst::Label(_)
+                | Inst::Jump(_)
+                | Inst::Branch { .. }
+                | Inst::Return(_)
+                | Inst::Trap { .. }
+                | Inst::Guard { .. }
+        ) || self.barrier(inst)
+        {
             self.reset();
         }
         let dst = verify::destination(inst)?;
@@ -329,24 +341,48 @@ impl<'a> State<'a> {
     }
 }
 
-pub(super) fn optimize(program: &Program) -> Program {
+pub(crate) fn optimize(program: &Program) -> Program {
     let mut result = program.clone();
     for (original, output) in program.functions.iter().zip(&mut result.functions) {
         let mut state = State::new(program, original);
         for (inst, next) in original.instructions.iter().zip(&mut output.instructions) {
-            if matches!(inst, Inst::Label(_)) {
-                state.reset();
-            }
             if let Some(replacement) = state.step(inst) {
                 *next = replacement;
-            }
-            if matches!(
-                inst,
-                Inst::Jump(_) | Inst::Branch { .. } | Inst::Return(_) | Inst::Trap { .. }
-            ) {
-                state.reset();
             }
         }
     }
     result
+}
+
+/// Capture a scaled subscript once for multiple fields of the same record.
+/// Only replace products. Each effective address remains independently
+/// eligible for base-plus-index folding at its original use.
+/// The caller has proved that ordinary stores cannot alias any snapshot.
+pub(crate) fn reuse_products(program: &Program, f: &mut Function) -> bool {
+    let mut state = State::new(program, f);
+    let mut replacements = Vec::new();
+    for (at, inst) in f.instructions.iter().enumerate() {
+        if matches!(
+            inst,
+            Inst::Store {
+                volatile: false,
+                ..
+            }
+        ) {
+            continue;
+        }
+        if let Some(copy) = state.step(inst) {
+            if matches!(inst, Inst::WideningMul { .. }) {
+                replacements.push((at, copy));
+            }
+        }
+    }
+    if replacements.is_empty() {
+        return false;
+    }
+    for (at, copy) in replacements {
+        f.instructions[at] = copy;
+    }
+    super::opt::forward_copies(f);
+    true
 }

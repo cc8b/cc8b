@@ -172,3 +172,66 @@ fn indirect_store_uses_the_same_index_across_a_preserving_call() {
         }
     }
 }
+
+#[path = "../../../../compiler/tests/support/record_scan.rs"]
+mod record_scan;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn counted_record_scan_preserves_skips_reads_and_exit_index() {
+    let mut image = Image::compile_source("-O1", &["scan"], record_scan::SOURCE);
+    let scan = image.routine("scan", 1, 2);
+    let start = image.symbols["rows"];
+    image.trace = start..start + record_scan::BYTES;
+    let clocks = record_scan::exercise(|rows, stop, seed, expected, reads| {
+        image.memory[image.trace.clone()].copy_from_slice(rows);
+        assert_eq!(
+            scan.run(&mut image, stop.into(), seed.into()),
+            u32::from(expected)
+        );
+        assert_eq!(image.accesses.len(), reads.len());
+        for (&access, &offset) in image.accesses.iter().zip(reads) {
+            assert_eq!(access, ('R', (start + offset) as u32, rows[offset]));
+        }
+        image.cost.1
+    });
+    // Independent multiplies took 109 bytes and 3,742 clocks per complete scan.
+    assert!(image.code.len() <= 102 && clocks <= 1_250 * 65_536);
+    println!(
+        "W65C816 record scan: {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+}
+
+#[path = "../../../../compiler/tests/support/record_fields.rs"]
+mod record_fields;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn scaled_subscript_can_serve_two_updates_without_reordering_memory() {
+    let mut image = Image::compile_source("-O1", &["bench"], record_fields::SOURCE);
+    let start = image.symbols["rows"];
+    image.trace = start..start + record_fields::BYTES;
+    let clocks = record_fields::exercise(|i, rows, expected, offsets| {
+        image.memory[image.trace.clone()].copy_from_slice(rows);
+        image.memory[image.symbols["bench__arg0"]] = i;
+        image.execute(image.symbols["bench"] as u16, i, |cpu, bus| cpu.step(bus));
+        assert_eq!(&image.memory[image.trace.clone()], expected);
+        assert_eq!(image.accesses.len(), offsets.len());
+        for (n, (&access, &offset)) in image.accesses.iter().zip(offsets).enumerate() {
+            let address = (start + offset) as u32;
+            let expected = if n % 3 == 2 {
+                ('W', address, expected[offset])
+            } else {
+                ('R', address, rows[offset])
+            };
+            assert_eq!(access, expected);
+        }
+        image.cost.1
+    });
+    assert!(image.code.len() <= 60 && clocks <= 92 * 256);
+    println!(
+        "W65C816 record fields: {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+}

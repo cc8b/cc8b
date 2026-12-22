@@ -8,7 +8,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::targets::z80) struct Update {
+pub(crate) struct Update {
     pub address: ValueId,
     pub rhs: ValueId,
     pub bytes: u8,

@@ -55,6 +55,9 @@ struct Native {
 impl Native {
     fn new(program: &Program, extra: &str) -> Self {
         let assembly = c99::backend::emit_with_options(program, EmitOptions::default()).unwrap();
+        Self::link(program, assembly, extra)
+    }
+    fn link(program: &Program, assembly: String, extra: &str) -> Self {
         let linked = format!(
             "{assembly}\n.segment \"CODE\"\n.export generated_end\ngenerated_end:\n{extra}"
         );
@@ -600,4 +603,80 @@ fn hosts(source: &str) -> Vec<Vec<u8>> {
             run(&mut Command::new(out))
         })
         .collect()
+}
+
+#[path = "support/record_scan.rs"]
+mod record_scan;
+
+#[test]
+fn counted_record_scan_preserves_skips_reads_and_exit_index() {
+    let p = c99::compile(record_scan::SOURCE, &[], &["scan".into()], true).unwrap();
+    let assembly =
+        c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+            .unwrap();
+    let mut image = Native::link(&p, assembly, "");
+    let base = image.symbols["rows"];
+    let start = usize::from(base);
+    image.cpu.trace_user_memory(true);
+    let clocks = record_scan::exercise(|rows, stop, seed, expected, reads| {
+        image.cpu.memory[start..start + rows.len()].copy_from_slice(rows);
+        let value = image.call("scan", "scan", &[stop.into(), seed.into()]);
+        assert_eq!(value, u32::from(expected));
+        let accesses = image.cpu.memory_accesses();
+        assert_eq!(accesses.len(), reads.len());
+        for (&access, &offset) in accesses.iter().zip(reads) {
+            assert_eq!(
+                access,
+                MemoryAccess::Read {
+                    address: base + offset as u16,
+                    value: rows[offset]
+                }
+            );
+        }
+        image.cpu.last_cycles()
+    });
+    // Independent multiplies took 118 bytes and 3,792 clocks per complete scan.
+    assert!(image.code <= 96 && clocks <= 1_100 * 65_536);
+    println!("NMOS record scan: {} bytes, {clocks} clocks", image.code);
+}
+
+#[path = "support/record_fields.rs"]
+mod record_fields;
+
+#[test]
+fn scaled_subscript_can_serve_two_updates_without_reordering_memory() {
+    let p = c99::compile(record_fields::SOURCE, &[], &["bench".into()], true).unwrap();
+    let assembly =
+        c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+            .unwrap();
+    let mut image = Native::link(&p, assembly, "");
+    let start = usize::from(image.symbols["rows"]);
+    let range = start..start + record_fields::BYTES;
+    image.cpu.trace_user_memory(true);
+    let clocks = record_fields::exercise(|i, rows, expected, offsets| {
+        image.cpu.memory[range.clone()].copy_from_slice(rows);
+        image.call("bench", "bench", &[i.into()]);
+        assert_eq!(&image.cpu.memory[range.clone()], expected);
+        let accesses = image.cpu.memory_accesses();
+        assert_eq!(accesses.len(), offsets.len());
+        for (n, (&access, &offset)) in accesses.iter().zip(offsets).enumerate() {
+            let address = (start + offset) as u16;
+            let expected = if n % 3 == 2 {
+                MemoryAccess::Write {
+                    address,
+                    value: expected[offset],
+                }
+            } else {
+                MemoryAccess::Read {
+                    address,
+                    value: rows[offset],
+                }
+            };
+            assert_eq!(access, expected);
+        }
+        image.cpu.last_cycles()
+    });
+    // Separate scaled products took 107 bytes and 173 clocks per update.
+    assert!(image.code <= 60 && clocks <= 92 * 256);
+    println!("NMOS record fields: {} bytes, {clocks} clocks", image.code);
 }

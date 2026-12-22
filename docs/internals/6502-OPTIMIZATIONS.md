@@ -24,7 +24,7 @@ image for each CPU before marking an item complete.
 
 - [ ] **Reuse the scaled index across fields of one record.** See
   [Z80 address reuse](../../compiler/src/targets/z80/backend/recompute.rs)
-  and the [typed expression pass](../../compiler/src/targets/z80/cse.rs). In
+  and the [typed expression pass](../../compiler/src/c99/cse.rs). In
   `addressing.rs`, `AddressFacts::indexed` already folds constant field offsets.
   Share one proven byte product in Y or a private snapshot across accesses.
   Preserve each load and store in order. Stop at index changes, unproved

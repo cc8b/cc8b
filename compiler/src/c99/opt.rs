@@ -422,7 +422,7 @@ fn forward_locals(function: &mut Function) {
 /// explicit ValueId write kills aliases to its old contents. Neither alias
 /// endpoint is address-taken, so memory effects cannot modify these snapshots.
 /// Control/contract boundaries end the region; address-taking is never rewritten.
-fn forward_copies(function: &mut Function) {
+pub(super) fn forward_copies(function: &mut Function) {
     #[derive(Clone, Copy)]
     struct Alias {
         source: ValueId,
@@ -698,6 +698,13 @@ fn pure(inst: &Inst) -> bool {
                 ..
             }
     )
+}
+
+/// Discard superseded calculations and their slots after a native IR trial.
+pub(crate) fn prune_values(function: &mut Function) -> Result<(), String> {
+    remove_dead_values(function)?;
+    compact(function);
+    Ok(())
 }
 
 fn remove_dead_values(function: &mut Function) -> Result<(), String> {
