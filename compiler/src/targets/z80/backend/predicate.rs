@@ -34,7 +34,7 @@ struct Predicate<'a> {
     body: &'a [Line],
     omit: BTreeSet<usize>,
     scratch: Option<(usize, u8)>,
-    labels: BTreeSet<&'a str>,
+    labels: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Predicate<'a> {
@@ -50,10 +50,11 @@ impl<'a> Predicate<'a> {
         if dst != "a" || !op(rotate, "rla")?.is_empty() || !op(ret, "ret")?.is_empty() {
             return None;
         }
-        let labels: BTreeSet<_> = body
+        let labels: BTreeMap<_, _> = body
             .iter()
-            .filter_map(|line| match line {
-                Line::Label(s) => Some(s.as_str()),
+            .enumerate()
+            .filter_map(|(at, line)| match line {
+                Line::Label(s) => Some((s.as_str(), at)),
                 _ => None,
             })
             .collect();
@@ -61,7 +62,7 @@ impl<'a> Predicate<'a> {
             match line {
                 Line::Label(s) if s.starts_with("__eb_label_") => continue,
                 Line::Op(name, args) if matches!(name.as_str(), "jr" | "jp") => {
-                    if !labels.contains(args.last()?.as_str()) {
+                    if !labels.contains_key(args.last()?.as_str()) {
                         return None;
                     }
                 }
@@ -225,12 +226,24 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
         .unwrap_or(lines.len());
     let leaf = Predicate::parse(&lines[entry + 1..end])?;
     let mut sites = BTreeMap::new();
+    let mut keep = end;
     for (at, line) in lines.iter().enumerate() {
         if (entry..end).contains(&at) {
             continue;
         }
-        if label_operands(line).any(|s| leaf.labels.contains(s)) {
-            return None;
+        // The suffix pass can give an unrelated function a direct jump
+        // into the predicate. Leave that tail intact for the other user.
+        // An address taken as data still disqualifies the whole leaf.
+        for label in label_operands(line) {
+            let Some(&offset) = leaf.labels.get(label) else {
+                continue;
+            };
+            if !matches!(line, Line::Op(op, args)
+                if matches!(op.as_str(), "jr" | "jp") && args.last()?.as_str() == label)
+            {
+                return None;
+            }
+            keep = keep.min(entry + 1 + offset);
         }
         let operands = match line {
             Line::Op(_, args) | Line::IndirectJump(args) => args,
@@ -254,6 +267,14 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
         sites.insert(at, (cc.as_str(), target.as_str()));
     }
     if sites.is_empty() {
+        return None;
+    }
+    // A retained branch must never jump back into the removed prefix.
+    if lines[keep..end]
+        .iter()
+        .flat_map(label_operands)
+        .any(|label| leaf.labels.get(label).is_some_and(|i| entry + 1 + i < keep))
+    {
         return None;
     }
     let values = BTreeMap::new();
@@ -290,7 +311,7 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     let mut at = 0;
     while at < lines.len() {
         if at == entry {
-            at = end;
+            at = keep;
         } else if let Some(&(cc, target)) = sites.get(&at) {
             leaf.emit(
                 &format!("{name}_{at}"),
@@ -431,6 +452,28 @@ __eb_fn_below:
         }
         let live = SOURCE.replace("xor a\n    ld d,a", "xor a\n    ld b,d");
         assert!(rewrite(&live).unwrap().contains("ld d,0"));
+    }
+
+    #[test]
+    fn a_shared_return_survives_inlining_without_a_dangling_edge() {
+        let shared = SOURCE.replace("ld a,c", "__eb_label_tail:\n    ld a,c");
+        let program = format!("{shared}\n__eb_fn_other:\n    jp __eb_label_tail");
+        let code = rewrite(&program).unwrap();
+        assert!(!code.contains("__eb_fn_below:"));
+        assert!(
+            code.contains("__eb_label_tail:\n    ld a,c\n    cp b\n    ld a,d\n    rla\n    ret")
+        );
+        assert!(code.contains("jp __eb_label_tail"));
+        let backward = program
+            .replace("ld a,(hl)", "__eb_label_again:\n    ld a,(hl)")
+            .replace("ld a,c", "jr z,__eb_label_again\n    ld a,c");
+        assert!(rewrite(&backward).is_none());
+        for transfer in ["call", "dw", "ld hl,"] {
+            assert!(rewrite(
+                &program.replace("jp __eb_label_tail", &format!("{transfer} __eb_label_tail"))
+            )
+            .is_none());
+        }
     }
 
     #[test]
