@@ -283,3 +283,17 @@ fn parallel_arrays_retry_duplicate_keys_without_extra_reads() {
         image.code.len()
     );
 }
+
+#[path = "../../../../compiler/tests/support/scaled_index.rs"]
+mod scaled_index;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn scaled_index_keeps_the_ninth_bit_without_losing_an_earlier_carry() {
+    let names = scaled_index::CASES.map(|case| case.0);
+    let mut image = Image::compile_source("-O1", &names, scaled_index::SOURCE);
+    for case in scaled_index::CASES {
+        let routine = image.routine(case.0, 1, 2);
+        scaled_index::exercise(case, |i, base| routine.run(&mut image, i, base));
+    }
+}

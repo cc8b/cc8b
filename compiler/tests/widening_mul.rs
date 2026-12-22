@@ -696,6 +696,34 @@ fn every_byte_scale_preserves_products_on_both_sides_of_the_widening_boundary() 
     }
 }
 
+#[path = "support/scaled_index.rs"]
+mod scaled_index;
+
+#[test]
+fn scaled_index_keeps_the_ninth_bit_without_losing_an_earlier_carry() {
+    let mut native = Native::new(scaled_index::SOURCE, true, false);
+    for case in scaled_index::CASES {
+        scaled_index::exercise(case, |i, base| native.call(case.0, &[i, base]));
+    }
+    let quad = Native::new(
+        "#include <stdint.h>\nuint16_t quad(uint8_t i) { if (i > 127u) return 0; return i * 4u; }",
+        true,
+        false,
+    );
+    assert_eq!(
+        quad.assembly.matches("asl a").count(),
+        2,
+        "{}",
+        quad.assembly
+    );
+    assert_eq!(
+        quad.assembly.matches("rol a").count(),
+        1,
+        "{}",
+        quad.assembly
+    );
+}
+
 #[test]
 fn bounded_shift_add_uses_the_carry_cleared_by_each_shift() {
     let native = Native::new(

@@ -1229,8 +1229,13 @@ fn object_sizes(program: &Program) -> HashMap<String, u16> {
 
 /// Both operands must have nonnegative bounds at this exact multiply.
 /// Multiplying in u64 also covers the largest possible u32 bounds.
+pub(crate) fn product_maximum(operands: &[[Option<u32>; 2]], at: usize) -> Option<u64> {
+    let [lhs, rhs] = *operands.get(at)?;
+    Some(u64::from(lhs?) * u64::from(rhs?))
+}
+
 pub(crate) fn product_fits_byte(operands: &[[Option<u32>; 2]], at: usize) -> bool {
-    matches!(operands.get(at), Some([Some(a), Some(b)]) if u64::from(*a) * u64::from(*b) <= 255)
+    product_maximum(operands, at).is_some_and(|n| n <= 255)
 }
 
 /// Converged nonnegative operand maxima at each binary instruction. These are

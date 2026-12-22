@@ -229,23 +229,44 @@ impl Emitter<'_> {
         }
     }
 
-    /// Even when the C product feeds a word address, a checked array
-    /// subscript can make the high byte identically zero. Only use facts
-    /// at this multiply, never a bound from a later use or loop trip.
-    fn bounded_product(&mut self, position: usize, lhs: ValueId, rhs: ValueId) -> bool {
-        if !crate::c99::range::product_fits_byte(&self.frame.operand_maxima, position) {
+    /// A checked subscript can leave at most one bit in the high byte.
+    /// Only use facts at this multiply, never a bound from a later use.
+    fn bounded_product(
+        &mut self,
+        position: usize,
+        lhs: ValueId,
+        rhs: ValueId,
+        low: &str,
+        high: &str,
+    ) -> bool {
+        let Some(maximum) =
+            crate::c99::range::product_maximum(&self.frame.operand_maxima, position)
+        else {
             return false;
-        }
+        };
         let Some((source, scale)) = self.constant_factor(lhs, rhs) else {
             return false;
         };
-        if !matches!(scale, 2..=255) {
+        let ninth_bit = maximum > 255;
+        if !matches!(scale, 2..=255) || maximum > 511 || (ninth_bit && scale & 1 != 0) {
             return false;
         }
-        // Build the multiplier from its leading one, one bit at a time.
-        // Every prefix product and its intermediate double are bounded
-        // by the final product. ASL therefore always clears carry for the
-        // following ADC. This does not hold for modular subtraction chains.
+        if !self.shift_add_product(source, scale, ninth_bit) {
+            return false;
+        }
+        self.line("sta", low);
+        self.line("lda", "#0");
+        if ninth_bit {
+            self.line("rol", "a");
+        }
+        self.line("sta", high);
+        true
+    }
+
+    /// For a nine-bit product an even multiplier ends in ASL. Every
+    /// earlier prefix is at most half the result, so every ASL feeding
+    /// an ADC clears carry. Modular subtraction chains lack that proof.
+    fn shift_add_product(&mut self, source: ValueId, scale: u32, ninth_bit: bool) -> bool {
         let shifts = scale.ilog2();
         let adds = scale.count_ones() - 1;
         if adds != 0 {
@@ -254,7 +275,7 @@ impl Emitter<'_> {
                 plan.iter().map(|step| step.bytes()).sum()
             });
             if cost > u32::from(alternative) {
-                return self.byte_product(source, scale as u8);
+                return !ninth_bit && self.byte_product(source, scale as u8);
             }
         }
         self.line("lda", self.byte(source, 0));
@@ -290,10 +311,7 @@ impl Emitter<'_> {
         };
         let low = output(0);
         let high = output(1);
-        if self.bounded_product(position, lhs, rhs) {
-            self.line("sta", &low);
-            self.line("lda", "#0");
-            self.line("sta", &high);
+        if self.bounded_product(position, lhs, rhs, &low, &high) {
             return;
         }
         if self.constant_widening_multiply(dst, lhs, rhs) {
@@ -1068,10 +1086,16 @@ impl Emitter<'_> {
             }
             Binary::Shl | Binary::Shr => self.shift(dst, op, lhs, rhs),
             Binary::Mul | Binary::Div | Binary::Mod => {
-                if op == Binary::Mul && size == 2 && self.bounded_product(position, lhs, rhs) {
-                    self.line("sta", self.slot(dst, 0));
-                    self.line("lda", "#0");
-                    self.line("sta", self.slot(dst, 1));
+                if op == Binary::Mul
+                    && size == 2
+                    && self.bounded_product(
+                        position,
+                        lhs,
+                        rhs,
+                        &self.slot(dst, 0),
+                        &self.slot(dst, 1),
+                    )
+                {
                     return Ok(());
                 }
                 if self.power_arithmetic(dst, op, lhs, rhs) {
