@@ -117,8 +117,8 @@ fn direct_byte_access_avoids_four_instructions_without_changing_bus_effects() {
                 }]
             );
         }
-        for j in 0..2 {
-            assert_eq!(costs[0][j] - costs[1][j], 12);
+        for (before, after) in costs[0].into_iter().zip(costs[1]) {
+            assert_eq!(before - after, 12);
         }
     }
 }

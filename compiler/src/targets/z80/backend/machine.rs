@@ -332,6 +332,13 @@ impl<'a> Slots<'a> {
         slots.retain_private = options.address_retention && options.isolated_frame;
         slots
     }
+
+    /// A nonescaping frame can qualify one lifetime at a time. In that
+    /// case the allocator must reject unknown accesses within the lifetime.
+    fn can_promote_frame(&self, options: &MachineOptions) -> bool {
+        self.retain_private || (options.private_frame && options.address_retention)
+    }
+
     /// Exact symbolic direct references cannot touch any frame byte if the
     /// complete access stays within the declared global object's extent.
     fn global_access(&self, line: &Line) -> bool {

@@ -881,13 +881,20 @@ impl<'a> Analysis<'a> {
     }
 }
 
+struct CallFacts {
+    parameters: Vec<Vec<Fact>>,
+    /// Argument tuples grouped by callee, before joining facts by parameter.
+    call_tuples: Vec<Vec<Vec<Fact>>>,
+    returns: BTreeMap<String, Fact>,
+}
+
 fn parameter_facts_given_calls(
     program: &Program,
     safe_calls: &BTreeSet<String>,
     bounds: &[crate::c99::range::UnsignedBounds],
     walks: &[Vec<induction::Walk>],
     rom_ram: Option<&[std::ops::Range<u16>]>,
-) -> (Vec<Vec<Fact>>, Vec<Vec<Vec<Fact>>>, BTreeMap<String, Fact>) {
+) -> CallFacts {
     let objects = program
         .objects
         .iter()
@@ -991,7 +998,11 @@ fn parameter_facts_given_calls(
         facts = next;
         returns = next_returns;
     }
-    (facts, last_tuples, returns)
+    CallFacts {
+        parameters: facts,
+        call_tuples: last_tuples,
+        returns,
+    }
 }
 
 #[derive(Clone)]
@@ -1584,8 +1595,11 @@ fn write_proof(
     };
     let mut safe: BTreeSet<_> = program.functions.iter().map(|f| f.name.clone()).collect();
     loop {
-        let (facts, call_tuples, returns) =
-            parameter_facts_given_calls(program, &safe, &bounds, &walks, rom_ram);
+        let CallFacts {
+            parameters: facts,
+            call_tuples,
+            returns,
+        } = parameter_facts_given_calls(program, &safe, &bounds, &walks, rom_ram);
         let mut next = BTreeSet::new();
         let mut loads = BTreeMap::new();
         for ((((f, parameters), tuples), bounds), walks) in program
@@ -1656,6 +1670,12 @@ fn prove(
     proof
 }
 
+struct CachedProof {
+    program: Program,
+    rom_ram: Option<Vec<std::ops::Range<u16>>>,
+    proof: Proof,
+}
+
 /// ABI, frame and switch trials revisit the same IR. Global load reuse, CSE
 /// and copy coalescing can each change it, including by reverting a subset
 /// of functions in place. Compare the complete IR structurally before reusing
@@ -1663,7 +1683,7 @@ fn prove(
 /// (before and after copy coalescing), scoped to one compilation.
 #[derive(Default)]
 pub(super) struct ProofCache {
-    entries: std::collections::VecDeque<((Program, Option<Vec<std::ops::Range<u16>>>), Proof)>,
+    entries: std::collections::VecDeque<CachedProof>,
     object_sizes: Vec<(String, usize)>,
     bounds_cache: BTreeMap<String, BoundsBucket>,
 }
@@ -1680,9 +1700,9 @@ impl ProofCache {
         if let Some(i) = self
             .entries
             .iter()
-            .position(|((p, r), _)| p == program && r.as_deref() == rom_ram)
+            .position(|entry| &entry.program == program && entry.rom_ram.as_deref() == rom_ram)
         {
-            return &self.entries[i].1;
+            return &self.entries[i].proof;
         }
         let sizes: Vec<(String, usize)> = program
             .objects
@@ -1697,14 +1717,12 @@ impl ProofCache {
             self.entries.pop_front();
         }
         let proof = prove(program, rom_ram, &mut self.bounds_cache);
-        self.entries.push_back((
-            (
-                program.clone(),
-                rom_ram.map(<[std::ops::Range<u16>]>::to_vec),
-            ),
+        self.entries.push_back(CachedProof {
+            program: program.clone(),
+            rom_ram: rom_ram.map(<[std::ops::Range<u16>]>::to_vec),
             proof,
-        ));
-        &self.entries.back().unwrap().1
+        });
+        &self.entries.back().unwrap().proof
     }
 
     fn get(&mut self, program: &Program) -> &Proof {

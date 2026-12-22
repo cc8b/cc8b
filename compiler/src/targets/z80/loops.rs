@@ -553,8 +553,10 @@ fn transform_one(
         // it initializes the counter. Never propagate it, even via a copy.
         let mut pre_consts = BTreeMap::<ValueId, u32>::new();
         let mut local_init = BTreeMap::<LocalId, (usize, u32)>::new();
-        for at in pre_start..head {
-            let inst = &f.instructions[at];
+        let accesses_in = |range: std::ops::Range<usize>| {
+            range.map(|at| (at, &f.instructions[at], inst_local[at]))
+        };
+        for (at, inst, local) in accesses_in(pre_start..head) {
             match inst {
                 Inst::Const { dst, value } if !escaped.contains(dst) => {
                     pre_consts.insert(*dst, *value & mask(f.values[*dst].size));
@@ -571,7 +573,7 @@ fn transform_one(
                     volatile: false,
                     ..
                 } => {
-                    if let Some(id) = inst_local[at] {
+                    if let Some(id) = local {
                         if let Some(&c) = pre_consts.get(src) {
                             local_init.insert(id, (at, c & mask(f.locals[id].size)));
                         } else {
@@ -602,15 +604,15 @@ fn transform_one(
         let mut header_preheader_clones = Vec::<Inst>::new();
         let mut counter_opt = None;
         let mut header_ok = true;
-        for k in head + 1..branch_idx {
-            if let Some(d) = verify::destination(&f.instructions[k]) {
+        for (_, inst, local) in accesses_in(head + 1..branch_idx) {
+            if let Some(d) = verify::destination(inst) {
                 if escaped.contains(&d) || val_live(&val_live_in, latch + 1, d) {
                     header_ok = false;
                     break;
                 }
                 if val_live(&val_live_in, body_idx, d) {
                     let can_clone = matches!(
-                        &f.instructions[k],
+                        inst,
                         Inst::Const { .. }
                             | Inst::Address {
                                 address: Address::Local(_),
@@ -619,14 +621,14 @@ fn transform_one(
                     ) && !(body_idx..=latch)
                         .any(|m| verify::destination(&f.instructions[m]) == Some(d));
                     if can_clone {
-                        header_preheader_clones.push(f.instructions[k].clone());
+                        header_preheader_clones.push(inst.clone());
                     } else {
                         header_ok = false;
                         break;
                     }
                 }
             }
-            match &f.instructions[k] {
+            match inst {
                 Inst::Address {
                     address: Address::Local(id),
                     ..
@@ -639,7 +641,7 @@ fn transform_one(
                 Inst::Load {
                     volatile: false, ..
                 } => {
-                    let Some(id) = inst_local[k] else {
+                    let Some(id) = local else {
                         header_ok = false;
                         break;
                     };
@@ -720,8 +722,8 @@ fn transform_one(
                     let mut detected_step = None;
                     let mut tail_pure_ok =
                         (store_at..latch).all(|k| edges[k].as_slice() == [k + 1]);
-                    for k in tail_start..=store_at {
-                        match &f.instructions[k] {
+                    for (k, inst, local) in accesses_in(tail_start..store_at + 1) {
+                        match inst {
                             Inst::Label(_) | Inst::Refine { .. } => {}
                             Inst::Address { dst, .. } => {
                                 tail_consts.remove(dst);
@@ -755,7 +757,7 @@ fn transform_one(
                                     inc_step_val.remove(dst);
                                 }
                             }
-                            Inst::Load { dst, .. } if inst_local[k] == Some(counter) => {
+                            Inst::Load { dst, .. } if local == Some(counter) => {
                                 tail_consts.remove(dst);
                                 if step_read_at.is_none() && f.values[*dst] == ValueType::BYTE {
                                     step_read_at = Some(k);
@@ -903,8 +905,7 @@ fn transform_one(
 
             base_offset.extend(loop_invariant_bases.clone());
 
-            for at in body_idx + 1..adv_idx {
-                let inst = &f.instructions[at];
+            for (at, inst, local) in accesses_in(body_idx + 1..adv_idx) {
                 if matches!(
                     inst,
                     Inst::Label(_) | Inst::Branch { .. } | Inst::Jump(_) | Inst::Return(_)
@@ -938,10 +939,10 @@ fn transform_one(
                         Inst::Load {
                             volatile: false, ..
                         } => {
-                            if inst_local[at] == Some(counter) && f.values[d] == ValueType::BYTE {
+                            if local == Some(counter) && f.values[d] == ValueType::BYTE {
                                 new_byte_lin = Some((1u8, 0u8));
                             } else if let Some(id) =
-                                inst_local[at].filter(|id| immutable_ptr_locals.contains(id))
+                                local.filter(|id| immutable_ptr_locals.contains(id))
                             {
                                 if f.values[d].size == 2 {
                                     new_base = Some((BaseKey::LocalPtr(id), 0));

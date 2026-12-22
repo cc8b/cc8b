@@ -6,7 +6,6 @@ mod asm_target;
 #[allow(dead_code)]
 #[path = "../dos_image.rs"]
 mod dos_image;
-#[allow(dead_code)]
 #[path = "../targets/i386/mod.rs"]
 mod i386;
 use asm_target::{select as cpu, Codec as Cpu};

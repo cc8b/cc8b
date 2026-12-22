@@ -50,12 +50,17 @@ fn transfer(input: Capture, line: &Line, slots: &Slots<'_>, options: &MachineOpt
         };
     }
     match (op.as_str(), args.as_slice()) {
-        ("call", _) => args
-            .last()
-            .and_then(|target| options.call_preserved.get(target.as_str()))
-            .is_some_and(|preserved| preserved.contains("ix"))
-            .then_some(input)
-            .unwrap_or(Unknown),
+        ("call", _) => {
+            if args
+                .last()
+                .and_then(|target| options.call_preserved.get(target.as_str()))
+                .is_some_and(|preserved| preserved.contains("ix"))
+            {
+                input
+            } else {
+                Unknown
+            }
+        }
         ("ld", [dst, _]) if memory(dst).is_some() => {
             let address = memory(dst).unwrap();
             if pair_id(address).is_none()

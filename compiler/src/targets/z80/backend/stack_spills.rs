@@ -251,8 +251,8 @@ fn compatible_webs(u: &StackWeb, w: &StackWeb) -> bool {
         return false;
     }
     let n = u.active.len();
-    let disjoint = (0..n).all(|at| !(u.active[at] && w.active[at]) && !(u.post[at] && w.post[at]));
-    if disjoint {
+    let overlaps = (0..n).any(|at| (u.active[at] && w.active[at]) || (u.post[at] && w.post[at]));
+    if !overlaps {
         return true;
     }
     let w_in_u = (0..n).all(|at| (!w.active[at] || u.active[at]) && (!w.post[at] || u.post[at]))
@@ -477,9 +477,9 @@ pub(in super::super) fn apply(
         if peak > budget {
             continue;
         }
-        for at in 0..lines.len() {
+        for (at, depth) in depths.iter_mut().enumerate() {
             if candidate.active[at] || candidate.post[at] {
-                depths[at] += 2;
+                *depth += 2;
             }
         }
         high_water = high_water.max(peak);

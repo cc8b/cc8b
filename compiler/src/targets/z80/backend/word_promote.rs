@@ -320,7 +320,7 @@ fn promote_one(
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
-    if !slots.retain_private && !(options.private_frame && options.address_retention) {
+    if !slots.can_promote_frame(options) {
         return lines.to_vec();
     }
     let mut result = lines.to_vec();

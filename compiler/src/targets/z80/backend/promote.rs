@@ -107,11 +107,12 @@ fn narrow_dead_word_halves(
     output
 }
 
-fn web_candidates(
-    lines: &[Line],
-    slots: &Slots<'_>,
-    edges: &[Vec<usize>],
-) -> Option<(Vec<Option<Access>>, Vec<BTreeSet<usize>>)> {
+struct SpillWebs {
+    accesses: Vec<Option<Access>>,
+    groups: Vec<BTreeSet<usize>>,
+}
+
+fn web_candidates(lines: &[Line], slots: &Slots<'_>, edges: &[Vec<usize>]) -> Option<SpillWebs> {
     let raw: Vec<_> = lines.iter().map(|line| slot_access(line, slots)).collect();
     let slot_live = slot_liveness(&raw, edges, slots)?;
     let byte_live = |at: usize, byte: usize| {
@@ -188,7 +189,10 @@ fn web_candidates(
             }
         }
     }
-    Some((byte_accesses, groups))
+    Some(SpillWebs {
+        accesses: byte_accesses,
+        groups,
+    })
 }
 
 /// A temporary used to assemble call arguments can be free by the call.
@@ -237,7 +241,10 @@ struct Promotion {
 
 fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Option<Vec<Line>> {
     let edges = successors(lines);
-    let (accesses, candidate_groups) = if options.spill_webs {
+    let SpillWebs {
+        accesses,
+        groups: candidate_groups,
+    } = if options.spill_webs {
         web_candidates(lines, slots, &edges)?
     } else {
         let accesses = accesses(lines, slots);
@@ -252,7 +259,7 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
                     .collect()
             })
             .collect();
-        (accesses, groups)
+        SpillWebs { accesses, groups }
     };
     let labels = lines
         .iter()
@@ -402,9 +409,7 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
-    // A nonescaping private frame can also qualify one lifetime at a time.
-    // Any unproven memory access inside it blocks that allocation.
-    if !slots.retain_private && !(options.private_frame && options.address_retention) {
+    if !slots.can_promote_frame(options) {
         return lines.to_vec();
     }
     let mut result = if options.spill_webs {
