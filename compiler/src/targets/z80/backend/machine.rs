@@ -24,6 +24,8 @@ mod joins;
 mod local_spills;
 #[path = "loop_spills.rs"]
 mod loop_spills;
+#[path = "predicate.rs"]
+pub(super) mod predicate;
 #[path = "promote.rs"]
 mod promote;
 #[path = "recompute.rs"]
@@ -1939,7 +1941,15 @@ fn instruction_liveness(
     slots: &Slots<'_>,
     options: &MachineOptions,
 ) -> (Vec<CombineLive>, Vec<InstructionEffects>) {
-    let edges = successors(lines);
+    let effects = instruction_effects(lines, slots, options);
+    (solve_liveness(&successors(lines), &effects), effects)
+}
+
+fn instruction_effects(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> Vec<InstructionEffects> {
     let labels = lines
         .iter()
         .filter_map(|line| match line {
@@ -1947,7 +1957,7 @@ fn instruction_liveness(
             _ => None,
         })
         .collect();
-    let effects: Vec<_> = lines
+    lines
         .iter()
         .map(|line| {
             let (read, write, removable) = register_effects(line, slots, options, &labels);
@@ -1985,12 +1995,15 @@ fn instruction_liveness(
                 removable,
             }
         })
-        .collect();
-    let mut before = vec![CombineLive::default(); lines.len()];
+        .collect()
+}
+
+fn solve_liveness(edges: &[Vec<usize>], effects: &[InstructionEffects]) -> Vec<CombineLive> {
+    let mut before = vec![CombineLive::default(); edges.len()];
     let mut after = before.clone();
     loop {
         let mut changed = false;
-        for at in (0..lines.len()).rev() {
+        for at in (0..edges.len()).rev() {
             let next = edges[at]
                 .iter()
                 .fold(CombineLive::default(), |mut next, &to| {
@@ -2008,7 +2021,7 @@ fn instruction_liveness(
             after[at] = next;
         }
         if !changed {
-            return (after, effects);
+            return after;
         }
     }
 }

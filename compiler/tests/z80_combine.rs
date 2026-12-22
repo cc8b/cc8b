@@ -661,6 +661,70 @@ fn conditional_zero_return_preserves_continuation_flags_and_live_values() {
 }
 
 #[test]
+fn fused_predicates_preserve_both_exits_and_ordered_reads() {
+    // The second call branches on success. A scratch byte is dead after
+    // the first call and observable after the second.
+    let source = "__eb_fn_run:
+    ld hl,INPUT
+    ld b,1
+    ld c,0
+__eb_label_loop:
+    call __eb_fn_test
+    or a
+    jr z,__eb_label_miss
+    inc c
+__eb_label_miss:
+    xor a
+    ld d,201
+    call __eb_fn_test
+    or a
+    jr nz,__eb_label_hit
+    inc c
+    inc c
+__eb_label_hit:
+    xor a
+    ld a,c
+    ld (OUTPUT),a
+    ld a,d
+    ld (OUTPUT+1),a
+    djnz __eb_label_loop
+    ret
+__eb_fn_test:
+    push hl
+    pop ix
+    ld a,(ix+1)
+    cp 23
+    ld d,0
+    ld a,d
+    ret c
+    ret z
+    ld a,(ix+0)
+    cp 137
+    jr nc,__eb_label_return
+    ld e,8
+__eb_label_return:
+    ld a,d
+    rla
+    ret\n";
+    let fused = machine::predicate::apply(source, &BTreeSet::from(["test"])).unwrap();
+    assert_eq!(fused.matches("ld d,0").count(), 1, "{fused}");
+    assert!(!fused.contains("call"), "{fused}");
+    let fixture = Fixture::new();
+    let (mut before, _) = fixture.assemble("calls", source, &Slots::new());
+    let (mut after, _) = fixture.assemble("fused", &fused, &Slots::new());
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            run(&mut before, 0x4000, &[a, b]);
+            run(&mut after, 0x4000, &[a, b]);
+            equal(&before, &after);
+            let expected = if b > 23 && a < 137 { 1 } else { 2 };
+            assert_eq!(&after.memory[0x9010..0x9012], &[expected, 0]);
+            assert!(after.cycles < before.cycles);
+        }
+    }
+}
+
+#[test]
 fn conditional_returns_preload_only_pure_byte_values() {
     let fixture = Fixture::new();
     let slots = Slots::new();

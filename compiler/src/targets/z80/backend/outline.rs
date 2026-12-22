@@ -1,6 +1,7 @@
 //! Share repeated code after ABI, register and switch selection. A helper
 //! preserves all memory effects and may include direct calls to nonrecursive
 //! functions. Its final CALL can become a tail jump on the same return address.
+pub(super) use super::machine::timing::call_weights;
 use super::machine::{bytes, Line};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -277,49 +278,6 @@ fn optimize_body(source: &str, profile: &crate::profile::Profile) -> Option<Stri
         best = Some(candidate);
     }
     super::thread_jumps::optimize(best.as_deref().unwrap_or(source), profile).or(best)
-}
-
-/// Estimate how many round trips a new call adds. Both C functions and
-/// extracted helpers can be shared by many sites without a local backedge.
-/// Count direct transfers once, without recursively expanding the call
-/// graph. A local backedge estimates one extra iteration.
-pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
-    let mut labels = HashMap::new();
-    let mut incoming = HashMap::new();
-    let mut ends = vec![0; lines.len()];
-    for (at, line) in lines.iter().enumerate() {
-        if let Some(label) = line.strip_suffix(':') {
-            if label.starts_with("__eb_fn_") || label.starts_with("__eb_z80_") {
-                labels.clear();
-            } else if label.starts_with("__eb_label_") {
-                labels.insert(label, at);
-            }
-        } else if let Some((op @ ("call" | "jr" | "jp" | "djnz"), args)) =
-            line.trim().split_once(' ')
-        {
-            let target = args.rsplit(',').next().unwrap().trim();
-            if target.starts_with("__eb_fn_") || target.starts_with("__eb_z80_outline_") {
-                *incoming.entry(target).or_insert(0) += 1;
-            } else if let Some(&start) = labels.get(target).filter(|_| op != "call") {
-                ends[start] = at;
-            }
-        }
-    }
-    // A single prefix maximum covers overlapping and nested intervals.
-    let mut end = 0;
-    let mut weight = 1;
-    ends.into_iter()
-        .enumerate()
-        .map(|(at, last)| {
-            if let Some(label) = lines[at].strip_suffix(':') {
-                if label.starts_with("__eb_fn_") || label.starts_with("__eb_z80_") {
-                    weight = incoming.get(label).copied().unwrap_or(1);
-                }
-            }
-            end = end.max(last);
-            weight * (1 + usize::from(at < end))
-        })
-        .collect()
 }
 
 /// CP and BIT produce only flags. Keep a cheap test next to its conditional

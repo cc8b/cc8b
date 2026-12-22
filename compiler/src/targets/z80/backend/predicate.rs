@@ -1,0 +1,430 @@
+//! Fuse the callers of a private carry-producing predicate with its exits.
+//!
+//! This is a link-time decision. Inlining the C expression before allocation
+//! can spill the enclosing cursor and counter. Here the leaf already has a
+//! register assignment and every surviving use of its result is visible.
+use super::*;
+
+fn op<'a>(line: &'a Line, name: &str) -> Option<&'a [String]> {
+    match line {
+        Line::Op(code, args) if code == name => Some(args),
+        _ => None,
+    }
+}
+
+/// A register substituted for the literal zero must have one definition,
+/// reached on every path to every use. All transfers inside a candidate
+/// are direct local jumps, so no branch may bypass that definition.
+fn zero_seed(body: &[Line], effects: &[InstructionEffects], reg: &str) -> Option<usize> {
+    let mask = register_mask(reg);
+    let mut writes = (0..body.len()).filter(|&at| effects[at].write.registers & mask != 0);
+    let seed = writes.next()?;
+    if writes.next().is_some() || op(&body[seed], "ld")? != [reg, "0"] {
+        return None;
+    }
+    let edges = successors(body);
+    edges[..seed]
+        .iter()
+        .flatten()
+        .all(|&to| to <= seed)
+        .then_some(seed)
+}
+
+struct Predicate<'a> {
+    body: &'a [Line],
+    omit: BTreeSet<usize>,
+    scratch: Option<(usize, u8)>,
+    labels: BTreeSet<&'a str>,
+}
+
+impl<'a> Predicate<'a> {
+    fn parse(body: &'a [Line]) -> Option<Self> {
+        // LD A,0 / RLA returns C as a byte. A preceding return of the
+        // same zero is a short-circuit failure, including RET C / RET Z.
+        let [prefix @ .., load, rotate, ret] = body else {
+            return None;
+        };
+        let [dst, zero] = op(load, "ld")? else {
+            return None;
+        };
+        if dst != "a" || !op(rotate, "rla")?.is_empty() || !op(ret, "ret")?.is_empty() {
+            return None;
+        }
+        let labels: BTreeSet<_> = body
+            .iter()
+            .filter_map(|line| match line {
+                Line::Label(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        for (at, line) in prefix.iter().enumerate() {
+            match line {
+                Line::Label(s) if s.starts_with("__eb_label_") => continue,
+                Line::Op(name, args) if matches!(name.as_str(), "jr" | "jp") => {
+                    if !labels.contains(args.last()?.as_str()) {
+                        return None;
+                    }
+                }
+                // Permit the flag-neutral pair copy, never an open stack
+                // interval or a use of the original return address.
+                Line::Op(name, args)
+                    if name == "push"
+                        && args == &["hl"]
+                        && op(prefix.get(at + 1)?, "pop")? == ["ix"] => {}
+                Line::Op(name, args)
+                    if name == "pop"
+                        && args == &["ix"]
+                        && op(prefix.get(at.checked_sub(1)?)?, "push")? == ["hl"] => {}
+                Line::Op(name, args)
+                    if name == "ret"
+                        && matches!(args.as_slice(), [cc] if matches!(cc.as_str(), "c" | "nc" | "z" | "nz")) =>
+                    {}
+                Line::Op(name, args)
+                    if matches!(
+                        name.as_str(),
+                        "ld" | "add"
+                            | "sub"
+                            | "adc"
+                            | "sbc"
+                            | "neg"
+                            | "and"
+                            | "or"
+                            | "xor"
+                            | "cp"
+                            | "inc"
+                            | "dec"
+                            | "bit"
+                            | "rrca"
+                            | "rlca"
+                    ) && !args.iter().any(|s| {
+                        matches!(s.as_str(), "sp" | "(sp)" | "r" | "i") || s.contains('$')
+                    }) && label_operands(line).next().is_none() => {}
+                _ => return None,
+            }
+        }
+        let values = BTreeMap::new();
+        let slots = Slots::new(&values, &BTreeSet::new(), body);
+        let (live, effects) = instruction_liveness(body, &slots, &MachineOptions::default());
+        let mut omit = BTreeSet::new();
+        for (at, line) in prefix.iter().enumerate() {
+            if op(line, "ret").is_none() {
+                continue;
+            }
+            let prev = at.checked_sub(1)?;
+            if &body[prev] == load {
+                omit.insert(prev);
+            } else if op(&body[prev], "ret").is_none() {
+                return None;
+            }
+            if op(&body[at + 1], "ret").is_none() && live[at].registers & register_mask("a") != 0 {
+                return None;
+            }
+        }
+        let mut scratch = None;
+        if zero != "0" {
+            if reg8(zero).is_none() || zero == "a" {
+                return None;
+            }
+            let seed = zero_seed(body, &effects, zero)?;
+            if omit.iter().any(|&at| at < seed) {
+                return None;
+            }
+            // Only discard this definition at sites where the caller
+            // also has no use for its value.
+            if effects[..prefix.len()]
+                .iter()
+                .enumerate()
+                .all(|(at, e)| omit.contains(&at) || e.read.registers & register_mask(zero) == 0)
+            {
+                scratch = Some((seed, register_mask(zero)));
+            }
+        }
+        Some(Self {
+            body: prefix,
+            omit,
+            scratch,
+            labels,
+        })
+    }
+
+    fn emit(&self, id: &str, cc: &str, target: &str, live: u8, out: &mut Vec<Line>) {
+        let rename = |name: &str| format!("__eb_label_inlined_{id}_{name}");
+        let done = rename("done");
+        let miss = if cc == "z" { target } else { &done };
+        for (at, line) in self.body.iter().enumerate() {
+            if self.omit.contains(&at)
+                || self
+                    .scratch
+                    .is_some_and(|(seed, mask)| seed == at && live & mask == 0)
+            {
+                continue;
+            }
+            out.push(match line {
+                Line::Label(name) => Line::Label(rename(name)),
+                Line::Op(name, args) if name == "ret" => {
+                    let mut args = args.clone();
+                    args.push(miss.into());
+                    Line::Op("jr".into(), args)
+                }
+                Line::Op(name, args) if matches!(name.as_str(), "jr" | "jp") => {
+                    let mut args = args.clone();
+                    let last = args.last_mut().expect("validated local jump");
+                    *last = rename(last);
+                    Line::Op(name.clone(), args)
+                }
+                _ => line.clone(),
+            });
+        }
+        let carry = if cc == "z" { "nc" } else { "c" };
+        out.push(Line::Op("jr".into(), vec![carry.into(), target.into()]));
+        if cc == "nz" {
+            out.push(Line::Label(done));
+        }
+    }
+}
+
+fn boundary(line: &Line) -> bool {
+    matches!(line, Line::Label(s) if !s.starts_with("__eb_label_"))
+}
+
+// Enlarging a loop can push an existing JR out of range. Promote only the
+// affected edges and recheck all DJNZ and byte-table spans before accepting.
+fn relax(lines: &mut [Line]) -> Option<usize> {
+    loop {
+        let (positions, labels) = offsets(lines)?;
+        let mut changed = false;
+        for (index, line) in lines.iter_mut().enumerate() {
+            let Line::Op(code, args) = line else { continue };
+            if code == "jr" {
+                let delta = *labels.get(args.last()?)? as isize - (positions[index] + 2) as isize;
+                if i8::try_from(delta).is_err() {
+                    *code = "jp".into();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if !relative_ranges_valid(lines) {
+        return None;
+    }
+    lines.iter().map(bytes).sum()
+}
+
+fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
+    if entry != 0
+        && !matches!(&lines[entry - 1], Line::Op(op,a)
+        if op == "ret" && a.is_empty() || matches!(op.as_str(),"jp"|"jr") && a.len()==1)
+    {
+        return None;
+    }
+    let end = (entry + 1..lines.len())
+        .find(|&at| boundary(&lines[at]))
+        .unwrap_or(lines.len());
+    let leaf = Predicate::parse(&lines[entry + 1..end])?;
+    let mut sites = BTreeMap::new();
+    for (at, line) in lines.iter().enumerate() {
+        if (entry..end).contains(&at) {
+            continue;
+        }
+        if label_operands(line).any(|s| leaf.labels.contains(s)) {
+            return None;
+        }
+        let operands = match line {
+            Line::Op(_, args) | Line::IndirectJump(args) => args,
+            _ => continue,
+        };
+        if !operands.iter().any(|s| s.contains(name)) {
+            continue;
+        }
+        let [call, test, branch] = lines.get(at..at + 3)? else {
+            return None;
+        };
+        if op(call, "call")? != [name] || op(test, "or")? != ["a"] {
+            return None;
+        }
+        let [cc, target] = op(branch, "jr").or_else(|| op(branch, "jp"))? else {
+            return None;
+        };
+        if !matches!(cc.as_str(), "z" | "nz") || !target.starts_with("__eb_label_") {
+            return None;
+        }
+        sites.insert(at, (cc.as_str(), target.as_str()));
+    }
+    if sites.is_empty() {
+        return None;
+    }
+    let values = BTreeMap::new();
+    let slots = Slots::new(&values, &BTreeSet::new(), &[]);
+    let mut effects = instruction_effects(lines, &slots, &MachineOptions::default());
+    // At link time a caller can itself be an outlined helper, including
+    // one whose caller consumes flags. Treat every return as observable.
+    for (line, effect) in lines.iter().zip(&mut effects) {
+        if op(line, "ret").is_some() {
+            effect.read = CombineLive {
+                registers: REGISTERS,
+                flags: u8::MAX,
+            };
+        }
+    }
+    let edges = successors(lines);
+    let live = solve_liveness(&edges, &effects);
+    let code: Vec<_> = lines.iter().map(Line::text).collect();
+    let weights = timing::call_weights(&code.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut trips = 0;
+    for &site in sites.keys() {
+        let after = live[site + 2];
+        if after.registers & register_mask("a") != 0 || after.flags != 0 {
+            return None;
+        }
+        // Use the outliner's own estimate of the cost of keeping each
+        // call. Allow no growth for cold sites. Cap the weight so
+        // that many callers cannot justify arbitrarily large expansions.
+        if weights[site] > 1 {
+            trips += weights[site].min(4);
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if at == entry {
+            at = end;
+        } else if let Some(&(cc, target)) = sites.get(&at) {
+            leaf.emit(
+                &format!("{name}_{at}"),
+                cc,
+                target,
+                live[at + 2].registers,
+                &mut out,
+            );
+            at += 3;
+        } else {
+            out.push(lines[at].clone());
+            at += 1;
+        }
+    }
+    let old: usize = lines.iter().map(bytes).sum::<Option<_>>()?;
+    let new = relax(&mut out)?;
+    // Charge an instruction fetch per extra byte against the eliminated
+    // CALL, RET and OR A. Extra conditional branches on the failure path
+    // can consume the savings from removing the carry-to-byte conversion.
+    (4 * new.saturating_sub(old) <= trips * (17 + 10 + 4)).then_some(out)
+}
+
+pub(in super::super) fn apply(code: &str, private: &BTreeSet<&str>) -> Option<String> {
+    if private.is_empty() || code.contains("__eb_label_inlined_") {
+        return None;
+    }
+    let mut lines: Vec<_> = code.lines().map(Line::parse).collect();
+    if !complete_dispatches(&lines) {
+        return None;
+    }
+    let mut changed = false;
+    for name in private {
+        let target = format!("__eb_fn_{name}");
+        let Some(index) = lines
+            .iter()
+            .position(|l| matches!(l,Line::Label(s) if s==&target))
+        else {
+            continue;
+        };
+        if let Some(result) = attempt(&lines, index, &target) {
+            lines = result;
+            changed = true;
+        }
+    }
+    changed.then(|| lines.iter().map(|l| l.text() + "\n").collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "__eb_fn_run:
+    call __eb_fn_below
+    or a
+    jr z,__eb_label_skip
+    inc b
+__eb_label_skip:
+    xor a
+    ld d,a
+    ret
+__eb_fn_below:
+    ld d,0
+    ld a,(hl)
+    cp b
+    ld a,d
+    ret z
+    ld a,c
+    cp b
+    ld a,d
+    rla
+    ret";
+
+    fn rewrite(code: &str) -> Option<String> {
+        apply(code, &BTreeSet::from(["below"]))
+    }
+
+    #[test]
+    fn fusion_requires_control_of_every_use_and_every_entry() {
+        let reduced = rewrite(SOURCE).unwrap();
+        assert!(!reduced.contains("__eb_fn_below"));
+        assert!(!reduced.contains("ld d,0"));
+        assert!(reduced.contains("jr nc,__eb_label_skip"));
+        assert!(apply(SOURCE, &BTreeSet::new()).is_none());
+        for invalid in [
+            SOURCE.replace("or a", "and 1"),
+            SOURCE.replace("jr z", "jr c"),
+            SOURCE.replace("inc b", "ld b,a"),
+            SOURCE.replace("inc b", "adc a,b"),
+            SOURCE.replace("xor a", "push af\n    pop bc\n    xor a"),
+            SOURCE.replace("xor a", "ret"),
+            SOURCE.replace("ret\n__eb_fn_below", "nop\n__eb_fn_below"),
+            SOURCE.replace("ld d,0", "ld d,1"),
+            SOURCE.replace("ld d,0", "ld d,0\n    inc de"),
+            SOURCE.replace(
+                "ld d,0",
+                "jr c,__eb_label_inner\n    ld d,0\n__eb_label_inner:",
+            ),
+            SOURCE.replace("ld d,0", "push hl\n    ld d,0"),
+            SOURCE.replace("ld d,0", "call helper\n    ld d,0"),
+            SOURCE.replace("ld d,0", "jp nz,helper\n    ld d,0"),
+            SOURCE.replace("ret z", "ret pe"),
+            SOURCE.replace("ld a,c", "add a,c"),
+            SOURCE.replace("ld a,c", "ld a,c\n    ld d,0"),
+            SOURCE.replace("inc b", "call __eb_fn_below"),
+            format!("{SOURCE}\n    dw __eb_fn_below"),
+            format!("{SOURCE}\n    jp (hl)"),
+            format!(
+                "    dw __eb_label_inside\n{}",
+                SOURCE.replace("ld a,c", "__eb_label_inside:\n    ld a,c")
+            ),
+        ] {
+            assert!(rewrite(&invalid).is_none(), "{invalid}");
+        }
+        let live = SOURCE.replace("xor a\n    ld d,a", "xor a\n    ld b,d");
+        assert!(rewrite(&live).unwrap().contains("ld d,0"));
+    }
+
+    #[test]
+    fn expansion_relaxes_jumps_but_preserves_other_displacement_limits() {
+        let span = |op: &str, count| {
+            let code = format!("{op} end\n{}end:\n    ret", "    inc a\n".repeat(count));
+            let mut lines: Vec<_> = code.lines().map(Line::parse).collect();
+            relax(&mut lines).map(|_| lines[0].clone())
+        };
+        assert_eq!(span("jr", 127), Some(Line::parse("jr end")));
+        assert_eq!(span("jr", 128), Some(Line::parse("jp end")));
+        assert_eq!(span("djnz", 128), None);
+        for n in [255, 256] {
+            let code = format!(
+                "db __eb_label_end-__eb_label_base\n__eb_label_base:\n{}__eb_label_end:\n    ret",
+                "    inc a\n".repeat(n)
+            );
+            let mut lines: Vec<_> = code.lines().map(Line::parse).collect();
+            assert_eq!(relax(&mut lines).is_some(), n == 255);
+        }
+    }
+}

@@ -193,6 +193,24 @@ fn select_program(
             }
         }
     }
+    if options.outline
+        && options.register_abi
+        && options.branch_fusion
+        && options.instruction_combine
+        && !program.roots.is_empty()
+    {
+        if let Some(code) = output.code() {
+            let predicates = program
+                .functions
+                .iter()
+                .filter(|f| program.is_private(f) && f.return_type.is_some_and(|ty| ty.size == 1))
+                .map(|f| f.name.as_str())
+                .collect();
+            if let Some(faster) = machine::predicate::apply(code, &predicates) {
+                output.assembly = output.assembly.replacen(code, &faster, 1);
+            }
+        }
+    }
     Ok(output)
 }
 
