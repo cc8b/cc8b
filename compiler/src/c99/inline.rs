@@ -117,50 +117,19 @@ fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Op
             volatile: callee.locals[parameter].volatile,
         });
     }
-    for instruction in &callee.instructions {
-        let mut instruction = instruction.clone();
-        match &mut instruction {
-            Inst::Const { dst, .. } => *dst += value_base,
-            Inst::Address { dst, address } => {
-                *dst += value_base;
-                match address {
-                    Address::Local(local) => *local += local_base,
-                    Address::Value(value) => *value += value_base,
-                    Address::Global(_) => {}
-                }
+    // Use the same operand remapping as compaction. In particular, a
+    // resolved range refinement belongs to this clone's value snapshot.
+    let locals: Vec<_> = (local_base..local_base + callee.locals.len()).collect();
+    let values: Vec<_> = (value_base..value_base + callee.values.len()).collect();
+    for mut instruction in callee.instructions.iter().cloned() {
+        remap(&mut instruction, &values, &locals);
+        if let Inst::Return(value) = instruction {
+            if let (Some(dst), Some(src)) = (result, value) {
+                caller.instructions.push(Inst::Copy { dst, src });
             }
-            Inst::Copy { dst, src }
-            | Inst::Cast { dst, src, .. }
-            | Inst::Unary { dst, src, .. }
-            | Inst::Rotate { dst, src, .. } => {
-                *dst += value_base;
-                *src += value_base;
-            }
-            Inst::Load { dst, address, .. } => {
-                *dst += value_base;
-                *address += value_base;
-            }
-            Inst::Store { address, src, .. } => {
-                *address += value_base;
-                *src += value_base;
-            }
-            Inst::Binary { dst, lhs, rhs, .. } => {
-                *dst += value_base;
-                *lhs += value_base;
-                *rhs += value_base;
-            }
-            Inst::Return(value) => {
-                if let (Some(dst), Some(src)) = (result, *value) {
-                    caller.instructions.push(Inst::Copy {
-                        dst,
-                        src: src + value_base,
-                    });
-                }
-                continue;
-            }
-            _ => unreachable!("ineligible instruction passed to leaf expansion"),
+        } else {
+            caller.instructions.push(instruction);
         }
-        caller.instructions.push(instruction);
     }
 }
 
@@ -559,6 +528,52 @@ mod tests {
                 Inst::Return(Some(1)),
             ],
         }
+    }
+
+    #[test]
+    fn resolved_ranges_belong_to_each_inlined_parameter_snapshot() {
+        let mut leaf = increment_leaf();
+        leaf.instructions.insert(
+            2,
+            Inst::Refine {
+                value: 1,
+                lo: 0,
+                hi: 7,
+            },
+        );
+        let mut p = parsed("#include <stdint.h>\nuint8_t entry(void) { return 0; }");
+        let entry = &mut p.functions[0];
+        entry.values = vec![ValueType::BYTE; 3];
+        entry.instructions = vec![
+            Inst::Const { dst: 0, value: 3 },
+            Inst::Call {
+                dst: Some(1),
+                function: leaf.name.clone(),
+                args: vec![0],
+            },
+            Inst::Call {
+                dst: Some(2),
+                function: leaf.name.clone(),
+                args: vec![1],
+            },
+            Inst::Return(Some(2)),
+        ];
+        p.functions.push(leaf);
+        assert!(inline(&mut p));
+        verify(&p).unwrap();
+        let mut refined = HashSet::new();
+        for pair in p.functions[0].instructions.windows(2) {
+            if let [Inst::Load { dst, .. }, Inst::Refine {
+                value,
+                lo: 0,
+                hi: 7,
+            }] = pair
+            {
+                assert_eq!(dst, value);
+                assert!(refined.insert(*value));
+            }
+        }
+        assert_eq!(refined.len(), 2);
     }
 
     #[test]
