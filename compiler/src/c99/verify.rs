@@ -417,58 +417,82 @@ pub fn verify(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
+/// Direct definitions that reach an instruction on every path from entry.
+/// Address-taken values are *not* seeded here. Verifying reads of those
+/// values and proving the availability of a particular definition are
+/// different questions.
+#[derive(Default)]
+pub(crate) struct DefinedValues {
+    words: usize,
+    before: Vec<u64>,
+}
+
+impl DefinedValues {
+    pub(crate) fn analyze(function: &Function) -> Self {
+        let Ok(edges) = successors(function) else {
+            return Self::default();
+        };
+        Self::with_graph(function, &edges, &reachable_indices(&edges))
+    }
+
+    fn with_graph(function: &Function, edges: &[Vec<usize>], reached: &[bool]) -> Self {
+        let words = function.values.len().div_ceil(64);
+        if words == 0 || edges.is_empty() {
+            return Self::default();
+        }
+        // Start at top everywhere except entry and unreachable instructions.
+        // As facts can only be lost, pushing intersections across edges is
+        // equivalent to rebuilding each join from its predecessors.
+        let mut before = vec![u64::MAX; words * edges.len()];
+        for (at, row) in before.chunks_exact_mut(words).enumerate() {
+            if at == 0 || !reached[at] {
+                row.fill(0);
+            }
+        }
+        let mut outgoing = vec![0; words];
+        loop {
+            let mut changed = false;
+            for (at, next) in edges.iter().enumerate() {
+                if !reached[at] || next.is_empty() {
+                    continue;
+                }
+                outgoing.copy_from_slice(&before[at * words..][..words]);
+                if let Some(value) = destination(&function.instructions[at]) {
+                    outgoing[value / 64] |= 1 << (value % 64);
+                }
+                for &to in next {
+                    let incoming = &mut before[to * words..][..words];
+                    for (word, &mask) in incoming.iter_mut().zip(&outgoing) {
+                        let old = *word;
+                        *word &= mask;
+                        changed |= *word != old;
+                    }
+                }
+            }
+            if !changed {
+                return Self { words, before };
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, at: usize, value: ValueId) -> bool {
+        self.words != 0 && self.before[at * self.words + value / 64] & (1 << (value % 64)) != 0
+    }
+}
+
 fn definite_assignment(
     function: &Function,
     edges: &[Vec<usize>],
     reached: &[bool],
 ) -> Result<(), String> {
-    let count = function.instructions.len();
-    let all: HashSet<_> = (0..function.values.len()).collect();
-    // Writes through an escaped temporary's address are ordinary memory
-    // effects. This pass cannot prove their byte coverage, so it checks direct
-    // temporary definitions only; C memory initialization remains the frontend's job.
+    let defined = DefinedValues::with_graph(function, edges, reached);
+    // A memory write can initialize an escaped temporary. Checking the
+    // coverage of such writes is the frontend's responsibility.
     let escaped = escaped_values(function);
-    let mut before = vec![all.clone(); count];
-    before[0] = escaped.clone();
-    let mut predecessors = vec![vec![]; count];
-    for (index, successors) in edges.iter().enumerate() {
-        if reached[index] {
-            for successor in successors {
-                predecessors[*successor].push(index);
-            }
-        }
-    }
-    loop {
-        let mut changed = false;
-        for index in 0..count {
-            if !reached[index] {
-                continue;
-            }
-            let mut incoming = if index == 0 {
-                escaped.clone()
-            } else {
-                all.clone()
-            };
-            for predecessor in &predecessors[index] {
-                let mut outgoing = before[*predecessor].clone();
-                if let Some(dst) = destination(&function.instructions[*predecessor]) {
-                    outgoing.insert(dst);
-                }
-                incoming.retain(|value| outgoing.contains(value));
-            }
-            if incoming != before[index] {
-                before[index] = incoming;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
     for (index, inst) in function.instructions.iter().enumerate() {
         if reached[index] {
             for value in uses(inst) {
-                if !before[index].contains(&value) {
+                if !defined.contains(index, value) && !escaped.contains(&value) {
                     return Err(format!("{}: instruction {index} reads temporary {value} before definition on every path", function.name));
                 }
             }
@@ -516,6 +540,47 @@ mod tests {
         assert!(verify(&p).unwrap_err().contains("before definition"));
     }
     #[test]
+    fn definitions_cross_words_and_backedges_but_not_the_first_iteration() {
+        let mut p = program(vec![
+            Inst::Const { dst: 63, value: 1 },
+            Inst::Jump(2),
+            Inst::Label(1),
+            Inst::Copy { dst: 128, src: 64 },
+            Inst::Return(Some(128)),
+            Inst::Label(2),
+            Inst::Copy { dst: 64, src: 63 },
+            Inst::Branch {
+                condition: 63,
+                yes: 1,
+                no: 2,
+            },
+            Inst::Jump(1), // unreachable predecessor cannot kill 64
+        ]);
+        p.functions[0].values.resize(129, ValueType::BYTE);
+        verify(&p).unwrap();
+        let defined = DefinedValues::analyze(&p.functions[0]);
+        assert!(defined.contains(3, 64));
+        assert!(!defined.contains(3, 128));
+        assert!(defined.contains(5, 63));
+        assert!(!defined.contains(5, 64));
+        assert!(!defined.contains(8, 63));
+        p.functions[0].instructions[6] = Inst::Copy { dst: 64, src: 64 };
+        assert!(verify(&p).unwrap_err().contains("before definition"));
+    }
+
+    #[test]
+    fn empty_value_domain_and_invalid_edges_supply_no_definitions() {
+        let mut p = program(vec![Inst::Return(None)]);
+        p.functions[0].return_type = None;
+        p.functions[0].values.clear();
+        verify(&p).unwrap();
+        assert!(!DefinedValues::analyze(&p.functions[0]).contains(0, 0));
+        p.functions[0].values.push(ValueType::BYTE);
+        p.functions[0].instructions = vec![Inst::Jump(99)];
+        assert!(!DefinedValues::analyze(&p.functions[0]).contains(0, 0));
+    }
+
+    #[test]
     fn bad_width_label_and_pointer_are_errors() {
         let mut p = program(vec![
             Inst::Const { dst: 0, value: 1 },
@@ -554,6 +619,7 @@ mod tests {
         ]);
         p.functions[0].values[1] = ValueType::WORD;
         assert!(verify(&p).is_ok());
+        assert!(!DefinedValues::analyze(&p.functions[0]).contains(3, 0));
     }
     #[test]
     fn zero_aggregate_and_relocation_boundaries() {

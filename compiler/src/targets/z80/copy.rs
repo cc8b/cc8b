@@ -198,59 +198,6 @@ fn metadata(f: &Function) -> (Vec<usize>, BTreeSet<usize>) {
     (definitions, verify::escaped_values(f).into_iter().collect())
 }
 
-/// Definite definitions are intersected over reachable predecessors. The
-/// verifier already checks uses, but this independent boundary keeps a proof
-/// recipe from becoming live at a label reached before its unique definition.
-fn must_defined(f: &Function) -> Vec<Vec<u64>> {
-    let count = f.instructions.len();
-    let words = f.values.len().div_ceil(64);
-    let empty = vec![vec![0; words]; count];
-    let Ok(edges) = verify::successors(f) else {
-        return empty;
-    };
-    if count == 0 {
-        return empty;
-    }
-    let reached = verify::reachable_indices(&edges);
-    let mut predecessors = vec![Vec::new(); count];
-    for (from, successors) in edges.iter().enumerate() {
-        if reached[from] {
-            for &to in successors {
-                predecessors[to].push(from);
-            }
-        }
-    }
-    let mut before = vec![vec![u64::MAX; words]; count];
-    before[0].fill(0);
-    for _ in 0..=count {
-        let mut changed = false;
-        for at in 0..count {
-            if !reached[at] {
-                before[at].fill(0);
-                continue;
-            }
-            let mut incoming = vec![if at == 0 { 0 } else { u64::MAX }; words];
-            for &previous in &predecessors[at] {
-                let mut outgoing = before[previous].clone();
-                if let Some(value) = verify::destination(&f.instructions[previous]) {
-                    outgoing[value / 64] |= 1u64 << (value % 64);
-                }
-                for (word, predecessor) in incoming.iter_mut().zip(outgoing) {
-                    *word &= predecessor;
-                }
-            }
-            if incoming != before[at] {
-                before[at] = incoming;
-                changed = true;
-            }
-        }
-        if !changed {
-            return before;
-        }
-    }
-    empty
-}
-
 struct Analysis<'a> {
     // Only used for the write-isolation proof. Indexed affine equality
     // still requires the original independent no-wrap proof.
@@ -267,7 +214,7 @@ struct Analysis<'a> {
     invariant_values: BTreeSet<usize>,
     dominating_facts: BTreeMap<usize, Fact>,
     open_def_block: BTreeSet<usize>,
-    defined: Vec<Vec<u64>>,
+    defined: verify::DefinedValues,
 }
 impl<'a> Analysis<'a> {
     fn new(f: &'a Function, parameters: &[Fact]) -> Self {
@@ -284,7 +231,7 @@ impl<'a> Analysis<'a> {
             invariant_values: BTreeSet::new(),
             dominating_facts: BTreeMap::new(),
             open_def_block: BTreeSet::new(),
-            defined: must_defined(f),
+            defined: verify::DefinedValues::analyze(f),
             stable_values: definitions
                 .iter()
                 .enumerate()
@@ -353,9 +300,7 @@ impl<'a> Analysis<'a> {
             let destination = verify::destination(inst);
             let isolated = safe_calls.contains(&self.f.name);
             for &value in &self.stable_values {
-                if Some(value) == destination
-                    || self.defined[at][value / 64] & (1u64 << (value % 64)) == 0
-                {
+                if Some(value) == destination || !self.defined.contains(at, value) {
                     continue;
                 }
                 // A bounded call leaves the caller's snapshots intact.
