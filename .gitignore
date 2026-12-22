@@ -1,9 +1,12 @@
 # Local build products, archived experiments, and editor files
 /build/
+/work/
 /attic/
 /emulator
+/emulators/
 .vscode/
 .cursor/
+.ruff_cache/
 dev_logs/
 **/target/
 .DS_Store
@@ -19,5 +22,11 @@ __pycache__/
 *.rom
 *.lst
 
-# Optional independent checkout. Never stage a nested repository or its files.
+# Independent checkouts and private desktop regression fixtures.
 /ports
+/ports-journey
+/tests/fixtures/
+
+# MAME writes machine settings and persistent memory in its working directory.
+/cfg/
+/nvram/
