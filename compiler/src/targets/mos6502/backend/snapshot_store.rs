@@ -151,6 +151,7 @@ mod tests {
             let frame = Frame {
                 cpu: MosCpu::Nmos6502,
                 bounded_accesses: BTreeSet::new(),
+                isolated: false,
                 outgoing: BTreeMap::new(),
                 indirect_bytes: BTreeSet::new(),
                 scaled: BTreeMap::new(),

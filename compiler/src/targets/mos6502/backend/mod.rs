@@ -1,5 +1,5 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
-use crate::c99::copy::{ParameterWindows, ProofCache};
+use crate::c99::copy::ProofCache;
 use crate::c99::ir::*;
 use crate::c99::verify::destination;
 use crate::targets::w65816::far;
@@ -129,6 +129,8 @@ pub(in crate::targets) enum MosCpu {
 struct Frame {
     cpu: MosCpu,
     bounded_accesses: BTreeSet<ValueId>,
+    /// All user accesses in this function and its callees stay within declared objects.
+    isolated: bool,
     /// A single-use load can be captured directly in the next callee's frame.
     outgoing: BTreeMap<ValueId, usize>,
     locals: Vec<usize>,
@@ -880,18 +882,16 @@ pub(in crate::targets) fn emit_layout(
     // Forwarding and stride selection preserve the call graph and all
     // argument values. Merging bodies needs fresh parameter windows.
     let windows = if options.register_allocation {
-        proofs.parameter_windows(program)
+        global_writes::ProgramBounds::analyze(program, &mut proofs)
     } else {
-        ParameterWindows::default()
+        global_writes::ProgramBounds::default()
     };
-    let select =
-        |candidate: &Program, advances: &stride::Advances, parameters: &ParameterWindows| {
-            let bounds = global_writes::BankBounds {
-                parameters,
-                advances,
-            };
-            select_layout(candidate, options, profile, flat, cpu, &bounds)
-        };
+    let select = |candidate: &Program,
+                  advances: &stride::Advances,
+                  program: &global_writes::ProgramBounds| {
+        let bounds = global_writes::AccessBounds { program, advances };
+        select_layout(candidate, options, profile, flat, cpu, &bounds)
+    };
     let empty = stride::Advances::new();
     let mut best = select(program, &empty, &windows)?;
     if !options.register_allocation {
@@ -927,7 +927,11 @@ pub(in crate::targets) fn emit_layout(
     }
     if cpu == MosCpu::Nmos6502 && options.outline {
         if let Some(shared) = crate::c99::merge::candidate(program, profile) {
-            if let Ok(trial) = select(&shared, &empty, &proofs.parameter_windows(&shared)) {
+            if let Ok(trial) = select(
+                &shared,
+                &empty,
+                &global_writes::ProgramBounds::analyze(&shared, &mut proofs),
+            ) {
                 best.consider(trial);
             }
         }
@@ -954,7 +958,7 @@ fn select_layout(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
-    windows: &global_writes::BankBounds<'_>,
+    windows: &global_writes::AccessBounds<'_>,
 ) -> Result<Layout, String> {
     let selected = emit_selected(program, options, profile, flat, cpu, windows)?;
     if !options.switch_tables || !selected.text.contains("jmp (__eb_dst)") {
@@ -991,7 +995,7 @@ fn emit_selected(
     profile: &crate::profile::Profile,
     flat: bool,
     cpu: MosCpu,
-    windows: &global_writes::BankBounds<'_>,
+    windows: &global_writes::AccessBounds<'_>,
 ) -> Result<Layout, String> {
     let mut contracts_checked = false;
     for function in &program.functions {
@@ -1036,6 +1040,7 @@ fn emit_selected(
             frame.bounded_accesses = bounded;
         }
         if options.register_allocation {
+            windows.program.mark_frames(program, &graph, &mut frames);
             abi::place_arguments(program, &mut frames, &graph)?;
         }
     }

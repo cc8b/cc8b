@@ -365,6 +365,23 @@ fn check_indirect_call(
     image.cost.1
 }
 
+#[path = "../../../../compiler/tests/support/counter_scan.rs"]
+mod counter_scan;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
+    let mut image = Image::compile_source("-O1", &["scan", "first"], counter_scan::SOURCE);
+    let cycles = counter_scan::exercise(|entry, tag, data, reads, result| {
+        check_indirect_call(&mut image, entry, "rows", tag, data, reads, result)
+    });
+    println!(
+        "W65C816 counter scan, {} bytes, {cycles:?} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 204 && cycles[0] <= 415_000 && cycles[1] <= 174_000);
+}
+
 #[path = "../../../../compiler/tests/support/scaled_access.rs"]
 mod scaled_access;
 

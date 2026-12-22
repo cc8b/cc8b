@@ -22,6 +22,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
     let frame = Frame {
         cpu: MosCpu::Nmos6502,
         bounded_accesses: BTreeSet::new(),
+        isolated: false,
         outgoing: BTreeMap::new(),
         indirect_bytes,
         scaled: BTreeMap::new(),

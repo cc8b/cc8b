@@ -279,8 +279,11 @@ mod tests {
         let bounds = global_writes::bounded_accesses(
             &program,
             &frames,
-            &global_writes::BankBounds {
-                parameters: &ProofCache::default().parameter_windows(&program),
+            &global_writes::AccessBounds {
+                program: &global_writes::ProgramBounds::analyze(
+                    &program,
+                    &mut ProofCache::default(),
+                ),
                 advances: &Default::default(),
             },
         );

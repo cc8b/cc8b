@@ -841,6 +841,31 @@ fn check_indirect_call(
     image.cpu.last_cycles()
 }
 
+#[path = "support/counter_scan.rs"]
+mod counter_scan;
+
+#[test]
+fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
+    let roots = ["scan".into(), "first".into()];
+    let p = c99::compile(counter_scan::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let cycles = counter_scan::exercise(|entry, tag, data, reads, result| {
+            check_indirect_call(&mut image, entry, "rows", tag, data, reads, result)
+        });
+        println!(
+            "NMOS counter scan flat {flat}, {} bytes, {cycles:?} clocks",
+            image.code
+        );
+        let (bytes, sweep, search) = if flat {
+            (204, 435_000, 174_000)
+        } else {
+            (264, 630_000, 222_000)
+        };
+        assert!(image.code <= bytes && cycles[0] <= sweep && cycles[1] <= search);
+    }
+}
+
 #[path = "support/scaled_access.rs"]
 mod scaled_access;
 

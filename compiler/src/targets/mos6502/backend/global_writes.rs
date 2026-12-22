@@ -7,8 +7,53 @@ use std::collections::VecDeque;
 
 use crate::c99::copy::{ObjectWindow as Window, ParameterWindows};
 
-pub(super) struct BankBounds<'a> {
-    pub parameters: &'a ParameterWindows,
+/// Reused by layout variants which preserve all calls and effective addresses.
+#[derive(Default)]
+pub(super) struct ProgramBounds {
+    parameters: ParameterWindows,
+    confined: BTreeSet<String>,
+}
+
+impl ProgramBounds {
+    pub fn analyze(program: &Program, proofs: &mut ProofCache) -> Self {
+        let parameters = proofs.parameter_windows(program);
+        let mut confined = proofs.bounded_writes(program);
+        let loads = proofs.bounded_loads(program);
+        for f in &program.functions {
+            // Bounded writes alone do not rule out observing an active slot
+            // through a numeric address. Require every read to be in bounds.
+            let reads = loads.get(&f.name);
+            if f.instructions
+                .iter()
+                .enumerate()
+                .any(|(at, inst)| match inst {
+                    Inst::Load { .. } => !reads.is_some_and(|s| s.contains(&at)),
+                    Inst::Store { volatile: true, .. } => true,
+                    _ => false,
+                })
+                || !crate::c99::copy::direct_locals(f)
+            {
+                confined.remove(&f.name);
+            }
+        }
+        Self {
+            parameters,
+            confined,
+        }
+    }
+
+    /// A callee can read a caller's slot even when it never writes it.
+    /// Resolve children first, using the actual nonrecursive call graph.
+    pub fn mark_frames(&self, program: &Program, graph: &CallGraph, frames: &mut [Frame]) {
+        for &id in graph.order.iter().rev() {
+            frames[id].isolated = self.confined.contains(&program.functions[id].name)
+                && graph.edges[id].iter().all(|&child| frames[child].isolated);
+        }
+    }
+}
+
+pub(super) struct AccessBounds<'a> {
+    pub program: &'a ProgramBounds,
     pub advances: &'a stride::Advances,
 }
 
@@ -576,7 +621,7 @@ fn fixed_bss_stores<'a>(program: &'a Program, frames: &[Frame]) -> BTreeSet<(&'a
 pub(super) fn bounded_accesses(
     program: &Program,
     frames: &[Frame],
-    windows: &BankBounds<'_>,
+    windows: &AccessBounds<'_>,
 ) -> Vec<BTreeSet<ValueId>> {
     let mut summaries = call_summaries(program, frames);
     summaries.bss_stores = fixed_bss_stores(program, frames);
@@ -600,7 +645,7 @@ pub(super) fn bounded_accesses(
         // A rewritten induction can defeat local range propagation. The
         // arguments still have the original all-callers guarantee. Keep
         // the same eligibility, clobber and per-dereference checks below.
-        let known = windows.parameters.get(&function.name);
+        let known = windows.program.parameters.get(&function.name);
         for (i, (arg, eligible)) in args.iter_mut().zip(&summaries.eligible[id]).enumerate() {
             if !eligible {
                 *arg = None;
@@ -775,6 +820,31 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
             .collect()
     }
 
+    #[test]
+    fn isolated_frames_need_every_callee_read_to_be_bounded() {
+        for (source, safe) in [
+            ("p[7]", true),
+            ("p[8]", false),
+            ("*(const uint8_t *)0x4200u", false),
+            ("*(const volatile uint8_t *)p", false),
+        ] {
+            let program = compile(
+                &format!("other[0] = {source};"),
+                "touch(data, n); touch(data + 56, n);",
+            );
+            let graph = call_graph(&program).unwrap();
+            let mut frames = super::super::frames(&program).unwrap();
+            let mut proofs = ProofCache::default();
+            assert!(proofs.bounded_writes(&program).contains("entry"));
+            let bounds = ProgramBounds::analyze(&program, &mut proofs);
+            assert!(bounds.confined.contains("entry"));
+            bounds.mark_frames(&program, &graph, &mut frames);
+            for (f, frame) in program.functions.iter().zip(frames) {
+                assert_eq!(frame.isolated, safe, "{} with {source}", f.name);
+            }
+        }
+    }
+
     fn bounded_offsets(program: &Program, name: &str) -> Vec<u16> {
         let frames = super::super::frames(program).unwrap();
         let id = program
@@ -785,8 +855,8 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
         bounded_accesses(
             program,
             &frames,
-            &BankBounds {
-                parameters: &ProofCache::default().parameter_windows(program),
+            &AccessBounds {
+                program: &ProgramBounds::analyze(program, &mut ProofCache::default()),
                 advances: &Default::default(),
             },
         )[id]
@@ -1006,8 +1076,8 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
                 bounded_accesses(
                     &program,
                     &frames,
-                    &BankBounds {
-                        parameters: &ProofCache::default().parameter_windows(&program),
+                    &AccessBounds {
+                        program: &ProgramBounds::analyze(&program, &mut ProofCache::default()),
                         advances: &Default::default()
                     }
                 )[id]

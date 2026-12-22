@@ -276,8 +276,8 @@ mod tests {
                 .get_mut(&at)
                 .unwrap()
                 .after = available;
-            let bounds = global_writes::BankBounds {
-                parameters: &Default::default(),
+            let bounds = global_writes::AccessBounds {
+                program: &Default::default(),
                 advances: &advances,
             };
             let accesses = global_writes::bounded_accesses(&trial.program, &frames, &bounds);
