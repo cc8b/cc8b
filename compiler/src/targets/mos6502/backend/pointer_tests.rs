@@ -23,6 +23,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
         cpu: MosCpu::Nmos6502,
         bounded_accesses: BTreeSet::new(),
         indirect_bytes,
+        scaled: BTreeMap::new(),
         operand_maxima: vec![],
         base: 16,
         size: 16,

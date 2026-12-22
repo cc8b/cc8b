@@ -1,0 +1,32 @@
+#include <stdint.h>
+
+/* Keeping this entry moves rows across page boundaries. */
+uint8_t prefix[253];
+uint8_t keep(void) { return prefix[0]; }
+
+uint8_t rows[512];
+
+uint8_t replace(uint8_t i) {
+    uint8_t *p = &rows[(uint16_t)(i & 127u) * 4u];
+    uint8_t old = p[0];
+    p[0] = i;
+    p[1] = old;
+    p[2] = i;
+    p[3] = old;
+    return old;
+}
+
+uint8_t pair(uint8_t i) {
+    uint8_t *p = &rows[(uint16_t)(i & 63u) * 6u];
+    uint8_t old = p[4];
+    p[3] = i;
+    return old;
+}
+
+uint8_t scatter(uint8_t i) {
+    uint8_t *p = &rows[(uint16_t)(i & 31u) * 7u];
+    uint8_t old = p[2];
+    p[5] = old;
+    p[0] = i;
+    return old;
+}

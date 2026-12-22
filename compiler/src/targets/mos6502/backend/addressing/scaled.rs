@@ -1,0 +1,266 @@
+//! Retain the low byte of a scaled array subscript in Y across a group
+//! of field accesses. A ninth bit in carry selects the next page of the
+//! same object, independently of the low byte of its link address.
+use super::*;
+
+#[derive(Clone)]
+pub(in super::super) struct ScaledAccess {
+    pub(in super::super) end: usize,
+    source: ValueId,
+    scale: u32,
+    name: String,
+    page: Option<i32>,
+    fields: Vec<Access>,
+}
+
+impl AddressFacts<'_> {
+    fn product(&self, at: usize) -> Option<(ValueId, ValueId, u32)> {
+        let (dst, lhs, rhs) = match self.function.instructions[at] {
+            Inst::Binary {
+                dst,
+                op: Binary::Mul,
+                lhs,
+                rhs,
+            }
+            | Inst::WideningMul { dst, lhs, rhs } => (dst, lhs, rhs),
+            _ => return None,
+        };
+        match (&self.known[lhs], &self.known[rhs]) {
+            (_, Some(Known::Constant(n))) => Some((dst, lhs, *n)),
+            (Some(Known::Constant(n)), _) => Some((dst, rhs, *n)),
+            _ => None,
+        }
+    }
+
+    // A unit scale can acquire casts on both sides during byte narrowing.
+    // Follow only a single-use chain that represents the full product
+    // throughout. Every step advances to a later instruction.
+    fn base_add(
+        &self,
+        start: usize,
+        mut index: ValueId,
+        maximum: u64,
+    ) -> Option<(usize, ValueId, ValueId)> {
+        let code = &self.function.instructions;
+        let mut previous = start;
+        loop {
+            let ty = self.function.values[index];
+            let limit = match (ty.size, ty.signed) {
+                (1, true) => 127,
+                (1, false) => 255,
+                (2, _) => 511,
+                _ => return None,
+            };
+            let [at] = self.uses[index][..] else {
+                return None;
+            };
+            if maximum > limit
+                || self.count[index] != 1
+                || self.address_taken[index]
+                || at <= previous
+                || !self.rematerialized(&code[previous + 1..at])
+            {
+                return None;
+            }
+            index = match code[at] {
+                Inst::Binary {
+                    dst,
+                    op: Binary::Add,
+                    lhs,
+                    rhs,
+                } if ty.size == 2 => {
+                    let base = if index == lhs { rhs } else { lhs };
+                    return Some((at, dst, base));
+                }
+                Inst::Cast {
+                    dst,
+                    boolean: false,
+                    ..
+                }
+                | Inst::Copy { dst, .. } => dst,
+                _ => match self.product(at)? {
+                    (dst, src, 1) if src == index => dst,
+                    _ => return None,
+                },
+            };
+            previous = at;
+        }
+    }
+
+    fn rematerialized(&self, instructions: &[Inst]) -> bool {
+        instructions
+            .iter()
+            .all(|i| destination(i).is_some_and(|v| self.known[v].is_some()))
+    }
+
+    fn scaled_access(&self, at: usize) -> Option<ScaledAccess> {
+        let (product, source, scale) = self.product(at)?;
+        let maximum = crate::c99::range::product_maximum(self.operand_maxima, at)?;
+        if !arithmetic::shift_add_supported(scale, maximum) {
+            return None;
+        }
+
+        let (add, dst, fixed) = self.base_add(at, product, maximum)?;
+        let Some(Known::Address(name, offset)) = &self.known[fixed] else {
+            return None;
+        };
+        if self.function.values[dst].size != 2
+            || self.count[dst] != 1
+            || self.address_taken[dst]
+            || matches!(self.known[dst], Some(Known::Indexed(..)))
+        {
+            return None;
+        }
+        let mut fields = self.bounded_accesses(add, dst, name, *offset, maximum as u16)?;
+        fields.sort_unstable_by_key(|f| f.at);
+        let end = fields.last()?.at + 1;
+
+        // Only consume the address calculation, rematerialized values
+        // and the exact accesses proved above. In particular, do not move
+        // loads around stores or strand a materialized temporary.
+        let mut start = add + 1;
+        for field in &fields {
+            if field.size > 4
+                || !field.write && self.known[field.value].is_some()
+                || field.at < start
+                || !self.rematerialized(&self.function.instructions[start..field.at])
+            {
+                return None;
+            }
+            start = field.at + 1;
+        }
+        let page = if maximum > 255 {
+            Some(page_offset(&fields, scale)?)
+        } else {
+            None
+        };
+        Some(ScaledAccess {
+            end,
+            source,
+            scale,
+            name: name.clone(),
+            page,
+            fields,
+        })
+    }
+
+    pub(in super::super) fn scaled_accesses(&self) -> BTreeMap<usize, ScaledAccess> {
+        (0..self
+            .operand_maxima
+            .len()
+            .min(self.function.instructions.len()))
+            .filter_map(|at| Some((at, self.scaled_access(at)?)))
+            .collect()
+    }
+}
+
+/// The low product is a multiple of the largest power of two dividing
+/// the scale. Fit the whole run in that alignment, including the final
+/// byte of each word. Avoid walking over gaps that cost more than a
+/// sequential traversal plus one initial adjustment.
+fn page_offset(fields: &[Access], scale: u32) -> Option<i32> {
+    let base = fields.iter().map(|f| f.offset).min()?;
+    let width = 1 << scale.trailing_zeros();
+    let mut y = 0;
+    let mut steps = 0;
+    for field in fields {
+        let offset = field.offset - base;
+        let end = offset + i32::from(field.size);
+        if end > width {
+            return None;
+        }
+        steps += offset.abs_diff(y);
+        y = end - 1;
+    }
+    (steps as usize <= fields.len()).then_some(base)
+}
+
+impl Emitter<'_> {
+    pub(in super::super) fn scaled_access(&mut self, plan: &ScaledAccess) -> bool {
+        if !self.shift_add_product(plan.source, plan.scale, plan.page.is_some()) {
+            return false;
+        }
+        self.line("tay", "");
+        if let Some(offset) = plan.page {
+            // TAY, LDA and STA preserve the carry left by the final ASL.
+            let base = expression(&plan.name, offset);
+            self.line("lda", format!("#<{base}"));
+            self.line("sta", "__eb_dst+0");
+            self.line("lda", format!("#>{base}"));
+            self.line("adc", "#0");
+            self.line("sta", "__eb_dst+1");
+        }
+        let mut y = 0;
+        for field in &plan.fields {
+            self.global_write = self.global_writes.get(field.at).copied().unwrap_or(false);
+            for byte in 0..field.size {
+                let offset = field.offset + i32::from(byte);
+                let address = if let Some(base) = plan.page {
+                    let target = offset - base;
+                    for _ in 0..target.abs_diff(y) {
+                        self.line(if target > y { "iny" } else { "dey" }, "");
+                    }
+                    y = target;
+                    "(__eb_dst),y".into()
+                } else {
+                    format!("{}{offset:+},y", plan.name)
+                };
+                let data = self.byte(field.value, usize::from(byte));
+                if field.write {
+                    self.line("lda", data);
+                    self.line("sta", address);
+                } else {
+                    self.line("lda", address);
+                    self.line("sta", data);
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selected(size: usize, index: &str, body: &str) -> bool {
+        let source = format!(
+            "#include <stdint.h>\nuint8_t data[{size}];\n\
+             uint8_t entry(uint8_t i) {{ uint8_t *p = &data[{index}]; {body} }}"
+        );
+        let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
+        !frames(&program).unwrap()[0].scaled.is_empty()
+    }
+
+    #[test]
+    fn both_product_and_last_field_must_fit() {
+        let contiguous = "p[0] = i; p[1] = i; return p[1];";
+        let index = "(uint16_t)(i & 127u) * 4u";
+        assert!(selected(510, index, contiguous));
+        assert!(!selected(509, index, contiguous));
+        assert!(!selected(1024, "(uint16_t)i * 4u", contiguous));
+        assert!(!selected(512, "(uint16_t)(i & 127u) * 3u", contiguous));
+        // At 127*2 the third byte wraps Y, despite fitting in the object.
+        let wide = "p[0] = i; p[1] = i; return p[2];";
+        assert!(!selected(513, "(uint16_t)i * 2u", wide));
+        assert!(selected(512, index, wide));
+    }
+
+    #[test]
+    fn escaped_addresses_effects_and_lossy_products_keep_the_pointer() {
+        let index = "(uint16_t)(i & 127u) * 4u";
+        for body in [
+            "p[0] = i; return *(volatile uint8_t *)(p + 1u);",
+            "p[0] = i; if (i & 1u) p[1] = i; return p[2];",
+            "p[0] = i; data[7] = i; return p[1];",
+            "p[0] = i; return p == data;",
+        ] {
+            assert!(!selected(512, index, body), "{body}");
+        }
+        assert!(!selected(
+            512,
+            "(uint8_t)((uint16_t)i * 4u)",
+            "p[0] = i; return p[1];"
+        ));
+    }
+}

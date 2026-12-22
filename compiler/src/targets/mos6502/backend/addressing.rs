@@ -3,6 +3,9 @@
 //! I/O into indexed bus accesses with their additional dummy-read behavior.
 use super::*;
 
+mod scaled;
+pub(super) use scaled::ScaledAccess;
+
 struct IndexedOrigin {
     name: String,
     offset: i32,
@@ -11,8 +14,10 @@ struct IndexedOrigin {
     formed: usize,
 }
 
+#[derive(Clone)]
 struct Access {
     at: usize,
+    value: ValueId,
     offset: i32,
     size: u16,
     write: bool,
@@ -133,19 +138,17 @@ impl AddressFacts<'_> {
                 if use_at <= at {
                     return None;
                 }
-                let (size, write) = match &facts.function.instructions[use_at] {
+                let (data, write) = match &facts.function.instructions[use_at] {
                     Inst::Load {
                         dst,
                         address,
                         volatile: false,
-                    } if *address == value => (facts.function.values[*dst].size, false),
+                    } if *address == value => (*dst, false),
                     Inst::Store {
                         address,
                         src,
                         volatile: false,
-                    } if *address == value && *src != value => {
-                        (facts.function.values[*src].size, true)
-                    }
+                    } if *address == value && *src != value => (*src, true),
                     Inst::Binary { dst, op, lhs, rhs }
                         if facts.function.values[*dst].size == 2
                             && facts.count[*dst] == 1
@@ -167,8 +170,9 @@ impl AddressFacts<'_> {
                 };
                 out.push(Access {
                     at: use_at,
+                    value: data,
                     offset,
-                    size,
+                    size: facts.function.values[data].size,
                     write,
                 });
             }
@@ -378,6 +382,28 @@ impl AddressFacts<'_> {
             maximum,
             formed,
         } = origin;
+        let accesses = self.bounded_accesses(position, dst, &name, offset, maximum)?;
+        let last = accesses.iter().map(|access| access.at).max()?;
+        // Even a single textual definition can execute repeatedly in a loop.
+        // Confine deferred use to the same straight-line, effect-free region;
+        // the final use itself may be the one ordinary store.
+        if self.function.instructions[formed + 1..last]
+            .iter()
+            .any(barrier)
+        {
+            return None;
+        }
+        Some(Known::Indexed(name, offset, index))
+    }
+
+    fn bounded_accesses(
+        &self,
+        position: usize,
+        dst: ValueId,
+        name: &str,
+        offset: i32,
+        maximum: u16,
+    ) -> Option<Vec<Access>> {
         let (extent, read_only) = self
             .program
             .objects
@@ -393,8 +419,7 @@ impl AddressFacts<'_> {
                     .map(|(_, local)| (usize::from(local.size), false))
             })?;
         let accesses = self.accesses(position, dst, offset)?;
-        let last = accesses.iter().map(|access| access.at).max()?;
-        for access in accesses {
+        for access in &accesses {
             if !(1..=8).contains(&access.size)
                 || access.offset < 0
                 || access.write && read_only
@@ -406,16 +431,7 @@ impl AddressFacts<'_> {
                 return None;
             }
         }
-        // Even a single textual definition can execute repeatedly in a loop.
-        // Confine deferred use to the same straight-line, effect-free region;
-        // the final use itself may be the one ordinary store.
-        if self.function.instructions[formed + 1..last]
-            .iter()
-            .any(barrier)
-        {
-            return None;
-        }
-        Some(Known::Indexed(name.clone(), offset, index))
+        Some(accesses)
     }
 }
 

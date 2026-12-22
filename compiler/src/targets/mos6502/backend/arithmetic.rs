@@ -9,6 +9,12 @@ enum ByteMultiplyStep {
 
 const BYTE_CHAIN_BUDGET: u8 = 9;
 
+/// Only the final shift may produce a ninth bit. An odd multiplier
+/// would need an addition after that shift and could lose its carry.
+pub(super) fn shift_add_supported(scale: u32, maximum: u64) -> bool {
+    (2..=255).contains(&scale) && (maximum <= 255 || maximum <= 511 && scale & 1 == 0)
+}
+
 impl ByteMultiplyStep {
     fn bytes(self) -> u8 {
         match self {
@@ -248,7 +254,7 @@ impl Emitter<'_> {
             return false;
         };
         let ninth_bit = maximum > 255;
-        if !matches!(scale, 2..=255) || maximum > 511 || (ninth_bit && scale & 1 != 0) {
+        if !shift_add_supported(scale, maximum) {
             return false;
         }
         if !self.shift_add_product(source, scale, ninth_bit) {
@@ -266,7 +272,12 @@ impl Emitter<'_> {
     /// For a nine-bit product an even multiplier ends in ASL. Every
     /// earlier prefix is at most half the result, so every ASL feeding
     /// an ADC clears carry. Modular subtraction chains lack that proof.
-    fn shift_add_product(&mut self, source: ValueId, scale: u32, ninth_bit: bool) -> bool {
+    pub(super) fn shift_add_product(
+        &mut self,
+        source: ValueId,
+        scale: u32,
+        ninth_bit: bool,
+    ) -> bool {
         let shifts = scale.ilog2();
         let adds = scale.count_ones() - 1;
         if adds != 0 {

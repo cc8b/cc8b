@@ -132,6 +132,7 @@ struct Frame {
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
     known: Vec<Option<Known>>,
+    scaled: BTreeMap<usize, addressing::ScaledAccess>,
     /// Converged IR facts are independent of layout and frame refinement.
     operand_maxima: Vec<[Option<u32>; 2]>,
     /// Non-escaping, ordinary physical bytes in the flat zero-page overlay.
@@ -200,14 +201,20 @@ fn global_symbol(program: &Program, name: &str) -> String {
 fn known_values(f: &Function, program: &Program) -> Vec<Option<Known>> {
     let bounds = crate::c99::range::index_operand_maxima(f, program, &mut Default::default())
         .unwrap_or_default();
-    known_values_with_accesses(f, program, &Default::default(), &bounds)
+    address_plan(f, program, &Default::default(), &bounds).known
 }
-fn known_values_with_accesses(
+
+struct AddressPlan {
+    known: Vec<Option<Known>>,
+    scaled: BTreeMap<usize, addressing::ScaledAccess>,
+}
+
+fn address_plan(
     f: &Function,
     program: &Program,
     accesses: &global_writes::AccessPlan,
     operand_maxima: &[[Option<u32>; 2]],
-) -> Vec<Option<Known>> {
+) -> AddressPlan {
     let global_stores = storage::GlobalStores::new(f, &accesses.stores);
     let mut count = vec![0; f.values.len()];
     let mut address_taken = vec![false; f.values.len()];
@@ -429,7 +436,17 @@ fn known_values_with_accesses(
         }
         if !changed {
             addressing::relocate_words(f, &mut known, &count, &address_taken, &uses);
-            return known;
+            let scaled = addressing::AddressFacts {
+                operand_maxima,
+                function: f,
+                program,
+                known: &known,
+                count: &count,
+                address_taken: &address_taken,
+                uses: &uses,
+            }
+            .scaled_accesses();
+            return AddressPlan { known, scaled };
         }
     }
 }
@@ -490,8 +507,10 @@ fn frame_with_accesses(
     accesses: &global_writes::AccessPlan,
     operand_maxima: Vec<[Option<u32>; 2]>,
 ) -> Result<Frame, String> {
+    let AddressPlan { known, scaled } = address_plan(f, program, accesses, &operand_maxima);
     let mut frame = Frame {
-        known: known_values_with_accesses(f, program, accesses, &operand_maxima),
+        known,
+        scaled,
         operand_maxima,
         ..Frame::default()
     };
@@ -2083,6 +2102,12 @@ impl Emitter<'_> {
             if self.snapshot_store(position, &uses) {
                 skip = Some(position + 1);
                 continue;
+            }
+            if let Some(plan) = self.frame.scaled.get(&position) {
+                if self.scaled_access(plan) {
+                    skip_until = plan.end;
+                    continue;
+                }
             }
             if let Some(end) = self.widening_shift(position, &uses) {
                 skip_until = end;

@@ -365,6 +365,26 @@ fn check_indirect_call(
     image.cost.1
 }
 
+#[path = "../../../../compiler/tests/support/scaled_access.rs"]
+mod scaled_access;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn scaled_access_preserves_field_order_across_both_pages() {
+    for (padding, roots) in scaled_access::LAYOUTS {
+        let mut image = Image::compile_source("-O1", roots, scaled_access::SOURCE);
+        assert_eq!(image.symbols["rows"] & 255, usize::from(padding));
+        let clocks = scaled_access::exercise(|entry, i, data, expected, result| {
+            check_indirect_call(&mut image, entry, "rows", i, data, expected, result)
+        });
+        assert!(image.code.len() <= 110 && clocks < 48_000);
+        println!(
+            "W65C816 scaled fields, {} bytes, {clocks} clocks",
+            image.code.len()
+        );
+    }
+}
+
 #[path = "../../../../compiler/tests/support/parameter_copy.rs"]
 mod parameter_copy;
 

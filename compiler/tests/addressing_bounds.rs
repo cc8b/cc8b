@@ -841,6 +841,31 @@ fn check_indirect_call(
     image.cpu.last_cycles()
 }
 
+#[path = "support/scaled_access.rs"]
+mod scaled_access;
+
+#[test]
+fn scaled_access_preserves_field_order_across_both_pages() {
+    for (padding, roots) in scaled_access::LAYOUTS {
+        let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+        let p = c99::compile(scaled_access::SOURCE, &[], &names, true).unwrap();
+        for flat in [true, false] {
+            let mut image = indirect_image(&p, flat);
+            assert_eq!(image.symbols["rows"] & 255, padding);
+            let clocks = scaled_access::exercise(|entry, i, data, expected, result| {
+                check_indirect_call(&mut image, entry, "rows", i, data, expected, result)
+            });
+            // Separate word pointers took at least 150 bytes and 64,772 clocks.
+            let (bytes, cycles) = if flat { (110, 48_000) } else { (120, 51_000) };
+            assert!(image.code <= bytes && clocks < cycles);
+            println!(
+                "NMOS scaled fields, flat {flat}, {} bytes, {clocks} clocks",
+                image.code
+            );
+        }
+    }
+}
+
 #[path = "support/parameter_copy.rs"]
 mod parameter_copy;
 

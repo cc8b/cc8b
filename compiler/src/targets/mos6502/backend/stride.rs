@@ -169,7 +169,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
             continue;
         }
         let layout = Frame {
-            known: known_values_with_accesses(f, program, &Default::default(), &[]),
+            known: address_plan(f, program, &Default::default(), &[]).known,
             ..Frame::default()
         };
         let walks = stride::walks(program, f, &layout);

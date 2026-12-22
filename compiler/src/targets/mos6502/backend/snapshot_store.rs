@@ -152,6 +152,7 @@ mod tests {
                 cpu: MosCpu::Nmos6502,
                 bounded_accesses: BTreeSet::new(),
                 indirect_bytes: BTreeSet::new(),
+                scaled: BTreeMap::new(),
                 operand_maxima: vec![],
                 base: 16,
                 size: 32,
