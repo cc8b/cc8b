@@ -199,6 +199,48 @@ fn equal(left: &Cpu, right: &Cpu) {
 const CAPTURE: &str = "visit:\nld b,a\npush hl\npop ix\nld a,(ix+1)\nret\n";
 const ADJUST: &str = "helper:\nld a,(hl)\nadd a,1\nret\n";
 
+#[test]
+fn shared_index_entry_survives_nested_saves_and_a_preserving_call() {
+    let caller = "ld hl,INPUT
+    push hl
+    pop ix
+    push hl
+    inc hl
+    push bc
+    call helper
+    pop bc
+    pop hl
+    call visit
+    xor b
+    ld (OUTPUT),a
+    ret";
+    let mut opts = options(ADJUST, true);
+    opts.calls
+        .insert("visit".into(), machine::CallAbi::default());
+    let mut plan = machine::hot_words::EntryCopies::default();
+    plan.register("visit".into(), CAPTURE);
+    plan.observe(
+        caller,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &opts,
+        &BTreeSet::new(),
+    );
+    let mut selected = CAPTURE.to_string();
+    plan.finish(&mut selected);
+    assert_eq!(selected, "visit:\nld b,a\nld a,(ix+1)\nret\n");
+    let images = Assembly::new();
+    let (mut original, old_size) = images.build("separate", caller, &format!("{ADJUST}{CAPTURE}"));
+    let (mut reduced, size) = images.build("shared", caller, &format!("{ADJUST}{selected}"));
+    assert_eq!(old_size - size, 3);
+    for input in 0..=u16::MAX {
+        run(&mut original, input);
+        run(&mut reduced, input);
+        equal(&original, &reduced);
+        assert_eq!(original.cycles - reduced.cycles, 25);
+    }
+}
+
 fn retain(source: &str, pinned: &[&str]) -> Option<String> {
     let mut opts = options(ADJUST, true);
     opts.indexed_addressing = true;
@@ -344,7 +386,7 @@ fn hot_pointer_requires_uninterrupted_register_and_memory_facts() {
     assert!(retain(source, &[]).is_some());
     assert!(retain(source, &["word"]).is_none());
     for changed in [
-        source.replace("inc hl", "ld (word+1),a\ninc hl"),
+        source.replace("ld ix,(word)", "ld (word+1),a\nld ix,(word)"),
         source.replace("inc hl", "jr c,join\nld h,a\njoin:\ninc hl"),
         source.replace("ld hl,INPUT", "ld h,a"),
         source.replace("ld hl,INPUT", "add hl,sp"),
@@ -359,6 +401,40 @@ fn hot_pointer_requires_uninterrupted_register_and_memory_facts() {
     // The high byte of shifted is pinned, the low byte overlaps word.
     let overlap = "ld hl,(word)\nld ix,(word)\npush hl\nld (shifted),de\nld hl,INPUT\ncall helper\npop hl\nld hl,(word)\nld ix,(word)\nret";
     assert!(retain(overlap, &["next"]).is_none());
+}
+
+#[test]
+fn slot_overwrite_after_both_loads_preserves_only_register_equality() {
+    // Both registers already contain INPUT. Updating the slot changes
+    // neither register but must invalidate any subsequent reload proof.
+    let source = "ld hl,INPUT
+    ld (word),hl
+    ld ix,(word)
+    ld a,(INPUT)
+    ld (word+1),a
+    inc hl
+    push hl
+    ld hl,INPUT
+    call helper
+    pop ix
+    ld a,(ix+0)
+    ld (OUTPUT),a
+    ld hl,(word)
+    ld (OUTPUT+1),hl
+    ret";
+    let selected = retain(source, &[]).unwrap();
+    assert!(selected.contains("ld a,(ix+1)"), "{selected}");
+    assert!(selected.contains("ld hl,(word)"), "{selected}");
+    let assembler = Assembly::new();
+    let (mut raw, _) = assembler.build("slot", source, ADJUST);
+    let (mut optimized, _) = assembler.build("equal", &selected, ADJUST);
+    for n in 0..=u8::MAX {
+        let input = u16::from_le_bytes([n, !n]);
+        run(&mut raw, input);
+        run(&mut optimized, input);
+        equal(&raw, &optimized);
+        assert_eq!(&optimized.memory[0x9010..0x9013], &[!n, 0, n]);
+    }
 }
 
 const CURSOR: &str = "ld hl,INPUT-1

@@ -1145,6 +1145,7 @@ fn emit_placed(
     let (graph, order) = layout::call_order(program)?;
     let mut spill_depth = vec![0; program.functions.len()];
     let mut captures_hl = BTreeSet::new();
+    let mut entry_copies = machine::hot_words::EntryCopies::default();
     let mut preserved = vec![BTreeSet::new(); program.functions.len()];
     let mut bodies = vec![(String::new(), String::new()); program.functions.len()];
     for id in order {
@@ -1404,6 +1405,19 @@ fn emit_placed(
         }
         if options.call_preservation && options.cfg_registers {
             let arguments = abis[id].argument_registers();
+            if options.indexed_addressing && options.address_retention && !program.roots.is_empty()
+            {
+                entry_copies.observe(
+                    &selected.0,
+                    &private_values,
+                    &pinned,
+                    &machine_options,
+                    &captures_hl,
+                );
+                if private_function && arguments.contains("h") && arguments.contains("l") {
+                    entry_copies.register(format!("__eb_fn_{}", f.name), &selected.0);
+                }
+            }
             if arguments.contains("h")
                 && arguments.contains("l")
                 && machine::hot_words::captures_hl(&selected.0, &machine_options)
@@ -1427,7 +1441,8 @@ fn emit_placed(
             1,
         );
     }
-    for (body, tables) in bodies {
+    for (mut body, tables) in bodies {
+        entry_copies.finish(&mut body);
         out.push_str(&body);
         dispatch_tables.push_str(&tables);
     }
