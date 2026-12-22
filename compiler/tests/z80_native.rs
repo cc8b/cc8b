@@ -271,6 +271,91 @@ const BYTES: &[&str] = &[
     "z_cast8",
 ];
 #[test]
+fn fixed_fills_cross_counter_pages_in_order_and_return_the_end_pointer() {
+    use c99::ir::Inst;
+    let lengths = [
+        0u16, 1, 2, 3, 4, 15, 16, 17, 30, 255, 256, 511, 512, 513, 514, 1024, 1028,
+    ];
+    let mut source = String::from("#include <stdint.h>\nuint8_t buffer[1280];\n");
+    let mut names = Vec::new();
+    for n in lengths {
+        let name = format!("paint{n}");
+        source.push_str(&format!(
+            "uint8_t *{name}(uint8_t v) {{
+                uint8_t *p = buffer + 251u;
+                uint16_t count = {n}u;
+                while (count) {{ *p++ = v; --count; }}
+                return p;
+            }}\n"
+        ));
+        names.push(name);
+    }
+    let program = c99::compile(&source, &[], &names, true).unwrap();
+    assert!(program.functions.iter().any(|f| f.name == "paint1028"
+        && f.instructions
+            .iter()
+            .any(|inst| matches!(inst, Inst::Fill { .. }))));
+    let mut image = Native::from_program(&program, "fixed-fill");
+    let base = image.symbols["buffer"];
+    image.cpu.trace(base, 1280);
+    for (name, n) in names.iter().zip(lengths) {
+        for value in [0u8, 0x83, 0xff] {
+            assert_eq!(image.call(name, &[value.into()]), u32::from(base + 251 + n));
+            assert_eq!(image.cpu.accesses.len(), usize::from(n));
+            for (offset, access) in (0..n).zip(&image.cpu.accesses) {
+                assert_eq!(
+                    *access,
+                    Access::Write {
+                        address: base + 251 + offset,
+                        value
+                    }
+                );
+            }
+            if n >= 256 && n.is_multiple_of(4) {
+                assert!(image.cpu.cycles < u64::from(n) * 17 + 200, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn isolated_variable_fill_returns_the_postincremented_pointer() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t buffer[512];
+        uint8_t *paint(uint8_t n, uint8_t v) {
+            uint8_t *p = buffer + 251u;
+            while (n) { *p++ = v; --n; }
+            return p;
+        }
+    "#;
+    let program = c99::compile(source, &[], &["paint".into()], true).unwrap();
+    let options = z80::backend::EmitOptions {
+        outline: true,
+        ..Default::default()
+    };
+    let assembly = z80::backend::emit_with_options(&program, options).unwrap();
+    assert!(assembly.contains("djnz "), "{assembly}");
+    assert!(!assembly.contains("add hl,"), "{assembly}");
+    let mut image = Native::from_program_options(&program, "fill-end", options);
+    let start = image.symbols["buffer"] + 251;
+    image.cpu.trace(start, 256);
+    for n in 0..=255u16 {
+        assert_eq!(image.call("paint", &[n.into(), 0xa3]), (start + n).into());
+        assert_eq!(image.cpu.accesses.len(), usize::from(n));
+        for (offset, access) in (0..n).zip(&image.cpu.accesses) {
+            assert_eq!(
+                *access,
+                Access::Write {
+                    address: start + offset,
+                    value: 0xa3
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn bounded_fills_count_bytes_and_pages_without_destination_reads() {
     use c99::ir::Inst;
     let source = r#"

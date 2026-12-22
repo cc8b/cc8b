@@ -12,6 +12,7 @@ mod cast;
 mod layout;
 mod machine;
 pub use machine::timing::FunctionCost;
+mod fill;
 mod finish;
 mod hoist;
 mod inline;
@@ -1362,6 +1363,7 @@ fn emit_placed(
                 rotate_fusion: options.rotate_fusion,
                 variable_shifts: options.variable_shifts,
                 switch_tables,
+                isolated_frame: machine_options.isolated_frame,
                 forward_copies: forward_copies.get(&f.name),
                 fixed_bases: &fixed_bases,
                 operand_maxima: &page_maxima,
@@ -1560,6 +1562,7 @@ struct Emitter<'a> {
     rotate_fusion: bool,
     variable_shifts: bool,
     switch_tables: bool,
+    isolated_frame: bool,
     forward_copies: Option<&'a super::copy::Plan>,
     fixed_bases: &'a BTreeMap<String, u16>,
     operand_maxima: &'a [[Option<u32>; 2]],
@@ -3133,85 +3136,6 @@ impl Emitter<'_> {
             self.line("ld", format!("({}),a", layout::local(self.function, local)));
         }
     }
-    fn fill(
-        &mut self,
-        address: usize,
-        value: usize,
-        count: usize,
-        bounds: Option<crate::c99::range::FillCount>,
-    ) {
-        let single_run = bounds.is_some_and(|n| n.fits_byte_counter());
-        let check_zero = bounds.is_none_or(|n| n.min == 0);
-        // One fewer DJNZ per pair saves 13 clocks. Keep short fills
-        // compact and avoid the shift and extra branch on their hot path.
-        let paired = bounds.is_some_and(|n| n.max >= 16);
-        let outer = if paired {
-            bounds.is_none_or(|n| n.max > 512)
-        } else {
-            !single_run
-        };
-        let done = self.fresh();
-        let repeat = self.fresh();
-        self.load_a(value, 0);
-        self.line("ld", "c,a");
-        self.load_pair(address, "hl");
-        if single_run {
-            self.load_a(count, 0);
-            self.line("ld", "b,a");
-            if check_zero {
-                self.line("or", "a");
-                self.line("jp", format!("z,{done}"));
-            }
-            if paired {
-                // A zero low byte for a proven count of 256 becomes 255.
-                self.line("dec", "b");
-                self.line("srl", "b");
-                self.line("inc", "b");
-            }
-        } else {
-            self.load_pair(count, "de");
-            if check_zero {
-                self.line("ld", "a,d");
-                self.line("or", "e");
-                self.line("jp", format!("z,{done}"));
-            }
-            // The low byte counts iterations in the first run. Subsequent
-            // runs begin at B=0 and execute exactly 256 iterations.
-            self.line("dec", "de");
-            if paired {
-                self.line("srl", "d");
-                self.line("rr", "e");
-            }
-            self.line("ld", "b,e");
-            self.line("inc", "b");
-            if outer {
-                self.line("inc", "d");
-            }
-        }
-        // floor((n - 1) / 2) + 1 iterations. Carry holds bit zero of
-        // n - 1 across INC, so an odd count skips the first store.
-        let last = self.fresh();
-        if paired {
-            self.line("jp", format!("nc,{last}"));
-        }
-        // Never read back the destination, even for a full page.
-        self.label(&repeat);
-        if paired {
-            self.line("ld", "(hl),c");
-            self.line("inc", "hl");
-            self.label(&last);
-        }
-        self.line("ld", "(hl),c");
-        self.line("inc", "hl");
-        self.line("djnz", &repeat);
-        if outer {
-            self.line("dec", "d");
-            self.line("jp", format!("nz,{repeat}"));
-        }
-        if check_zero {
-            self.label(&done);
-        }
-    }
 
     fn function(
         &mut self,
@@ -3466,7 +3390,12 @@ impl Emitter<'_> {
                     address,
                     value,
                     count,
-                } => self.fill(*address, *value, *count, fill_counts.get(&at).copied()),
+                } => {
+                    self.fill(*address, *value, *count, fill_counts.get(&at).copied());
+                    if self.fill_end(at, *address, *count) {
+                        skip = Some(at + 1);
+                    }
+                }
                 Inst::Unary { dst, op, src } => match op {
                     Unary::LogicalNot => self.normalize(*dst, *src, true),
                     Unary::Not => {
