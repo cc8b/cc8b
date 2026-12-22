@@ -49,6 +49,17 @@ pub(super) fn emit(
             call_inputs,
             abi::return_live(program, f),
         );
+        if let Some(folded) = register_distance::optimize(&lines, &live, program, f, frame) {
+            text = folded.join("\n");
+            text.push('\n');
+            lines = folded;
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
         let pointers = pointer_flow::optimize(&lines, &private, &live, program, f, frame);
         if pointers.stats.stores_removed != 0 {
             let stats = pointers.stats;

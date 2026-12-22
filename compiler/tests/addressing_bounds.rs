@@ -680,3 +680,21 @@ fn scaled_subscript_can_serve_two_updates_without_reordering_memory() {
     assert!(image.code <= 60 && clocks <= 92 * 256);
     println!("NMOS record fields: {} bytes, {clocks} clocks", image.code);
 }
+
+#[path = "support/byte_distance.rs"]
+mod byte_distance;
+
+#[test]
+fn unsigned_distance_uses_one_subtraction_for_both_orders() {
+    let roots = &byte_distance::NAMES.map(String::from);
+    let p = c99::compile(byte_distance::SOURCE, &[], roots, true).unwrap();
+    let mut image = Native::new(&p, "");
+    for name in byte_distance::NAMES {
+        byte_distance::exercise(name, |a, b| image.call(name, name, &[a, b]));
+    }
+    assert_eq!(
+        image.assembly.matches("    sbc ").count(),
+        byte_distance::NAMES.len()
+    );
+    assert!(image.code <= 60, "{} bytes", image.code);
+}

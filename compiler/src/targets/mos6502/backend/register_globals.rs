@@ -25,17 +25,20 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
-/// Called only on raw compiler emission, before assembly rewrites. Whole-
-/// function qualification deliberately rejects mixed volatile/ordinary access
-/// functions. This also covers deferred Known::Storage operands, which can
-/// originate only from ordinary IR loads. Do not apply this to arbitrary asm.
-pub(super) fn annotate(source: &str, function: &Function) -> String {
-    let ordinary_loads = !function.instructions.iter().any(|inst| {
+/// Reject mixed volatile/ordinary access functions. This also covers deferred
+/// Known::Storage operands, which can originate only from ordinary IR loads.
+pub(super) fn ordinary_loads(function: &Function) -> bool {
+    !function.instructions.iter().any(|inst| {
         matches!(
             inst,
             Inst::Load { volatile: true, .. } | Inst::FarLoad { .. }
         )
-    });
+    })
+}
+
+/// Called only on raw compiler emission, before assembly rewrites.
+pub(super) fn annotate(source: &str, function: &Function) -> String {
+    let ordinary_loads = ordinary_loads(function);
     let ordinary_stores = !function.instructions.iter().any(|inst| {
         matches!(
             inst,

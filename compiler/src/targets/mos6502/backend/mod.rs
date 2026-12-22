@@ -22,6 +22,7 @@ mod pointer_tests;
 mod register_alloc;
 mod register_constants;
 mod register_dead;
+mod register_distance;
 mod register_flow;
 mod register_globals;
 mod register_liveness;

@@ -235,3 +235,17 @@ fn scaled_subscript_can_serve_two_updates_without_reordering_memory() {
         image.code.len()
     );
 }
+
+#[path = "../../../../compiler/tests/support/byte_distance.rs"]
+mod byte_distance;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn unsigned_distance_uses_one_subtraction_for_both_orders() {
+    let mut image = Image::compile_source("-O1", &byte_distance::NAMES, byte_distance::SOURCE);
+    for name in byte_distance::NAMES {
+        let routine = image.routine(name, 1, 1);
+        byte_distance::exercise(name, |a, b| routine.run(&mut image, a, b));
+    }
+    assert!(image.code.len() <= 52, "{} bytes", image.code.len());
+}
