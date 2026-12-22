@@ -27,12 +27,14 @@ Run `make test` at the repository root for the Rust compiler, assembler,
 disassembler and X16 budget suites. Run `make test-c` for the portable
 C examples. Individual Cargo commands below select a smaller suite.
 
-## 6502 code generation
+## 6502 and 65816 code generation
 
 - [Register allocation](REGISTER_ALLOCATION.md) explains when A, X and Y can
   hold values across branches and how flag liveness limits instruction removal.
 - [Handwritten benchmarks](BENCHMARKS.md) compare generated functions with
   independent 6502 routines using actual instruction bytes and cycle counts.
+- The [optimization checklist](6502-OPTIMIZATIONS.md) tracks which Z80
+  optimizations carry over to the 6502 and 65816 and how to test them.
 
 ```sh
 cargo test --release --manifest-path compiler/Cargo.toml --test handwritten

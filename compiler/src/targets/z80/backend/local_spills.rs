@@ -78,7 +78,67 @@ pub(super) fn transparent(line: &Line) -> bool {
         )
 }
 
+/// An isolated spill can survive a field read and an outgoing argument
+/// store. The read stays in place and its register effects still count.
+/// Slots pins each byte of a numeric access overlapping the frame. No
+/// pinned byte can enter the definition map, even if a word straddles the
+/// boundary. Unrelated pinned cells need not prevent forwarding.
+fn preserves_unpinned_spills(line: &Line, full_webs: bool) -> bool {
+    let Line::Op(op, args) = line else {
+        return false;
+    };
+    if !full_webs {
+        let [dst, src] = args.as_slice() else {
+            return false;
+        };
+        if op != "ld" {
+            return false;
+        }
+        if reg8(dst).is_some() {
+            return matches!(src.as_str(), "(hl)" | "(bc)" | "(de)")
+                || indexed_address(src).is_some();
+        }
+        return memory(dst).and_then(number).is_some() && (src == "a" || pair(src).is_some());
+    }
+    if bytes(line).is_none() || args.iter().any(|s| matches!(s.as_str(), "sp" | "(sp)")) {
+        return false;
+    }
+    match (op.as_str(), args.as_slice()) {
+        ("push" | "pop", [_]) => true,
+        ("ld", [dst, src]) => {
+            if reg8(dst).is_some() || pair(dst).is_some() {
+                return matches!(src.as_str(), "(hl)" | "(bc)" | "(de)")
+                    || indexed_address(src).is_some()
+                    || memory(src).and_then(number).is_some();
+            }
+            if let Some(addr) = memory(dst) {
+                return (matches!(addr, "hl" | "bc" | "de")
+                    || indexed_address(dst).is_some()
+                    || number(addr).is_some())
+                    && (reg8(src).is_some()
+                        || pair(src).is_some()
+                        || number(src).is_some_and(|n| n <= 255));
+            }
+            false
+        }
+        (
+            "inc" | "dec" | "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cp" | "rl"
+            | "rr" | "rlc" | "rrc" | "sla" | "sra" | "srl" | "bit" | "set" | "res" | "ex",
+            _,
+        ) => args.iter().all(|arg| {
+            memory(arg).is_none_or(|addr| addr == "hl" || indexed_address(arg).is_some())
+        }),
+        _ => false,
+    }
+}
+
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
+    let isolated = options.address_retention && options.isolated_frame;
+    let stack_only = |line: &Line| {
+        options.spill_webs
+            && matches!(line, Line::Op(op, args)
+                if matches!(op.as_str(), "push" | "pop") && args.len() == 1 && bytes(line).is_some())
+    };
     let mut known = BTreeMap::<usize, Definition>::new();
     let mut reserved = vec![0u8; lines.len()];
     let mut changes = BTreeMap::<usize, Vec<Line>>::new();
@@ -90,7 +150,11 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         let Some(access) =
             slot_access(line, slots).filter(|a| a.register != "ix" && !slots.pinned(a.at, a.width))
         else {
-            if !transparent(line) && !slots.global_access(line) {
+            if !(transparent(line)
+                || stack_only(line)
+                || slots.global_access(line)
+                || isolated && preserves_unpinned_spills(line, options.spill_webs))
+            {
                 known.clear();
             }
             continue;

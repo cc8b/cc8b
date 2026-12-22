@@ -6,3 +6,4 @@ mod copy;
 mod cse;
 mod globals;
 pub mod link;
+mod loops;

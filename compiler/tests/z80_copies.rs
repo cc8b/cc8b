@@ -124,6 +124,44 @@ impl Native {
         self.cpu.add_code(&fs::read(bin).unwrap(), 57344);
     }
 }
+#[test]
+fn word_count_fill_preserves_order_without_reading_the_destination() {
+    let source = r#"
+#include <stdint.h>
+void paint(uint8_t *dst, uint16_t count, uint8_t tile) {
+    while (count) {
+        *dst++ = tile;
+        --count;
+    }
+}
+"#;
+    let mut native = Native::new(source, &["paint"], true, true);
+    let start = 0x40fdu16;
+    native.cpu.allow_memory(start, 0x8001);
+    native.cpu.trace(start - 1, 0x8003);
+    let pointer = usize::from(native.labels["paint__arg0"]);
+    let length = usize::from(native.labels["paint__arg1"]);
+    for count in [0u16, 1, 2, 255, 256, 257, 511, 512, 513, 0x8001] {
+        native.cpu.memory[pointer..pointer + 2].copy_from_slice(&start.to_le_bytes());
+        native.cpu.memory[length..length + 2].copy_from_slice(&count.to_le_bytes());
+        native.cpu.memory[usize::from(native.labels["paint__arg2"])] = 0x6b;
+        native.call("paint", &[]);
+        assert_eq!(native.cpu.accesses.len(), usize::from(count));
+        for (offset, access) in (0..count).zip(&native.cpu.accesses) {
+            assert_eq!(
+                *access,
+                Access::Write {
+                    address: start + offset,
+                    value: 0x6b,
+                }
+            );
+        }
+        if count >= 256 {
+            assert!(native.cpu.cycles < 28 * u64::from(count));
+        }
+    }
+}
+
 fn table(qualifier: &str) -> String {
     format!(
         "#include <stdint.h>\n{qualifier} uint8_t table[256]={{ {} }};\nuint8_t output[32];\n",

@@ -53,7 +53,42 @@ uint8_t stream_port(void) {
 void fill1(void) { uint8_t i; for (i = 0u; i < 1u; ++i) dst[i] = 0xa5u; }
 void fill128(void) { uint8_t i; for (i = 0u; i < 128u; ++i) dst[i] = 0xa5u; }
 void fill129(void) { uint8_t i; for (i = 0u; i < 129u; ++i) dst[i] = 0xa5u; }
+void transpose(void) {
+    dst[1] = (uint8_t)(~src[0] + 7u); dst[0] = (uint8_t)(src[1] ^ 99u);
+    dst[3] = (uint8_t)(~src[2] + 7u); dst[2] = (uint8_t)(src[3] ^ 99u);
+    dst[5] = (uint8_t)(~src[4] + 7u); dst[4] = (uint8_t)(src[5] ^ 99u);
+    dst[7] = (uint8_t)(~src[6] + 7u); dst[6] = (uint8_t)(src[7] ^ 99u);
+}
+void alias_chain(void) {
+    dst[1] = (uint8_t)(dst[0]+1u); dst[2] = (uint8_t)(dst[1]+1u);
+    dst[3] = (uint8_t)(dst[2]+1u); dst[4] = (uint8_t)(dst[3]+1u);
+}
+void exchange(void) {
+    uint8_t i, saved;
+    for (i=1u;i<17u;++i) {
+        saved=dst[i];
+        dst[i]=(&dst[1])[i];
+        (&dst[1])[i]=saved;
+    }
+    count=i;
+}
+void swap_records(void) {
+    uint8_t i, saved;
+    saved=src[0]; src[0]=dst[0]; dst[0]=saved;
+    for(i=1u;i<4u;++i) {saved=src[i]; src[i]=dst[i]; dst[i]=saved;}
+    saved=src[4]; src[4]=dst[4]; dst[4]=saved;
+    for(i=5u;i<8u;++i) {saved=src[i]; src[i]=dst[i]; dst[i]=saved;}
+    count=i;
+}
 void fill255(void) { uint8_t i; for (i = 0u; i < 255u; ++i) dst[i] = 0xa5u; }
+void mixed(void) {
+    dst[0] = src[0] ^ 7; dst[1] = src[1];
+    dst[2] = src[2] ^ 7; dst[3] = src[3];
+    dst[4] = src[4] ^ 7; dst[5] = src[5];
+    dst[6] = src[6] ^ 7; dst[7] = src[7];
+    dst[8] = src[8] ^ 7; dst[9] = src[9];
+    dst[10] = src[10] ^ 7; dst[11] = src[11];
+}
 "#;
 
 enum Cpu {
@@ -95,6 +130,9 @@ impl Program {
         // Require three block transfers for ordinary memory only.
         if target == "z80" {
             let asm = fs::read_to_string(file.with_extension("asm")).unwrap();
+            if enabled {
+                assert!(asm.contains("    ldi\n") && asm.contains("    jp pe,"));
+            }
             let copies = asm.lines().filter(|line| line.trim() == "ldir").count();
             assert_eq!(copies, if enabled { 3 } else { 0 }, "{asm}");
         }
@@ -374,6 +412,54 @@ fn check_other_effects(program: &mut Program) {
     }
 }
 
+fn check_independent_streams(program: &mut Program, enabled: bool) {
+    let src = usize::from(program.symbols["src"]);
+    let dst = usize::from(program.symbols["dst"]);
+    let start = usize::from(program.symbols["transpose"]);
+    let end = usize::from(program.symbols["alias_chain"]);
+    if enabled {
+        // One pointer/index loop, smaller than four separate pairs of stores.
+        assert!(end - start < 40, "transpose: {} bytes", end - start);
+        let size = program.symbols["fill255"] - program.symbols["swap_records"];
+        assert!(size < 32, "fused exchange: {size} bytes");
+    }
+    for seed in 0..=u8::MAX {
+        let mut mixed: [u8; 12] = std::array::from_fn(|i| seed.wrapping_add(i as u8));
+        program.memory()[src..src + 12].copy_from_slice(&mixed);
+        program.memory()[dst..dst + 13].fill(0xc5);
+        program.call("mixed");
+        for byte in mixed.iter_mut().step_by(2) {
+            *byte ^= 7;
+        }
+        assert_eq!(&program.memory()[dst..dst + 12], &mixed);
+        assert_eq!(program.memory()[dst + 12], 0xc5);
+        let input: [u8; 8] = std::array::from_fn(|i| seed.wrapping_add(i as u8));
+        program.memory()[src..src + 8].copy_from_slice(&input);
+        program.memory()[dst..dst + 9].fill(0xc5);
+        program.call("transpose");
+        for i in (0..8).step_by(2) {
+            assert_eq!(program.memory()[dst + i + 1], (!input[i]).wrapping_add(7));
+            assert_eq!(program.memory()[dst + i], input[i + 1] ^ 99);
+        }
+        assert_eq!(program.memory()[dst + 8], 0xc5);
+        program.memory()[dst] = seed;
+        program.call("alias_chain");
+        assert_eq!(&program.memory()[dst..dst + 5], &input[..5]);
+        let mut overlap: [u8; 19] = std::array::from_fn(|i| seed.wrapping_add(i as u8));
+        program.memory()[dst..dst + 19].copy_from_slice(&overlap);
+        program.call("exchange");
+        overlap[1..18].rotate_left(1);
+        assert_eq!(&program.memory()[dst..dst + 19], &overlap);
+        let counter = usize::from(program.symbols["count"]);
+        assert_eq!(program.memory()[counter], 17);
+        program.call("swap_records");
+        assert_eq!(&program.memory()[src..src + 8], &overlap[..8]);
+        assert_eq!(&program.memory()[dst..dst + 8], &input);
+        assert_eq!(program.memory()[dst + 8], overlap[8]);
+        assert_eq!(program.memory()[counter], 8);
+    }
+}
+
 #[test]
 fn linked_byte_loops_preserve_forward_semantics() {
     for target in ["6502", "z80"] {
@@ -383,6 +469,7 @@ fn linked_byte_loops_preserve_forward_semantics() {
             check_fills(&mut program, enabled);
             check_fixed_port(&mut program, enabled);
             check_other_effects(&mut program);
+            check_independent_streams(&mut program, enabled);
         }
     }
 }

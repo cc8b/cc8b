@@ -436,9 +436,9 @@ fn four_site_byte_pair_matches_handwritten_results_and_reports_exact_costs() {
     }
     assert_eq!(hand_size, 74);
     // Cross-edge promotion keeps the first argument in Y, eliminating its
-    // canonical store and reloads. Shortening the conditional branch
-    // saves three more bytes over the original memory-home reference.
-    assert_eq!(n.code, hand_size - 6);
+    // canonical store and reloads. A short branch saves three more bytes
+    // and LSR A tests the low bit in one byte instead of two.
+    assert_eq!(n.code, hand_size - 7);
     assert_eq!((min, max), (170, 174));
     assert_eq!((hand_min, hand_max), (186, 190));
     if let Some(old) = &old {
@@ -637,7 +637,7 @@ fn public_address_escaped_and_volatile_parameter_functions_keep_memory_arguments
 }
 
 #[test]
-fn nested_packed_callees_capture_y_before_reusing_all_three_registers() {
+fn nested_packed_callees_preserve_live_y_and_consume_the_inner_tag_directly() {
     let source = format!(
         "{SOURCE}{}",
         r#"
@@ -661,7 +661,11 @@ uint32_t nested(uint8_t a,uint8_t b,uint8_t c){uint16_t x,y,z,w;x=outer(a,b,c);y
     for optimized in [false, true] {
         let mut n = Native::source(&source, &["probe".into(), "nested".into()], optimized, "");
         assert!(n.assembly.contains("sty outer__local2+0"));
-        assert!(n.assembly.contains("sty record__local1+0"));
+        // The outer caller needs c across the call. The inner tag is dead
+        // after its low-bit test, so it need not have a memory home.
+        assert!(n
+            .assembly
+            .contains("__eb_fn_record:\n    sta record__local0+0\n    tya\n    lsr a\n    bcc "));
         for a in 0..=255u8 {
             for b in 0..=255u8 {
                 let c = a.wrapping_mul(17) ^ b.rotate_left(3);

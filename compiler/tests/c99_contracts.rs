@@ -417,6 +417,50 @@ fn aliasing_stores_and_calls_invalidate_memory_ranges() {
 }
 
 #[test]
+fn release_bounds_follow_live_values_without_retaining_dead_checks() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t out[256];
+        void place(uint16_t x, uint16_t y) {
+            /*@ assume(x < 256u); @*/
+            out[x] = 1;
+            x = y;
+            /*@ assert(x < 256u); @*/
+            out[x] = 2;
+        }
+        uint8_t unused(uint16_t x) {
+            /*@ assume(x < 256u); @*/
+            return 3;
+        }
+    "#;
+    let program = compile(source, true, false).unwrap();
+    assert_eq!(guard_count(&program), 1);
+    let code = |name| {
+        &program
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .instructions
+    };
+    assert!(code("place")
+        .iter()
+        .any(|inst| matches!(inst, Inst::Refine { lo: 0, hi: 255, .. })));
+    assert!(code("unused")
+        .iter()
+        .all(|inst| matches!(inst, Inst::Const { .. } | Inst::Return(_))));
+    let mut native = Native::program(program, "");
+    for x in 0..=255 {
+        native.call("place", &[x, 255 - x]);
+        let start = usize::from(native.symbols["out"]);
+        assert_eq!(native.cpu.memory[start + x as usize], 1);
+        assert_eq!(native.cpu.memory[start + (255 - x) as usize], 2);
+    }
+    assert_eq!(native.trap("place", &[0, 256]), 2);
+    assert_eq!(guard_count(&compile(source, true, true).unwrap()), 3);
+}
+
+#[test]
 fn debug_assumptions_check_original_values_before_observable_writes() {
     let source = r#"
         #include <stdint.h>
@@ -563,6 +607,75 @@ fn overlapping_and_unknown_alias_stores_kill_only_valid_memory_facts() {
                 assert_eq!(native.call("snapshot", &[value]), value + 1);
             }
         }
+    }
+}
+
+#[test]
+fn checked_leaf_specializes_only_calls_with_a_proven_condition() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t cells[8];
+        static void put(uint16_t index, uint8_t value) {
+            /*@ assert(index < 8u); @*/
+            cells[index] = value;
+        }
+        uint8_t last(uint8_t value) {
+            put(7u, value);
+            return cells[7];
+        }
+        uint8_t past(void) {
+            put(8u, 9u);
+            return 0;
+        }
+        uint8_t mixed(uint16_t i) {
+            put(0u, 11u);
+            put(i, 22u);
+            put(1u, 33u);
+            return cells[0];
+        }
+        static uint8_t advance(uint16_t i, uint8_t step) {
+            /*@ assert(i < 8u); @*/
+            i += step;
+            /*@ assert(i < 8u); @*/
+            return cells[i];
+        }
+        uint8_t next(uint8_t step) {
+            return advance(6u, step);
+        }
+    "#;
+    for debug in [false, true] {
+        let program = compile(source, true, debug).unwrap();
+        let calls = |name: &str| {
+            program
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .instructions
+                .iter()
+                .filter(|i| matches!(i, Inst::Call { function, .. } if function == "put"))
+                .count()
+        };
+        assert_eq!(calls("last"), 0);
+        assert_eq!(calls("mixed"), 1);
+        assert_eq!(calls("past"), 1);
+        let mut native = Native::program(program, "");
+        for value in 0..=255 {
+            assert_eq!(native.call("last", &[value]), value);
+        }
+        assert_eq!(native.call("mixed", &[0]), 22);
+        assert_eq!(native.read_word("cells"), 0x2116);
+        assert_eq!(native.call("mixed", &[7]), 11);
+        assert_eq!(native.trap("past", &[]), 1);
+        for index in [8, 255, 256, 65535] {
+            native.write_word("cells", 0xabcd);
+            assert_eq!(native.trap("mixed", &[index]), 1);
+            assert_eq!(native.read_word("cells"), 0xab0b);
+        }
+        // A known entry value cannot discharge the check after a mutation.
+        native.call("last", &[42]);
+        assert_eq!(native.call("next", &[1]), 42);
+        assert_eq!(native.trap("next", &[2]), 3);
     }
 }
 

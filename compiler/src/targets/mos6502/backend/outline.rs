@@ -89,6 +89,7 @@ struct Facts {
     objects: BTreeMap<String, ObjectAccess>,
     functions: BTreeSet<String>,
     frame_bytes: usize,
+    zp_frames: bool,
 }
 impl Facts {
     fn new(program: &Program, frames: &[Frame]) -> Self {
@@ -139,6 +140,7 @@ impl Facts {
                 .map(|f| format!("__eb_fn_{}", f.name))
                 .collect(),
             frame_bytes: frames.iter().map(|f| f.base + f.size).max().unwrap_or(0),
+            zp_frames: false,
         }
     }
     fn atom(&self, text: &str) -> Option<(Option<String>, i64)> {
@@ -155,6 +157,56 @@ impl Facts {
         };
         Some((symbol, offset))
     }
+    /// JSR/RTS preserve Y, status and the compiler's zero-page pointers.
+    /// Outlining reserves the entire hardware stack page, so a legal indirect
+    /// access cannot observe the additional return address. Keep each actual
+    /// read or write, including volatile ones, in its original order.
+    fn indexed(&self, op: &str, operand: &str) -> Option<Instruction> {
+        if !matches!(
+            op,
+            "lda" | "sta" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp"
+        ) {
+            return None;
+        }
+        let (base, index) = operand.rsplit_once(',')?;
+        if let Some(inner) = base.strip_prefix('(') {
+            let pointer = inner.strip_suffix(')')?;
+            let (name, offset) = self.atom(pointer)?;
+            let complete_pointer = match name.as_deref()? {
+                "__eb_src" | "__eb_dst" => offset == 0,
+                "__eb_frames" => {
+                    self.zp_frames
+                        && usize::try_from(offset).ok()?.checked_add(2)? <= self.frame_bytes
+                }
+                _ => false,
+            };
+            if index != "y" || !complete_pointer {
+                return None;
+            }
+            return Some(Instruction {
+                opcode: op.into(),
+                operand: format!("({}),y", render(name.as_deref(), offset)),
+                bytes: 2,
+            });
+        }
+        // For absolute,X/Y require a full 256-byte window. A shortened
+        // index range established during lowering is no longer available.
+        let (name, offset) = self.atom(base)?;
+        let object = self.objects.get(name.as_ref()?)?;
+        if !matches!(index, "x" | "y")
+            || object.direct_bytes != 3
+            || op == "sta" && object.read_only
+            || usize::try_from(offset).ok()?.checked_add(256)? > object.extent
+        {
+            return None;
+        }
+        Some(Instruction {
+            opcode: op.into(),
+            operand: format!("{},{index}", render(name.as_deref(), offset)),
+            bytes: 3,
+        })
+    }
+
     fn instruction(&self, line: &str) -> Option<Instruction> {
         let (op, operand) = split(line);
         // Only compiler-generated functions and previously verified helpers.
@@ -241,31 +293,34 @@ impl Facts {
                 bytes: 2,
             });
         }
-        if !matches!(
-            op,
-            "lda"
-                | "ldx"
-                | "ldy"
-                | "sta"
-                | "stx"
-                | "sty"
-                | "adc"
-                | "sbc"
-                | "and"
-                | "ora"
-                | "eor"
-                | "cmp"
-                | "cpx"
-                | "cpy"
-                | "bit"
-                | "asl"
-                | "lsr"
-                | "rol"
-                | "ror"
-                | "inc"
-                | "dec"
-        ) || operand.starts_with('(')
-            || operand.contains(',')
+        if operand.contains(',') {
+            return self.indexed(op, operand);
+        }
+        if operand.starts_with('(')
+            || !matches!(
+                op,
+                "lda"
+                    | "ldx"
+                    | "ldy"
+                    | "sta"
+                    | "stx"
+                    | "sty"
+                    | "adc"
+                    | "sbc"
+                    | "and"
+                    | "ora"
+                    | "eor"
+                    | "cmp"
+                    | "cpx"
+                    | "cpy"
+                    | "bit"
+                    | "asl"
+                    | "lsr"
+                    | "rol"
+                    | "ror"
+                    | "inc"
+                    | "dec"
+            )
         {
             return None;
         }
@@ -323,8 +378,8 @@ pub(super) fn stack_required(
     let mut code = false;
     let mut instructions = Vec::<(String, String)>::new();
     let mut labels = BTreeMap::new();
-    for line in source.lines() {
-        let line = line.trim();
+    let mut lines = source.lines().map(str::trim);
+    while let Some(line) = lines.next() {
         if line.starts_with(".segment ") {
             code = line == ".segment \"CODE\"";
             continue;
@@ -337,6 +392,20 @@ pub(super) fn stack_required(
             continue;
         }
         let (op, operand) = split(line);
+        if op == "brk" {
+            // contract_trap emits BRK, one padding byte and a jump back
+            // to the same BRK. RTI restores the original stack and resumes
+            // at PC+2, so there is no path back into the guarded code.
+            // Check the physical lines before filtering out data directives.
+            let mut tail = lines.clone();
+            if !operand.is_empty() || tail.next()? != "nop" {
+                return None;
+            }
+            let (jump, target) = split(tail.next()?);
+            if jump != "jmp" || labels.get(target) != Some(&instructions.len()) {
+                return None;
+            }
+        }
         if op.len() == 3 && op.bytes().all(|b| b.is_ascii_lowercase()) {
             instructions.push((op.to_owned(), operand.to_owned()));
         }
@@ -387,7 +456,13 @@ pub(super) fn stack_required(
             let after = match op.as_str() {
                 "pha" | "php" => depth.checked_add(1)?,
                 "pla" | "plp" => depth.checked_sub(1)?,
-                "tsx" | "txs" | "brk" | "rti" => return None,
+                "brk" => {
+                    // Return PC and status, in addition to the normal IRQ
+                    // allowance for the handler. Repeated traps do not nest.
+                    peaks[region] = peaks[region].max(depth.checked_add(3)?);
+                    continue;
+                }
+                "tsx" | "txs" | "rti" => return None,
                 _ => depth,
             };
             peaks[region] = peaks[region].max(after);
@@ -533,7 +608,8 @@ pub(super) fn optimize(
     let Some(stack) = stack_bound(&source, program, indirect) else {
         return format!("{source}; Size outlining declined: unknown/deep emitted stack use.\n");
     };
-    let facts = Facts::new(program, frames);
+    let mut facts = Facts::new(program, frames);
+    facts.zp_frames = source.contains("\nCC8B_ZP_FRAMES = 1\n");
     // Call-containing runs compete with the old leaves at overlapping sites.
     // Compare linked sizes after tail folding and keep the leaf plan for ties.
     let plain = plan(&source, &facts, indirect, profile, false);
@@ -918,11 +994,50 @@ mod tests {
         assert_eq!(hot.matches("jmp __eb_fn_leaf").count(), 3);
     }
     #[test]
+    fn absolute_indexed_sharing_checks_the_entire_window_and_preserves_the_index() {
+        let mut program = program();
+        for object in &mut program.objects {
+            object.data.resize(257, 0);
+        }
+        let facts = Facts::new(&program, &[frame()]);
+        let load = facts.instruction("lda __eb_obj_data+1+0,x").unwrap();
+        assert_eq!(load.operand, "__eb_obj_data+1,x");
+        assert_eq!(load.bytes, 3);
+        assert_ne!(Some(load), facts.instruction("lda __eb_obj_data+1,y"));
+        assert!(facts.instruction("sta __eb_obj_data,y").is_some());
+        assert!(facts.instruction("sta __eb_obj_other,y").is_none());
+        assert!(facts.instruction("lda __eb_obj_data+2,x").is_none());
+        assert!(facts.instruction("lda __eb_obj_data-1,x").is_none());
+    }
+
+    #[test]
+    fn indirect_sharing_requires_a_complete_zero_page_pointer() {
+        let mut facts = Facts::new(&program(), &[frame()]);
+        assert!(facts.instruction("lda (entry__arg0),y").is_none());
+        facts.zp_frames = true;
+        let load = facts.instruction("lda (entry__arg0),y").unwrap();
+        assert_eq!(load.operand, "(__eb_frames),y");
+        assert_eq!(load.bytes, 2);
+        assert!(facts.instruction("sta (__eb_frames+2),y").is_some());
+        for line in [
+            "lda (__eb_frames+3),y",
+            "lda (__eb_frames-1),y",
+            "lda (__eb_src+1),y",
+            "lda (__eb_dst,x)",
+            "lda ($ff),y",
+            "ldx (__eb_src),y",
+            "sta (__eb_obj_data),y",
+        ] {
+            assert!(facts.instruction(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
     fn bounded_memory_and_symbolic_relocations() {
         let facts = Facts::new(&program(), &[frame()]);
         for line in [
             "lda $01fc",
-            "sta (__eb_dst),y",
+            "sta ($10),y",
             "lda __eb_obj_data,x",
             "sta __eb_obj_other",
             "lda __eb_obj_data+8",
@@ -944,6 +1059,8 @@ mod tests {
             "lda __eb_obj_other",
             "sta __eb_frames+3",
             "sta __eb_src+1",
+            "sta (__eb_dst),y",
+            "lda (__eb_src),y",
         ] {
             assert!(facts.instruction(line).is_some(), "{line}");
         }
@@ -1064,6 +1181,27 @@ mod tests {
                 &Default::default()
             )
             .contains("outlining declined"));
+        }
+    }
+    #[test]
+    fn terminal_guard_accounts_for_brk_and_requires_the_exact_return_path() {
+        let prefix =
+            ".segment \"CODE\"\n__eb_fn_entry:\n jsr child\n rts\nchild:\n pha\n bne ok\ntrap:\n";
+        let bound = |body| {
+            let source = format!("{prefix}{body}\nok:\n pla\n rts\n");
+            stack_bound(&source, &program(), &BTreeMap::new())
+        };
+        // Entry + IRQ margin + outline reserve + JSR + PHA + BRK.
+        assert_eq!(bound("brk\n nop\n jmp trap"), Some(26));
+        for body in [
+            "brk",
+            "brk\n nop\n jmp ok",
+            "brk\n jmp trap",
+            "brk\n .byte 1\n nop\n jmp trap",
+            "brk\n nop\n .byte 1\n jmp trap",
+            "brk\n nop\n jmp missing",
+        ] {
+            assert_eq!(bound(body), None, "{body}");
         }
     }
     #[test]

@@ -460,7 +460,7 @@ backend unless stated otherwise. See [Z80.md](Z80.md) for its ABI and limits.
 
 6502 whole-program `-O1` enables [physical register allocation](../internals/REGISTER_ALLOCATION.md).
 It combines ABI/flag liveness, eligible local/temporary-byte placement in X/Y,
-accumulator relations across branches and loops, dead private stores, and
+register values across branches and loops, dead private stores, and
 commutative operand selection. Eligible bytes can keep one X/Y home across
 branches and loops when the whole live range needs no spills. A CFG constant
 pass reuses proven A/X/Y values before the final dead-CPU rounds, which retain
@@ -471,9 +471,19 @@ Reserved pointer-cell equalities also survive proven CFG joins and backedges.
 optimization for controlled comparisons. General spilling, edge copies and
 global register-state search remain future work.
 
-Proven readonly aggregate copies avoid intermediate snapshots; unknown or
-volatile copies retain them. `--no-aggregate-copy` disables this optimization
-for comparisons, and `-O0` disables it in the CLI.
+Range analysis widens changing bounds on backward edges. A loop guard can
+therefore constrain the index inside the loop even after many iterations.
+For a private 6502 callee, every direct caller contributes an upper bound
+on unsigned byte arguments. A missing bound contributes the full byte range.
+These facts can select indexed addressing and byte arithmetic when the
+entire product fits. Exported and address-taken functions keep their full
+input domain. Caller facts do not discharge source-level proof obligations.
+
+Proven read-only aggregate copies avoid intermediate snapshots. A 6502
+caller can also copy a single-use aggregate result from the callee frame
+directly into a disjoint local or global. Unknown or volatile destinations
+retain the original copy sequence. `--no-aggregate-copy` disables these copy
+plans for comparisons, and `-O0` disables them in the CLI.
 
 All whole-program backends can share repeated straight-line instruction
 sequences. An applicable [embedded profile](#embedded-profiles) enables
@@ -485,7 +495,7 @@ including its return when present.
 | CPU | Ordinary leaf call | Jump to a leaf at a return |
 | --- | ---: | ---: |
 | 6502 or 65816 | 12 cycles | 3 cycles |
-| Z80 | 27 T-states | 10 T-states |
+| Z80 | 27 T-states | 10 T-states for JP or 12 for JR |
 
 An ordinary call adds two executed instructions and two bytes of temporary
 stack use. A terminal jump adds one instruction and reuses the existing return
@@ -499,9 +509,39 @@ Calling the dispatcher once lets a table entry point directly to a callee.
 The compiler checks the table entries, incoming edges and available stack
 space before using this form.
 
+The 6502 outliner also recognizes indirect accesses through complete
+compiler-owned zero-page pointers. It preserves every read and write in
+order. After sharing, the backend can place a tail callee immediately
+after its caller to eliminate the jump. Relative branches constrain which
+routines can move together. A proven flag can replace a remaining absolute
+jump with a short branch when the destination is in range.
+
+With outlining enabled, the optimizing 6502 and Z80 backends also compare
+an alternative whole program. Private functions with the same control flow
+can share one body by passing varying constants as byte arguments. Repeated
+regions with closed control flow can become counted loops. Consecutive
+constant stores to distinct ordinary bytes can become copies from a shared
+read-only pool. Adjacent byte constants in the same ordinary object can
+also become a little-endian word store when no access intervenes.
+
+For a call with literal arguments in a profiled hot function, the compiler
+can evaluate a private table-driven loop at compile time. This requires
+known local values, bounded reads from immutable data and writes at known
+offsets in ordinary objects. Volatile operations, calls, unknown values
+or exceeding the evaluation limits leave the call intact. The compiler
+publishes the writes only after evaluating the complete call. Callers with
+dynamic arguments can still use the original function.
+
+The comparison charges expanded code, the pool and alignment to the image.
+Both backends reject an alternative that fails verification. The Z80
+comparison also rejects any increase in RAM pages. The flat 6502 comparison
+rejects a new call-frame spill.
+
 The Z80 backend also tries existing function endings as shared routines,
 relaxes jumps again after layout and lifts identical loads from both arms
-of a branch. When enough cold 32-bit rotates have the same memory access
+of a branch. Cold code can jump or call into an existing ending of a hot
+function without adding instructions to the hot path. When enough cold
+32-bit rotates have the same memory access
 pattern, it compares the complete image against one using a shared routine.
 This form uses four extra stack bytes and takes 216 T-states compared with
 111 inline. Profile-protected routines retain their inline rotates.
@@ -553,6 +593,15 @@ including alignment. A request that does not fit falls back to BSS.
 `CC8B_BSS` keeps bulk state out of zero page. After the globals the flat
 build places the entire aligned call-frame overlay in the available space
 if it fits. This keeps public argument symbols and array offsets intact.
+When the overlay does not fit, the flat 6502 CLI prints a zero-page overflow
+warning with the required and available byte counts, even without `--stats`.
+The link still succeeds with all frames in ordinary RAM. This can increase
+both code size and execution time.
+
+For a platform that reserves zero page for other uses, pass `--no-zp-frames`
+with `--target 6502 --whole-program --link`. The compiler then selects
+instructions for frames in ordinary RAM and omits the overflow warning.
+The 21 scratch bytes and any eligible `CC8B_HOT` globals still use zero page.
 
 For a native image, initialize RAM **once before setting entry arguments**.
 Load the DATA initializer, clear `bss_bytes` at `bss_origin` and clear
@@ -829,6 +878,11 @@ inlining. If the compiler cannot establish it, check the logic. Use
 stop the program. Proven assertions cost nothing. Reserve
 `/*@ assume(index < 128u); @*/` for preconditions guaranteed by the caller.
 A reachable contradiction in a proof or assumption fails compilation.
+For example, a record writer may receive a slot number validated upstream.
+An assumption on that slot can bound an indexed store for native register
+allocation even when the compiler cannot follow every upstream check.
+The bound applies at that point. Replacing the slot invalidates the old
+bound, and a branch join must account for every incoming path.
 
 `--debug-contracts` emits guards for unproved assumptions. `--emit-checked-c`
 emits an instrumented copy for GCC/Clang, preserving C16 predicate conversions.
@@ -901,7 +955,9 @@ immediately after that hook returns.
 
 This is a testable standalone ABI, **not yet an operating-system-specific memory
 map**. A C64/X16 program must reserve compatible storage and integrate its linker,
-interrupt rules, and calling convention. Zero-page exhaustion is an error.
+interrupt rules, and calling convention. This initial ABI requires its fixed
+zero-page storage. The whole-program flat 6502 linker can move call frames
+to ordinary RAM and reports that fallback with a warning.
 
 See [6502 code generation](../internals/CODEGEN.md#6502) for the selection
 rules behind the generated assembly.

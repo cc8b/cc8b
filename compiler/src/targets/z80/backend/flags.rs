@@ -53,11 +53,57 @@ fn next_equivalence(line: &Line, old: u8, slots: &Slots<'_>, options: &MachineOp
     old & !written_flags
 }
 
+/// On the path past the first k-1 failed tests, DEC A tests the original
+/// byte against k, modulo 256. No entry may skip a decrement. Every taken
+/// edge and the final miss must discard A and all flags (DEC preserves C).
+fn countdowns(lines: &[Line], live: &[CombineLive]) -> BTreeSet<usize> {
+    let mut result = BTreeSet::new();
+    let mut labels = BTreeMap::new();
+    let dead = |at: usize| live[at].registers & register_mask("a") == 0 && live[at].flags == 0;
+    for (start, line) in lines.iter().enumerate() {
+        if let Line::Label(name) = line {
+            labels.insert(name, start);
+        }
+    }
+    for (start, line) in lines.iter().enumerate() {
+        if !matches!(line, Line::Op(op, args) if op == "cp" && args == &["1"]) {
+            continue;
+        }
+        for (i, pair) in lines[start..].chunks_exact(2).enumerate() {
+            let [Line::Op(cp, value), Line::Op(branch, args)] = pair else {
+                break;
+            };
+            if cp != "cp"
+                || value.len() != 1
+                || value[0].parse::<u8>().ok().map(usize::from) != Some(i + 1)
+                || !matches!(branch.as_str(), "jp" | "jr")
+                || args.len() != 2
+                || args[0] != "z"
+                || !labels.get(&args[1]).is_some_and(|&target| dead(target))
+            {
+                break;
+            }
+            let jump = start + 2 * i + 1;
+            if i > 0 && dead(jump) {
+                result.extend((start..jump).step_by(2));
+                break;
+            }
+        }
+    }
+    result
+}
+
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
     let live = combine_liveness(lines, slots, options);
+    let decrements = countdowns(lines, &live);
     let mut equivalent = 0u8;
     let mut output = Vec::with_capacity(lines.len());
     for (at, line) in lines.iter().enumerate() {
+        if decrements.contains(&at) {
+            output.push(Line::Op("dec".into(), vec!["a".into()]));
+            equivalent = 0;
+            continue;
+        }
         let test = matches!(line, Line::Op(op, args)
             if op == "or" && (args == &["a"] || args == &["a", "a"]));
         if test && live[at].flags & !equivalent == 0 {
@@ -74,6 +120,33 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdown_requires_private_comparisons_and_dead_outputs_on_every_exit() {
+        let select = |source: &str| {
+            let lines: Vec<_> = source.lines().map(Line::parse).collect();
+            let values = BTreeMap::new();
+            let options = MachineOptions::default();
+            let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+            apply(&lines, &slots, &options)
+                .iter()
+                .map(Line::text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let source = "cp 1\njr z,one\ncp 2\njp z,two\nret\none:\nret\ntwo:\nret";
+        assert_eq!(select(source).matches("dec a").count(), 2);
+        for blocked in [
+            source.replace("one:\nret", "one:\nld (out),a\nret"),
+            source.replace("two:\nret", "two:\nret c\nret"),
+            source.replace("jp z,two\nret", "jp z,two\npush af\nret"),
+            source.replace("cp 2", "entry:\ncp 2"),
+            source.replace("cp 2", "cp 3"),
+            source.replace("jr z,one", "jr nz,one"),
+        ] {
+            assert!(!select(&blocked).contains("dec a"), "{blocked}");
+        }
+    }
 
     #[test]
     fn erased_or_keeps_the_actual_partial_flag_facts() {

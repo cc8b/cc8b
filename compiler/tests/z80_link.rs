@@ -1,4 +1,6 @@
 //! The Z80 image boundary is checked independently of instruction lowering.
+mod z80_support;
+
 use eightbit_c::z80::link;
 use std::collections::BTreeMap;
 use std::fs;
@@ -351,4 +353,295 @@ fn filenames_are_json_escaped_and_assembler_arguments_are_literal() {
     assert!(manifest.contains("\"rom_image\": \"quoted\\\"line\\n.bin\""));
     assert!(manifest.contains("\"ram_initializer\": \"quoted\\\"line\\n.data.bin\""));
     assert_eq!(fs::read(output).unwrap().len(), 7);
+}
+
+fn execute_restarts(plan: &eightbit_c::z80::backend::RestartLayout) -> z80_support::Cpu {
+    use std::fmt::Write;
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let source = fixture.0.join("board.asm");
+    let binary = fixture.output();
+    let mut program = String::from("    org 0\n");
+    for (address, body) in &plan.vectors {
+        write!(program, "    defs {address}-$,0\n{body}").unwrap();
+    }
+    write!(program, "    defs $40-$,0\n{}", plan.module).unwrap();
+    fs::write(&source, program).unwrap();
+    let result = Command::new(std::env::var_os("CC8B_PASMO").unwrap_or_else(|| "pasmo".into()))
+        .arg("--bin")
+        .arg(source)
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let image = fs::read(binary).unwrap();
+    let mut cpu = z80_support::Cpu::new(&image, 0);
+    cpu.call(0x40).unwrap();
+    cpu
+}
+
+#[test]
+fn board_restarts_use_only_profitable_unreserved_vectors_and_preserve_returns() {
+    use eightbit_c::profile::Profile;
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+
+    let calls = |name: &str, count| format!("    call __eb_fn_{name}\n").repeat(count);
+    let output = NativeOutput {
+        assembly: format!(
+            "__cc8b_code_start:\n__eb_fn_main:\n    ld a,1\n{}    ret\n\
+             __eb_fn_warm:\n{}    call z,__eb_fn_step\n    ret\n\
+             __eb_fn_hot:\n{}    ret\n\
+             __eb_fn_step:\n    inc a\n    ret\n__eb_fn_other:\n    dec a\n    ret\n\
+             __cc8b_code_end:\n",
+            calls("step", 6),
+            calls("other", 4),
+            calls("other", 8),
+        ),
+        frames: BTreeMap::new(),
+        ram_bytes: 0,
+    };
+    let profile = Profile::train([("hot", 100)]);
+    for invalid in [&[0u8][..], &[16, 16], &[9], &[64]] {
+        assert!(place_restart_calls(&output, invalid, &profile).is_err());
+    }
+    let unchanged = place_restart_calls(&output, &[], &profile).unwrap();
+    assert_eq!(unchanged.module, output.assembly);
+    let plan = place_restart_calls(&output, &[0x28, 0x10], &profile).unwrap();
+    assert_eq!(plan.vectors.len(), 1);
+    assert_eq!(plan.vectors[&0x10], "    jp __eb_fn_step\n");
+    assert_eq!(plan.module.matches("rst $10").count(), 6);
+    assert!(plan.module.contains("call z,__eb_fn_step"));
+    assert_eq!(plan.module.matches("call __eb_fn_other").count(), 12);
+
+    let cpu = execute_restarts(&plan);
+    assert_eq!(cpu.a, 7);
+    assert_eq!(cpu.sp, 0xfffe);
+    assert_eq!(cpu.cycles, 7 + 6 * (11 + 10 + 4 + 10) + 10);
+}
+
+#[test]
+fn restart_selection_keeps_a_loaded_predicate_and_its_branch_inline() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+    let plan = |test: &str, consumer: &str| {
+        let block = format!("    ld a,31\n    {test}\n    {consumer}\n");
+        let image = NativeOutput {
+            assembly: format!(
+                "__cc8b_stack_required equ 32\n__cc8b_code_start:\n__eb_fn_main:\n{}    ret\n__cc8b_code_end:\n",
+                block.repeat(10)
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&image, &[8, 16], &Default::default()).unwrap()
+    };
+    let adjacent = plan("cp 30", "ret z");
+    assert!(adjacent.vectors.is_empty());
+    assert!(adjacent.module.contains("stack_required equ 32"));
+    assert_eq!(execute_restarts(&adjacent).cycles, 10 * (7 + 7 + 5) + 10);
+    assert!(plan("bit 2,a", "ret z").vectors.is_empty());
+    assert_eq!(plan("bit 2,b", "ret z").vectors.len(), 1);
+    let unused = plan("cp 30", "or a");
+    assert_eq!(unused.vectors.len(), 2);
+    assert_eq!(execute_restarts(&unused).a, 31);
+}
+
+#[test]
+fn restart_instruction_respects_the_stack_limit_hot_paths_and_live_flags() {
+    use eightbit_c::profile::Profile;
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+
+    let plan = |stack: &str, count| {
+        let load = "    ld a,31\n";
+        let output = NativeOutput {
+            assembly: format!(
+                "__cc8b_stack_required equ {stack}\n__cc8b_code_start:\n\
+                 __eb_fn_main:\n    scf\n{}    adc a,0\n    ret\n\
+                 __eb_fn_hot:\n{}    ret\n__cc8b_code_end:\n",
+                load.repeat(count),
+                load.repeat(20),
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&output, &[8], &Profile::train([("hot", 50)])).unwrap()
+    };
+    for bound in ["255", "0254", "254\r", "254\n__cc8b_stack_required equ 254"] {
+        assert!(plan(bound, 9).vectors.is_empty());
+    }
+    assert!(plan("254", 8).vectors.is_empty());
+    let selected = plan("254", 9);
+    assert!(selected
+        .module
+        .starts_with("__cc8b_stack_required equ 256\n"));
+    assert_eq!(selected.vectors[&8], "    ld a,31\n    ret\n");
+    assert_eq!(selected.module.matches("rst $08").count(), 9);
+    assert_eq!(selected.module.matches("ld a,31").count(), 20);
+
+    let cpu = execute_restarts(&selected);
+    assert_eq!(cpu.a, 32);
+    assert_eq!(cpu.sp, 0xfffe);
+    assert_eq!(cpu.cycles, 4 + 9 * (11 + 7 + 10) + 7 + 10);
+}
+
+#[test]
+fn restart_leaf_expands_only_bounded_position_independent_callees() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+
+    let plan = |inner: &str| {
+        let output = NativeOutput {
+            assembly: format!(
+                "__cc8b_code_start:\n__eb_fn_main:\n{}    ret\n\
+                 __eb_z80_outline_0:\n    call __eb_z80_outline_1\n    ld a,(hl)\n    ret\n\
+                 __eb_z80_outline_1:\n{inner}    ret\n__cc8b_code_end:\n",
+                "    call __eb_z80_outline_0\n".repeat(6),
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&output, &[8], &Default::default()).unwrap()
+    };
+    let fits = plan("    ld hl,23\n    ld de,7\n");
+    assert_eq!(
+        fits.vectors[&8],
+        "    ld hl,23\n    ld de,7\n    ld a,(hl)\n    ret\n"
+    );
+    assert!(!fits.module.contains("__eb_z80_outline_0"));
+    for inner in [
+        "    ld hl,23\n    ld de,7\n    add hl,de\n",
+        "    call __eb_z80_outline_0\n",
+        "    ld hl,0\n    add hl,sp\n",
+        "    jr $+2\n",
+    ] {
+        let fallback = plan(inner);
+        assert_eq!(fallback.vectors[&8], "    jp __eb_z80_outline_0\n");
+        assert!(fallback.module.contains("__eb_z80_outline_0:"));
+    }
+}
+
+#[test]
+fn vector_leaf_moves_only_if_other_paths_cannot_reach_it() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+
+    let calls = "    call __eb_z80_outline_0\n".repeat(5);
+    let leaf = "    ld hl,42\n    ld de,10\n    add hl,de\n    ret\n";
+    let plan = |preceding: &str, body: &str| {
+        let output = NativeOutput {
+            assembly: format!(
+                "__cc8b_code_start:\n__eb_fn_tick:\n{calls}{preceding}\
+                 __eb_z80_outline_0:\n{body}__cc8b_code_end:\n"
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&output, &[8], &Default::default()).unwrap()
+    };
+    let moved = plan("    ret\n", leaf);
+    assert_eq!(moved.vectors[&8], leaf);
+    assert!(!moved.module.contains("__eb_z80_outline_0"));
+    assert_eq!(moved.module.matches("rst $08").count(), 5);
+    for edge in ["", "    jr z,__eb_z80_outline_0\n    ret\n"] {
+        let shared = plan(edge, leaf);
+        assert_eq!(shared.vectors[&8], leaf);
+        assert!(shared.module.contains("__eb_z80_outline_0:"));
+    }
+    for prefix in ["    nop\n", "    jr target\n", "    push bc\n", "other:\n"] {
+        let jumped = plan("    ret\n", &format!("{prefix}{leaf}"));
+        assert_eq!(jumped.vectors[&8], "    jp __eb_z80_outline_0\n");
+        assert!(jumped.module.contains("__eb_z80_outline_0:"));
+    }
+}
+
+#[test]
+fn fixed_window_read_cancels_only_the_matching_origin() {
+    use eightbit_c::c99;
+    use eightbit_c::z80::backend::{emit_rom_module, EmitOptions, RomLayout};
+
+    let program = c99::compile(
+        "#include <stdint.h>\nuint8_t window[1024];
+         uint8_t read_window(uint16_t p) {
+             if (p >= 0x8000u && p < 0x8400u)
+                 return window[(uint16_t)(p - 0x8000u)];
+             return 0;
+         }",
+        &[],
+        &["read_window".into()],
+        true,
+    )
+    .unwrap();
+    let emit = |base: u16| {
+        let map = RomLayout {
+            ram: 0x9000..0x9100,
+            fixed_bss: BTreeMap::from([("window".into(), base..base + 1024)]),
+        };
+        emit_rom_module(&program, EmitOptions::default(), &Default::default(), map)
+            .unwrap()
+            .assembly
+    };
+    let direct = emit(0x8000);
+    assert!(direct.contains("ld a,(hl)"), "{direct}");
+    assert!(
+        !direct.contains("sbc hl,") && !direct.contains("add hl,"),
+        "{direct}"
+    );
+    let relocated = emit(0x8400);
+    assert!(relocated.contains("add hl,"), "{relocated}");
+}
+
+#[test]
+fn board_module_allocates_frames_away_from_named_ram_windows() {
+    use eightbit_c::c99;
+    use eightbit_c::z80::backend::{emit_rom_module, emit_with_layout, EmitOptions, RomLayout};
+
+    let p = c99::compile(
+        "#include <stdint.h>\nuint8_t layer[8], shade[8], state[16], seed = 1;
+         void tick(uint8_t i) { layer[i & 7] = shade[i & 7]; state[i & 15] = seed++; }",
+        &[],
+        &["tick".into()],
+        true,
+    )
+    .unwrap();
+    let board = RomLayout {
+        ram: 0x9000..0x9100,
+        fixed_bss: BTreeMap::from([
+            ("layer".into(), 0x8000..0x8008),
+            ("shade".into(), 0x8008..0x8010),
+        ]),
+    };
+    let emit = |map| emit_rom_module(&p, EmitOptions::default(), &Default::default(), map);
+    let module = emit(board.clone()).unwrap();
+    assert!(!module.assembly.contains("    org "));
+    for (name, addr) in [("layer", 0x8000), ("shade", 0x8008), ("seed", 0x9000)] {
+        assert!(module
+            .assembly
+            .contains(&format!("__eb_obj_{name} equ {addr}\n")));
+    }
+    let flat = emit_with_layout(&p, EmitOptions::default()).unwrap();
+    assert!(flat.assembly.contains("__cc8b_ram_origin equ 512\n"));
+    assert_eq!(module.ram_bytes + 16, flat.ram_bytes);
+    let mut exact = board.clone();
+    exact.ram.end = exact.ram.start + module.ram_bytes as u16;
+    assert!(emit(exact.clone()).is_ok());
+    exact.ram.end -= 1;
+    assert!(matches!(emit(exact), Err(e) if e.contains("only")));
+
+    for (name, range, reason) in [
+        ("missing", 0x8400..0x8401, "unknown"),
+        ("seed", 0x8400..0x8401, "zero-initialized"),
+        ("shade", 0x8007..0x800f, "overlapping"),
+        ("shade", 0x8ff9..0x9001, "overlapping"),
+        ("shade", 0x8100..0x8107, "size"),
+        ("shade", 0x8100..0x8109, "size"),
+    ] {
+        let mut invalid = board.clone();
+        invalid.fixed_bss.insert(name.into(), range);
+        assert!(
+            matches!(emit(invalid), Err(e) if e.contains(reason)),
+            "{name}: {reason}"
+        );
+    }
 }

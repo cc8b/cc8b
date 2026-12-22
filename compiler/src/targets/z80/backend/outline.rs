@@ -9,11 +9,25 @@ use std::fmt::Write;
 // read-only symbols symbolic. Emit the original spelling from the first site.
 fn canonical(operand: &str, aliases: &HashMap<&str, usize>) -> Option<String> {
     let memory = operand.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
-    let mut parts = memory.unwrap_or(operand).split('+');
-    let mut address = *aliases.get(parts.next()?)?;
-    for part in parts {
-        address = address.checked_add(part.parse::<usize>().ok()?)?;
+    let expr = memory.unwrap_or(operand);
+    let end = expr.find(['+', '-']).unwrap_or(expr.len());
+    let (base, mut rest) = expr.split_at(end);
+    let mut address = i64::try_from(*aliases.get(base)?).ok()?;
+    while !rest.is_empty() {
+        let sign = if rest.starts_with('+') {
+            1i64
+        } else if rest.starts_with('-') {
+            -1i64
+        } else {
+            return None;
+        };
+        rest = &rest[1..];
+        let next = rest.find(['+', '-']).unwrap_or(rest.len());
+        let delta = rest[..next].parse::<i64>().ok()?;
+        address = address.checked_add(sign.checked_mul(delta)?)?;
+        rest = &rest[next..];
     }
+    let address = usize::try_from(address).ok()?;
     Some(if memory.is_some() {
         format!("({address})")
     } else {
@@ -89,6 +103,13 @@ pub(super) fn direct_call(line: &str) -> Option<&str> {
     .then_some(name)
 }
 
+fn direct_tail_jump(line: &str) -> Option<&str> {
+    let name = line.trim().strip_prefix("jp ")?;
+    ((name.starts_with("__eb_fn_") || name.starts_with("__eb_z80_outline_"))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(name)
+}
+
 // The original stack bound covers ordinary calls and spill words. Charge
 // two more bytes for each *simultaneous* CALL to an outlined block. Walking
 // the final call graph also catches a non-leaf helper calling a function
@@ -149,11 +170,14 @@ pub(super) fn canonical_aliases(header: &str) -> HashMap<&str, usize> {
 }
 
 pub(super) fn stack_bound(source: &str) -> Option<usize> {
-    source
-        .lines()
-        .find_map(|s| s.strip_prefix("__cc8b_stack_required equ "))?
-        .parse()
-        .ok()
+    // All three consumers raise the bound by replacing the exact declaration.
+    // Accept only the compiler's decimal spelling and newline convention.
+    let mut bounds = source
+        .split_inclusive('\n')
+        .filter_map(|s| s.strip_prefix("__cc8b_stack_required equ "));
+    let first = bounds.next()?.strip_suffix('\n')?;
+    let bytes = first.parse::<usize>().ok()?;
+    (bounds.next().is_none() && first == bytes.to_string()).then_some(bytes)
 }
 
 pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Option<String> {
@@ -171,10 +195,24 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
                 .0,
         )
     }
-    let plain = optimize_body(source, profile);
+    fn valid(source: &str) -> bool {
+        if !source.contains("    db __eb_label_") {
+            return true;
+        }
+        let Some((_, body)) = source.split_once("__cc8b_code_start:\n") else {
+            return false;
+        };
+        let Some((code, _)) = body.split_once("__cc8b_code_end:\n") else {
+            return false;
+        };
+        let lines = code.lines().map(Line::parse).collect::<Vec<_>>();
+        super::machine::relative_ranges_valid(&lines)
+    }
+    let plain = optimize_body(source, profile).filter(|s| valid(s));
     if let Some(rotated) = super::rotate_shared::optimize(source, profile) {
         let trial = optimize_body(&rotated, profile).unwrap_or(rotated);
-        if matches!((size(&trial),size(plain.as_deref().unwrap_or(source))),(Some(new),Some(old)) if new<old)
+        if valid(&trial)
+            && matches!((size(&trial),size(plain.as_deref().unwrap_or(source))),(Some(new),Some(old)) if new<old)
         {
             return Some(trial);
         }
@@ -191,7 +229,7 @@ fn optimize_body(source: &str, profile: &crate::profile::Profile) -> Option<Stri
         .into_iter()
         .filter_map(|calls| {
             let (mut saved, mut text) = plan(source, profile, calls, stack)?;
-            for _ in 0..4 {
+            for _ in 0..8 {
                 let Some((bytes, next)) = plan(&text, profile, true, stack) else {
                     break;
                 };
@@ -216,8 +254,104 @@ fn optimize_body(source: &str, profile: &crate::profile::Profile) -> Option<Stri
         best
     };
     let best = super::suffix::share(best.as_deref().unwrap_or(source), profile).or(best);
+    let best = super::placement::optimize(best.as_deref().unwrap_or(source)).or(best);
     let best = super::finish::optimize(best.as_deref().unwrap_or(source), profile).or(best);
-    super::hoist::optimize(best.as_deref().unwrap_or(source)).or(best)
+    let mut best = super::hoist::optimize(best.as_deref().unwrap_or(source)).or(best);
+    for _ in 0..2 {
+        let cur = best.as_deref().unwrap_or(source);
+        let Some((_, next)) = plan(cur, profile, true, stack) else {
+            break;
+        };
+        best = Some(next);
+    }
+    let best = super::suffix::share(best.as_deref().unwrap_or(source), profile).or(best);
+    let best = super::placement::optimize(best.as_deref().unwrap_or(source)).or(best);
+    let mut best = super::finish::optimize(best.as_deref().unwrap_or(source), profile).or(best);
+    // A shorter jump can bring a previously unreachable chain into range.
+    // Bound the number of whole-image scans and require each to save bytes.
+    for _ in 0..2 {
+        let Some(candidate) = super::placement::cluster(best.as_deref().unwrap_or(source), profile)
+        else {
+            break;
+        };
+        best = Some(candidate);
+    }
+    super::thread_jumps::optimize(best.as_deref().unwrap_or(source), profile).or(best)
+}
+
+/// Estimate how many round trips a new call adds. A helper can be shared
+/// by many sites even when its body has no backedge. Count direct incoming
+/// transfers once, without recursively expanding the call graph. Local
+/// backward branches estimate one extra iteration. Neither is a proof.
+pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
+    let mut labels = HashMap::new();
+    let mut incoming = HashMap::new();
+    let mut ends = vec![0; lines.len()];
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(label) = line.strip_suffix(':') {
+            if label.starts_with("__eb_fn_") || label.starts_with("__eb_z80_") {
+                labels.clear();
+            } else if label.starts_with("__eb_label_") {
+                labels.insert(label, at);
+            }
+        } else if let Some((op @ ("call" | "jr" | "jp" | "djnz"), args)) =
+            line.trim().split_once(' ')
+        {
+            let target = args.rsplit(',').next().unwrap().trim();
+            if target.starts_with("__eb_z80_outline_") {
+                *incoming.entry(target).or_insert(0) += 1;
+            } else if let Some(&start) = labels.get(target).filter(|_| op != "call") {
+                ends[start] = at;
+            }
+        }
+    }
+    // A single prefix maximum covers overlapping and nested intervals.
+    let mut end = 0;
+    let mut weight = 1;
+    ends.into_iter()
+        .enumerate()
+        .map(|(at, last)| {
+            if let Some(label) = lines[at].strip_suffix(':') {
+                if label.starts_with("__eb_fn_") || label.starts_with("__eb_z80_") {
+                    weight = incoming.get(label).copied().unwrap_or(1);
+                }
+            }
+            end = end.max(last);
+            weight * (1 + usize::from(at < end))
+        })
+        .collect()
+}
+
+/// CP and BIT produce only flags. Keep a cheap test next to its conditional
+/// transfer unless the extraction pays for at least the test's own bytes.
+/// For example, LD A,(nn) / CP n takes 20 T-states before a branch. A
+/// separate CALL/RET would cost another 27 on *both* branch outcomes.
+pub(super) fn branch_test(lines: &[&str], at: usize) -> bool {
+    let Some([test, transfer]) = lines.get(at..at + 2) else {
+        return false;
+    };
+    let test = test.trim();
+    if !test.starts_with("cp ") && !test.starts_with("bit ") {
+        return false;
+    }
+    let Some((op, args)) = transfer.trim().split_once(' ') else {
+        return false;
+    };
+    let condition = match op {
+        "ret" => args,
+        "jr" | "jp" | "call" => match args.split_once(',') {
+            Some((c, _)) => c,
+            None => return false,
+        },
+        _ => return false,
+    };
+    matches!(condition, "z" | "nz")
+        || test.starts_with("cp ") && matches!(condition, "c" | "nc" | "p" | "m" | "po" | "pe")
+}
+
+/// Apply the same threshold to shared runs and to existing return suffixes.
+pub(super) fn minimum_saving(calls: usize, split_bytes: usize) -> usize {
+    calls.div_ceil(2).max(split_bytes)
 }
 
 fn plan(
@@ -230,8 +364,15 @@ fn plan(
     let (body, tail) = rest.split_once("__cc8b_code_end:\n")?;
     let base = body
         .lines()
-        .filter(|s| s.starts_with("__eb_z80_outline_"))
-        .count();
+        .filter_map(|s| {
+            s.strip_prefix("__eb_z80_outline_")?
+                .strip_suffix(':')?
+                .parse::<usize>()
+                .ok()
+                .map(|n| n + 1)
+        })
+        .max()
+        .unwrap_or(0);
     let aliases = canonical_aliases(header);
     let old_stack = *aliases.get("__cc8b_stack_required")?;
     // Unreferenced block markers can split otherwise identical code. Scan
@@ -257,7 +398,8 @@ fn plan(
     let mut hot = false;
     let tokens: Vec<_> = lines
         .iter()
-        .map(|&line| {
+        .enumerate()
+        .map(|(idx, &line)| {
             // Keep the runtime and embedded switch tables outside all candidates.
             if line.starts_with("__eb_z80_") || line.starts_with("__eb_contract_fail:") {
                 functions = false;
@@ -275,8 +417,16 @@ fn plan(
             if !functions || hot {
                 return None;
             }
-            let (key, size) = if allow_calls && direct_call(line).is_some() {
-                (line.to_string(), 3)
+            let (key, size) = if allow_calls {
+                if let Some(target) = direct_call(line) {
+                    (format!("call {target}"), 3)
+                } else if let Some(target) = direct_tail_jump(line)
+                    .filter(|_| lines.get(idx + 1).is_none_or(|next| next.ends_with(':')))
+                {
+                    (format!("call {target}"), 3)
+                } else {
+                    leaf(line, &aliases)?
+                }
             } else {
                 leaf(line, &aliases)?
             };
@@ -288,7 +438,30 @@ fn plan(
         })
         .collect();
     let tail_return = |at: usize| lines.get(at).is_some_and(|line| line.trim() == "ret");
-    let groups = crate::outline::plan(&tokens, &sizes, tail_return);
+    let weights = call_weights(&lines);
+    let groups = crate::outline::plan_if(&tokens, &sizes, tail_return, |group| {
+        // A final call becomes a tail jump. The helper reuses its return
+        // address, so the extraction adds no CALL/RET round trip.
+        let last = lines[group.starts[0] + group.length - 1];
+        if direct_call(last).is_some() || direct_tail_jump(last).is_some() {
+            return true;
+        }
+        // A jump replacing a terminal RET costs no call.
+        let mut calls = 0;
+        let mut split_bytes = 0;
+        for &at in &group.starts {
+            let end = at + group.length;
+            if !tail_return(end) {
+                calls += weights[at];
+                let last = end - 1;
+                if branch_test(&lines, last) {
+                    let Some(id) = tokens[last] else { return false };
+                    split_bytes += sizes[id];
+                }
+            }
+        }
+        group.saved >= minimum_saving(calls, split_bytes)
+    });
     if groups.is_empty() {
         return None;
     }
@@ -304,7 +477,7 @@ fn plan(
         for line in prefix {
             writeln!(helpers, "{line}").unwrap();
         }
-        if let Some(target) = direct_call(last) {
+        if let Some(target) = direct_call(last).or_else(|| direct_tail_jump(last)) {
             writeln!(helpers, "    jp {target}").unwrap();
             saved += 1; // the callee consumes the helper's return address
         } else {
@@ -320,10 +493,13 @@ fn plan(
     let mut calls = 0;
     while at < lines.len() {
         if let Some(&(end, id)) = replacements.get(&at) {
+            let ended_with_jp = direct_tail_jump(lines[end - 1]).is_some();
             at = end;
             // Reuse the incoming return address only for an adjacent,
-            // unconditional RET. A label before RET may have other callers.
-            let op = if tail_return(at) {
+            // unconditional RET or an outlined terminal tail jump.
+            let op = if ended_with_jp {
+                "jp"
+            } else if tail_return(at) {
                 at += 1;
                 "jp"
             } else {
@@ -374,6 +550,117 @@ mod tests {
     }
 
     #[test]
+    fn local_backedges_cover_nested_loops_but_not_other_functions() {
+        let body = [
+            "__eb_fn_f:",
+            "    jp z,__eb_label_done",
+            "__eb_label_outer:",
+            "    inc a",
+            "__eb_label_inner:",
+            "    dec c",
+            "    jr nz,__eb_label_inner",
+            "    djnz __eb_label_outer",
+            "__eb_label_done:",
+            "    ret",
+            "__eb_fn_g:",
+            "    jp __eb_label_done",
+        ];
+        assert_eq!(call_weights(&body), [1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn nested_calls_are_charged_at_each_entry_to_the_helper() {
+        let body = [
+            "__eb_fn_start:",
+            "    call __eb_z80_outline_0",
+            "    jr nz,__eb_z80_outline_0",
+            "__eb_z80_outline_0:",
+            "__eb_label_loop:",
+            "    dec c",
+            "    jr nz,__eb_label_loop",
+            "    ret",
+            "__eb_fn_later:",
+            "    jp __eb_z80_outline_0",
+        ];
+        assert_eq!(call_weights(&body), [1, 1, 1, 3, 6, 6, 3, 3, 1, 1]);
+    }
+
+    #[test]
+    fn added_calls_need_proportional_savings_and_loops_cost_an_extra_trip() {
+        let trial = |block: &str, copies: usize, loops: usize| {
+            let mut code = String::new();
+            for n in 0..copies {
+                let target = if n < loops { "start" } else { "end" };
+                writeln!(code, "__eb_fn_f{n}:\n__eb_label_start{n}:").unwrap();
+                writeln!(code, "{block}    djnz __eb_label_{target}{n}").unwrap();
+                writeln!(code, "    dec c\n__eb_label_end{n}:\n    ret").unwrap();
+            }
+            plan(&program(32, &code), &Default::default(), true, 32).map(|(bytes, _)| bytes)
+        };
+        // Four-byte copies save one byte per site less a five-byte helper.
+        let small = "    ld a,(slot)\n    inc a\n";
+        assert_eq!(trial(small, 6, 0), None);
+        assert_eq!(trial(small, 9, 0), None);
+        assert_eq!(trial(small, 10, 0), Some(5));
+        assert_eq!(trial(small, 10, 1), None);
+        // Five copies of a five-byte block save four bytes, enough for
+        // three loop sites and two ordinary calls.
+        let medium = "    ld a,(slot)\n    cp 7\n";
+        assert_eq!(trial(medium, 5, 3), Some(4));
+        assert_eq!(trial(medium, 5, 4), None);
+        assert_eq!(trial(BLOCK, 6, 6), Some(26));
+    }
+
+    #[test]
+    fn compare_and_branch_stay_together_when_the_test_alone_pays_for_sharing() {
+        let trial = |prefix: &str, test: &str, branch: &str| {
+            let mut code = String::new();
+            for i in 0..8 {
+                writeln!(code, "__eb_fn_f{i}:\n{prefix}    {test}\n    {branch}__eb_label_end{i}\n    dec c\n__eb_label_end{i}:\n    ret").unwrap();
+            }
+            plan(&program(32, &code), &Default::default(), true, 32)
+        };
+        let load = "    ld a,(slot)\n";
+        assert!(trial(load, "cp 7", "jr nz,").is_none());
+        assert!(trial(load, "bit 5,a", "jp z,").is_none());
+        // DJNZ uses B, and BIT preserves carry. Neither branch observes
+        // the test result, so the usual round-trip threshold applies.
+        assert!(trial(load, "cp 7", "djnz ").is_some());
+        assert!(trial(load, "bit 5,a", "jr c,").is_some());
+        let longer = format!("{load}    ld hl,1234\n");
+        assert!(trial(&longer, "cp 7", "jp nc,").is_some());
+    }
+
+    #[test]
+    fn tail_transfers_do_not_spend_the_round_trip_budget() {
+        // Six ordinary calls and a terminal jump save exactly three bytes.
+        let small = "    ld a,(slot)\n    inc a\n";
+        let mut code = String::new();
+        for n in 0..6 {
+            writeln!(code, "__eb_fn_f{n}:\n{small}    ret z\n    ret").unwrap();
+        }
+        writeln!(code, "__eb_fn_g:\n{small}    ret").unwrap();
+        let (bytes, text) = plan(&program(32, &code), &Default::default(), true, 32).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(text.matches("call __eb_z80_outline_0").count(), 6);
+        assert_eq!(text.matches("jp __eb_z80_outline_0").count(), 1);
+
+        // A helper ending in a direct call can jump to the original callee.
+        let mut code = String::new();
+        for n in 0..6 {
+            writeln!(
+                code,
+                "__eb_fn_f{n}:\n    inc a\n    call __eb_fn_g\n    ret z\n    ret"
+            )
+            .unwrap();
+        }
+        code.push_str("__eb_fn_g:\n    ret\n");
+        let (bytes, text) = plan(&program(32, &code), &Default::default(), true, 32).unwrap();
+        assert_eq!(bytes, 2);
+        assert!(text.contains("jp __eb_fn_g"));
+    }
+
+    #[test]
     fn alias_and_tail_sharing_respect_stack_limit() {
         let calls = format!(
             "f:\n{BLOCK}    inc a\n    ret\ng:\n{}    ret\n",
@@ -405,10 +692,14 @@ mod tests {
         assert!(compiled.contains("__eb_label_keep:"));
         assert!(!compiled.contains("__eb_label_dead"));
         assert_eq!(compiled.matches("call __eb_fn_g").count(), 1);
-        assert_eq!(compiled.matches("jp __eb_z80_outline_").count(), 3);
+        // The helper is within signed-byte range of all three entries.
+        for id in 0..3 {
+            let entry = format!("__eb_fn_f{id}:\n    jr __eb_z80_outline_0\n");
+            assert!(compiled.contains(&entry), "{compiled}");
+        }
         let tails = source.replace("    inc hl\n", "");
         let compiled = optimize(&program(24, &tails)).unwrap();
-        assert_eq!(compiled.matches("jp __eb_fn_g").count(), 1);
+        assert_eq!(compiled.matches("jr __eb_fn_g").count(), 1);
         assert!(compiled.contains("__cc8b_stack_required equ 24"));
     }
 

@@ -5,7 +5,7 @@
 use super::{ir::*, verify};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Slice<'a> {
     pub name: &'a str,
     pub offset: usize,
@@ -19,10 +19,12 @@ pub(crate) enum Source<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Destination<'a> {
+    Exchange(Slice<'a>),
     Bytes(Slice<'a>),
     Port(u16),
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Plan<'a> {
     pub end: usize,
     pub source: Source<'a>,
@@ -45,7 +47,7 @@ enum Expr<'a> {
 // byte and immediately assign that value, with no other observable effects.
 fn transfer<'a>(
     f: &'a Function,
-    counter: LocalId,
+    counter: Option<LocalId>,
     body: &'a [Inst],
 ) -> Option<(Source<'a>, Destination<'a>)> {
     use Expr::*;
@@ -61,9 +63,34 @@ fn transfer<'a>(
     if f.values[src] != ValueType::BYTE {
         return None;
     }
+    // Scalar exchanges use a fixed address. Loop transfers must
+    // reference the current index exactly once on each memory operand.
+    let slice = |expr: Expr<'a>| match (counter, expr) {
+        (None, Base(s)) | (Some(_), Indexed(s)) => Some(s),
+        _ => None,
+    };
     let mut facts = HashMap::new();
-    let mut read = None;
+    let mut reads = Vec::new();
+    let mut exchange = None;
     for inst in code {
+        // A swap must capture both bytes before publishing either, then
+        // store each snapshot to the opposite address in the original order.
+        if let Inst::Store {
+            address,
+            src,
+            volatile: false,
+        } = *inst
+        {
+            let [(first, _), (second, loaded)] = reads.as_slice() else {
+                return None;
+            };
+            if exchange.is_some() || *loaded != src || slice(*facts.get(&address)?) != Some(*first)
+            {
+                return None;
+            }
+            exchange = Some(*second);
+            continue;
+        }
         let dst = verify::destination(inst)?;
         let ty = f.values[dst];
         let get = |id| facts.get(&id).copied();
@@ -71,7 +98,7 @@ fn transfer<'a>(
             Inst::Address {
                 address: Address::Local(local),
                 ..
-            } if *local == counter => CounterAddress,
+            } if Some(*local) == counter => CounterAddress,
             Inst::Address {
                 address: Address::Global(name),
                 ..
@@ -83,8 +110,9 @@ fn transfer<'a>(
                 ..
             } if ty == ValueType::BYTE => match get(*address)? {
                 CounterAddress => Index,
-                Indexed(slice) if read.is_none() => {
-                    read = Some(dst);
+                expr if reads.len() < 2 => {
+                    let slice = slice(expr)?;
+                    reads.push((slice, dst));
                     Byte(slice)
                 }
                 _ => return None,
@@ -131,15 +159,20 @@ fn transfer<'a>(
     // A fixed MMIO destination gets one store per iteration, never an
     // indexed, combined or read-modify-write access. No volatile loads.
     let dest = match (*facts.get(&address)?, volatile) {
-        (Indexed(s), false) => Destination::Bytes(s),
+        (expr, false) => Destination::Bytes(slice(expr)?),
         (Constant(a), true) if f.values[address] == ValueType::WORD => {
             Destination::Port(u16::try_from(a).ok()?)
         }
         _ => return None,
     };
+    if let Some(second) = exchange {
+        let (first, saved) = reads[0];
+        return (src == saved && matches!(dest,Destination::Bytes(s) if s==second))
+            .then_some((Source::Bytes(first), Destination::Exchange(second)));
+    }
     let source = match *facts.get(&src)? {
-        Byte(slice) if read == Some(src) => Source::Bytes(slice),
-        Constant(n) if read.is_none() => Source::Fill(u8::try_from(n).ok()?),
+        Byte(slice) if reads.as_slice() == [(slice, src)] => Source::Bytes(slice),
+        Constant(n) if reads.is_empty() => Source::Fill(u8::try_from(n).ok()?),
         _ => return None,
     };
     Some((source, dest))
@@ -237,7 +270,7 @@ fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Pla
     {
         return None;
     }
-    let (source, dest) = transfer(f, *index, &code[first..latch])?;
+    let (source, dest) = transfer(f, Some(*index), &code[first..latch])?;
     let end = latch + 7;
     let inside = start..end;
     let mut defined = HashSet::new();
@@ -282,6 +315,7 @@ fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Pla
     };
     let dest = match dest {
         Destination::Bytes(s) => Destination::Bytes(range(s, true)?),
+        Destination::Exchange(s) => Destination::Exchange(range(s, true)?),
         Destination::Port(_) => {
             if super::opt::escaping_locals(f).0.contains(index) {
                 return None;
@@ -290,7 +324,7 @@ fn recognize<'a>(program: &Program, f: &'a Function, start: usize) -> Option<Pla
         }
     };
     let source = match source {
-        Source::Bytes(s) => Source::Bytes(range(s, false)?),
+        Source::Bytes(s) => Source::Bytes(range(s, matches!(dest, Destination::Exchange(_)))?),
         fill => fill,
     };
     Some(Plan {
@@ -311,5 +345,8 @@ pub(crate) fn plans<'a>(program: &Program, f: &'a Function) -> BTreeMap<usize, P
             }
         }
     }
+    exchanges::fuse(program, f, &mut result);
     result
 }
+
+mod exchanges;

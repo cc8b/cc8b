@@ -1,5 +1,5 @@
-//! Measure the same volatile sequence before and after size outlining. Check
-//! actual linked bytes and executed instructions, including the leaf return.
+//! Exercise size sharing on both real linked images, including volatile I/O,
+//! byte argument wrapping and the cost of calls and returns.
 mod support;
 mod z80_support;
 
@@ -50,12 +50,15 @@ struct Image {
     stack: usize,
 }
 
-fn compile(dir: &Path, target: &str, outline: bool) -> Image {
+fn compile(dir: &Path, target: &str, outline: bool, entry: Option<&str>) -> Image {
     let file = dir.join(format!("{target}-{outline}.bin"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cc8b"));
     cmd.args(["--whole-program", "--target", target, "-O1", "--link"]);
     if outline {
         cmd.arg("--outline");
+    }
+    if let Some(name) = entry {
+        cmd.args(["--entry", name]);
     }
     let output = cmd
         .arg(dir.join("io.c"))
@@ -195,8 +198,8 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
         ("6502", "jsr __eb_outline_", "bcs ", 12, "cycles"),
         ("z80", "call __eb_z80_outline_", "jr nc,", 27, "T-states"),
     ] {
-        let plain = compile(&dir, target, false);
-        let shared = compile(&dir, target, true);
+        let plain = compile(&dir, target, false, None);
+        let shared = compile(&dir, target, true, None);
         assert!(shared.bytes.len() < plain.bytes.len());
         assert!(!plain.asm.contains(call));
         assert_eq!(shared.asm.matches(call).count(), 4, "{}", shared.asm);
@@ -210,16 +213,17 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
             assert_eq!(shared.stack, plain.stack + 2);
         }
         // STA zp / RTS is already three bytes. The flat 6502 build keeps
-        // it inline. An absolute Z80 store and RET can share a tail.
+        // it inline. The Z80 store and RET share a tail close enough
+        // for a two-byte JR (12 T-states) from every caller.
         let tail = if target == "6502" {
             "jmp __eb_outline_"
         } else {
-            "jp __eb_z80_outline_"
+            "jr __eb_z80_outline_"
         };
         let (tails, extra_steps, tail_cost) = if target == "6502" {
             (0, 2, 0)
         } else {
-            (8, 3, 10)
+            (8, 3, 12)
         };
         assert_eq!(shared.asm.matches(tail).count(), tails, "{}", shared.asm);
         let overhead = overhead + tail_cost;
@@ -252,6 +256,74 @@ fn shared_volatile_leaf_preserves_flags_and_pays_one_call_per_entry() {
             clocks[0],
             clocks[1]
         );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn merged_private_functions_preserve_offsets_and_wrapping_inputs() {
+    let dir = std::env::temp_dir().join(format!("cc8b-private-banks-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut c = String::from("#include <stdint.h>\nvolatile uint8_t port[4];\nuint8_t regs[32];\n");
+    for bank in 0..4 {
+        c.push_str(&format!(
+            "static void publish{bank}(uint8_t v) {{ port[{bank}] = v; }}\n\
+             static void update{bank}(uint8_t v) {{\n"
+        ));
+        for i in 0..8 {
+            c.push_str(&format!("regs[{}] ^= (uint8_t)(v + {i}u);\n", 8 * bank + i));
+        }
+        c.push_str(&format!("publish{bank}(regs[{}]); }}\n", 8 * bank + 7));
+    }
+    c.push_str(
+        "void tick(void) {
+            uint8_t v = port[0];
+            update0(v); update1(v + 1u); update2(v + 2u); update3(v + 3u);
+        }",
+    );
+    fs::write(dir.join("io.c"), c).unwrap();
+
+    for target in ["6502", "z80"] {
+        let plain = compile(&dir, target, false, Some("tick"));
+        let shared = compile(&dir, target, true, Some("tick"));
+        let bodies = |image: &Image| {
+            image
+                .asm
+                .lines()
+                .filter(|s| s.starts_with("__eb_fn_update"))
+                .count()
+        };
+        assert_eq!(bodies(&plain), 4);
+        assert_eq!(bodies(&shared), 1);
+        assert!(shared.bytes.len() < plain.bytes.len());
+        let mut cpu = Runner::new(target, &shared);
+        let port = usize::from(shared.symbols["port"]);
+        let regs = usize::from(shared.symbols["regs"]);
+        let entry = shared.symbols["tick"];
+        for input in 0..=u8::MAX {
+            cpu.memory()[port] = input;
+            let mut expected = std::array::from_fn::<_, 32, _>(|i| (i * 7) as u8);
+            cpu.memory()[regs..regs + 32].copy_from_slice(&expected);
+            match &mut cpu {
+                Runner::Mos(m) => {
+                    m.call(entry, &[]).unwrap();
+                }
+                Runner::Z80(m) => {
+                    m.call(entry).unwrap();
+                }
+            }
+            for (index, byte) in expected.iter_mut().enumerate() {
+                *byte ^= input.wrapping_add((index / 8 + index % 8) as u8);
+            }
+            assert_eq!(
+                &cpu.memory()[regs..regs + 32],
+                &expected,
+                "{target} {input}"
+            );
+            for bank in 0..4 {
+                assert_eq!(cpu.memory()[port + bank], expected[8 * bank + 7]);
+            }
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

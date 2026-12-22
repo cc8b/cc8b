@@ -231,6 +231,14 @@ pub enum Inst {
         condition: ValueId,
         site: u32,
     },
+    /// Inclusive bounds on an existing scalar at this program point. A
+    /// resolved assumption can refine a live snapshot without retaining the
+    /// predicate or evaluating it at run time. Never a new use for liveness.
+    Refine {
+        value: ValueId,
+        lo: i64,
+        hi: i64,
+    },
     /// Continue only if the original scalar value is nonzero; otherwise trap.
     Guard {
         condition: ValueId,
@@ -263,4 +271,23 @@ pub struct Program {
     pub objects: Vec<Object>,
     pub functions: Vec<Function>,
     pub roots: Vec<String>,
+}
+
+impl Program {
+    /// Only direct callers inside this program can observe a private
+    /// function. Roots and address-taken routines retain their memory ABI,
+    /// including the numbering and placement of named local slots.
+    pub(crate) fn is_private(&self, function: &Function) -> bool {
+        !self.roots.contains(&function.name)
+            && !self
+                .objects
+                .iter()
+                .any(|object| object.relocations.iter().any(|r| r.symbol == function.name))
+            && !self.functions.iter().any(|caller| {
+                caller.instructions.iter().any(|inst| {
+                    matches!(inst, Inst::Address { address: Address::Global(name), .. }
+                        if name == &function.name)
+                })
+            })
+    }
 }

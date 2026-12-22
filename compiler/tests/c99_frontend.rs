@@ -13,6 +13,60 @@ use support::Cpu;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn embedded_members_use_one_full_width_offset_per_pointer_base() {
+    use c99::ir::Inst;
+
+    // The first arrow loads a volatile pointer. Only the fields following
+    // the second arrow share a base. Their combined offset crosses a page.
+    let source = |fields: &str, access: &str| {
+        format!(
+            r#"
+#include <cc8b.h>
+typedef struct {{ uint8_t skip[3], sample; }} cell_t;
+typedef struct {{ {fields} }} record_t;
+typedef struct {{ uint8_t flag; volatile record_t *target; }} link_t;
+uint8_t entry(volatile link_t *p) {{ return p->target->{access}++; }}
+"#
+        )
+    };
+    let embedded = source("uint8_t pad[254]; cell_t cell;", "cell.sample");
+    let flat = source("uint8_t pad[257], sample;", "sample");
+    let lower = |s: &str| {
+        c99::compile(s, &[], &["entry".into()], false)
+            .unwrap()
+            .functions
+    };
+    let functions = lower(&embedded);
+    assert_eq!(functions, lower(&flat));
+    let instructions = &functions[0].instructions;
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|i| matches!(i, Inst::Load { volatile: true, .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|i| matches!(i, Inst::Store { volatile: true, .. }))
+            .count(),
+        1
+    );
+
+    // The pointer straddles a page and adding 257 to its value carries
+    // into the high byte. A truncated offset would touch $4300 instead.
+    for optimized in [false, true] {
+        let mut native = Native::new(&embedded, &["entry"], optimized);
+        native.cpu.memory[0x41ff..=0x4200].copy_from_slice(&0x42ffu16.to_le_bytes());
+        native.cpu.memory[0x4400] = 0x57;
+        assert_eq!(native.call("entry", &[0x41fe]), 0x57);
+        assert_eq!(native.cpu.memory[0x4400], 0x58);
+        assert_eq!(native.cpu.memory[0x4300], 0);
+    }
+}
+
 const QUALIFIED_MEMBERS: &str = r#"
 #include <cc8b.h>
 typedef struct { uint8_t low, high; uint8_t bits:3, spare:5; } member_inner_t;

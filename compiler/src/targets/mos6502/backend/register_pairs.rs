@@ -32,6 +32,7 @@ impl Code<'_> {
         (effect.opcode == Some(op)
             && self.bounded[at]
             && effect.operand.starts_with("__eb_obj_")
+            && !effect.operand.contains(',')
             && self.lines[at].split_once(';')?.1.trim() == marker)
             .then_some(&effect.operand)
     }

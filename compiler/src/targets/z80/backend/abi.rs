@@ -51,12 +51,6 @@ impl FunctionAbi {
     }
 }
 
-pub(super) fn private_function(program: &Program, function: &Function) -> bool {
-    !program.roots.contains(&function.name)
-        && !program.objects.iter().any(|object|object.relocations.iter().any(|r|r.symbol==function.name))
-        && !program.functions.iter().any(|caller|caller.instructions.iter().any(|inst|matches!(inst,Inst::Address{address:Address::Global(name),..} if name==&function.name)))
-}
-
 /// An address instruction alone is not an escape: scalar C parameter reads
 /// are AddressLocal followed by Load. Any use outside direct accesses, any
 /// volatile access, or any address-taken address snapshot conservatively pins
@@ -127,7 +121,7 @@ pub(super) fn plan_with_aggregates(
         .iter()
         .map(|function| {
             let mut abi = FunctionAbi::default();
-            if !enabled || !private_function(program, function) {
+            if !enabled || !program.is_private(function) {
                 return abi;
             }
             abi.result = function
@@ -152,24 +146,62 @@ pub(super) fn plan_with_aggregates(
                 .iter()
                 .map(|&p| usize::from(function.locals[p].size))
                 .sum();
+            const REGISTERS: [&str; 7] = ["l", "h", "e", "d", "c", "b", "a"];
             if function.params.len() > 1
-                && count >= 2
-                && total <= 7
+                && count >= 1
+                && (total <= REGISTERS.len()
+                    || function
+                        .params
+                        .iter()
+                        .all(|&p| function.locals[p].size == 1))
                 && function
                     .params
                     .iter()
                     .all(|&p| matches!(function.locals[p].size, 1 | 2 | 4))
             {
-                let mut registers = ["l", "h", "e", "d", "c", "b", "a"].into_iter();
-                for (parameter, &local) in function.params.iter().enumerate() {
+                // An oversized all-byte tuple can still use every register.
+                // Publish its leading arguments to the static frame first,
+                // then load the suffix, ending with the accumulator.
+                let first = total.saturating_sub(REGISTERS.len());
+                let mut registers = REGISTERS.into_iter();
+                for (parameter, &local) in function.params.iter().enumerate().skip(first) {
                     for byte in 0..usize::from(function.locals[local].size) {
                         abi.arguments
                             .push((parameter, byte, registers.next().unwrap()));
                     }
                 }
+                // An unpaired trailing byte already passes through A on both
+                // sides of the call. Keep it there without breaking any pair
+                // loads or stores. Offset zero on the last byte excludes words.
+                if let Some((_, 0, reg @ ("e" | "c"))) = abi.arguments.last_mut() {
+                    *reg = "a";
+                }
+            } else if count >= 1 && total > REGISTERS.len() {
+                // A large tuple need not force every word through memory.
+                // Assign whole objects to aligned register pairs. Retain the
+                // accumulator convention for a trailing scalar, and leave the
+                // rest in the callee's existing frame. Never split an object
+                // between memory and registers.
+                let mut pairs = [["l", "h"], ["e", "d"], ["c", "b"]].into_iter();
+                let mut byte_arg = None;
+                for (parameter, &local) in function.params.iter().enumerate() {
+                    match function.locals[local].size {
+                        1 => byte_arg = Some(parameter),
+                        2 => {
+                            if let Some([low, high]) = pairs.next() {
+                                abi.arguments
+                                    .extend([(parameter, 0, low), (parameter, 1, high)]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(parameter) = byte_arg {
+                    abi.arguments.push((parameter, 0, "a"));
+                }
             } else if let Some(parameter) = function.params.len().checked_sub(1) {
                 let size = function.locals[function.params[parameter]].size;
-                if matches!(size, 1 | 2) || size == 4 && count >= 2 {
+                if matches!(size, 1 | 2) || size == 4 && count >= 1 {
                     let registers = if size == 1 {
                         &["a"][..]
                     } else {
@@ -271,6 +303,85 @@ mod tests {
         assert!(!entry(&p, &plans, "escaped")
             .private_parameters
             .contains(&escaped.params[0]));
+    }
+
+    #[test]
+    fn unpaired_trailing_byte_uses_a_and_complete_pairs_stay_together() {
+        let p = compile(
+            "uint8_t three(uint16_t x, uint8_t y) { return x + y; }
+             uint8_t five(uint16_t x, uint16_t y, uint8_t z) { return x + y + z; }
+             uint8_t two(uint8_t x, uint8_t y) { return x + y; }
+             uint8_t word(uint8_t x, uint16_t y) { return x + y; }
+             uint8_t root(uint16_t w, uint8_t b) {
+                 return three(w,b) + five(w,w,b) + two(b,b) + word(b,w);
+             }",
+        );
+        let plans = plan(&p, true);
+        let registers = |name| {
+            entry(&p, &plans, name)
+                .arguments
+                .iter()
+                .map(|&(_, _, reg)| reg)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(registers("three"), ["l", "h", "a"]);
+        assert_eq!(registers("five"), ["l", "h", "e", "d", "a"]);
+        assert_eq!(registers("two"), ["l", "h"]);
+        assert_eq!(registers("word"), ["l", "h", "e"]);
+    }
+
+    #[test]
+    fn oversized_byte_tuple_uses_the_registers_for_its_suffix() {
+        let p = compile(
+            "uint8_t f(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e,
+                       uint8_t f, uint8_t g, uint8_t h, uint8_t i) {
+                 if (a) return b + c + d + e;
+                 return f + g + h + i;
+             }
+             uint8_t root(uint8_t x) {
+                 return f(x,1,2,3,4,5,6,7,8) + f(0,8,7,6,5,4,3,2,x);
+             }",
+        );
+        let plans = plan(&p, true);
+        let f = entry(&p, &plans, "f");
+        assert_eq!(
+            f.arguments,
+            vec![
+                (2, 0, "l"),
+                (3, 0, "h"),
+                (4, 0, "e"),
+                (5, 0, "d"),
+                (6, 0, "c"),
+                (7, 0, "b"),
+                (8, 0, "a")
+            ]
+        );
+        assert!(!f.in_registers(0) && !f.in_registers(1));
+    }
+
+    #[test]
+    fn oversized_tuple_keeps_complete_words_in_pairs_and_the_last_byte_in_a() {
+        let p = compile(
+            "uint16_t f(uint8_t i, uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint8_t j) {
+                return a + b + c + d + i + j;
+            }
+            uint16_t root(uint16_t n) { return f(1, n, 2, 3, 4, 5) + f(6, 7, 8, 9, n, 10); }",
+        );
+        let plans = plan(&p, true);
+        let f = entry(&p, &plans, "f");
+        assert_eq!(
+            f.arguments,
+            vec![
+                (1, 0, "l"),
+                (1, 1, "h"),
+                (2, 0, "e"),
+                (2, 1, "d"),
+                (3, 0, "c"),
+                (3, 1, "b"),
+                (5, 0, "a")
+            ]
+        );
+        assert!(!f.in_registers(0) && !f.in_registers(4));
     }
 
     #[test]

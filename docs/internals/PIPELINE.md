@@ -82,6 +82,29 @@ flow rather than assuming a textual definition runs only once. Address-taken
 temporary buffers remain materialized and pinned. Taking an aggregate's address
 never means forwarding the contents as a pointer.
 
+[Initializer reuse](../../compiler/src/c99/snapshots.rs) gives the native
+backends a second way to lower a local with a single store. Both backends
+use the same [IR visibility rule](../../compiler/src/c99/ir.rs) as their
+calling conventions. Only private functions qualify. Removing a slot can
+renumber the remaining locals, so the entire frame must have direct,
+in-bounds accesses. A published address or an overwide store through a
+neighbor can expose the layout.
+
+Every read of the candidate must use the whole local. The pass cuts the outgoing
+edge of the store and checks that no read remains reachable from entry.
+It excludes parameters, volatile locals, exposed addresses and initializer
+values with multiple definitions. A volatile read or call that supplied
+the value still runs in its original position, once per execution.
+
+Keeping that value live longer can displace a register or a loop pointer.
+Z80 tries the rewrite on the selected layout and checks individual function
+sizes, total code and shared RAM. When outlining is enabled it compares
+both finished images under the same profile. Shortening a function can
+break a sequence shared with other functions. The 6502 backend compares
+complete layouts, including table alignment, and rejects a new spill out
+of zero page. These checks measure space. Cycle comparisons still require
+execution on the target.
+
 Conditions in `if`, `while`, `do`, `for` and `?:` lower recursively through
 `&&`, `||` and `!` to branches. This preserves operand order and short-circuit
 effects without constructing intermediate boolean words. Logical expressions

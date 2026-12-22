@@ -26,10 +26,7 @@ fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
         ) {
             true
         } else {
-            match facts.location(
-                &effect.operand,
-                register_alloc::memory_writes(effect.opcode),
-            ) {
+            match facts.access(effect) {
                 Some(Location::Frame(byte)) => byte >= base,
                 Some(Location::Other) => true,
                 None => false,
@@ -73,7 +70,7 @@ pub(super) fn optimize(
         if live
             .effects
             .iter()
-            .any(|e| e.flow == Flow::Call && e.writes != StateSet::ALL)
+            .any(|e| e.flow == Flow::Call && (e.isolated_call || e.writes != StateSet::ALL))
         {
             let private =
                 register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
@@ -86,6 +83,12 @@ pub(super) fn optimize(
                 *lines = text.lines().map(str::to_owned).collect();
                 *live = analyze(lines);
             };
+            if live.effects.iter().any(|e| e.isolated_call) {
+                let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
+                if retained.stats.bytes_saved != 0 {
+                    update(retained.lines, &mut live, &mut lines);
+                }
+            }
             let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
             if promoted.stats.bytes_promoted != 0 {
                 update(promoted.lines, &mut live, &mut lines);

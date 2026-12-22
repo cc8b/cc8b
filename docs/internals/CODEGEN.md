@@ -13,6 +13,12 @@ byte of a 16-bit unsigned `x` against `0x12`. At the largest representable
 threshold the compiler reverses the operands to avoid incrementing the bound.
 Signed comparisons bias the high byte. Volatile reads keep their original order.
 
+The C front end adds the offsets of consecutive embedded fields before
+emitting address arithmetic. For `p->cell.sample` both targets get one
+displacement from `p`. Each `->` starts a new pointer base, so
+`link->target->cell.sample` still loads `target` once. Each field inherits
+its containing object's qualifiers.
+
 An active [profile](../tools/CC8B.md#embedded-profiles) or `--outline`
 enables outlining. After register and branch selection, the pass ranks runs
 of up to 32 instructions by net byte savings, accounting for each call, shared body,
@@ -234,12 +240,75 @@ code. No claim of optimal code generation follows from enabling `-O`.
   instructions have no other entry.
 - The outliner compares leaf-only sharing with a second trial that admits
   direct compiled calls. A final call can tail-jump to the callee. Both plans
-  respect profile exclusions, dispatch labels and the stack limit.
+  respect profile exclusions, dispatch labels and the stack limit. Each
+  new CALL/RET pair costs 27 T-states. The Z80
+  [outliner](../../compiler/src/targets/z80/backend/outline.rs) and
+  [suffix sharing](../../compiler/src/targets/z80/backend/suffix.rs) require
+  at least one net byte saved per two additional round trips, rounded up.
+  A call inside a local backward branch counts twice. Inside an existing
+  helper, the estimate also counts each direct call or jump to its entry.
+  This keeps a later pass from trading a single byte for a nested call
+  executed by many callers. The estimate covers one level of callers.
+  Tail transfers add no round trip. Rejected runs leave overlapping
+  alternatives available.
+  If a helper ends with CP or BIT and the caller branches on the result,
+  the group must also save at least the sum of those tests' encoded sizes
+  at the affected sites. [Restart placement](../../compiler/src/targets/z80/backend/rom.rs)
+  avoids introducing a 21 T-state RST/RET pair for a single such test or
+  the load of A that feeds it.
+- [Short field reads](../../compiler/src/targets/z80/backend/walk.rs)
+  can use the pointer already in HL when PUSH HL and POP IX would only
+  set up consecutive indexed loads. Both pairs must be dead afterwards.
+  For N loads and D total unit steps from offset zero, stepping HL saves
+  `3 + 2N − D` bytes and `25 + 12N − 6D` T-states. A size tie saves
+  seven T-states. INC HL and DEC HL preserve flags, and the loads
+  retain their original order, including repeated and descending fields.
+- [Unsigned byte distance](../../compiler/src/targets/z80/backend/compact.rs)
+  runs after common suffixes move to their join. A compare, conditional
+  swap and subtraction become SUB followed by a branch over NEG when
+  there is no borrow. The result is exact even for distances above 127.
+  The scratch register must be dead, both branch targets must be private
+  and only sign and zero may be live. The
+  [execution tests](../../compiler/tests/z80_combine.rs) cover all
+  65,536 input pairs and reject alternative entries and flag observers.
+  Earlier, [available-load analysis](../../compiler/src/targets/z80/backend/reloads.rs)
+  removes redundant ordinary reads before the ALU combiner can turn one
+  of them into a memory operand. Doing this in both the caller and the
+  inlining trial exposes the same subtraction on both paths. The
+  [C regression](../../compiler/tests/z80_arithmetic.rs) checks the
+  two-coordinate bounds test at 52 bytes and 222 peak T-states without
+  outlining, and 46 bytes and 183 peak T-states with outlining.
+- [Guarded record scans](../../compiler/src/targets/z80/backend/loop_spills.rs)
+  can keep a byte index in A and a pointer in HL across a bit test or
+  a byte comparison against zero or one. Both pre-increment and
+  post-increment scans save the index and pointer only on the path that
+  processes the record. The body still sees the original private slots,
+  including across calls. When the first iteration is certain and the
+  stride register pair is available, the loop can test the bound at the
+  bottom and retain the stride across skipped records. The pass checks
+  live flags, physical frame bytes and branch reach before merging
+  adjacent byte transfers. The
+  [native scan tests](../../compiler/tests/z80_promotion.rs) exercise all
+  65,536 activity masks for a 16-record selector and compare early exits,
+  read order, linked size and aggregate cycles.
+- [Indexed byte loops](../../compiler/src/targets/z80/backend/recompute.rs)
+  can keep a zero-extended index in BC or DE. The loop increments or
+  decrements only the low byte, so wraparound keeps the high byte zero.
+  Each repeated iteration avoids two loads worth 11 T-states before any
+  outlining. The loop needs a single entry, an unchanged high byte and a
+  dead low byte on exit. A separate
+  [comparison fold](../../compiler/src/targets/z80/backend/compact.rs)
+  can reverse CP when only equality is observable and A is dead.
+  [Native tests](../../compiler/tests/z80_combine.rs) check both pairs,
+  page crossings, early exits, live flags and all byte pairs for equality.
 
 - Constant/address rematerialization, conservative temporary RAM liveness
   coloring, call-graph frame overlay, native word register operations, block
   aggregate copies and byte-fill loops. Constant shifts use byte permutations
   and register operations. Comparison branches avoid boolean snapshots.
+  Unsigned ordering of two variable 32-bit values uses two `SBC HL,rr`
+  instructions. The second subtract consumes the low word's borrow. Only
+  carry describes the full result, so equality keeps its own lowering.
   Private snapshot forwarding and dead-store removal use exact compiler-owned
   symbols, never names inferred from user identifiers. Arithmetic helpers are
   emitted only when referenced and use bounded loops.
@@ -266,6 +335,13 @@ code. No claim of optimal code generation follows from enabling `-O`.
 - Runtime pair-offset retention and proven frame isolation preserve eligible
   private snapshots across bounded indirect writes. Whole-program write bounds
   reject numeric/escaped/overwide aliases and unsafe transitive calls.
+- [Scaled address reuse](../../compiler/src/targets/z80/backend/recompute.rs)
+  identifies repeated word sums from the current values of both operands.
+  When HL still points into the same record, the backend can replace a
+  second calculation with small increments or decrements. It requires dead
+  arithmetic flags, no intervening observation of the removed writes, fewer
+  bytes and fewer T-states. User loads and stores keep their original order.
+  Labels and calls end the proof. Disable it with `--no-address-retention`.
 - Exact load/update/store sequences select native memory INC/DEC with full
   flag liveness and unchanged bus order. Rotate/store fusion retains outgoing
   carry, and conditional fallthrough/return folding removes redundant branches.
@@ -295,8 +371,20 @@ code. No claim of optimal code generation follows from enabling `-O`.
   words can use spare BC/DE/HL pairs with full alias and hardware interference checks.
 - Repeated byte-field addresses can use IX within proven call-free blocks.
   Known register constants cross CFG joins. Pointer identities remain local.
+  Saving a register pair to a private slot gives the selector a base for
+  accesses through the original pair as well as later reloads. The capture
+  follows the store. Each indexed read still reaches memory, and an indexed
+  store invalidates saved frame values unless the frame is isolated.
   For equal-size IX trials, known straight-line T-state costs break ties.
   An unknown duration cannot prove a speed improvement.
+- Instruction selection and dead register writes share a backward analysis
+  of registers and flags. Direct calls with a known C ABI take no flags as
+  arguments. Other calls preserve conservative flag dependencies. A byte
+  operation such as `OR B` with a known zero in A can become `LD A,B` only
+  when all flags it would set are dead, including bits observed by `PUSH AF`.
+  A byte transfer through A can use a single `LD` if A is dead on every
+  successor and the direct operands are encodable. This preserves each
+  memory access, including reads through HL into H or L.
 - Private small aggregates return in registers, with ordered direct load/return
   and call/store fusion. Exported static result records remain compatible.
 

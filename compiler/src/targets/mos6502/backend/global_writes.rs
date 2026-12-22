@@ -421,7 +421,7 @@ fn eligible_parameters(program: &Program, f: &Function) -> Vec<bool> {
     f.params
         .iter()
         .map(|&local| {
-            abi::private_function(program, f) && f.locals[local].size == 2
+            program.is_private(f) && f.locals[local].size == 2
             && !f.locals[local].volatile && !escaped.contains(&local)
             && !f.instructions.iter().any(|inst| {
                 matches!(inst, Inst::Store { address, .. } if origins[*address].contains(&local))
@@ -775,8 +775,8 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
 
     #[test]
     fn indexed_bss_stores_preserve_only_the_frame_across_calls() {
-        // data and other each occupy 64 bytes. The caller bounds n, but
-        // leaf only knows its mask, which covers both objects together.
+        // Keep the caller's upper bound unknown. The mask in leaf spans
+        // both 64-byte objects, so only the BSS suffix proves isolation.
         for (store, fits) in [
             ("data[n & 127u] = n;", true),
             ("data[n] = n;", false),
@@ -788,7 +788,7 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
         ] {
             let program = with_helpers(
                 &format!("static void leaf(uint8_t *q,uint8_t n){{ {store} q[1]=n; }}"),
-                "if(n > 0u && n < 63u) leaf(p,n);",
+                "if(n > 0u) leaf(p,n);",
             );
             assert_eq!(
                 bounded_offsets(&program, "leaf").contains(&1),
@@ -806,10 +806,23 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
     }
 
     #[test]
+    fn caller_guards_can_establish_an_object_local_store() {
+        let program = with_helpers(
+            "static void leaf(uint8_t *q,uint8_t n){ data[n] = n; q[1]=n; }",
+            "if(n < 64u) leaf(p,n);",
+        );
+        assert!(bounded_offsets(&program, "leaf").contains(&1));
+        assert!(bounded_offsets(&program, "touch").contains(&3));
+        assert!(*flags(&program).last().unwrap());
+        let frames = super::super::frames(&program).unwrap();
+        assert!(fixed_bss_stores(&program, &frames).is_empty());
+    }
+
+    #[test]
     fn only_fixed_bss_contributes_to_the_guaranteed_span() {
         let original = with_helpers(
             "static void leaf(uint8_t n){ data[n & 127u] = n; }",
-            "if(n < 64u) leaf(n);",
+            "leaf(n);",
         );
         let mut frames = super::super::frames(&original).unwrap();
         assert_eq!(fixed_bss_stores(&original, &frames).len(), 1);

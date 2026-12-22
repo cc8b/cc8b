@@ -393,6 +393,56 @@ fn options(indexed: bool) -> z80::backend::EmitOptions {
         ..Default::default()
     }
 }
+
+#[test]
+fn guarded_array_pointer_survives_a_conditional_call_without_changing_other_records() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct {uint8_t field[17];} Record;
+        Record records[9];
+        static void update(Record *p) {
+            p->field[7] += p->field[3];
+            if (p->field[5] & 1u) ++p->field[14];
+            p->field[16] = p->field[7] ^ p->field[14];
+        }
+        void run(uint8_t index) {
+            if (index >= 9u) return;
+            Record *selected = &records[index];
+            if (selected->field[0]) update(selected);
+        }
+    "#;
+    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
+    let mut native = Native::program(&program, options(true));
+    let asm = fs::read_to_string(native.dir.join("program.asm")).unwrap();
+    // The base can arrive through LD IX,(nn) or a saved pair via POP IX.
+    // Check the indexed field access itself, independent of that choice.
+    assert!(asm.contains("(ix+16)"), "{asm}");
+    for index in 0..=255u8 {
+        for seed in [0u8, 1, 2, 127, 254, 255] {
+            let mut expected = [0; 9 * 17];
+            for (i, byte) in expected.iter_mut().enumerate() {
+                *byte = seed.wrapping_add((i as u8).wrapping_mul(19));
+            }
+            native
+                .region("records", expected.len())
+                .copy_from_slice(&expected);
+            native.call("run", &[index.into()]);
+            if let Some(p) = expected.chunks_exact_mut(17).nth(usize::from(index)) {
+                if p[0] != 0 {
+                    p[7] = p[7].wrapping_add(p[3]);
+                    p[14] = p[14].wrapping_add(p[5] & 1);
+                    p[16] = p[7] ^ p[14];
+                }
+            }
+            assert_eq!(
+                native.data("records", expected.len()),
+                expected,
+                "index {index}, seed {seed}"
+            );
+        }
+    }
+}
+
 const SOURCE: &str = r#"
 #include <cc8b.h>
 typedef struct {uint8_t b[16];} Record;
@@ -597,6 +647,89 @@ fn equal_raw(before: &Cpu, after: &Cpu) {
     );
     assert_eq!(before.accesses, after.accesses);
 }
+
+fn finish_fields(source: &str, options: &machine::MachineOptions) -> Option<String> {
+    machine::finish_transfers(source, &Slots::new(), &BTreeSet::new(), options)
+}
+
+#[test]
+fn nearby_field_reads_walk_hl_in_order_across_pages_and_wraparound() {
+    let source = "ld hl,(INPUT)\nld a,(INPUT+2)\ncp 128\npush hl\npop ix\n\
+                  ld b,(ix+1)\nld c,(ix-1)\nld d,(ix+0)\nld e,(ix+2)\nld a,(ix+2)\n\
+                  ld (OUTPUT),bc\nld (OUTPUT+2),de\nld (OUTPUT+4),a\nret\n";
+    let options = machine::MachineOptions {
+        indexed_addressing: true,
+        ..Default::default()
+    };
+    let optimized = finish_fields(source, &options).unwrap();
+    assert_eq!(optimized.matches("(hl)").count(), 5, "{optimized}");
+    assert!(!optimized.contains("ix"), "{optimized}");
+    let (mut old, before, _) = raw(source, &Slots::new());
+    let (mut new, after, _) = raw(&optimized, &Slots::new());
+    assert_eq!(before - after, 7);
+    for cpu in [&mut old, &mut new] {
+        cpu.trace(0xfffe, 2);
+    }
+    for pointer in [0, 0x91ff, 0x9200, 0xffff] {
+        for value in 0..=255u8 {
+            for cpu in [&mut old, &mut new] {
+                raw_init(cpu, pointer, value);
+                cpu.memory[0xfffe] = value;
+                cpu.memory[0xffff] = !value;
+                cpu.call(0x4000).unwrap();
+            }
+            equal_raw(&old, &new);
+            assert_eq!(old.f, new.f);
+            assert_eq!(old.cycles - new.cycles, 49);
+        }
+    }
+}
+
+#[test]
+fn field_walk_rejects_live_pointers_and_incomplete_dispatches() {
+    let prefix = "push hl\npop ix\nld a,(ix+1)\n";
+    let mut options = machine::MachineOptions {
+        indexed_addressing: true,
+        ..Default::default()
+    };
+    for rest in [
+        "ld (OUTPUT),hl\nret\n",
+        "jr z,again\nret\nagain:\nld (ix+2),a\nret\n",
+        "ld l,(ix+2)\nld h,(ix+3)\nret\n",
+        "call unknown\nret\n",
+        "ld hl,target\njp (hl)\ntarget:\nret\n",
+        "ld hl,target\njp (hl) ; cc8b targets: target,other\ntarget:\nret\nother:\nld b,(ix+2)\nret\n",
+    ] {
+        let source = format!("{prefix}{rest}");
+        assert!(finish_fields(&source, &options).is_none(), "{source}");
+    }
+    let dispatch = format!("{prefix}ld hl,target\njp (hl) ; cc8b targets: target\ntarget:\nret\n");
+    assert!(finish_fields(&dispatch, &options).is_some());
+    for reg in ["ix", "hl", "l", "h"] {
+        options.return_registers = BTreeSet::from([reg.to_owned()]);
+        assert!(finish_fields(&format!("{prefix}ret\n"), &options).is_none());
+    }
+}
+
+#[test]
+fn field_walk_accepts_a_faster_size_tie_but_never_grows_the_code() {
+    let options = machine::MachineOptions {
+        indexed_addressing: true,
+        ..Default::default()
+    };
+    let tie = "push hl\npop ix\nld a,(ix+5)\nret\n";
+    let selected = finish_fields(tie, &options).unwrap();
+    assert_eq!(
+        machine::encoded_bytes(&selected),
+        machine::encoded_bytes(tie)
+    );
+    assert!(finish_fields(tie, &Default::default()).is_none());
+    for fields in ["ld a,(ix+6)", "ld b,(ix-128)\nld c,(ix+127)"] {
+        let source = format!("push hl\npop ix\n{fields}\nret\n");
+        assert!(finish_fields(&source, &options).is_none());
+    }
+}
+
 #[test]
 fn private_word_used_only_by_ld_ix_is_live_and_ldir_preserves_the_base() {
     let slots = BTreeMap::from([("base".to_owned(), (0x1000, 2))]);
@@ -616,6 +749,86 @@ fn private_word_used_only_by_ld_ix_is_live_and_ldir_preserves_the_base() {
         }
     }
 }
+#[test]
+fn direct_byte_transfers_use_the_old_address_and_preserve_bus_order() {
+    let source = "entry:\nld hl,(INPUT)\nld ix,(INPUT)\n\
+                  ld a,(hl)\nld h,a\nld a,(ix-1)\nld l,a\n\
+                  ld a,h\nld (ix+7),a\nld a,19\nld (ix+8),a\n\
+                  ld a,(INPUT+2)\nld (OUTPUT),hl\nld (OUTPUT+2),a\nret\n";
+    let slots = Slots::new();
+    let selected = clean(source, &slots, true);
+    for instruction in ["ld h,(hl)", "ld l,(ix-1)", "ld (ix+7),h", "ld (ix+8),19"] {
+        assert!(selected.contains(instruction), "{selected}");
+    }
+    let (mut old, before, _) = raw(source, &slots);
+    let (mut new, after, _) = raw(&selected, &slots);
+    assert!(after + 4 <= before);
+    for pointer in [0x9100, 0x91ff, 0x9201] {
+        for value in 0..=255u8 {
+            for cpu in [&mut old, &mut new] {
+                raw_init(cpu, pointer, value);
+                cpu.call(0x4000).unwrap();
+            }
+            equal_raw(&old, &new);
+        }
+    }
+}
+
+#[test]
+fn byte_transfers_keep_a_for_live_paths_and_accumulator_only_addresses() {
+    for source in [
+        "ld a,(ix+1)\nld b,a\njr z,save\nld a,0\nsave:\nld (OUTPUT),a\nld a,b\nld (OUTPUT+1),a\nret\n",
+        "ld a,(hl)\nld (ix+1),a\nret\n",
+        "ld a,(de)\nld h,a\nld (OUTPUT),hl\nret\n",
+        "ld a,b\nld (bc),a\nret\n",
+    ] {
+        let selected = clean(source, &Slots::new(), true);
+        assert!(selected.contains(source.lines().next().unwrap()), "{selected}");
+    }
+}
+
+#[test]
+fn ix_accesses_preserve_other_registers_but_respect_frame_aliases() {
+    let slots = BTreeMap::from([("tmp".to_owned(), (0x1000, 2))]);
+    let source = "entry:\nld ix,(INPUT)\nld hl,(INPUT+2)\nld (tmp),hl\n\
+                  ld a,h\nld (ix+3),a\nld a,(tmp)\nld (ix+4),a\n\
+                  ld a,(ix+3)\nld (OUTPUT),a\nld a,(ix+3)\nld (OUTPUT+1),a\nret\n";
+    for isolated_frame in [false, true] {
+        let optimized = machine::clean_with_options(
+            source,
+            &slots,
+            &BTreeSet::new(),
+            &machine::MachineOptions {
+                cfg_registers: true,
+                instruction_combine: true,
+                address_retention: true,
+                isolated_frame,
+                ..Default::default()
+            },
+        );
+        assert_eq!(optimized.contains("(tmp)"), !isolated_frame, "{optimized}");
+        let (mut old, _, _) = raw(source, &slots);
+        let (mut new, _, _) = raw(&optimized, &slots);
+        for pointer in [0x9100u16, 0x0ffd] {
+            // At 0x0ffd the first write aliases tmp's low byte. This cannot
+            // happen in a function with an isolated frame.
+            if isolated_frame && pointer == 0x0ffd {
+                continue;
+            }
+            for value in 0..=255u8 {
+                for cpu in [&mut old, &mut new] {
+                    raw_init(cpu, pointer, value);
+                    cpu.call(0x4000).unwrap();
+                }
+                equal_raw(&old, &new);
+                if !isolated_frame {
+                    assert_eq!(old.memory[0x1001], new.memory[0x1001]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn indexed_address_selection_keeps_address_add_carry_when_a_branch_observes_it() {
     let slots = BTreeMap::from([("base".to_owned(), (0x1000, 2))]);
@@ -719,6 +932,60 @@ fn dominant_index_offset_constants_respect_diamonds_calls_loops_and_unreachable_
                     .unwrap_or_else(|error| panic!("{name}: {error}: {}", path.display()));
                 equal_raw(&old, &new);
             }
+        }
+    }
+}
+
+#[test]
+fn record_walks_preserve_every_element_across_early_exits_and_continues() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct {uint8_t tag, data[22];} Record;
+        Record rows[11];
+        static uint8_t scan(uint8_t stop) {
+            uint8_t i, total=0u;
+            for (i=0u; i<11u; ++i) {
+                Record *p = &rows[i];
+                if (!p->tag) continue;
+                if (p->tag==stop) break;
+                p->data[15] ^= i;
+                total += p->data[15];
+            }
+            return total;
+        }
+        uint8_t run(uint8_t stop) {return scan(stop);}
+    "#;
+    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
+    let mut native = Native::program(&program, options(true));
+    let mut plain = Native::program(&program, options(false));
+    assert!(native.code <= plain.code);
+    let asm = fs::read_to_string(native.dir.join("program.asm")).unwrap();
+    assert!(asm.contains("__eb_obj_rows-23"), "{asm}");
+    for stop in 0..=255u8 {
+        let mut expected = [0u8; 11 * 23];
+        for (i, row) in expected.chunks_exact_mut(23).enumerate() {
+            row[0] = if i % 3 == 1 { 0 } else { i as u8 + 1 };
+            row[16] = stop.wrapping_mul(11).wrapping_add(i as u8);
+        }
+        for image in [&mut native, &mut plain] {
+            image
+                .region("rows", expected.len())
+                .copy_from_slice(&expected);
+        }
+        let mut total = 0u8;
+        for (i, row) in expected.chunks_exact_mut(23).enumerate() {
+            if row[0] == 0 {
+                continue;
+            }
+            if row[0] == stop {
+                break;
+            }
+            row[16] ^= i as u8;
+            total = total.wrapping_add(row[16]);
+        }
+        for image in [&mut native, &mut plain] {
+            assert_eq!(image.call("run", &[stop.into()]), u32::from(total));
+            assert_eq!(image.data("rows", expected.len()), expected, "stop {stop}");
         }
     }
 }

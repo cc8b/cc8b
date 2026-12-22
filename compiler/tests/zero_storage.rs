@@ -15,6 +15,21 @@ fn field(json: &str, key: &str) -> usize {
         .unwrap()
 }
 
+fn linked_symbols(image: &Path) -> HashMap<String, u16> {
+    fs::read_to_string(image.with_extension("lbl"))
+        .unwrap()
+        .lines()
+        .filter_map(|s| {
+            let mut it = s.split_whitespace();
+            if it.next() != Some("al") {
+                return None;
+            }
+            let addr = u16::from_str_radix(it.next()?, 16).ok()?;
+            Some((it.next()?.trim_start_matches('.').to_string(), addr))
+        })
+        .collect()
+}
+
 const SOURCE: &str = r#"
 #include <cc8b.h>
 static CC8B_ZP uint8_t ticks;
@@ -58,18 +73,7 @@ fn reserve_clear_once_then_preserve_user_state_on_both_chips() {
         }
         let json = fs::read_to_string(path.with_extension("json")).unwrap();
         let f = |k| field(&json, k);
-        let labels: HashMap<String, u16> = fs::read_to_string(path.with_extension("lbl"))
-            .unwrap()
-            .lines()
-            .filter_map(|s| {
-                let mut it = s.split_whitespace();
-                if it.next() != Some("al") {
-                    return None;
-                }
-                let addr = u16::from_str_radix(it.next()?, 16).ok()?;
-                Some((it.next()?.trim_start_matches('.').to_string(), addr))
-            })
-            .collect();
+        let labels = linked_symbols(&path);
         let at = |name: &str| usize::from(labels[name]);
         let image = fs::read(&path).unwrap();
         let init = fs::read(path.with_extension("data.bin")).unwrap();
@@ -115,6 +119,96 @@ fn reserve_clear_once_then_preserve_user_state_on_both_chips() {
         }
     }
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn flat_link_reports_only_actual_frame_overflow_without_stats() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/zero-warning-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("main.c");
+    for (len, spills) in [(155, true), (1, false)] {
+        fs::write(
+            &input,
+            format!(
+            "#include <cc8b.h>\nCC8B_HOT uint8_t buffer[{len}];\nvoid tick(void) {{ ++buffer[0]; }}"
+        ),
+        )
+        .unwrap();
+        let image = dir.join(format!("test{len}.bin"));
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"))
+            .args([
+                "--target",
+                "6502",
+                "--whole-program",
+                "--entry",
+                "tick",
+                "--link",
+            ])
+            .arg(&input)
+            .arg(&image)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success() && image.is_file(), "{stderr}");
+        assert_eq!(
+            stderr.matches("ZERO PAGE OVERFLOW").count(),
+            usize::from(spills)
+        );
+        if spills {
+            assert!(stderr.contains("Only 0 bytes remain"));
+            assert!(stderr.contains("All call frames moved to ordinary RAM"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn explicit_bss_frames_leave_hot_globals_in_zero_page_without_overflow_warning() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/zero-placement-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("example.c");
+    fs::write(
+        &input,
+        "#include <cc8b.h>\nCC8B_HOT uint8_t ticks;\nuint8_t advance(uint8_t n) { ticks += n; return ticks; }",
+    )
+    .unwrap();
+    for use_zp in [true, false] {
+        let image = dir.join(if use_zp { "auto.bin" } else { "bss.bin" });
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"));
+        cmd.args(["--whole-program", "--link", "--entry", "advance"]);
+        if !use_zp {
+            cmd.arg("--no-zp-frames");
+        }
+        let result = cmd.arg(&input).arg(&image).output().unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{stderr}");
+        assert!(!stderr.contains("ZERO PAGE OVERFLOW"));
+        let json = fs::read_to_string(image.with_extension("json")).unwrap();
+        assert_eq!(field(&json, "zero_page_bss_bytes"), 1);
+        assert_eq!(field(&json, "zero_page_bytes") > 22, use_zp);
+        let labels = linked_symbols(&image);
+        assert_eq!(labels["ticks"], 0x55);
+        for name in ["advance__arg0", "advance__result"] {
+            assert_eq!(labels[name] < 256, use_zp);
+        }
+        let origin = field(&json, "rom_origin");
+        let mut cpu = support::Cpu::new(&fs::read(image).unwrap(), origin as u16);
+        if origin > 512 {
+            cpu.allow_user_memory(512, origin - 512).unwrap();
+        }
+        cpu.clear_zero_page_bss(&labels);
+        let mut expected = 0u8;
+        for delta in 0..=255u8 {
+            cpu.memory[usize::from(labels["advance__arg0"])] = delta;
+            cpu.call(labels["advance"], &[]).unwrap();
+            expected = expected.wrapping_add(delta);
+            assert_eq!(cpu.memory[usize::from(labels["advance__result"])], expected);
+            assert_eq!(cpu.memory[usize::from(labels["ticks"])], expected);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

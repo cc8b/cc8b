@@ -1,6 +1,6 @@
 # Native 6502 register allocation
 
-The whole-program backend retains exact accumulator values across its CFG,
+The whole-program backend tracks A, X and Y values across its CFG,
 promotes eligible scalar bytes to spill-free X/Y homes across branches and
 loops, then allocates shorter **byte live ranges** inside basic blocks. Its
 earlier IR liveness pass still assigns reusable RAM homes. Machine passes
@@ -13,14 +13,14 @@ The order is:
 2. RAM frame coloring and instruction selection, including proven bounded
    indexed addressing.
 3. Existing private-memory forwarding and assembly cleanup.
-4. CFG equality for reserved pointer cells, then accumulator relations,
+4. CFG equality for reserved pointer cells, then register relations,
    live-flag checks and physical-byte dead stores.
 5. Spill-free X/Y byte promotion across control-flow edges.
 6. Commutative operand selection, then block-local physical X/Y allocation.
    Cleanup and recompute machine liveness after each changed stage.
 7. Converged CFG A/X/Y constant reuse, then cleanup and fresh liveness.
 8. Up to four CFG dead-CPU-write rounds, each with fresh liveness and cleanup.
-9. Retain qualified ordinary global bytes in A within basic blocks, with fresh
+9. Retain qualified ordinary global bytes in A along fallthrough paths, with fresh
    liveness and cleanup.
 10. Strip trusted memory metadata, emit helpers, then optional size outlining
    and terminal-call conversion.
@@ -33,6 +33,13 @@ statistics for each changed function.
 
 ## Standalone kernel measurements
 
+For `return data[index]` with a byte parameter and a 256-byte array, the
+[indexed-load test](../../compiler/tests/addressing.rs) now compares the
+assembled routine byte for byte with the handwritten static ABI sequence.
+Loading Y from the argument slot eliminates a six-byte copy. The resulting
+LDY, LDA, STA and RTS take 10 bytes and 18 cycles, or 19 cycles when the
+indexed read crosses a page. The test executes all 256 indices.
+
 The focused promotion-stage corpus shrinks from 775 to 689 bytes when the full
 register pipeline is enabled on identical IR. Increment/decrement kernels
 average 2,830 to 1,559 cycles over every byte pair, versus about 916 for the
@@ -44,11 +51,11 @@ it neither isolates promotion's savings nor reaches the hand-code optimum.
 The branch and loop corpus shrank from 276 to 248 bytes with allocation enabled.
 The bounded-global field kernel improves from the prior 86 bytes / 143 cycles
 to 47 / 99, versus 40 / 90 handwritten (routine cycles, excluding the thunk).
-In the eight-entry volatile-store test, outlining reduces 166 bytes to 82
-and increases the cost per call from 30–32 to 45–47 cycles. The handwritten
-version uses 86 bytes and 42–44 cycles. Sharing the final store saves four
-bytes across eight sites and costs one extra JMP per call. All observable
-writes stay in order. The aggregate-copy pass separately matches a handwritten
+In the eight-entry volatile-store test, outlining reduces 166 bytes to 79
+and increases the cost per call from 30–32 to 42–47 cycles. The handwritten
+version uses 86 bytes and 42–44 cycles. The first site falls through to the
+shared final store. Each of the other seven uses a three-cycle JMP. All
+observable writes stay in order. The aggregate-copy pass separately matches a handwritten
 fixed-copy routine and its helper at 44 total bytes / 553 cycles, versus
 65 / 1,100 with an intermediate snapshot.
 
@@ -99,16 +106,24 @@ its immediately preceding private/immediate LDA can also disappear when A, N
 and Z are all dead afterward. This does not extend cached user-memory values
 across control flow. Work limits reject the optimization conservatively.
 
-[`backend/register_flow.rs`](../../compiler/src/targets/mos6502/backend/register_flow.rs) tracks relations between A and physical private
-bytes, intersecting them at CFG joins. Different paths can put different values
-in A and the same local while retaining their equality. It does not identify a
-loop value by its static definition ID. A separate must-analysis checks that
-N/Z still describe A when removing a load whose flags are live. C/V/D are
-unchanged. The analysis fails closed at its work/size limits or unknown effects.
+[`backend/register_flow.rs`](../../compiler/src/targets/mos6502/backend/register_flow.rs)
+tracks which private bytes equal A, X or Y. A join keeps each equality only
+if it holds on every incoming path. For example, two paths may store different
+values from X to the same local. Both leave X equal to the local, so TXA can
+replace LDA at the join. A store invalidates every register's relation to
+the written byte before establishing the new one.
+
+TAX, TAY, TXA and TYA set N/Z exactly as the corresponding load would.
+Removing a redundant index load requires dead N/Z. For a redundant LDA
+with live flags a separate analysis checks that N/Z already describe A
+after all proposed deletions. The analysis declines optimization at its
+work or size limit and on unknown effects.
 
 Backward physical-byte liveness then removes unused STA/STX/STY instructions.
 RMW reads remain live because their flags may matter. Numeric/unknown memory,
-exposed addresses and calls observe all eligible bytes. Eligibility is a
+exposed addresses and calls without a proof of isolation observe all eligible
+bytes. An indexed global operand can exclude the frame when its entire
+256-byte window fits inside the allocated object. Eligibility is a
 physical union of exclusions: address-taken, volatile (including pointer casts),
 aggregate and ABI result storage cannot be reauthorized through another alias.
 
@@ -138,9 +153,10 @@ typed volatile load disables load qualification throughout that function, and
 volatile stores likewise disable store qualification. The consumer checks the
 full object extent and write permission independently.
 
-Relations stop at block boundaries, calls, unknown observations and potentially
-aliasing writes. An ordinary direct STA can establish A's relation to its target;
-no store is removed. A redundant load disappears only when N/Z are dead or
+Relations survive the fallthrough edge of a conditional branch and stop at
+labels, calls, unknown observations and potentially aliasing writes. An ordinary
+direct STA can establish A's relation to its target. The store stays in place.
+A redundant load disappears only when N/Z are dead or
 already describe A. SED/PLP lose the binary-mode fact used for ADC/SBC flags;
 CLD alone never makes old N/Z describe A. Rewrites preserve all volatile and
 unknown accesses and every user-memory write. Only explicitly qualified

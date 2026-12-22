@@ -16,10 +16,11 @@ cc65 tools and Pasmo.
 ## Compile C
 
 Compile the [sample byte routines](../../compiler/examples/byte_kernels.c)
-to assembly. Both commands work without an external assembler.
+to assembly. These commands work without an external assembler.
 
 ```sh
 cc8b --target 6502 --stats compiler/examples/byte_kernels.c -o work/kernels-6502.asm
+cc8b --target 65816 --entry tile_index compiler/examples/byte_kernels.c -o work/tile-65816.asm
 cc8b --target z80 --entry tile_index compiler/examples/byte_kernels.c -o work/tile-z80.asm
 ```
 
@@ -30,6 +31,7 @@ and compare function costs. Stop the server with Ctrl+C.
 | Guide | What it covers |
 | --- | --- |
 | [cc8b](CC8B.md) | C subset, 6502 code generation, whole programs and linking |
+| [65816](CC8B.md#native-65816-target) | Native mode, near pointers and banked memory |
 | [Z80](Z80.md) | Z80 options, Pasmo, calling convention and memory layout |
 | [Compiler explorer](EXPLORER.md) | Examples, optimization controls and local HTTP API |
 | [Runtime](RUNTIME.md) | Kernel memory access, output hooks and formatted text |

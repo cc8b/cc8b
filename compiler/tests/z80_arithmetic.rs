@@ -27,17 +27,20 @@ struct Native {
 }
 impl Native {
     fn new(program: &Program, enabled: bool, cfg: bool) -> Self {
+        let options = z80::backend::EmitOptions {
+            register_arithmetic: enabled,
+            cfg_registers: cfg,
+            ..z80::backend::EmitOptions::default()
+        };
+        Self::with_options(program, options)
+    }
+    fn with_options(program: &Program, options: z80::backend::EmitOptions) -> Self {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "target/z80-arithmetic-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&directory).unwrap();
-        let options = z80::backend::EmitOptions {
-            register_arithmetic: enabled,
-            cfg_registers: cfg,
-            ..z80::backend::EmitOptions::default()
-        };
         let assembly = z80::backend::emit_with_options(program, options).unwrap();
         let binary = directory.join("arithmetic.bin");
         z80::link::build(&assembly, &binary, &program.roots).unwrap();
@@ -216,6 +219,97 @@ fn corpus(width: u16) -> Vec<u32> {
     values.sort_unstable();
     values.dedup();
     values
+}
+
+#[test]
+fn unsigned_byte_distances_share_the_subtraction_after_c_lowering() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t x, y; } Point;
+        Point reference;
+        uint8_t radius;
+
+        static uint8_t inside(uint8_t x, uint8_t y, uint8_t limit) {
+            uint8_t dx, dy;
+            if (reference.x < x) dx = x - reference.x;
+            else dx = reference.x - x;
+            if (dx > limit) return 0;
+            if (reference.y < y) dy = y - reference.y;
+            else dy = reference.y - y;
+            return dy <= limit;
+        }
+        uint8_t run(uint8_t x) { return inside(x, x ^ 128, radius); }
+    "#;
+    let program = eightbit_c::c99::compile(source, &[], &["run".into()], true).unwrap();
+    // The outline pipeline also trials inlining. Folding a redundant load
+    // into SUB too early hides the common suffix in that trial alone.
+    for (outline, bytes, clocks) in [(false, 52, 222), (true, 46, 183)] {
+        let options = z80::backend::EmitOptions {
+            outline,
+            ..Default::default()
+        };
+        let mut native = Native::with_options(&program, options);
+        let base = usize::from(native.labels["reference"]);
+        let radius = usize::from(native.labels["radius"]);
+        let mut peak = 0;
+        for pair in 0..=u16::MAX {
+            let [x, a] = pair.to_le_bytes();
+            let b = x.wrapping_add(a).rotate_right(2);
+            let limit = (a ^ x).rotate_left(3);
+            native.cpu.memory[base..base + 2].copy_from_slice(&[a, b]);
+            native.cpu.memory[radius] = limit;
+            let expected = x.abs_diff(a) <= limit && (x ^ 128).abs_diff(b) <= limit;
+            assert_eq!(native.call("run", x.into(), 1), u32::from(expected));
+            peak = peak.max(native.cpu.cycles);
+        }
+        assert!(
+            native.bytes <= bytes,
+            "outline={outline}, {} bytes",
+            native.bytes
+        );
+        assert!(peak <= clocks, "outline={outline}, {peak} T");
+    }
+}
+
+#[test]
+fn unsigned_dword_ordering_carries_borrow_across_the_word_boundary() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t less(uint32_t a, uint32_t b) { return a < b; }
+        uint8_t greater(uint32_t a, uint32_t b) { return a > b; }
+        uint8_t at_most(uint32_t a, uint32_t b) { if (a <= b) return 7u; return 3u; }
+        uint8_t at_least(uint32_t a, uint32_t b) { if (a >= b) return 7u; return 3u; }
+    "#;
+    let roots = ["less", "greater", "at_most", "at_least"].map(str::to_owned);
+    let p = eightbit_c::c99::compile(source, &[], &roots, true).unwrap();
+    let baseline = Native::new(&p, false, true);
+    let mut native = Native::new(&p, true, true);
+    assert!(native.bytes < baseline.bytes);
+    for a in corpus(4) {
+        // Include equal upper halves and opposing orders of the two halves.
+        for b in [
+            a,
+            a.wrapping_sub(1),
+            a.wrapping_add(1),
+            a ^ 0xffff,
+            a.rotate_left(16),
+            0x0001_0000,
+            0xffff_0000,
+        ] {
+            let expected = [
+                u32::from(a < b),
+                u32::from(a > b),
+                if a <= b { 7 } else { 3 },
+                if a >= b { 7 } else { 3 },
+            ];
+            for (name, result) in roots.iter().zip(expected) {
+                native.put(name, 0, a, 4);
+                native.put(name, 1, b, 4);
+                native.cpu.call(native.labels[name]).unwrap();
+                assert_eq!(native.result(name, 1), result, "{name}({a:#x}, {b:#x})");
+            }
+        }
+    }
 }
 
 #[test]
@@ -517,6 +611,15 @@ fn direct_and_mutable_pointer_dword_loads_capture_shifted_overlap_before_writes(
                 ]);
             }
             f.instructions.extend([
+                // Take the snapshot at a real block entry. An unreferenced
+                // label can disappear during fallthrough cleanup.
+                Inst::Branch {
+                    condition: 3,
+                    yes: 77,
+                    no: 76,
+                },
+                Inst::Label(76),
+                Inst::Trap { site: 1 },
                 Inst::Label(77),
                 Inst::Load {
                     dst: 0,
@@ -535,6 +638,7 @@ fn direct_and_mutable_pointer_dword_loads_capture_shifted_overlap_before_writes(
                 native.cpu.memory[0xfffc] = 0xff;
                 native.cpu.memory[0xfffd] = 0xff;
                 while native.cpu.pc != boundary {
+                    assert!(native.cpu.steps < 1000, "overlap load was never reached");
                     native.cpu.step().unwrap();
                 }
                 let mut expected = [0; 4];
@@ -542,6 +646,7 @@ fn direct_and_mutable_pointer_dword_loads_capture_shifted_overlap_before_writes(
                     &native.cpu.memory[usize::from(source)..usize::from(source) + 4],
                 );
                 while native.cpu.pc != 0xffff {
+                    assert!(native.cpu.steps < 10000, "overlap load did not return");
                     native.cpu.step().unwrap();
                 }
                 assert_eq!(

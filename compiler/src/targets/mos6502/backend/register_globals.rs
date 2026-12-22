@@ -1,9 +1,9 @@
 //! Retain the current accumulator value of an ordinary allocated global byte.
 //!
 //! Qualification comes from trusted emitter metadata, not a symbol's spelling.
-//! Relations stay within basic blocks and never extend an IR snapshot lifetime.
+//! Relations follow fallthrough paths and never cross a possible second entry.
 //! Stores remain observable; only a redundant, explicitly ordinary LDA can go.
-use super::register_alloc::{Facts, Location};
+use super::register_alloc::{memory_writes, Facts, Location};
 use super::register_liveness::Analysis;
 use super::{Frame, Function, Inst, Program};
 use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
@@ -105,23 +105,6 @@ fn global_byte(operand: &str, write: bool, facts: &Facts) -> Option<GlobalByte> 
     })
 }
 
-fn memory_writes(opcode: Option<Opcode>) -> bool {
-    matches!(
-        opcode,
-        Some(
-            Opcode::Sta
-                | Opcode::Stx
-                | Opcode::Sty
-                | Opcode::Inc
-                | Opcode::Dec
-                | Opcode::Asl
-                | Opcode::Lsr
-                | Opcode::Rol
-                | Opcode::Ror
-        )
-    )
-}
-
 fn marked(line: &str, expected: &str) -> bool {
     line.split_once(';')
         .is_some_and(|(_, comment)| comment.trim() == expected)
@@ -179,7 +162,11 @@ pub(super) fn optimize(
             continue;
         }
         output.lines.push(line.clone());
-        if effect.flow != Flow::Next || effect.opcode.is_none() && effect.barrier {
+        // A conditional branch preserves A, memory and status on its
+        // fallthrough edge. Its target label is still an entry barrier.
+        if !matches!(effect.flow, Flow::Next | Flow::Branch)
+            || effect.opcode.is_none() && effect.barrier
+        {
             accumulator = None;
             nz_matches_a = false;
             binary = binary_only || at == 0;
@@ -423,6 +410,22 @@ mod tests {
             load("__eb_obj_data")
         );
         assert_eq!(run(&source).stats.loads_removed, 1);
+    }
+
+    #[test]
+    fn only_the_fallthrough_of_a_conditional_retains_the_ordinary_byte() {
+        let read = load("__eb_obj_data");
+        let body = format!("{read}\ncmp #10\nbcc done\n{read}\ncmp #20\ndone:\n{read}\nrts");
+        let out = run(&body);
+        assert_eq!(out.stats.loads_removed, 1);
+        assert_eq!(out.lines.iter().filter(|line| **line == read).count(), 2);
+        // CMP's Z is still live here, so the load must refresh it.
+        assert_eq!(
+            run(&body.replace("cmp #20", "beq done"))
+                .stats
+                .loads_removed,
+            0
+        );
     }
 
     #[test]

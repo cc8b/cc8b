@@ -45,7 +45,7 @@ pub(crate) fn uses(inst: &Inst) -> Vec<ValueId> {
         | Inst::Guard { condition, .. } => vec![*condition],
         Inst::Vram { args, .. } => args.to_vec(),
         Inst::Call { args, .. } => args.clone(),
-        Inst::Return(Some(value)) => vec![*value],
+        Inst::Return(Some(value)) | Inst::Refine { value, .. } => vec![*value],
         // Taking an address does not read the object's contents.
         _ => vec![],
     }
@@ -63,6 +63,25 @@ pub(crate) fn escaped_values(function: &Function) -> HashSet<ValueId> {
             _ => None,
         })
         .collect()
+}
+
+/// Values with exactly one definition, one use, and no exposed address.
+/// Clients folding expression trees must additionally check that the
+/// definition and its use both belong to the region being replaced.
+pub(crate) fn single_use_values(function: &Function) -> Vec<bool> {
+    let mut counts = vec![(0usize, 0usize); function.values.len()];
+    for inst in &function.instructions {
+        if let Some(v) = destination(inst) {
+            counts[v].0 += 1;
+        }
+        for v in uses(inst) {
+            counts[v].1 += 1;
+        }
+    }
+    for v in escaped_values(function) {
+        counts[v] = (0, 0);
+    }
+    counts.into_iter().map(|count| count == (1, 1)).collect()
 }
 
 pub(crate) fn successors(function: &Function) -> Result<Vec<Vec<usize>>, String> {
@@ -326,6 +345,13 @@ pub fn verify(program: &Program) -> Result<(), String> {
                         return Err(error(
                             "BCD operands/result must have the selected unsigned storage width",
                         ));
+                    }
+                }
+                Inst::Refine { value, lo, hi } => {
+                    let ty = ty(*value);
+                    let (min, max) = super::range::limits(ty);
+                    if !scalar(ty) || *lo < min || *hi > max || lo > hi {
+                        return Err(error("invalid scalar refinement"));
                     }
                 }
                 Inst::Branch { condition, .. }

@@ -271,6 +271,184 @@ const BYTES: &[&str] = &[
     "z_cast8",
 ];
 #[test]
+fn loop_entry_does_not_prove_a_constant_trip_count() {
+    let source = r#"
+        #include <cc8b.h>
+        volatile uint8_t ticks;
+        uint8_t shrinking(void) {
+            uint8_t i;
+            ticks = 0;
+            for (i = 0; i < (uint8_t)(10u - i); ++i) ++ticks;
+            return ticks;
+        }
+        uint8_t growing(void) {
+            uint8_t i;
+            ticks = 0;
+            for (i = 0; i < (uint8_t)(10u + (i >> 1)); ++i) ++ticks;
+            return ticks;
+        }
+        uint8_t meeting(void) {
+            uint8_t i;
+            ticks = 0;
+            for (i = 0; i != (uint8_t)(10u - i); ++i) ++ticks;
+            return ticks;
+        }
+    "#;
+    let roots = ["shrinking", "growing", "meeting"].map(String::from);
+    let program = c99::compile(source, &[], &roots, true).unwrap();
+    for outline in [false, true] {
+        let options = z80::backend::EmitOptions {
+            outline,
+            ..Default::default()
+        };
+        let mut native = Native::from_program_options(&program, "variable-bound", options);
+        assert_eq!(native.call("shrinking", &[]), 5);
+        assert_eq!(native.call("growing", &[]), 19);
+        assert_eq!(native.call("meeting", &[]), 5);
+    }
+}
+
+#[test]
+fn indirect_write_can_change_the_initial_loop_counter() {
+    use c99::ir::{Address, Inst, ValueType};
+
+    let source = r#"
+        #include <stdint.h>
+        volatile uint8_t ticks;
+        uint8_t count(void) {
+            uint8_t i;
+            for (i = 0; i < 10; ++i) ++ticks;
+            return ticks;
+        }
+    "#;
+    let mut program = c99::compile(source, &[], &["count".into()], true).unwrap();
+    let f = &mut program.functions[0];
+    // Mutate the initial zero via its address before storing it in i.
+    let (at, init) = f
+        .instructions
+        .iter()
+        .enumerate()
+        .find_map(|(at, inst)| match inst {
+            Inst::Store {
+                src,
+                volatile: false,
+                ..
+            } => Some((at, *src)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(f.values[init], ValueType::BYTE);
+    let address = f.values.len();
+    let limit = address + 1;
+    f.values.extend([ValueType::WORD, ValueType::BYTE]);
+    f.instructions.splice(
+        at..at,
+        [
+            Inst::Address {
+                dst: address,
+                address: Address::Value(init),
+            },
+            Inst::Const {
+                dst: limit,
+                value: 10,
+            },
+            Inst::Store {
+                address,
+                src: limit,
+                volatile: false,
+            },
+        ],
+    );
+    c99::verify::verify(&program).unwrap();
+    let mut native = Native::from_program(&program, "indirect-loop-init");
+    assert_eq!(native.call("count", &[]), 0);
+}
+
+#[test]
+fn strided_loop_keeps_the_base_selected_by_each_predecessor() {
+    use c99::ir::{Address, Inst, ValueType};
+
+    let source = r#"
+        #include <cc8b.h>
+        uint8_t left[24], right[24];
+        uint8_t fill(uint8_t choose_left) {
+            uint8_t i;
+            for (i = 0; i < 12; ++i) left[2*i] = 42;
+            return right[22];
+        }
+    "#;
+    let mut program = c99::compile(source, &[], &["fill".into()], true).unwrap();
+    let f = &mut program.functions[0];
+    // Model the legal mutable IR for (choose_left ? left : right)[2*i].
+    // Both paths assign the same temporary before entering the loop.
+    let site = f.instructions.iter().position(|inst| {
+        matches!(inst, Inst::Address { address: Address::Global(name), .. } if name == "left")
+    }).unwrap();
+    let Inst::Address { dst, .. } = f.instructions.remove(site) else {
+        unreachable!()
+    };
+    let label = f
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            Inst::Label(n) => Some(*n),
+            _ => None,
+        })
+        .max()
+        .unwrap()
+        + 1;
+    let address = f.values.len();
+    let condition = address + 1;
+    f.values.extend([ValueType::WORD, ValueType::BYTE]);
+    f.instructions.splice(
+        0..0,
+        [
+            Inst::Address {
+                dst: address,
+                address: Address::Local(f.params[0]),
+            },
+            Inst::Load {
+                dst: condition,
+                address,
+                volatile: false,
+            },
+            Inst::Branch {
+                condition,
+                yes: label,
+                no: label + 1,
+            },
+            Inst::Label(label),
+            Inst::Address {
+                dst,
+                address: Address::Global("left".into()),
+            },
+            Inst::Jump(label + 2),
+            Inst::Label(label + 1),
+            Inst::Address {
+                dst,
+                address: Address::Global("right".into()),
+            },
+            Inst::Label(label + 2),
+        ],
+    );
+    c99::verify::verify(&program).unwrap();
+    let mut native = Native::from_program(&program, "loop-base");
+    for choose_left in [1, 0] {
+        let left = usize::from(native.symbols["__eb_obj_left"]);
+        let right = usize::from(native.symbols["__eb_obj_right"]);
+        native.cpu.memory[left..left + 24].fill(0);
+        native.cpu.memory[right..right + 24].fill(0);
+        native.call("fill", &[choose_left]);
+        for (base, chosen) in [(left, choose_left == 1), (right, choose_left == 0)] {
+            for i in 0..24 {
+                let expected = if chosen && i % 2 == 0 { 42 } else { 0 };
+                assert_eq!(native.cpu.memory[base + i], expected, "offset {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn every_byte_pair_matches_hosts_handwritten_and_both_ir_profiles() {
     let mut raw = Native::new(BYTES, false);
     let mut opt = Native::new(BYTES, true);
@@ -2540,5 +2718,117 @@ int main(void){{uint8_t width,variant,k;uint16_t i;uint32_t value,mask;for(width
     );
     for host in hosts_source(CALL_SOURCE, &main) {
         assert_eq!(host, expected);
+    }
+}
+
+#[test]
+fn oversized_byte_calls_preserve_the_frame_prefix_and_register_suffix() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t result[18];
+        static void capture(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e,
+                            uint8_t f, uint8_t g, uint8_t h, uint8_t i) {
+            uint8_t *p = result;
+            if (a) p += 9;
+            p[0]=a; p[1]=b; p[2]=c; p[3]=d; p[4]=e; p[5]=f; p[6]=g; p[7]=h; p[8]=i;
+        }
+        void run(uint8_t x) {
+            capture(0u,x,2u,3u,x+4u,5u,6u,7u,x^8u);
+            capture(9u,8u,x,6u,5u,x+4u,3u,x^2u,1u);
+        }
+    "#;
+    let program = c99::compile(source, &[], &["run".to_owned()], true).unwrap();
+    for register_abi in [false, true] {
+        let mut native = Native::from_program_options(
+            &program,
+            "byte-suffix",
+            z80::backend::EmitOptions {
+                register_abi,
+                ..Default::default()
+            },
+        );
+        for x in 0..=255u8 {
+            native.call("run", &[x.into()]);
+            let y = x.wrapping_add(4);
+            let start = usize::from(native.symbols["result"]);
+            assert_eq!(
+                &native.cpu.memory[start..start + 18],
+                [0, x, 2, 3, y, 5, 6, 7, x ^ 8, 9, 8, x, 6, 5, y, 3, x ^ 2, 1],
+                "input {x}, register ABI {register_abi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_argument_reads_keep_order_and_feed_the_register_tuple() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t flags, payload[13]; } Row;
+        Row rows[4];
+        uint8_t header[4], result[8];
+        static void send(uint8_t a, uint8_t b, uint8_t c, uint8_t d,
+                         uint8_t e, uint8_t f, uint8_t g, uint8_t h) {
+            result[0]=a; result[1]=b; result[2]=c; result[3]=d;
+            result[4]=e; result[5]=f; result[6]=g; result[7]=h;
+        }
+        void run(uint8_t i) {
+            Row *r;
+            if (i >= 4u) return;
+            r = &rows[i];
+            if (r->flags)
+                send(header[0], header[1], header[2], header[3],
+                     r->payload[1], r->payload[5], r->payload[7], r->payload[12]);
+            else
+                send(header[3], header[2], header[1], header[0],
+                     r->payload[12], r->payload[7], r->payload[5], r->payload[1]);
+        }
+    "#;
+    let program = c99::compile(source, &[], &["run".to_owned()], true).unwrap();
+    let mut trial = Native::from_program(&program, "fields");
+    let mut control = Native::from_program_options(
+        &program,
+        "fields-memory",
+        z80::backend::EmitOptions {
+            indexed_addressing: false,
+            ..Default::default()
+        },
+    );
+    let asm = z80::backend::emit(&program).unwrap();
+    assert!(
+        asm.contains("ld d,(ix+2)") && asm.contains("ld b,(ix+8)"),
+        "{asm}"
+    );
+    assert!(trial.code_bytes < control.code_bytes);
+    for native in [&mut trial, &mut control] {
+        native.cpu.trace(native.symbols["rows"], 56);
+    }
+    for seed in 0..=u8::MAX {
+        let i = usize::from(seed >> 6);
+        let mut data = [0; 56];
+        for (k, x) in data.iter_mut().enumerate() {
+            *x = seed.wrapping_add(37u8.wrapping_mul(k as u8));
+        }
+        data[14 * i] = seed & 1;
+        let header = [seed, !seed, seed ^ 0x55, seed ^ 0xaa];
+        let row = &data[14 * i..];
+        let mut payload = [row[2], row[6], row[8], row[13]];
+        let mut expected = header;
+        if row[0] == 0 {
+            payload.reverse();
+            expected.reverse();
+        }
+        for native in [&mut trial, &mut control] {
+            let start = usize::from(native.symbols["rows"]);
+            let h = usize::from(native.symbols["header"]);
+            let out = usize::from(native.symbols["result"]);
+            native.cpu.memory[start..start + 56].copy_from_slice(&data);
+            native.cpu.memory[h..h + 4].copy_from_slice(&header);
+            native.call("run", &[i as u32]);
+            assert_eq!(native.cpu.memory[out..out + 4], expected);
+            assert_eq!(native.cpu.memory[out + 4..out + 8], payload);
+        }
+        assert_eq!(trial.cpu.accesses, control.cpu.accesses, "seed {seed}");
+        assert!(trial.cpu.cycles < control.cpu.cycles);
     }
 }

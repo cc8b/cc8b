@@ -2,13 +2,19 @@
 //! aggregate storage and a call ABI, and never executes an interpreter at run
 //! time. Its conservative first passes share machine-code correctness tests.
 pub use crate::targets::mos6502::{backend, link};
+pub(crate) mod aggregate_copy;
 pub(crate) mod byte_loop;
 pub mod frontend;
+mod initializers;
 pub mod ir;
+pub(crate) mod layout;
+pub(crate) mod merge;
 pub mod opt;
 pub(crate) mod ordering;
 pub mod preprocess;
 pub mod range;
+mod repetition;
+pub(crate) mod reroll;
 pub(crate) mod rotate_plan;
 pub mod verify;
 

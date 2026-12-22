@@ -2,8 +2,9 @@
 //!
 //! Only the explicit private-value map identifies compiler-owned memory. Every
 //! byte is keyed by its physical slot, so differently named overlaid values and
-//! overlapping byte/word accesses cannot create false independence. User memory
-//! accesses are never removed. Addresses taken by bulk instructions are pinned.
+//! overlapping byte/word accesses cannot create false independence. Only
+//! the ordinary-load pass may eliminate redundant user reads after checking
+//! alias and volatility barriers. Bulk instruction operands remain pinned.
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "compact.rs"]
 mod compact;
@@ -13,18 +14,32 @@ mod flags;
 mod immediates;
 #[path = "indexed.rs"]
 mod indexed;
+#[path = "joins.rs"]
+mod joins;
 #[path = "local_spills.rs"]
 mod local_spills;
+#[path = "loop_spills.rs"]
+mod loop_spills;
 #[path = "promote.rs"]
 mod promote;
+#[path = "recompute.rs"]
+mod recompute;
+#[path = "relative_table.rs"]
+pub(super) mod relative_table;
+#[path = "reloads.rs"]
+mod reloads;
 #[path = "select.rs"]
 mod select;
+#[path = "shift_in.rs"]
+mod shift_in;
 #[path = "stack_spills.rs"]
 pub(super) mod stack_spills;
 #[path = "timing.rs"]
 pub(super) mod timing;
 #[path = "update.rs"]
 mod update;
+#[path = "walk.rs"]
+mod walk;
 #[path = "webs.rs"]
 mod webs;
 #[path = "word_promote.rs"]
@@ -44,6 +59,8 @@ pub(super) struct MachineOptions {
     pub private_frame: bool,
     /// Materialized RAM and ROM objects are separate from the static frame.
     pub global_sizes: std::sync::Arc<BTreeMap<String, usize>>,
+    /// Absolute addresses guaranteed by the target, independent of placement.
+    pub fixed_bases: std::sync::Arc<BTreeMap<String, u16>>,
     /// Additional instruction selection. Kept separate so the established
     /// register/dataflow pass remains a reproducible comparison baseline.
     pub instruction_combine: bool,
@@ -56,6 +73,7 @@ pub(super) struct MachineOptions {
     pub indexed_trials: bool,
     pub word_promotion: bool,
     pub flag_reuse: bool,
+    pub ordinary_loads: bool,
     /// Stronger whole-function proof including every write and callee.
     pub isolated_frame: bool,
     pub return_registers: BTreeSet<String>,
@@ -104,7 +122,7 @@ impl Line {
                 .collect(),
         )
     }
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         match self {
             Self::Label(label) => format!("{label}:"),
             Self::Op(op, args) if args.is_empty() => format!("    {op}"),
@@ -147,6 +165,7 @@ fn indexed_address(operand: &str) -> Option<i8> {
 
 fn indexed_bytes(op: &str, args: &[String]) -> Option<usize> {
     match (op, args) {
+        ("pop", [dst]) if dst == "ix" => Some(2),
         ("ld", [dst, src]) if dst == "ix" => {
             let address = memory(src).unwrap_or(src);
             (!indexed(src) && register_mask(address) == 0 && address != "sp").then_some(4)
@@ -295,8 +314,7 @@ impl<'a> Slots<'a> {
         if options.address_retention {
             slots.global_sizes = Some(options.global_sizes.clone());
         }
-        slots.retain_private =
-            options.address_retention && options.isolated_frame && slots.pinned.is_empty();
+        slots.retain_private = options.address_retention && options.isolated_frame;
         slots
     }
     /// Exact symbolic direct references cannot touch any frame byte if the
@@ -332,6 +350,18 @@ impl<'a> Slots<'a> {
         sizes
             .get(&name)
             .is_some_and(|&size| usize::from(offset) + width <= size)
+    }
+    fn global_byte(&self, word: &KnownWord) -> bool {
+        let Some(sizes) = &self.global_sizes else {
+            return false;
+        };
+        let KnownWord::Address(name, offset) = word else {
+            return false;
+        };
+        name.starts_with("__eb_obj_")
+            && sizes
+                .get(name)
+                .is_some_and(|&size| usize::from(*offset) < size)
     }
     // Where a complete-function proof failed, do not carry a register web
     // across any access that can reach the private frame. Branches themselves
@@ -460,17 +490,38 @@ impl Registers {
         if !self.address_retention || desired.len() != 2 {
             return None;
         }
-        let current = self.addresses.get(&self.pair_values(name))?;
-        let wanted = self
-            .addresses
-            .get(&[desired[0].clone(), desired[1].clone()])?;
-        if current.0 != wanted.0 {
-            return None;
-        }
-        let delta = wanted.1.wrapping_sub(current.1) as i16;
+        let (delta, limit) = if let (Some(current), Some(wanted)) = (
+            self.addresses.get(&self.pair_values(name)),
+            self.addresses
+                .get(&[desired[0].clone(), desired[1].clone()]),
+        ) {
+            if current.0 != wanted.0 {
+                return None;
+            }
+            (wanted.1.wrapping_sub(current.1) as i16, 4u16)
+        } else {
+            let current = KnownWord::from_pair(self, name)?;
+            let wanted = match (&desired[0], &desired[1]) {
+                (Value::Byte(low), Value::Byte(high)) => {
+                    KnownWord::Number(u16::from_le_bytes([*low, *high]))
+                }
+                (Value::Expression(low, 0), Value::Expression(high, 1)) if low == high => {
+                    KnownWord::parse(low)?
+                }
+                _ => return None,
+            };
+            let delta = match (current, wanted) {
+                (KnownWord::Number(a), KnownWord::Number(b)) => b.wrapping_sub(a) as i16,
+                (KnownWord::Address(sa, oa), KnownWord::Address(sb, ob)) if sa == sb => {
+                    ob.wrapping_sub(oa) as i16
+                }
+                _ => return None,
+            };
+            (delta, 2u16)
+        };
         // Pair INC/DEC preserves every flag. Never emit a long adjustment
-        // sequence: a normal word load costs at most four instruction bytes.
-        (delta.unsigned_abs() <= 4).then(|| {
+        // sequence: a normal word load costs three or four instruction bytes.
+        (delta != 0 && delta.unsigned_abs() <= limit).then(|| {
             (0..delta.unsigned_abs())
                 .map(|_| {
                     Line::Op(
@@ -484,6 +535,10 @@ impl Registers {
     fn user_write(&mut self, slots: &Slots<'_>) {
         if !slots.retain_private {
             self.memory.clear();
+        } else {
+            for &byte in &slots.pinned {
+                self.memory.remove(&byte);
+            }
         }
     }
     fn write_reg(&mut self, name: &str) {
@@ -687,18 +742,27 @@ fn inverse_condition(condition: &str) -> Option<&'static str> {
     })
 }
 
-// A branch around a bare RET can become a conditional RET. Internal labels
-// often mark the return block even if it has no incoming branch. Never move
-// a second entry point, including one referenced by a switch table.
+/// Include dispatch successors and symbols inside expressions such as
+/// LOW(label+1). Only compiler-private labels can be discarded. All other
+/// labels can be entry points outside this function.
+pub(super) fn label_operands(line: &Line) -> impl Iterator<Item = &str> {
+    let args = match line {
+        Line::Op(_, args) | Line::IndirectJump(args) => args.as_slice(),
+        _ => &[],
+    };
+    args.iter()
+        .filter(|arg| arg.contains("__eb_label_"))
+        .flat_map(|arg| arg.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+        .filter(|token| token.starts_with("__eb_label_"))
+}
+
+fn block_references(lines: &[Line]) -> BTreeSet<&str> {
+    lines.iter().flat_map(label_operands).collect()
+}
+
+// A branch around a bare RET can become a conditional RET. Only cross
+// whitespace here. The caller has removed private fallthrough labels.
 fn fold_early_returns(lines: &mut [Line]) {
-    let incoming: BTreeSet<_> = lines
-        .iter()
-        .flat_map(|line| match line {
-            Line::Op(_, args) | Line::IndirectJump(args) => args.as_slice(),
-            _ => &[],
-        })
-        .cloned()
-        .collect();
     for at in 0..lines.len() {
         let Line::Op(op, args) = &lines[at] else {
             continue;
@@ -710,9 +774,7 @@ fn fold_early_returns(lines: &mut [Line]) {
             continue;
         };
         let mut ret = at + 1;
-        while matches!(lines.get(ret),Some(Line::Label(name)) if name.starts_with("__eb_label_") && !incoming.contains(name))
-            || matches!(lines.get(ret),Some(Line::Other(s)) if s.trim().is_empty())
-        {
+        while matches!(lines.get(ret),Some(Line::Other(s)) if s.trim().is_empty()) {
             ret += 1;
         }
         if !matches!(lines.get(ret),Some(Line::Op(op,params)) if op=="ret" && params.is_empty()) {
@@ -730,6 +792,18 @@ fn fold_early_returns(lines: &mut [Line]) {
 }
 
 fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
+    // Frontend block boundaries with no incoming edge are fallthroughs.
+    // Removing them exposes branch inversion, return folding and straight-
+    // line register lifetimes. clean_core requires complete dispatch metadata.
+    let incoming = block_references(lines);
+    let mut output: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            !matches!(line, Line::Label(name)
+            if name.starts_with("__eb_label_") && !incoming.contains(name.as_str()))
+        })
+        .cloned()
+        .collect();
     let labels: BTreeSet<_> = lines
         .iter()
         .filter_map(|line| match line {
@@ -737,9 +811,8 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
             _ => None,
         })
         .collect();
-    let mut output = lines.to_vec();
-    for (at, line) in lines.iter().enumerate() {
-        let Line::Op(op, args) = line else {
+    for at in 0..output.len() {
+        let Line::Op(op, args) = &output[at] else {
             continue;
         };
         if !matches!(op.as_str(), "jp" | "jr") || args.len() != 2 {
@@ -749,11 +822,11 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
             continue;
         };
         let Some(next) =
-            (at + 1..lines.len()).find(|&index| !matches!(lines[index], Line::Other(_)))
+            (at + 1..output.len()).find(|&index| !matches!(output[index], Line::Other(_)))
         else {
             continue;
         };
-        let Line::Op(next_op, target) = &lines[next] else {
+        let Line::Op(next_op, target) = &output[next] else {
             continue;
         };
         if !matches!(next_op.as_str(), "jp" | "jr")
@@ -766,7 +839,7 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
         if args[1] == target[0] {
             output[at] = Line::Op("jp".into(), target.clone());
             output[next] = Line::Other(String::new());
-        } else if lines[next + 1..]
+        } else if output[next + 1..]
             .iter()
             .take_while(|line| matches!(line, Line::Label(_) | Line::Other(_)))
             .any(|line| matches!(line, Line::Label(label) if label == &args[1]))
@@ -820,6 +893,15 @@ fn fold_control_flow(lines: &[Line]) -> Vec<Line> {
         }
     }
     fold_early_returns(&mut output);
+    // Folding the last incoming branch to a return can leave the old
+    // epilogue immediately after an unconditional transfer. A label,
+    // even a private one, still protects an independent entry.
+    output.dedup_by(|line, prev| {
+        matches!(line, Line::Op(op, args) if op == "ret" && args.is_empty())
+            && matches!(prev, Line::Op(op, args)
+                if op == "ret" && args.is_empty()
+                    || matches!(op.as_str(), "jp" | "jr") && args.len() == 1)
+    });
     output
 }
 fn forward_state(
@@ -829,6 +911,17 @@ fn forward_state(
     retain_control: bool,
 ) -> Vec<Line> {
     let mut output = Vec::new();
+    forward_into(lines, slots, state, retain_control, &mut output);
+    output
+}
+
+fn forward_into(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    state: &mut Registers,
+    retain_control: bool,
+    output: &mut Vec<Line>,
+) {
     for line in lines {
         let Line::Op(op, args) = line else {
             if !retain_control {
@@ -839,6 +932,17 @@ fn forward_state(
         };
         if op == "ld" && args.len() == 2 {
             let (dst, src) = (&args[0], &args[1]);
+            if indexed_bytes(op, args).is_some() {
+                // IX itself is outside the byte equality partition. Preserve
+                // unrelated registers, but always emit the indexed access.
+                if indexed_address(src).is_some() {
+                    state.write_reg(dst);
+                } else if indexed_address(dst).is_some() {
+                    state.user_write(slots);
+                }
+                output.push(line.clone());
+                continue;
+            }
             if matches!(src.as_str(), "i" | "r")
                 || matches!(dst.as_str(), "i" | "r")
                 || indexed(src)
@@ -858,7 +962,7 @@ fn forward_state(
                         .filter(|&at| !slots.pinned(at, width))
                     {
                         let values = (at..at + width).map(|at| state.read_memory(at)).collect();
-                        state.load(dst, values, line, &mut output);
+                        state.load(dst, values, line, output);
                     } else {
                         // Every user/MMIO read remains an actual read.
                         state.write_reg(dst);
@@ -866,32 +970,53 @@ fn forward_state(
                     }
                 } else if width == 1 && reg8(src).is_some() {
                     let value = state.bytes[reg8(src).unwrap()].clone();
-                    state.load(dst, vec![value], line, &mut output);
+                    state.load(dst, vec![value], line, output);
                 } else if width == 2 && pair(src).is_some() {
                     let values = pair(src)
                         .unwrap()
                         .iter()
                         .map(|&r| state.bytes[r].clone())
                         .collect();
-                    state.load(dst, values, line, &mut output);
+                    state.load(dst, values, line, output);
                 } else {
                     let values = (0..width)
                         .map(|byte| Registers::immediate(src, byte as u8))
                         .collect();
-                    state.load(dst, values, line, &mut output);
+                    state.load(dst, values, line, output);
                 }
             } else if let Some(address) = memory(dst) {
                 let ids = reg8(src)
                     .map(|r| vec![r])
                     .or_else(|| pair(src).map(Vec::from));
+                let hl_target = (address == "hl")
+                    .then(|| KnownWord::from_pair(state, "hl"))
+                    .flatten();
                 if let Some(ids) = ids {
                     if let Some(at) = slots.address(address, ids.len()) {
                         for (byte, r) in ids.into_iter().enumerate() {
                             state.memory.insert(at + byte, state.bytes[r].clone());
                         }
+                    } else if let Some(KnownWord::Number(n)) = hl_target {
+                        let cell = usize::from(n);
+                        if slots.cells.binary_search(&cell).is_ok() {
+                            state.memory.remove(&cell);
+                        } else if !slots.retain_private {
+                            state.user_write(slots);
+                        }
+                    } else if hl_target.as_ref().is_some_and(|w| slots.global_byte(w)) {
+                        // Store through HL proven inside a declared global object.
                     } else if !slots.retain_private && !slots.global_access(line) {
                         state.user_write(slots);
                     }
+                } else if let Some(KnownWord::Number(n)) = hl_target {
+                    let cell = usize::from(n);
+                    if slots.cells.binary_search(&cell).is_ok() {
+                        state.memory.remove(&cell);
+                    } else {
+                        state.user_write(slots);
+                    }
+                } else if hl_target.as_ref().is_some_and(|w| slots.global_byte(w)) {
+                    // Immediate byte store through HL proven inside a declared global object.
                 } else {
                     state.user_write(slots);
                 }
@@ -918,17 +1043,42 @@ fn forward_state(
             }
             "add" | "adc" | "sbc" | "sub" | "and" | "or" | "xor" | "cpl" | "daa" | "neg"
             | "rlca" | "rrca" | "rla" | "rra" => {
-                if op == "xor" && args == &["a"] {
+                let last = args.last().map(String::as_str).unwrap_or("");
+                let self_zero = matches!(op.as_str(), "xor" | "sub") && last == "a";
+                let same_as_a = reg8(last).is_some_and(|r| state.bytes[r] == state.bytes[0]);
+                let unchanged = (matches!(op.as_str(), "or" | "and") && same_as_a)
+                    || matches!(
+                        (op.as_str(), last),
+                        ("or" | "xor" | "add" | "sub", "0") | ("and", "255")
+                    );
+                if self_zero {
                     state.bytes[0] = Value::Byte(0);
-                } else {
+                } else if !unchanged {
                     state.write_reg("a");
                 }
             }
             "inc" | "dec" | "rl" | "rr" | "rlc" | "rrc" | "sla" | "sra" | "srl" | "set" | "res" => {
                 if let Some(dst) = args.last() {
-                    if memory(dst).is_some() {
-                        // RMW selection may have introduced a private address.
-                        // Without an exact pointed-cell proof, invalidate it.
+                    if dst == "(hl)" {
+                        if let Some(word) = KnownWord::from_pair(state, "hl") {
+                            if let Some(cell) = slots.address(&word.text(), 1) {
+                                state.memory.remove(&cell);
+                            } else if let KnownWord::Number(n) = word {
+                                let cell = usize::from(n);
+                                if slots.cells.binary_search(&cell).is_ok() {
+                                    state.memory.remove(&cell);
+                                } else {
+                                    state.user_write(slots);
+                                }
+                            } else if !slots.global_byte(&word) {
+                                state.user_write(slots);
+                            }
+                        } else {
+                            state.user_write(slots);
+                        }
+                    } else if indexed_address(dst).is_some() {
+                        state.user_write(slots);
+                    } else if memory(dst).is_some() {
                         state.memory.clear();
                     } else if state.address_retention
                         && matches!(op.as_str(), "inc" | "dec")
@@ -938,6 +1088,22 @@ fn forward_state(
                     } else {
                         state.write_reg(dst);
                     }
+                } else {
+                    state.reset();
+                }
+            }
+            "ex" if args == &["de", "hl"] => {
+                let [hl_l, hl_h] = pair("hl").unwrap();
+                let [de_l, de_h] = pair("de").unwrap();
+                state.bytes.swap(hl_l, de_l);
+                state.bytes.swap(hl_h, de_h);
+                state.addresses.clear();
+            }
+            "pop" if args.len() == 1 => {
+                if pair(&args[0]).is_some() {
+                    state.write_reg(&args[0]);
+                } else if args[0] == "af" {
+                    state.write_reg("a");
                 } else {
                     state.reset();
                 }
@@ -953,7 +1119,6 @@ fn forward_state(
         }
         output.push(line.clone());
     }
-    output
 }
 
 /// A state is an equality partition of registers and physical private bytes.
@@ -1168,7 +1333,7 @@ fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-fn complete_dispatches(lines: &[Line]) -> bool {
+pub(super) fn complete_dispatches(lines: &[Line]) -> bool {
     let labels: BTreeSet<_> = lines
         .iter()
         .filter_map(|line| match line {
@@ -1330,12 +1495,19 @@ fn named_registers(names: &BTreeSet<String>) -> u8 {
         .fold(0, |mask, name| mask | register_mask(name))
 }
 fn argument_reads(target: &str, options: &MachineOptions) -> u8 {
+    // The generated nonreturning trap consumes only the stored site ID.
+    if target == "__eb_contract_fail" {
+        return 0;
+    }
     options
         .calls
         .get(target)
         .map_or(REGISTERS, |call| named_registers(&call.argument_registers))
 }
 fn call_writes(target: &str, options: &MachineOptions) -> u8 {
+    if target == "__eb_contract_fail" {
+        return 0;
+    }
     options
         .call_preserved
         .get(target)
@@ -1554,49 +1726,39 @@ fn eliminate_register_writes(
     slots: &Slots<'_>,
     options: &MachineOptions,
 ) -> Vec<Line> {
-    let edges = successors(lines);
-    let labels: BTreeSet<_> = lines
-        .iter()
-        .filter_map(|line| {
-            if let Line::Label(name) = line {
-                Some(name.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let effects: Vec<_> = lines
-        .iter()
-        .map(|line| register_effects(line, slots, options, &labels))
-        .collect();
-    let mut live = vec![0u8; lines.len()];
-    loop {
-        let mut changed = false;
-        for at in (0..lines.len()).rev() {
-            let (read, written, _) = effects[at];
-            let next =
-                read | (edges[at].iter().fold(0, |mask, &next| mask | live[next]) & !written);
-            if next != live[at] {
-                live[at] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let flags = flag_liveness(lines, &edges);
+    let (after, effects) = instruction_liveness(lines, slots, options);
     lines
         .iter()
-        .enumerate()
-        .filter_map(|(at, line)| {
-            let (_, written, removable) = effects[at];
-            if removable {
-                let registers_after = edges[at].iter().fold(0, |mask, &next| mask | live[next]);
-                let flags_after = edges[at].iter().fold(0, |mask, &next| mask | flags[next]);
-                let (_, written_flags) = flag_effects(line);
-                if written & registers_after == 0 && written_flags & flags_after == 0 {
-                    return None;
+        .zip(after)
+        .zip(effects)
+        .filter_map(|((line, live), effect)| {
+            if effect.removable
+                && effect.write.registers & live.registers == 0
+                && effect.write.flags & live.flags == 0
+            {
+                return None;
+            }
+            if effect.removable && effect.write.flags == 0 {
+                if let Line::Op(op, args) = line {
+                    if op == "ld" && args.len() == 2 {
+                        if let (Some([lo, hi]), Some(val)) = (pair(&args[0]), number(&args[1])) {
+                            let lo_live = live.registers & (1 << lo) != 0;
+                            let hi_live = live.registers & (1 << hi) != 0;
+                            let [lo_b, hi_b] = val.to_le_bytes();
+                            if lo_live && !hi_live {
+                                return Some(Line::Op(
+                                    "ld".into(),
+                                    vec![reg_name(lo).into(), lo_b.to_string()],
+                                ));
+                            }
+                            if !lo_live && hi_live {
+                                return Some(Line::Op(
+                                    "ld".into(),
+                                    vec![reg_name(hi).into(), hi_b.to_string()],
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Some(line.clone())
@@ -1676,7 +1838,7 @@ fn flag_liveness(lines: &[Line], edges: &[Vec<usize>]) -> Vec<u8> {
     }
 }
 
-/// The combine pass also treats undocumented X/Y bits as observable through
+/// Register liveness also treats undocumented X/Y bits as observable through
 /// PUSH AF. Operand substitutions preserve them; arithmetic-to-LD folding must
 /// prove them dead together with the documented flags.
 fn combine_flag_effects(line: &Line) -> (u8, u8) {
@@ -1711,6 +1873,22 @@ fn combine_liveness(
     slots: &Slots<'_>,
     options: &MachineOptions,
 ) -> Vec<CombineLive> {
+    instruction_liveness(lines, slots, options).0
+}
+
+struct InstructionEffects {
+    read: CombineLive,
+    write: CombineLive,
+    removable: bool,
+}
+
+/// Compute both masks in the same fixed point. Dead-write elimination and
+/// instruction selection must agree on which flags cross a call boundary.
+fn instruction_liveness(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> (Vec<CombineLive>, Vec<InstructionEffects>) {
     let edges = successors(lines);
     let labels = lines
         .iter()
@@ -1722,9 +1900,28 @@ fn combine_liveness(
     let effects: Vec<_> = lines
         .iter()
         .map(|line| {
-            let (read, write, _) = register_effects(line, slots, options, &labels);
-            let (flag_read, flag_write) = combine_flag_effects(line);
-            (read, write, flag_read, flag_write)
+            let (read, write, removable) = register_effects(line, slots, options, &labels);
+            // A known C callee has no flag arguments. Runtime helpers and
+            // conditional calls still use the conservative flag model.
+            let (flag_read, flag_write) = match line {
+                Line::Op(op, args)
+                    if op == "call" && args.len() == 1 && options.calls.contains_key(&args[0]) =>
+                {
+                    (0, u8::MAX)
+                }
+                _ => combine_flag_effects(line),
+            };
+            InstructionEffects {
+                read: CombineLive {
+                    registers: read,
+                    flags: flag_read,
+                },
+                write: CombineLive {
+                    registers: write,
+                    flags: flag_write,
+                },
+                removable,
+            }
         })
         .collect();
     let mut before = vec![CombineLive::default(); lines.len()];
@@ -1739,24 +1936,24 @@ fn combine_liveness(
                     next.flags |= before[to].flags;
                     next
                 });
-            let (read, write, flag_read, flag_write) = effects[at];
+            let effect = &effects[at];
             let input = CombineLive {
-                registers: read | (next.registers & !write),
-                flags: flag_read | (next.flags & !flag_write),
+                registers: effect.read.registers | (next.registers & !effect.write.registers),
+                flags: effect.read.flags | (next.flags & !effect.write.flags),
             };
             changed |= before[at].registers != input.registers || before[at].flags != input.flags;
             before[at] = input;
             after[at] = next;
         }
         if !changed {
-            return after;
+            return (after, effects);
         }
     }
 }
 
 /// A word is either numeric or a single relocatable symbol plus a displacement.
 /// Never reinterpret arbitrary assembler expressions as addresses.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum KnownWord {
     Number(u16),
     Address(String, u16),
@@ -1929,6 +2126,22 @@ fn combine_step(
                     }
                 }
                 let left = known_byte(state, "a");
+                if flags_dead {
+                    if matches!(
+                        (op.as_str(), right),
+                        ("add" | "sub" | "or" | "xor", Some(0)) | ("and", Some(255))
+                    ) {
+                        return Vec::new();
+                    }
+                    if reg8(operand).is_some()
+                        && matches!(
+                            (op.as_str(), left),
+                            ("add" | "or" | "xor", Some(0)) | ("and", Some(255))
+                        )
+                    {
+                        replacement = Line::Op("ld".into(), vec!["a".into(), operand.clone()]);
+                    }
+                }
                 let value = match (op.as_str(), left, right) {
                     ("add", Some(left), Some(right)) => Some(left.wrapping_add(right)),
                     ("sub", Some(left), Some(right)) => Some(left.wrapping_sub(right)),
@@ -1975,7 +2188,144 @@ fn combine_step(
     output
 }
 
+fn try_relative_pointer_step(
+    lines: &[Line],
+    at: usize,
+    end: usize,
+    live: &[CombineLive],
+    slots: &Slots<'_>,
+    registers: &mut Registers,
+) -> Option<(usize, Vec<Line>)> {
+    if !registers.address_retention || at + 1 >= end {
+        return None;
+    }
+    let Line::Op(op0, a0) = &lines[at] else {
+        return None;
+    };
+    if op0 != "ld" || a0.len() != 2 || a0[0] != "hl" {
+        return None;
+    }
+    let addr = memory(&a0[1])?;
+    let cell = slots.address(addr, 2).filter(|&c| !slots.pinned(c, 2))?;
+    let ptr_vals = [registers.read_memory(cell), registers.read_memory(cell + 1)];
+    let &(ptr_base, ptr_off) = registers.addresses.get(&ptr_vals)?;
+    let &(hl_base, hl_off) = registers.addresses.get(&registers.pair_values("hl"))?;
+    if hl_base != ptr_base {
+        return None;
+    }
+
+    // Match either:
+    //   `ld hl,(ptr) / add hl,rr`  (setup_len = 0, rr already holds constant k2)
+    // or:
+    //   `ld hl,(ptr) / ld rr|r_lo, imm / add hl,rr`  (setup_len = 1)
+    let mut matched: Option<(usize, &str, u16)> = None;
+    if let Line::Op(add_op, add_args) = &lines[at + 1] {
+        if add_op == "add"
+            && add_args.len() == 2
+            && add_args[0] == "hl"
+            && matches!(add_args[1].as_str(), "de" | "bc")
+        {
+            if let Some(KnownWord::Number(k2)) = KnownWord::from_pair(registers, &add_args[1]) {
+                matched = Some((0, add_args[1].as_str(), k2));
+            }
+        }
+    }
+    if matched.is_none() && at + 2 < end {
+        if let (Line::Op(ld_op, ld_args), Line::Op(add_op, add_args)) =
+            (&lines[at + 1], &lines[at + 2])
+        {
+            if ld_op == "ld"
+                && ld_args.len() == 2
+                && add_op == "add"
+                && add_args.len() == 2
+                && add_args[0] == "hl"
+                && matches!(add_args[1].as_str(), "de" | "bc")
+            {
+                let p_name = add_args[1].as_str();
+                let [p_lo, p_hi] = pair(p_name).unwrap();
+                if let Some(imm_n) = number(&ld_args[1]) {
+                    if ld_args[0] == p_name {
+                        matched = Some((1, p_name, imm_n));
+                    } else if ld_args[0] == reg_name(p_lo) && imm_n <= 255 {
+                        if let Value::Byte(hi_b) = registers.bytes[p_hi] {
+                            matched = Some((1, p_name, u16::from_le_bytes([imm_n as u8, hi_b])));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (setup_len, p_name, k2) = matched?;
+    let add_idx = at + 1 + setup_len;
+    if live[add_idx].flags != 0 {
+        return None;
+    }
+    let target_off = ptr_off.wrapping_add(k2);
+    let delta_u16 = target_off.wrapping_sub(hl_off);
+    let delta_i16 = delta_u16 as i16;
+    let [p_lo, p_hi] = pair(p_name).unwrap();
+
+    if (-4..=4).contains(&delta_i16) {
+        let mut out = Vec::new();
+        if setup_len == 1 {
+            out.extend(combine_step(
+                &lines[at + 1],
+                slots,
+                registers,
+                Some(live[at + 1]),
+            ));
+        }
+        for _ in 0..delta_i16.unsigned_abs() {
+            let step = Line::Op(
+                if delta_i16 > 0 { "inc" } else { "dec" }.into(),
+                vec!["hl".into()],
+            );
+            out.extend(combine_step(&step, slots, registers, None));
+        }
+        return Some((2 + setup_len, out));
+    }
+
+    // Larger displacement: replace `ld hl,(ptr)` + offset setup + `add hl,rr`
+    // with a relative delta add onto `hl` whenever the modified half(ves) of `rr`
+    // are dead after `add hl,rr` and the replacement is strictly smaller!
+    let old_bytes: usize = lines[at..=add_idx].iter().filter_map(bytes).sum();
+    if delta_u16 <= 255
+        && registers.bytes[p_hi] == Value::Byte(0)
+        && live[add_idx].registers & (1 << p_lo) == 0
+        && 3 < old_bytes
+    {
+        let mut out = Vec::new();
+        let ld_delta = Line::Op(
+            "ld".into(),
+            vec![reg_name(p_lo).into(), delta_u16.to_string()],
+        );
+        let add_line = Line::Op("add".into(), vec!["hl".into(), p_name.into()]);
+        out.extend(combine_step(&ld_delta, slots, registers, None));
+        out.extend(combine_step(&add_line, slots, registers, None));
+        return Some((2 + setup_len, out));
+    }
+    if live[add_idx].registers & register_mask(p_name) == 0 && 4 < old_bytes {
+        let mut out = Vec::new();
+        let ld_delta = Line::Op("ld".into(), vec![p_name.into(), delta_u16.to_string()]);
+        let add_line = Line::Op("add".into(), vec!["hl".into(), p_name.into()]);
+        out.extend(combine_step(&ld_delta, slots, registers, None));
+        out.extend(combine_step(&add_line, slots, registers, None));
+        return Some((2 + setup_len, out));
+    }
+    None
+}
+
 fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
+    combine_instructions_inner(lines, slots, options, false)
+}
+
+fn combine_instructions_inner(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+    allow_pointer_steps: bool,
+) -> Vec<Line> {
     if lines.is_empty() {
         return Vec::new();
     }
@@ -2053,7 +2403,17 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
     let mut output = Vec::new();
     for block in 0..starts.len() {
         let mut registers = incoming[block].as_ref().unwrap_or(&initial).restore(slots);
-        for at in starts[block]..ends[block] {
+        let mut at = starts[block];
+        while at < ends[block] {
+            if allow_pointer_steps {
+                if let Some((consumed, stepped)) =
+                    try_relative_pointer_step(lines, at, ends[block], &live, slots, &mut registers)
+                {
+                    output.extend(stepped);
+                    at += consumed;
+                    continue;
+                }
+            }
             let line = &lines[at];
             let fallthrough = matches!(line, Line::Op(op, args) if matches!(op.as_str(), "jp" | "jr")
                 && args.last().is_some_and(|target| lines[at+1..].iter()
@@ -2062,6 +2422,7 @@ fn combine_instructions(lines: &[Line], slots: &Slots<'_>, options: &MachineOpti
             if !fallthrough {
                 output.extend(combine_step(line, slots, &mut registers, Some(live[at])));
             }
+            at += 1;
         }
     }
     local_spills::fold_copies(&mut output, slots, options);
@@ -2140,6 +2501,19 @@ pub(super) fn bytes(line: &Line) -> Option<usize> {
             .map(|_| 2),
         "neg" | "ldir" | "lddr" | "ldi" | "ldd" => Some(2),
         "dw" => Some(args.len() * 2),
+        "db" if args.iter().all(|arg| {
+            arg.split_once('-').is_some_and(|(a, b)| {
+                [a, b].iter().all(|label| {
+                    label.starts_with("__eb_label_")
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            })
+        }) =>
+        {
+            Some(args.len())
+        }
         "jp" => Some(if arg(0) == Some("(hl)") { 1 } else { 3 }),
         "jr" | "djnz" => Some(2),
         "call" => Some(3),
@@ -2165,7 +2539,7 @@ pub(super) fn encoded_bytes(source: &str) -> Option<usize> {
         .map(Line::parse)
         .try_fold(0usize, |sum, line| Some(sum + bytes(&line)?))
 }
-fn offsets(lines: &[Line]) -> Option<(Vec<usize>, BTreeMap<String, usize>)> {
+pub(super) fn offsets(lines: &[Line]) -> Option<(Vec<usize>, BTreeMap<String, usize>)> {
     let mut at = 0;
     let mut positions = Vec::new();
     let mut labels = BTreeMap::new();
@@ -2178,12 +2552,26 @@ fn offsets(lines: &[Line]) -> Option<(Vec<usize>, BTreeMap<String, usize>)> {
     }
     Some((positions, labels))
 }
-fn relative_ranges_valid(lines: &[Line]) -> bool {
+pub(super) fn relative_ranges_valid(lines: &[Line]) -> bool {
     let Some((positions, labels)) = offsets(lines) else {
         return false;
     };
     lines.iter().enumerate().all(|(at, line)| {
         if let Line::Op(op, args) = line {
+            if op == "db" {
+                // A switch entry is an unsigned displacement from its
+                // lowest target. Check it again after whole-image layout.
+                return args.iter().all(|edge| {
+                    let Some((target, base)) = edge.split_once('-') else {
+                        return false;
+                    };
+                    labels
+                        .get(target)
+                        .zip(labels.get(base))
+                        .and_then(|(to, from)| to.checked_sub(*from))
+                        .is_some_and(|offset| u8::try_from(offset).is_ok())
+                });
+            }
             if matches!(op.as_str(), "jr" | "djnz") {
                 return args
                     .last()
@@ -2305,7 +2693,94 @@ pub(super) fn clean(
     output
 }
 
+/// Run after every pass that can eliminate a private slot. Word transfers
+/// can span separately named objects and indirect updates expose addresses.
+pub(super) fn finish_transfers(
+    body: &str,
+    values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+) -> Option<String> {
+    let lines: Vec<_> = body.lines().map(Line::parse).collect();
+    if !complete_dispatches(&lines) {
+        return None;
+    }
+    let joined = options
+        .branch_fusion
+        .then(|| joins::apply(&lines))
+        .flatten();
+    let lines = joined.as_deref().unwrap_or(&lines);
+    let distances = compact::distances(lines, values, pinned, options);
+    let lines = distances.as_deref().unwrap_or(lines);
+    // Slot liveness needs the original access widths. A paired load may
+    // span two independent byte slots and name only the lower one.
+    let scan = loop_spills::apply(lines, values, pinned, options);
+    let lines = scan.as_deref().unwrap_or(lines);
+    let indexed = recompute::carry_index(lines, values, pinned, options);
+    let lines = indexed.as_deref().unwrap_or(lines);
+    let walked = walk::apply(lines, values, pinned, options);
+    let lines = walked.as_deref().unwrap_or(lines);
+    let paired = compact::pair_transfers(lines, values, pinned, options);
+    let updated = if options.memory_updates {
+        update::reuse_addresses(paired.as_deref().unwrap_or(lines), values, pinned, options)
+    } else {
+        None
+    };
+    let folded = updated
+        .or(paired)
+        .or(walked)
+        .or(indexed)
+        .or(scan)
+        .or(distances)
+        .or(joined)?;
+    Some(folded.iter().map(|line| line.text() + "\n").collect())
+}
+
+#[test]
+fn paired_loads_require_a_complete_dispatch_and_an_uninterrupted_window() {
+    let fold = |text: &str| {
+        finish_transfers(
+            text,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &MachineOptions::default(),
+        )
+    };
+    let load = "ld a,(value)\nld l,a\nld a,(value+1)\nld h,a\n";
+    assert!(fold(&format!("{load}ret\n")).is_some());
+    assert!(fold(&format!("{load}jp (hl)\n")).is_none());
+    assert!(fold(&load.replace("ld l,a", "ld l,a\nentry:")).is_none());
+}
+
 pub(super) fn clean_with_options(
+    source: &str,
+    private_values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+) -> String {
+    let first = clean_once(source, private_values, pinned, options);
+    if first == source
+        || !options.instruction_combine
+        || !options.cfg_registers
+        || !options.spill_webs
+    {
+        return first;
+    }
+    // Late instruction selection can shorten register lifetimes or remove
+    // the last read of one half of a word. Give promotion and forwarding one
+    // more opportunity, while all private accesses still have their original
+    // slot widths. finish_transfers may later pair two distinct byte slots.
+    let second = clean_once(&first, private_values, pinned, options);
+    if matches!((encoded_bytes(&second), encoded_bytes(&first)),
+        (Some(new), Some(old)) if new < old)
+    {
+        second
+    } else {
+        first
+    }
+}
+
+fn clean_once(
     source: &str,
     private_values: &BTreeMap<String, (usize, usize)>,
     pinned: &BTreeSet<String>,
@@ -2319,8 +2794,64 @@ pub(super) fn clean_with_options(
     if !complete_dispatches(&lines) {
         return baseline;
     }
-    let slots = Slots::with_options(private_values, pinned, &lines, options);
-    let selected = compact::apply(&lines, &slots, options);
+    let mut slots = Slots::with_options(private_values, pinned, &lines, options);
+    // Give promotion first refusal on byte counters. Then fold updates
+    // of the remaining memory residents with fresh register liveness.
+    let updated = (options.memory_updates && options.private_frame && options.address_retention)
+        .then(|| update::apply(&lines, &slots, options, false))
+        .filter(|patch| *patch != lines);
+    if let Some(patch) = &updated {
+        slots = Slots::with_options(private_values, pinned, patch, options);
+    }
+    let mut selected = updated.unwrap_or_else(|| lines.clone());
+    if options.address_retention && options.spill_webs {
+        let stepped = combine_instructions_inner(&selected, &slots, options, true);
+        if stepped != selected {
+            let cleaned =
+                eliminate_register_writes(&eliminate_stores(&stepped, &slots), &slots, options);
+            if relative_ranges_valid(&cleaned) {
+                selected = cleaned;
+            }
+        }
+    }
+    if options.address_retention {
+        if let Some(patch) = recompute::apply(&selected, &slots, options) {
+            selected = patch;
+        }
+    }
+    if let Some(patch) = shift_in::apply(&selected, &slots, options) {
+        selected = patch;
+    }
+    // A load already available on every incoming edge is cheaper to remove
+    // than to fold into an ALU operand. Once folded, the independent load
+    // and the common arithmetic suffix on the two paths are both hidden.
+    if options.ordinary_loads {
+        selected = reloads::apply(&selected, &slots, options);
+    }
+    for _ in 0..2 {
+        let next = compact::apply(&selected, &slots, options);
+        if next == selected {
+            break;
+        }
+        selected = next;
+    }
+    if options.address_retention && options.spill_webs {
+        let post_slots = Slots::with_options(private_values, pinned, &selected, options);
+        let pruned = eliminate_register_writes(
+            &eliminate_stores(&selected, &post_slots),
+            &post_slots,
+            options,
+        );
+        if pruned != selected && relative_ranges_valid(&pruned) {
+            let final_slots = Slots::with_options(private_values, pinned, &pruned, options);
+            let recompacted = compact::apply(&pruned, &final_slots, options);
+            selected = if relative_ranges_valid(&recompacted) {
+                recompacted
+            } else {
+                pruned
+            };
+        }
+    }
     if selected == lines || !relative_ranges_valid(&selected) {
         return baseline;
     }
@@ -2474,7 +3005,14 @@ fn clean_core(
                 next = select::apply(&fold_control_flow(&next), options);
             }
             if options.memory_updates {
-                next = update::apply(&next, &slots, options);
+                next = update::apply(
+                    &next,
+                    &slots,
+                    options,
+                    options.private_frame
+                        && options.address_retention
+                        && options.instruction_combine,
+                );
             }
             // An update may materialize a formerly direct private address.
             // Recompute pinned physical cells before any further forwarding.

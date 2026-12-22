@@ -585,6 +585,15 @@ fn addressed_kernel(width: u16, mode: u8, offset: i16) -> Function {
                 address: 5,
                 volatile: false,
             },
+            // Check the frame pointer so the pre-load breakpoint remains
+            // a branch target even when unused labels are removed.
+            Inst::Branch {
+                condition: 3,
+                yes: 77,
+                no: 76,
+            },
+            Inst::Label(76),
+            Inst::Trap { site: 1 },
             Inst::Label(77),
             Inst::Load {
                 dst: 0,

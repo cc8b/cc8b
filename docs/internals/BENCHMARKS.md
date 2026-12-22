@@ -890,7 +890,9 @@ short-circuit control flow. Value-context logical expressions still produce
 canonical C `int` zero/one; equality avoids a three-way ordering. B shares a
 private return local with its ABI result only when every exit returns that
 complete current object. Parameters, volatile or escaped objects, partial
-returns and objects larger than four bytes remain separate. C narrows constant
+returns and objects larger than eight bytes remain separate. For five through
+eight bytes, the final load must feed only the immediately following return.
+C narrows constant
 left shifts only when the original count is legal and all uses permit the
 discarded bits. Zero results retain operand effects; right and variable shifts
 keep their full inputs. D uses high-to-low `CMP` carry for ordering, biases the

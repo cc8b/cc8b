@@ -166,6 +166,42 @@ fn body<'a>(assembly: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
+fn long_scans_keep_the_loop_guard_without_truncating_a_wide_record_offset() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t a, b, c; } row;
+        row records[87];
+        uint8_t scan(void) {
+            uint8_t i;
+            for (i = 0; i < 86u; ++i)
+                if (records[i].c) return i;
+            return 255;
+        }
+        uint8_t wide(void) {
+            uint8_t i;
+            for (i = 0; i < 87u; ++i)
+                if (records[i].c) return i;
+            return 255;
+        }
+    "#;
+    let program = c99::compile(source, &[], &[], true).unwrap();
+    let mut native = Native::new(&program, "");
+    assert!(body(&native.assembly, "scan").contains("__eb_obj_records+2+0,y"));
+    assert!(!body(&native.assembly, "wide").contains("__eb_obj_records+2+0,y"));
+    let base = usize::from(native.symbols["records"]);
+    for i in 0..=87 {
+        native.cpu.memory[base..base + 261].fill(0);
+        if i < 87 {
+            native.cpu.memory[base + 3 * i + 2] = 1;
+        }
+        for (entry, end) in [("scan", 86), ("wide", 87)] {
+            let expected = if i < end { i as u32 } else { 255 };
+            assert_eq!(native.call(entry, entry, &[]), expected);
+        }
+    }
+}
+
+#[test]
 fn guarded_pairs_and_counted_loop_match_hosts_across_native_pages() {
     let mut expected = Vec::new();
     for padding in [238usize, 250] {

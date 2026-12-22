@@ -827,7 +827,7 @@ fn packed_three_register_arguments_and_byte_word_results() {
         Native::new(&program, false, ""),
         Native::new(&program, true, ""),
     ];
-    for native in &natives {
+    for (allocated, native) in [false, true].into_iter().zip(&natives) {
         for callee in ["byte_tuple", "word_tuple"] {
             assert_eq!(
                 native
@@ -840,9 +840,13 @@ fn packed_three_register_arguments_and_byte_word_results() {
         assert!(native.assembly.contains(
             "sta byte_tuple__local0+0\n    stx byte_tuple__local1+0\n    sty byte_tuple__local2+0"
         ));
-        assert!(native.assembly.contains(
-            "sta word_tuple__local0+0\n    stx word_tuple__local0+1\n    sty word_tuple__local1+0"
-        ));
+        // With allocation, test Y in A and keep the high byte live in X.
+        let word_entry = if allocated {
+            "__eb_fn_word_tuple:\n    sta word_tuple__local0+0\n    tya\n    lsr a\n    bcc "
+        } else {
+            "__eb_fn_word_tuple:\n    sta word_tuple__local0+0\n    stx word_tuple__local0+1\n    sty word_tuple__local1+0"
+        };
+        assert!(native.assembly.contains(word_entry));
     }
     let byte = |a: u8, b: u8, c: u8| {
         if c & 1 != 0 {

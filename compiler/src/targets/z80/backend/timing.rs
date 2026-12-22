@@ -3,7 +3,7 @@
 //! Unsupported instructions must not silently contribute zero T-states.
 use super::{bytes, indexed, memory, pair, reg8, Line};
 
-fn fixed(line: &Line) -> Option<u32> {
+pub(super) fn fixed(line: &Line) -> Option<u32> {
     let Line::Op(op, args) = line else {
         return None;
     };
@@ -11,6 +11,7 @@ fn fixed(line: &Line) -> Option<u32> {
     let b = args.get(1).map(String::as_str).unwrap_or("");
     if args.iter().any(|s| indexed(s)) {
         return Some(match op.as_str() {
+            "pop" if a == "ix" => 14,
             "ld" if a == "ix" => {
                 if memory(b).is_some() {
                     20
@@ -102,7 +103,7 @@ pub(crate) fn cost<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Option<Func
         if matches!(line, Line::Other(_) | Line::Label(_)) {
             continue;
         }
-        if matches!(line, Line::Op(op, _) if op == "dw") {
+        if matches!(line, Line::Op(op, _) if op == "dw" || op == "db") {
             if !returned {
                 total.t_states = None;
             }

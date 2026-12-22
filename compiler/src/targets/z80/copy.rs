@@ -12,6 +12,9 @@
 //! readonly reads permit aggregate snapshots.
 //! Otherwise byte copies retain their forward read/write order with one LDIR,
 //! including when explicit 16-bit arithmetic wraps into overlapping memory.
+mod induction;
+mod packed;
+mod pointers;
 use crate::c99::{ir::*, verify};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +25,7 @@ struct Bounds {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Fact {
+    min: u32,
     max: u32,
     zero: u32,
     constant: Option<u32>,
@@ -34,9 +38,23 @@ fn mask(size: u16) -> u32 {
         _ => u32::MAX,
     }
 }
+/// Tightest unsigned upper bound <= `max` that satisfies all known `zero` bits.
+/// Unlike `max & !zero`, clearing a forbidden high bit allows every lower bit
+/// not in `zero` to be 1 (e.g. `max = 8, zero = 8` yields `7`, not `0`).
+fn tighten_max_with_zero(max: u32, zero: u32) -> u32 {
+    let bad = max & zero;
+    if bad == 0 {
+        return max;
+    }
+    let top = 31 - bad.leading_zeros();
+    let below = (1u32 << top) - 1;
+    let prefix = max & !((1u32 << top) | below);
+    (prefix | below) & !zero
+}
 impl Fact {
     fn unknown(size: u16) -> Self {
         Self {
+            min: 0,
             max: mask(size),
             zero: 0,
             constant: None,
@@ -46,6 +64,7 @@ impl Fact {
     fn constant(value: u32, size: u16) -> Self {
         let value = value & mask(size);
         Self {
+            min: value,
             max: value,
             zero: !value & mask(size),
             constant: Some(value),
@@ -53,6 +72,7 @@ impl Fact {
         }
     }
     fn join(&mut self, other: &Self) {
+        self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
         self.zero &= other.zero;
         if self.constant != other.constant {
@@ -232,12 +252,21 @@ fn must_defined(f: &Function) -> Vec<Vec<u64>> {
 }
 
 struct Analysis<'a> {
+    // Only used for the write-isolation proof. Indexed affine equality
+    // still requires the original independent no-wrap proof.
+    operand_maxima: &'a [[Option<u32>; 2]],
+    result_bounds: &'a [Option<(u32, u32)>],
+    objects: Option<&'a BTreeMap<&'a str, &'a Object>>,
+    returns: Option<&'a BTreeMap<String, Fact>>,
+    pointers: Option<pointers::Pointers>,
     f: &'a Function,
     values: Vec<Value>,
     parameters: BTreeMap<usize, Fact>,
     escaped_values: bool,
     stable_values: BTreeSet<usize>,
     invariant_values: BTreeSet<usize>,
+    dominating_facts: BTreeMap<usize, Fact>,
+    open_def_block: BTreeSet<usize>,
     defined: Vec<Vec<u64>>,
 }
 impl<'a> Analysis<'a> {
@@ -245,9 +274,16 @@ impl<'a> Analysis<'a> {
         let (definitions, escaped) = metadata(f);
         let locals_bounded = bounded_local_accesses(f, &definitions, &escaped);
         Self {
+            operand_maxima: &[],
+            result_bounds: &[],
+            objects: None,
+            returns: None,
+            pointers: None,
             f,
             escaped_values: !escaped.is_empty(),
             invariant_values: BTreeSet::new(),
+            dominating_facts: BTreeMap::new(),
+            open_def_block: BTreeSet::new(),
             defined: must_defined(f),
             stable_values: definitions
                 .iter()
@@ -272,6 +308,21 @@ impl<'a> Analysis<'a> {
                 .collect(),
         }
     }
+    fn for_writes(
+        f: &'a Function,
+        parameters: &[Fact],
+        bounds: &'a crate::c99::range::UnsignedBounds,
+        objects: &'a BTreeMap<&'a str, &'a Object>,
+        returns: Option<&'a BTreeMap<String, Fact>>,
+    ) -> Self {
+        let mut analysis = Self::new(f, parameters);
+        analysis.operand_maxima = &bounds.operands;
+        analysis.result_bounds = &bounds.results;
+        analysis.objects = Some(objects);
+        analysis.returns = returns;
+        analysis.pointers = pointers::Pointers::new(f);
+        analysis
+    }
     fn reset(&mut self, at: usize) {
         self.invariant_values.clear();
         let count = self.values.len();
@@ -280,32 +331,85 @@ impl<'a> Analysis<'a> {
         }
     }
     fn step_with_calls(&mut self, at: usize, inst: &Inst, safe_calls: &BTreeSet<String>) {
+        let loaded = self
+            .pointers
+            .as_mut()
+            .and_then(|p| p.step(at, self.f, &self.values));
+        if matches!(
+            inst,
+            Inst::Label(_)
+                | Inst::Jump(_)
+                | Inst::Branch { .. }
+                | Inst::Return(_)
+                | Inst::Trap { .. }
+        ) {
+            self.open_def_block.clear();
+        }
         let control = matches!(inst, Inst::Label(_) | Inst::Jump(_) | Inst::Branch { .. });
         if control || matches!(inst, Inst::Call { function, .. } if safe_calls.contains(function)) {
             let saved = self.values.clone();
             let invariant = self.invariant_values.clone();
             self.step(at, inst);
             let destination = verify::destination(inst);
-            // Across CFG edges retain only invariant address/constant recipes,
-            // never an arbitrary loop snapshot. A bounded call cannot change
-            // any existing unescaped snapshot in its disjoint caller frame.
-            let keep = if control {
-                &invariant
-            } else {
-                &self.stable_values
-            };
-            for &value in keep {
-                if Some(value) != destination
-                    && self.defined[at][value / 64] & (1u64 << (value % 64)) != 0
+            let isolated = safe_calls.contains(&self.f.name);
+            for &value in &self.stable_values {
+                if Some(value) == destination
+                    || self.defined[at][value / 64] & (1u64 << (value % 64)) == 0
                 {
+                    continue;
+                }
+                // A bounded call leaves the caller's snapshots intact.
+                // Only invariant recipes can carry an identity over a
+                // control-flow edge, which may start a different iteration.
+                if !control || invariant.contains(&value) {
                     self.values[value] = saved[value].clone();
                     if invariant.contains(&value) {
                         self.invariant_values.insert(value);
+                    }
+                } else if isolated {
+                    // An unescaped, dominating single definition has one
+                    // domain covering *all* executions of that recipe.
+                    // Keep that converged fact, with a fresh affine token.
+                    if let Some(dom) = self.dominating_facts.get(&value) {
+                        self.values[value].fact = dom.clone();
+                    } else {
+                        self.values[value].fact.bounds = saved[value].fact.bounds.clone();
+                        let z = saved[value].fact.zero & mask(self.f.values[value].size);
+                        if z != 0 {
+                            self.values[value].fact.zero |= z;
+                            self.values[value].fact.max =
+                                tighten_max_with_zero(self.values[value].fact.max, z);
+                        }
                     }
                 }
             }
         } else {
             self.step(at, inst);
+        }
+        if let (Some(bounds), Inst::Load { dst, .. }) = (loaded, inst) {
+            self.values[*dst].fact.bounds = Some(bounds.clone());
+            if !self.escaped_values && self.stable_values.contains(dst) {
+                if let Some(dom) = self.dominating_facts.get_mut(dst) {
+                    dom.bounds = Some(bounds);
+                }
+            }
+        }
+        if let Inst::Call {
+            dst: Some(dst),
+            function,
+            ..
+        } = inst
+        {
+            if safe_calls.contains(function) {
+                if let Some(fact) = self.returns.and_then(|m| m.get(function)) {
+                    if self.f.values[*dst].size <= 4 && fact.max <= mask(self.f.values[*dst].size) {
+                        self.values[*dst].fact = fact.clone();
+                        if !self.escaped_values && self.stable_values.contains(dst) {
+                            self.dominating_facts.insert(*dst, fact.clone());
+                        }
+                    }
+                }
+            }
         }
     }
     fn step(&mut self, at: usize, inst: &Inst) {
@@ -315,6 +419,45 @@ impl<'a> Analysis<'a> {
         ) || self.escaped_values && matches!(inst, Inst::Store { .. } | Inst::Fill { .. })
         {
             self.reset(at);
+        }
+        if let Inst::Refine { value, lo, hi } = *inst {
+            let size = self.f.values[value].size;
+            if matches!(size, 1 | 2 | 4) && lo >= 0 {
+                let lim = mask(size);
+                let lo = u32::try_from(lo).unwrap_or(0);
+                let hi = u32::try_from(hi).unwrap_or(lim).min(lim);
+                if lo <= hi {
+                    let fact = &mut self.values[value].fact;
+                    let new_min = fact.min.max(lo);
+                    let raw_max = fact.max.min(hi);
+                    let masked_max = tighten_max_with_zero(raw_max, fact.zero);
+                    let new_max = if new_min <= masked_max {
+                        masked_max
+                    } else {
+                        raw_max
+                    };
+                    if new_min <= new_max {
+                        fact.min = new_min;
+                        fact.max = new_max;
+                        if new_min == new_max {
+                            fact.constant = Some(new_min);
+                            fact.zero = !new_min & lim;
+                        } else {
+                            let diff = new_min ^ new_max;
+                            let low = if diff == 0 {
+                                0
+                            } else {
+                                u32::MAX >> diff.leading_zeros()
+                            };
+                            fact.zero |= !new_min & !low & lim;
+                        }
+                        if self.open_def_block.contains(&value) {
+                            self.dominating_facts.insert(value, fact.clone());
+                        }
+                    }
+                }
+            }
+            return;
         }
         let Some(dst) = verify::destination(inst) else {
             return;
@@ -440,11 +583,30 @@ impl<'a> Analysis<'a> {
                             } else {
                                 (1u32 << low) - 1
                             } & limit;
-                            result.fact.max = u64::from(a.fact.max)
-                                .checked_add(u64::from(b.fact.max))
-                                .filter(|n| *n <= u64::from(limit))
-                                .map_or(limit, |n| n as u32)
-                                & !result.fact.zero;
+                            result.fact.max = tighten_max_with_zero(
+                                u64::from(a.fact.max)
+                                    .checked_add(u64::from(b.fact.max))
+                                    .filter(|n| *n <= u64::from(limit))
+                                    .map_or(limit, |n| n as u32),
+                                result.fact.zero,
+                            );
+                            if u64::from(a.fact.max) + u64::from(b.fact.max) <= u64::from(limit) {
+                                result.fact.min = a.fact.min + b.fact.min;
+                            } else if size == 2
+                                && b.fact
+                                    .constant
+                                    .is_some_and(|c| c >= 0x8000 && a.fact.min >= 65536 - c)
+                            {
+                                let sub = 65536 - b.fact.constant.unwrap();
+                                result.fact.min = a.fact.min - sub;
+                                result.fact.max = a.fact.max - sub;
+                            }
+                        }
+                        Binary::Sub => {
+                            if a.fact.min >= b.fact.max {
+                                result.fact.min = a.fact.min - b.fact.max;
+                                result.fact.max = a.fact.max - b.fact.min;
+                            }
                         }
                         Binary::And => {
                             result.fact.zero = (a.fact.zero | b.fact.zero) & limit;
@@ -456,14 +618,34 @@ impl<'a> Analysis<'a> {
                         }
                         Binary::Shl if b.fact.constant.is_some_and(|v| v < u32::from(size) * 8) => {
                             let shift = b.fact.constant.unwrap();
+                            let a_max = tighten_max_with_zero(
+                                self.operand_maxima
+                                    .get(at)
+                                    .and_then(|bounds| bounds[0])
+                                    .map_or(a.fact.max, |max| max.min(a.fact.max)),
+                                a.fact.zero,
+                            );
                             result.fact.zero =
                                 ((a.fact.zero << shift) | ((1u32 << shift) - 1)) & limit;
-                            result.fact.max = if u64::from(a.fact.max) << shift <= u64::from(limit)
-                            {
-                                a.fact.max << shift
+                            result.fact.max = if u64::from(a_max) << shift <= u64::from(limit) {
+                                a_max << shift
                             } else {
                                 limit & !result.fact.zero
                             };
+                        }
+                        Binary::Shr
+                            if b.fact.constant.is_some_and(|v| v < u32::from(size) * 8)
+                                && !self.f.values[*lhs].signed =>
+                        {
+                            let shift = b.fact.constant.unwrap();
+                            result.fact.min = a.fact.min >> shift;
+                            result.fact.max = a.fact.max >> shift;
+                            let high_zeros = if shift == 0 {
+                                0
+                            } else {
+                                !0u32 << (u32::from(size) * 8 - shift)
+                            };
+                            result.fact.zero = ((a.fact.zero >> shift) | high_zeros) & limit;
                         }
                         Binary::Mul if b.fact.constant == Some(1) => result = a.clone(),
                         Binary::Mul if a.fact.constant == Some(1) => result = b.clone(),
@@ -474,8 +656,22 @@ impl<'a> Analysis<'a> {
                             // the full range. This proves scaled byte indices
                             // without inventing a smaller input domain or an
                             // affine relation between unrelated snapshots.
-                            result.fact.max = u64::from(a.fact.max)
-                                .checked_mul(u64::from(b.fact.max))
+                            let a_max = tighten_max_with_zero(
+                                self.operand_maxima
+                                    .get(at)
+                                    .and_then(|bounds| bounds[0])
+                                    .map_or(a.fact.max, |max| max.min(a.fact.max)),
+                                a.fact.zero,
+                            );
+                            let b_max = tighten_max_with_zero(
+                                self.operand_maxima
+                                    .get(at)
+                                    .and_then(|bounds| bounds[1])
+                                    .map_or(b.fact.max, |max| max.min(b.fact.max)),
+                                b.fact.zero,
+                            );
+                            result.fact.max = u64::from(a_max)
+                                .checked_mul(u64::from(b_max))
                                 .filter(|product| *product <= u64::from(limit))
                                 .map_or(limit, |product| product as u32);
                         }
@@ -491,12 +687,45 @@ impl<'a> Analysis<'a> {
                         None
                     };
                     if let Some((base, constant, subtract)) = operands {
-                        let offset = i64::from(constant.fact.constant.unwrap())
-                            * if subtract { -1 } else { 1 };
-                        let linear = if base.fact.bounds.is_some() {
-                            size == 2 && !subtract
+                        let raw = constant.fact.constant.unwrap();
+                        let negative_in_object = size == 2
+                            && !subtract
+                            && raw >= 0x8000
+                            && self.objects.zip(base.fact.bounds.as_ref()).is_some_and(
+                                |(objects, bounds)| {
+                                    let neg = i64::from(raw) - 65536;
+                                    !bounds.objects.is_empty()
+                                        && bounds.objects.iter().all(|(name, &(lo, hi))| {
+                                            objects.get(name.as_str()).is_some_and(|obj| {
+                                                lo <= hi
+                                                    && u64::from(hi) <= obj.data.len() as u64
+                                                    && i64::from(lo) + neg >= 0
+                                            })
+                                        })
+                                },
+                            );
+                        let offset = if negative_in_object {
+                            i64::from(raw) - 65536
                         } else {
-                            !subtract
+                            i64::from(raw) * if subtract { -1 } else { 1 }
+                        };
+                        let linear = if let Some(bounds) = &base.fact.bounds {
+                            size == 2
+                                && (offset >= 0
+                                    || self.objects.is_some_and(|objects| {
+                                        !bounds.objects.is_empty()
+                                            && bounds.objects.iter().all(|(name, &(lo, hi))| {
+                                                objects.get(name.as_str()).is_some_and(|obj| {
+                                                    lo <= hi
+                                                        && u64::from(hi) <= obj.data.len() as u64
+                                                        && i64::from(lo) + offset >= 0
+                                                })
+                                            })
+                                    }))
+                        } else if matches!(base.affine.base, Base::Local(_)) {
+                            size == 2 && offset >= 0
+                        } else {
+                            offset >= 0
                                 && u64::from(base.fact.max) + offset as u64 <= u64::from(limit)
                         };
                         if linear {
@@ -507,56 +736,158 @@ impl<'a> Analysis<'a> {
                                     .objects
                                     .iter()
                                     .map(|(name, &(lo, hi))| {
-                                        Some((
-                                            name.clone(),
-                                            (
-                                                lo.checked_add(offset as u32)?,
-                                                hi.checked_add(offset as u32)?,
-                                            ),
-                                        ))
+                                        let lo = u32::try_from(i64::from(lo) + offset).ok()?;
+                                        let hi = u32::try_from(i64::from(hi) + offset).ok()?;
+                                        Some((name.clone(), (lo, hi)))
                                     })
                                     .collect::<Option<BTreeMap<_, _>>>()
                                     .map(|objects| Bounds { objects });
                             }
                         }
                     } else if *op == Binary::Add && size == 2 {
-                        let (pointer, index) = if matches!(a.affine.base, Base::Global(_))
+                        let pointer_index = if matches!(a.affine.base, Base::Global(_))
                             && a.affine.index.is_none()
                         {
-                            (a, b)
+                            Some((a, b, 1))
                         } else if matches!(b.affine.base, Base::Global(_))
                             && b.affine.index.is_none()
                         {
-                            (b, a)
+                            Some((b, a, 0))
                         } else {
-                            self.values[dst] = result;
-                            return;
+                            None
                         };
-                        if let Base::Token(token) = index.affine.base {
-                            result.affine = pointer.affine.clone();
-                            result.affine.index = Some(token);
-                            result.affine.offset += index.affine.offset;
-                            result.fact.bounds = pointer.fact.bounds.as_ref().and_then(|bounds| {
-                                bounds
-                                    .objects
-                                    .iter()
-                                    .map(|(name, &(lo, hi))| {
-                                        Some((name.clone(), (lo, hi.checked_add(index.fact.max)?)))
-                                    })
-                                    .collect::<Option<BTreeMap<_, _>>>()
-                                    .map(|objects| Bounds { objects })
-                            });
+                        if let Some((pointer, index, operand)) = pointer_index {
+                            if let Base::Token(token) = index.affine.base {
+                                let maximum = tighten_max_with_zero(
+                                    self.operand_maxima
+                                        .get(at)
+                                        .and_then(|bounds| bounds[operand])
+                                        .map_or(index.fact.max, |max| max.min(index.fact.max)),
+                                    index.fact.zero,
+                                );
+                                result.affine = pointer.affine.clone();
+                                result.affine.index = Some(token);
+                                result.affine.offset += index.affine.offset;
+                                result.fact.bounds =
+                                    pointer.fact.bounds.as_ref().and_then(|bounds| {
+                                        bounds
+                                            .objects
+                                            .iter()
+                                            .map(|(name, &(lo, hi))| {
+                                                Some((name.clone(), (lo, hi.checked_add(maximum)?)))
+                                            })
+                                            .collect::<Option<BTreeMap<_, _>>>()
+                                            .map(|objects| Bounds { objects })
+                                    });
+                            }
+                        }
+                        if result.fact.bounds.is_none() {
+                            if let Some(objects) = self.objects {
+                                for (pointer, index, operand) in [(a, b, 1usize), (b, a, 0usize)] {
+                                    let Some(bounds) = &pointer.fact.bounds else {
+                                        continue;
+                                    };
+                                    if bounds.objects.is_empty() {
+                                        continue;
+                                    }
+                                    let maximum = tighten_max_with_zero(
+                                        self.operand_maxima
+                                            .get(at)
+                                            .and_then(|ops| ops[operand])
+                                            .map_or(index.fact.max, |max| max.min(index.fact.max)),
+                                        index.fact.zero,
+                                    );
+                                    let minimum = index.fact.min.min(maximum);
+                                    let bounded = bounds
+                                        .objects
+                                        .iter()
+                                        .map(|(name, &(lo, hi))| {
+                                            let obj = objects.get(name.as_str())?;
+                                            let new_lo = lo.checked_add(minimum)?;
+                                            let new_hi = hi.checked_add(maximum)?;
+                                            (new_lo <= new_hi
+                                                && u64::from(new_hi) <= obj.data.len() as u64)
+                                                .then_some((name.clone(), (new_lo, new_hi)))
+                                        })
+                                        .collect::<Option<BTreeMap<_, _>>>();
+                                    if let Some(mapped) = bounded {
+                                        result.fact.bounds = Some(Bounds { objects: mapped });
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            Inst::WideningMul { lhs, rhs, .. } => {
+                let a = &self.values[*lhs].fact;
+                let b = &self.values[*rhs].fact;
+                let limit = mask(size);
+                if let (Some(ca), Some(cb)) = (a.constant, b.constant) {
+                    result.fact = Fact::constant(ca.wrapping_mul(cb), size);
+                } else {
+                    let a_max = tighten_max_with_zero(
+                        self.operand_maxima
+                            .get(at)
+                            .and_then(|bounds| bounds[0])
+                            .map_or(a.max, |max| max.min(a.max)),
+                        a.zero,
+                    );
+                    let b_max = tighten_max_with_zero(
+                        self.operand_maxima
+                            .get(at)
+                            .and_then(|bounds| bounds[1])
+                            .map_or(b.max, |max| max.min(b.max)),
+                        b.zero,
+                    );
+                    let tz = (a.zero.trailing_ones() + b.zero.trailing_ones()).min(32);
+                    result.fact.zero = if tz >= 32 { u32::MAX } else { (1u32 << tz) - 1 } & limit;
+                    result.fact.min =
+                        (u64::from(a.min) * u64::from(b.min)).min(u64::from(limit)) as u32;
+                    result.fact.max = tighten_max_with_zero(
+                        (u64::from(a_max) * u64::from(b_max)).min(u64::from(limit)) as u32,
+                        result.fact.zero,
+                    );
+                }
+            }
             _ => {}
+        }
+        if result.fact.bounds.is_none() {
+            if let Some(Some((lo, hi))) = self.result_bounds.get(at).copied() {
+                let new_min = result.fact.min.max(lo);
+                let raw_max = result.fact.max.min(hi);
+                let masked_max = tighten_max_with_zero(raw_max, result.fact.zero);
+                let new_max = if new_min <= masked_max {
+                    masked_max
+                } else {
+                    raw_max
+                };
+                if lo <= hi
+                    && new_min <= new_max
+                    && (new_min > result.fact.min || new_max < result.fact.max)
+                {
+                    result.fact.min = new_min;
+                    result.fact.max = new_max;
+                    self.invariant_values.remove(&dst);
+                }
+            }
+        }
+        if !self.escaped_values && self.stable_values.contains(&dst) {
+            self.dominating_facts.insert(dst, result.fact.clone());
+            self.open_def_block.insert(dst);
         }
         self.values[dst] = result;
     }
 }
 
-fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>) -> Vec<Vec<Fact>> {
+fn parameter_facts_given_calls(
+    program: &Program,
+    safe_calls: &BTreeSet<String>,
+    bounds: &[crate::c99::range::UnsignedBounds],
+    walks: &[Vec<induction::Walk>],
+    rom_ram: Option<&[std::ops::Range<u16>]>,
+) -> (Vec<Vec<Fact>>, Vec<Vec<Vec<Fact>>>, BTreeMap<String, Fact>) {
     let objects = program
         .objects
         .iter()
@@ -579,11 +910,17 @@ fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>)
         })
         .collect();
     let mut facts = unknown.clone();
+    let mut returns = BTreeMap::<String, Fact>::new();
+    let mut last_tuples: Vec<Vec<Vec<Fact>>> = vec![Vec::new(); program.functions.len()];
     // Each round can propagate only facts already proved in the preceding
     // round. Stopping early therefore loses optimizations, never correctness.
     for _ in 0..program.functions.len().min(16) {
         let mut incoming: Vec<Option<Vec<Fact>>> = vec![None; program.functions.len()];
-        for (f, params) in program.functions.iter().zip(&facts) {
+        let mut tuples: Vec<Vec<Vec<Fact>>> = vec![Vec::new(); program.functions.len()];
+        let mut next_returns = BTreeMap::<String, Fact>::new();
+        for (((f, params), bounds), f_walks) in
+            program.functions.iter().zip(&facts).zip(bounds).zip(walks)
+        {
             // An unsafe write/call can precede a textual earlier instruction
             // through a backedge. Never reapply entry facts in that function.
             let unknown_parameters: Vec<_> = f
@@ -591,12 +928,11 @@ fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>)
                 .iter()
                 .map(|&local| Fact::unknown(f.locals[local].size))
                 .collect();
-            let params = if safe_calls.contains(&f.name) {
-                params
-            } else {
-                &unknown_parameters
-            };
-            let mut analysis = Analysis::new(f, params);
+            let is_safe = safe_calls.contains(&f.name);
+            let params = if is_safe { params } else { &unknown_parameters };
+            let mut analysis = Analysis::for_writes(f, params, bounds, &objects, Some(&returns));
+            let mut cursors = BTreeMap::new();
+            let mut ret_fact: Option<Fact> = None;
             for (at, inst) in f.instructions.iter().enumerate() {
                 if let Inst::Call { function, args, .. } = inst {
                     if let Some(&callee) = names.get(function.as_str()) {
@@ -604,6 +940,9 @@ fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>)
                             .iter()
                             .map(|&v| analysis.values[v].fact.clone())
                             .collect();
+                        if tuples[callee].len() <= 32 && !tuples[callee].contains(&values) {
+                            tuples[callee].push(values.clone());
+                        }
                         if let Some(prior) = &mut incoming[callee] {
                             for (a, b) in prior.iter_mut().zip(&values) {
                                 a.join(b);
@@ -613,10 +952,27 @@ fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>)
                         }
                     }
                 }
-                invalidate_unbounded(&mut analysis, at, inst, &objects, safe_calls);
+                if is_safe {
+                    if let Inst::Return(Some(val)) = inst {
+                        let vf = &analysis.values[*val].fact;
+                        if let Some(prior) = &mut ret_fact {
+                            prior.join(vf);
+                        } else {
+                            ret_fact = Some(vf.clone());
+                        }
+                    }
+                }
+                invalidate_unbounded(&mut analysis, at, inst, &objects, safe_calls, rom_ram);
                 analysis.step_with_calls(at, inst, safe_calls);
+                if is_safe && !f_walks.is_empty() {
+                    induction::apply(&mut analysis, at, f_walks, &mut cursors);
+                }
+            }
+            if let Some(rf) = ret_fact {
+                next_returns.insert(f.name.clone(), rf);
             }
         }
+        last_tuples = tuples;
         let next: Vec<_> = program
             .functions
             .iter()
@@ -629,12 +985,13 @@ fn parameter_facts_given_calls(program: &Program, safe_calls: &BTreeSet<String>)
                 }
             })
             .collect();
-        if next == facts {
+        if next == facts && next_returns == returns {
             break;
         }
         facts = next;
+        returns = next_returns;
     }
-    facts
+    (facts, last_tuples, returns)
 }
 
 #[derive(Clone)]
@@ -926,6 +1283,7 @@ pub(super) struct ForwardCopy {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
     pub copies: BTreeMap<usize, ForwardCopy>,
+    pub updates: BTreeMap<usize, packed::Update>,
     pub skip: BTreeSet<usize>,
 }
 /// Plans refer to this exact program's instruction indexes. Build them after
@@ -958,7 +1316,8 @@ pub(super) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeM
                 plan.skip.insert(piece.store);
             }
         }
-        if plan.copies.is_empty() {
+        packed::plan(f, facts, program, &objects, &mut plan);
+        if plan.copies.is_empty() && plan.updates.is_empty() {
             continue;
         }
         let escaped = verify::escaped_values(f);
@@ -967,6 +1326,10 @@ pub(super) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeM
         // dead by this exact plan, never unrelated memory accesses or guards.
         loop {
             let mut live = vec![false; f.values.len()];
+            for update in plan.updates.values() {
+                live[update.address] = true;
+                live[update.rhs] = true;
+            }
             for copy in plan.copies.values() {
                 live[copy.source] = true;
                 live[copy.destination] = true;
@@ -1006,18 +1369,15 @@ pub(super) fn forward_plans(program: &Program, cache: &mut ProofCache) -> BTreeM
     plans
 }
 
-/// A write that remains in a declared object cannot alter an unrelated frame.
-/// Absolute numeric addresses and wrapped/out-of-object provenance do not pass.
-fn write_bounded(
+/// A complete access within a declared object cannot alias a different
+/// function's frame. Numeric addresses and wrapped offsets do not qualify.
+fn within_object(
     analysis: &Analysis<'_>,
-    instruction: &Inst,
+    address: ValueId,
+    width: u32,
+    write: bool,
     objects: &BTreeMap<&str, &Object>,
 ) -> bool {
-    let (address, width) = match instruction {
-        Inst::Store { address, src, .. } => (*address, u32::from(analysis.f.values[*src].size)),
-        Inst::Fill { address, count, .. } => (*address, analysis.values[*count].fact.max),
-        _ => return true,
-    };
     if width == 0 {
         return true;
     }
@@ -1026,7 +1386,7 @@ fn write_bounded(
         !bounds.objects.is_empty()
             && bounds.objects.iter().all(|(name, &(low, high))| {
                 objects.get(name.as_str()).is_some_and(|object| {
-                    !object.read_only
+                    (!write || !object.read_only)
                         && low <= high
                         && u64::from(high) + u64::from(width) <= object.data.len() as u64
                 })
@@ -1040,58 +1400,230 @@ fn write_bounded(
     };
     global || local
 }
+
+fn write_bounded(
+    analysis: &Analysis<'_>,
+    instruction: &Inst,
+    objects: &BTreeMap<&str, &Object>,
+    rom_ram: Option<&[std::ops::Range<u16>]>,
+) -> bool {
+    let (address, width, volatile_store) = match instruction {
+        Inst::Store {
+            address,
+            src,
+            volatile,
+        } => (*address, u32::from(analysis.f.values[*src].size), *volatile),
+        Inst::Fill { address, count, .. } => (*address, analysis.values[*count].fact.max, false),
+        _ => return true,
+    };
+    if within_object(analysis, address, width, true, objects) {
+        return true;
+    }
+    if volatile_store {
+        if let Some(ranges) = rom_ram {
+            let fact = &analysis.values[address].fact;
+            let lo = u64::from(fact.min);
+            let end = u64::from(fact.max) + u64::from(width);
+            if lo < end && end <= 65536 {
+                return ranges
+                    .iter()
+                    .all(|ram| end <= u64::from(ram.start) || u64::from(ram.end) <= lo);
+            }
+        }
+    }
+    false
+}
+
 fn invalidate_unbounded(
     analysis: &mut Analysis<'_>,
     at: usize,
     instruction: &Inst,
     objects: &BTreeMap<&str, &Object>,
     safe_calls: &BTreeSet<String>,
+    rom_ram: Option<&[std::ops::Range<u16>]>,
 ) {
     let unsafe_call =
         matches!(instruction, Inst::Call { function, .. } if !safe_calls.contains(function));
-    if unsafe_call || !write_bounded(analysis, instruction, objects) {
+    if unsafe_call || !write_bounded(analysis, instruction, objects, rom_ram) {
         // An unbounded write can reach formal storage or an address-taken IR
         // snapshot through numeric target addresses, even without AddressLocal.
         analysis.parameters.clear();
+        analysis.dominating_facts.clear();
+        analysis.open_def_block.clear();
+        if let Some(pointers) = &mut analysis.pointers {
+            pointers.forget(at);
+        }
         analysis.reset(at);
     }
 }
+
+type BoundsBucket = Vec<((Function, bool), crate::c99::range::UnsignedBounds)>;
 
 /// Candidates begin optimistic but are only removed. Each removal invalidates
 /// all callsite facts after an unsafe call/store before the next proof round.
 /// The final set proves transitive writes as well as direct writes; callers may
 /// therefore keep immutable formal facts only across members of this set.
-fn write_proof(program: &Program) -> (Vec<Vec<Fact>>, BTreeSet<String>) {
+fn write_proof(
+    program: &Program,
+    rom_ram: Option<&[std::ops::Range<u16>]>,
+    bounds_cache: &mut BTreeMap<String, BoundsBucket>,
+) -> Proof {
+    let call_graph: BTreeMap<&str, Vec<&str>> = program
+        .functions
+        .iter()
+        .map(|f| {
+            let callees = f
+                .instructions
+                .iter()
+                .filter_map(|inst| match inst {
+                    Inst::Call { function, .. } => Some(function.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (f.name.as_str(), callees)
+        })
+        .collect();
+    let is_non_recursive = |start: &str| -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = call_graph.get(start).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                return false;
+            }
+            if seen.insert(cur) {
+                if let Some(next) = call_graph.get(cur) {
+                    stack.extend(next.iter().copied());
+                }
+            }
+        }
+        true
+    };
+    // Use only converged bounds at the exact pointer addition. A loop
+    // guard or checked subtraction can bound a word even when the index
+    // cannot be rematerialized across a join. Never narrow the index itself.
+    // Non-recursive functions with strictly direct, unescaped local slots
+    // retain local-slot bounds across Call/Fill because write_proof rejects
+    // any function with an unsafe call or unbounded store/fill.
+    let bounds: Vec<_> = program
+        .functions
+        .iter()
+        .map(|f| {
+            let (defs, esc) = metadata(f);
+            let isolated = is_non_recursive(&f.name) && bounded_local_accesses(f, &defs, &esc);
+            let bucket = bounds_cache.entry(f.name.clone()).or_default();
+            if let Some((_, cached)) = bucket
+                .iter()
+                .find(|((prev, prev_iso), _)| *prev_iso == isolated && prev == f)
+            {
+                return cached.clone();
+            }
+            let computed = if isolated {
+                crate::c99::range::unsigned_bounds_with_isolated_locals(f, program)
+            } else {
+                crate::c99::range::unsigned_bounds(f, program)
+            }
+            .unwrap_or_default();
+            if bucket.len() >= 8 {
+                bucket.remove(0);
+            }
+            bucket.push(((f.clone(), isolated), computed.clone()));
+            computed
+        })
+        .collect();
+    let walks: Vec<_> = program
+        .functions
+        .iter()
+        .zip(&bounds)
+        .map(|(f, bounds)| induction::walks(f, &bounds.results, is_non_recursive(&f.name)))
+        .collect();
     let objects = program
         .objects
         .iter()
         .map(|o| (o.name.as_str(), o))
         .collect();
+    let check_function = |f: &Function,
+                          parameters: &[Fact],
+                          bounds: &crate::c99::range::UnsignedBounds,
+                          walks: &[induction::Walk],
+                          safe: &BTreeSet<String>,
+                          returns: &BTreeMap<String, Fact>|
+     -> Option<BTreeSet<usize>> {
+        let mut analysis = Analysis::for_writes(f, parameters, bounds, &objects, Some(returns));
+        let mut cursors = BTreeMap::new();
+        let mut reads = BTreeSet::new();
+        for (at, instruction) in f.instructions.iter().enumerate() {
+            let unsafe_call =
+                matches!(instruction, Inst::Call { function, .. } if !safe.contains(function));
+            if unsafe_call || !write_bounded(&analysis, instruction, &objects, rom_ram) {
+                return None;
+            }
+            // Query at the read, before its result can redefine the address.
+            // A failed read proof does not invalidate a bounded write proof.
+            if let Inst::Load {
+                address,
+                dst,
+                volatile: false,
+            } = instruction
+            {
+                if within_object(
+                    &analysis,
+                    *address,
+                    f.values[*dst].size.into(),
+                    false,
+                    &objects,
+                ) {
+                    reads.insert(at);
+                }
+            }
+            analysis.step_with_calls(at, instruction, safe);
+            if !walks.is_empty() {
+                induction::apply(&mut analysis, at, walks, &mut cursors);
+            }
+        }
+        Some(reads)
+    };
     let mut safe: BTreeSet<_> = program.functions.iter().map(|f| f.name.clone()).collect();
     loop {
-        let facts = parameter_facts_given_calls(program, &safe);
+        let (facts, call_tuples, returns) =
+            parameter_facts_given_calls(program, &safe, &bounds, &walks, rom_ram);
         let mut next = BTreeSet::new();
-        for (f, parameters) in program.functions.iter().zip(&facts) {
+        let mut loads = BTreeMap::new();
+        for ((((f, parameters), tuples), bounds), walks) in program
+            .functions
+            .iter()
+            .zip(&facts)
+            .zip(&call_tuples)
+            .zip(&bounds)
+            .zip(&walks)
+        {
             if !safe.contains(&f.name) {
                 continue;
             }
-            let mut analysis = Analysis::new(f, parameters);
-            let mut bounded = true;
-            for (at, instruction) in f.instructions.iter().enumerate() {
-                let unsafe_call =
-                    matches!(instruction, Inst::Call { function, .. } if !safe.contains(function));
-                if unsafe_call || !write_bounded(&analysis, instruction, &objects) {
-                    bounded = false;
-                    break;
-                }
-                analysis.step_with_calls(at, instruction, &safe);
-            }
-            if bounded {
+            let verified =
+                check_function(f, parameters, bounds, walks, &safe, &returns).or_else(|| {
+                    if !private(program, f) || tuples.is_empty() || tuples.len() > 32 {
+                        return None;
+                    }
+                    let mut iter = tuples.iter();
+                    let mut common =
+                        check_function(f, iter.next()?, bounds, walks, &safe, &returns)?;
+                    for tuple in iter {
+                        let reads = check_function(f, tuple, bounds, walks, &safe, &returns)?;
+                        common.retain(|at| reads.contains(at));
+                    }
+                    Some(common)
+                });
+            if let Some(reads) = verified {
                 next.insert(f.name.clone());
+                loads.insert(f.name.clone(), reads);
             }
         }
         if next == safe {
-            return (facts, safe);
+            return Proof {
+                parameters: facts,
+                bounded: safe,
+                loads,
+            };
         }
         safe = next;
     }
@@ -1100,15 +1632,20 @@ fn write_proof(program: &Program) -> (Vec<Vec<Fact>>, BTreeSet<String>) {
 struct Proof {
     parameters: Vec<Vec<Fact>>,
     bounded: BTreeSet<String>,
+    loads: BTreeMap<String, BTreeSet<usize>>,
 }
 
-fn prove(program: &Program) -> Proof {
-    let (mut facts, safe) = write_proof(program);
+fn prove(
+    program: &Program,
+    rom_ram: Option<&[std::ops::Range<u16>]>,
+    bounds_cache: &mut BTreeMap<String, BoundsBucket>,
+) -> Proof {
+    let mut proof = write_proof(program, rom_ram, bounds_cache);
     // Copy recognition uses a simple block walk. For a function containing any
     // unsafe write/call, discard imported facts altogether rather than letting
     // an initial formal value leak across a later unknown-memory mutation.
-    for (function, parameters) in program.functions.iter().zip(&mut facts) {
-        if !safe.contains(&function.name) {
+    for (function, parameters) in program.functions.iter().zip(&mut proof.parameters) {
+        if !proof.bounded.contains(&function.name) {
             *parameters = function
                 .params
                 .iter()
@@ -1116,10 +1653,7 @@ fn prove(program: &Program) -> Proof {
                 .collect();
         }
     }
-    Proof {
-        parameters: facts,
-        bounded: safe,
-    }
+    proof
 }
 
 /// ABI, frame and switch trials revisit the same IR. Global load reuse, CSE
@@ -1129,29 +1663,86 @@ fn prove(program: &Program) -> Proof {
 /// (before and after copy coalescing), scoped to one compilation.
 #[derive(Default)]
 pub(super) struct ProofCache {
-    entries: std::collections::VecDeque<(Program, Proof)>,
+    entries: std::collections::VecDeque<((Program, Option<Vec<std::ops::Range<u16>>>), Proof)>,
+    object_sizes: Vec<(String, usize)>,
+    bounds_cache: BTreeMap<String, BoundsBucket>,
 }
 
 impl ProofCache {
     // One baseline plus three attempts each for globals and CSE.
     const LIMIT: usize = 2 * (1 + 3 + 3);
 
-    fn get(&mut self, program: &Program) -> &Proof {
-        if let Some(i) = self.entries.iter().position(|(key, _)| key == program) {
+    fn get_with_rom(
+        &mut self,
+        program: &Program,
+        rom_ram: Option<&[std::ops::Range<u16>]>,
+    ) -> &Proof {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|((p, r), _)| p == program && r.as_deref() == rom_ram)
+        {
             return &self.entries[i].1;
+        }
+        let sizes: Vec<(String, usize)> = program
+            .objects
+            .iter()
+            .map(|o| (o.name.clone(), o.data.len()))
+            .collect();
+        if self.object_sizes != sizes {
+            self.object_sizes = sizes;
+            self.bounds_cache.clear();
         }
         if self.entries.len() == Self::LIMIT {
             self.entries.pop_front();
         }
-        self.entries.push_back((program.clone(), prove(program)));
+        let proof = prove(program, rom_ram, &mut self.bounds_cache);
+        self.entries.push_back((
+            (
+                program.clone(),
+                rom_ram.map(<[std::ops::Range<u16>]>::to_vec),
+            ),
+            proof,
+        ));
         &self.entries.back().unwrap().1
+    }
+
+    fn get(&mut self, program: &Program) -> &Proof {
+        self.get_with_rom(program, None)
     }
 
     /// Direct and transitive writes must stay inside declared mutable
     /// objects. Numeric and private-frame aliases, unknown pointer writes
     /// and wrapping readonly addresses fail closed, even across calls.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn bounded_writes(&mut self, program: &Program) -> BTreeSet<String> {
         self.get(program).bounded.clone()
+    }
+
+    pub(super) fn bounded_writes_with_rom(
+        &mut self,
+        program: &Program,
+        rom_ram: Option<&[std::ops::Range<u16>]>,
+    ) -> BTreeSet<String> {
+        self.get_with_rom(program, rom_ram).bounded.clone()
+    }
+
+    /// Instruction positions of nonvolatile reads disjoint from callee
+    /// storage, computed with the same converged facts as bounded writes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn bounded_loads(
+        &mut self,
+        program: &Program,
+    ) -> &BTreeMap<String, BTreeSet<usize>> {
+        &self.get(program).loads
+    }
+
+    pub(super) fn bounded_loads_with_rom(
+        &mut self,
+        program: &Program,
+        rom_ram: Option<&[std::ops::Range<u16>]>,
+    ) -> &BTreeMap<String, BTreeSet<usize>> {
+        &self.get_with_rom(program, rom_ram).loads
     }
 }
 
@@ -1478,6 +2069,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_a_guard_on_the_actual_word_index_can_bound_an_access() {
+        for (body, expected) in [
+            ("if (i < 512u) out[i] = 1u;", true),
+            ("if (i <= 512u) out[i] = 1u;", false),
+            ("if (i < 512u) out[i+1u] = 1u;", false),
+            ("if (i < 512u) ++i; out[i] = 1u;", false),
+            ("if (i >= 512u) return; out[i] = 1u;", true),
+            ("/*@ assume(i < 512u); @*/ out[i] = 1u;", true),
+            ("/*@ assume(i < 513u); @*/ out[i] = 1u;", false),
+            ("/*@ assume(i < 512u); @*/ out[i+1u] = 1u;", false),
+            ("/*@ assume(i < 512u); @*/ ++i; out[i] = 1u;", false),
+            ("if (i) { /*@ assume(i < 512u); @*/ } out[i] = 1u;", true),
+            ("if (!i) { /*@ assume(i < 512u); @*/ } out[i] = 1u;", false),
+        ] {
+            let src =
+                format!("#include <stdint.h>\nuint8_t out[512]; void entry(uint16_t i) {{{body}}}");
+            let p = crate::c99::compile(&src, &[], &["entry".into()], true).unwrap();
+            assert_eq!(
+                ProofCache::default().bounded_writes(&p).contains("entry"),
+                expected,
+                "{body}"
+            );
         }
     }
 

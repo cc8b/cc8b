@@ -488,6 +488,11 @@ impl Cpu {
     /// index-half registers and DD/FD-CB extensions intentionally fail closed.
     fn indexed(&mut self, prefix: u8) -> Result<(), String> {
         let op = self.fetch()?;
+        if prefix == 0xdd && op == 0xe1 {
+            self.ix = self.pop()?;
+            self.cycles += 14;
+            return Ok(());
+        }
         if matches!(op, 0x21 | 0x2a) {
             let word = self.fetch_word()?;
             let value = if op == 0x2a {
@@ -813,6 +818,11 @@ impl Cpu {
                 self.push(self.pc)?;
                 self.pc = at;
                 self.cycles += 17;
+            }
+            op if op & 0xc7 == 0xc7 => {
+                self.push(self.pc)?;
+                self.pc = u16::from(op & 0x38);
+                self.cycles += 11;
             }
             0xe9 => {
                 self.pc = self.hl();

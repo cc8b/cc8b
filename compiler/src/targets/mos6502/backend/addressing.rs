@@ -528,6 +528,45 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
+    fn private_indices_require_complete_caller_coverage_and_a_current_parameter() {
+        let compile = |setup: &str, call: &str| {
+            let source = format!(
+                "#include <stdint.h>\nuint8_t table[8];\n\
+                 uint8_t lookup(uint8_t i, uint8_t *p) {{ {setup} return table[i]; }}\n\
+                 uint8_t forward(uint8_t x, uint8_t *p) {{ return lookup(x,p); }}\n\
+                 uint8_t entry(uint8_t n, uint8_t *p) {{\n\
+                     if (n == 42u) return lookup(7u,p);\n\
+                     return forward({call},p);\n\
+                 }}"
+            );
+            // Preserve the two call edges, independent of inline thresholds.
+            crate::c99::compile(&source, &[], &["entry".into()], false).unwrap()
+        };
+        let selected = |p: &Program| {
+            let id = p.functions.iter().position(|f| f.name == "lookup").unwrap();
+            frames(p).unwrap()[id]
+                .known
+                .iter()
+                .any(|v| matches!(v, Some(Known::Indexed(name, ..)) if name == "__eb_obj_table"))
+        };
+        let mut bounded = compile("", "3u");
+        assert!(selected(&bounded));
+        bounded.roots.push("lookup".into());
+        assert!(!selected(&bounded));
+        let mut escaped = compile("", "3u");
+        escaped.objects[0].relocations.push(Relocation {
+            offset: 0,
+            symbol: "lookup".into(),
+            addend: 0,
+        });
+        assert!(!selected(&escaped));
+        assert!(!selected(&compile("", "n")));
+        assert!(!selected(&compile("", "8u")));
+        assert!(!selected(&compile("*p = 12u;", "3u")));
+        assert!(!selected(&compile("i = *p;", "3u")));
+    }
+
+    #[test]
     fn guarded_and_loop_scaled_indices_use_converged_point_bounds() {
         assert_eq!(
             indexed(

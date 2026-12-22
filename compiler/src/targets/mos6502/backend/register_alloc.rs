@@ -6,7 +6,7 @@
 //! other selected ranges prevent interference. At a block boundary memory is
 //! still canonical; only a complete range ending in a definite overwrite or
 //! return can omit its original store. Unknown addressing always stops a range.
-use super::register_liveness::Analysis;
+use super::register_liveness::{Analysis, LineEffects};
 use super::{global_symbol, local_symbol, scratch_byte, Frame, Function, Program};
 use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +90,23 @@ impl Facts {
                 })
                 .collect(),
         }
+    }
+
+    /// Direct operands have an exact physical home. An absolute indexed
+    /// access is isolated only if *every* unsigned index stays inside one
+    /// allocated global. Indirect stores require separate emitter evidence.
+    pub(super) fn access(&self, effect: &LineEffects) -> Option<Location> {
+        if effect.global_write {
+            return Some(Location::Other);
+        }
+        let writes = memory_writes(effect.opcode);
+        let arg = &effect.operand;
+        if let Some(base) = arg.strip_suffix(",x").or_else(|| arg.strip_suffix(",y")) {
+            return (self.location(base, writes) == Some(Location::Other)
+                && self.location(&format!("{base}+255"), writes) == Some(Location::Other))
+            .then_some(Location::Other);
+        }
+        self.location(arg, writes)
     }
 
     pub(super) fn location(&self, operand: &str, writes: bool) -> Option<Location> {
@@ -190,7 +207,7 @@ fn candidates(
     let locations: Vec<_> = analysis
         .effects
         .iter()
-        .map(|effect| facts.location(&effect.operand, memory_writes(effect.opcode)))
+        .map(|effect| facts.access(effect))
         .collect();
     let a_flags = accumulator_flags(analysis);
     let mut result = Vec::new();
@@ -259,7 +276,6 @@ fn candidates(
                 }
                 if !matches!(next.memory, MemoryEffect::None | MemoryEffect::Stack { .. })
                     && location.is_none()
-                    && !next.global_write
                 {
                     // Numeric, indexed, indirect, malformed and out-of-object
                     // memory could observe or change a deferred frame byte.

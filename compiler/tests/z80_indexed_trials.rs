@@ -135,6 +135,39 @@ fn two_distant_fields_match_a_handwritten_index_kernel() {
 }
 
 #[test]
+fn field_offsets_use_constants_formed_inside_the_block() {
+    for zero in ["xor a", "sub a", "ld a,255\ninc a", "ld a,1\ndec a"] {
+        let source = format!(
+            "entry:\n{zero}\nld (OUTPUT+2),a\nld d,a\n\
+             ld hl,(base)\nld e,47\nadd hl,de\nld a,(hl)\nld (OUTPUT),a\n\
+             ld hl,(base)\nld e,99\nadd hl,de\nld a,(hl)\nld (OUTPUT+1),a\nret\n"
+        );
+        let (plain, _, measured, text) = check(&source, None);
+        assert!(measured < plain, "{zero}\n{text}");
+        assert!(
+            text.contains("(ix+47)") && text.contains("(ix+99)"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn saved_pair_covers_the_first_access_before_a_reload() {
+    let init = "ld hl,(OUTPUT+16)\nld h,145\nld (base),hl\n";
+    let source = format!(
+        "{init}{}ret\n",
+        distant(0).strip_prefix("ld hl,(base)\n").unwrap()
+    );
+    let (before, _, after, code) = check(&source, None);
+    assert!(after < before, "{code}");
+    assert!(
+        code.contains("(ix+47)") && code.contains("(ix+99)"),
+        "{code}"
+    );
+    assert!(code.find("ld (base),hl").unwrap() < code.find("ld ix,(base)").unwrap());
+}
+
+#[test]
 fn sequential_walk_is_rejected_even_beside_a_profitable_window() {
     let sequential = "ld hl,(base)\nld a,(hl)\nld (OUTPUT),a\ninc hl\nld a,(hl)\nld (OUTPUT+1),a\n";
     let (_, legacy, trials, text) = check(&format!("entry:\n{sequential}ret\n"), None);
@@ -168,6 +201,17 @@ fn capture_slots_redefined_by_either_byte_use_their_current_pointer() {
 }
 
 #[test]
+fn existing_cross_block_uses_keep_ix() {
+    let crossing = format!(
+        "entry:\nld ix,37120\nld a,(CHOICE)\nor a\njr z,keep\n{}keep:\nld a,(ix+55)\nld (OUTPUT+2),a\nret\n",
+        distant(0)
+    );
+    let (plain, _, trials, text) = check(&crossing, None);
+    assert_eq!(trials, plain, "{text}");
+    assert_eq!(text.matches("ld ix,").count(), 1, "{text}");
+}
+
+#[test]
 fn existing_index_windows_and_relative_branch_boundaries_are_preserved() {
     for filler in [95, 100, 103] {
         let source = format!(
@@ -181,4 +225,51 @@ fn existing_index_windows_and_relative_branch_boundaries_are_preserved() {
         "entry:\nld ix,(base)\nld a,(ix+47)\nld (OUTPUT),a\nld a,(ix+99)\nld (OUTPUT+1),a\nret\n";
     let (_, legacy, trials, _) = check(source, None);
     assert_eq!(trials, legacy);
+}
+
+fn field(offset: usize, output: usize) -> String {
+    format!("ld hl,(base)\nld de,{offset}\nadd hl,de\nld a,(hl)\nld (OUTPUT+{output}),a\n")
+}
+
+#[test]
+fn single_fields_in_a_diamond_can_share_one_capture() {
+    let source = format!(
+        "entry:\n{}ld a,(CHOICE)\nor a\njr z,right\n{}jr done\nright:\n{}done:\n{}ret\n",
+        field(47, 0),
+        field(66, 1),
+        field(77, 1),
+        field(99, 2),
+    );
+    let hand = "entry:\nld ix,(base)\nld a,(ix+47)\nld (OUTPUT),a\n\
+                ld a,(CHOICE)\nor a\njr z,right\nld a,(ix+66)\nld (OUTPUT+1),a\njr done\n\
+                right:\nld a,(ix+77)\nld (OUTPUT+1),a\ndone:\nld a,(ix+99)\nld (OUTPUT+2),a\nret\n";
+    let (_, legacy, trials, text) = check(&source, Some(hand));
+    assert!(trials < legacy, "{text}");
+    assert_eq!(text.matches("ld ix,").count(), 1, "{text}");
+    assert_eq!(trials, assemble(hand).1, "{text}");
+}
+
+#[test]
+fn backedges_and_taken_only_clobbers_must_revalidate_the_pointer() {
+    for change in [
+        "ld a,64\nld (base),a\n",
+        "ld a,146\nld (base+1),a\n",
+        "ld hl,0x9240\nld (base),hl\n",
+        "ld hl,4097\nld (hl),146\n",
+        "call change\n",
+    ] {
+        let source = format!(
+            "entry:\n{}ld a,(CHOICE)\nor a\njr z,next\n{change}next:\n{}ret\n\
+             change:\nld hl,0x9240\nld (base),hl\nret\n",
+            distant(0),
+            distant(2)
+        );
+        check(&source, None);
+    }
+    let source = format!(
+        "entry:\n{}ld b,2\nagain:\n{}ld a,146\nld (base+1),a\ndjnz again\nret\n",
+        distant(0),
+        distant(2)
+    );
+    check(&source, None);
 }

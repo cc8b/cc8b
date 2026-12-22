@@ -37,14 +37,7 @@ fn overwrite(line: &Line) -> Option<&str> {
 pub(super) fn apply(lines: &[Line], options: &MachineOptions) -> Vec<Line> {
     // Every explicitly addressed label (including a switch destination)
     // must keep its own path, even when it has no ordinary branch to it.
-    let incoming: BTreeSet<_> = lines
-        .iter()
-        .flat_map(|l| match l {
-            Line::Op(_, args) | Line::IndirectJump(args) => args.as_slice(),
-            _ => &[],
-        })
-        .map(String::as_str)
-        .collect();
+    let incoming = block_references(lines);
     let mut output = lines.to_vec();
     for (at, line) in lines.iter().enumerate() {
         let Line::Op(op, args) = line else { continue };

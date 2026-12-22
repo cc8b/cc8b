@@ -27,48 +27,6 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
-fn writes_memory(opcode: Option<Opcode>) -> bool {
-    matches!(
-        opcode,
-        Some(
-            Opcode::Sta
-                | Opcode::Stx
-                | Opcode::Sty
-                | Opcode::Inc
-                | Opcode::Dec
-                | Opcode::Asl
-                | Opcode::Lsr
-                | Opcode::Rol
-                | Opcode::Ror
-        )
-    )
-}
-
-/// An indexed absolute access cannot reach a private frame when its complete
-/// unsigned index domain lies inside an allocated global. Pointer accesses
-/// require the emitter's separate full-width global-store proof instead.
-fn disjoint(effect: &LineEffects, facts: &Facts) -> bool {
-    if effect.global_write {
-        return true;
-    }
-    let writes = writes_memory(effect.opcode);
-    if facts.location(&effect.operand, writes).is_some() {
-        return true;
-    }
-    let Some(base) = effect
-        .operand
-        .strip_suffix(",x")
-        .or_else(|| effect.operand.strip_suffix(",y"))
-    else {
-        return false;
-    };
-    matches!(facts.location(base, writes), Some(Location::Other))
-        && matches!(
-            facts.location(&format!("{base}+255"), writes),
-            Some(Location::Other)
-        )
-}
-
 fn observer(effect: &LineEffects, facts: &Facts) -> bool {
     if effect.known && effect.isolated_call {
         return false;
@@ -79,7 +37,7 @@ fn observer(effect: &LineEffects, facts: &Facts) -> bool {
         || !matches!(
             effect.memory,
             MemoryEffect::None | MemoryEffect::Stack { .. }
-        ) && !disjoint(effect, facts)
+        ) && facts.access(effect).is_none()
 }
 
 /// Keep the simple, conservative straight-line flag proof at defining stores.
@@ -265,11 +223,7 @@ pub(super) fn optimize(
         return output;
     }
     let facts = Facts::new(program, function, frame);
-    let locations: Vec<_> = analysis
-        .effects
-        .iter()
-        .map(|e| facts.location(&e.operand, writes_memory(e.opcode)))
-        .collect();
+    let locations: Vec<_> = analysis.effects.iter().map(|e| facts.access(e)).collect();
     let observers: Vec<_> = analysis
         .effects
         .iter()

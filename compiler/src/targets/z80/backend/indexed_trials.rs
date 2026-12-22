@@ -128,6 +128,24 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         current = selected;
         current_cost = cost;
     }
+    // A single field in each arm of a branch may be cheap if the IX load
+    // is shared. Try the accepted windows and an independent dense selection.
+    // Never mix new window choices into an already shared live range.
+    let dense = super::select(lines, slots, options, 1);
+    for shared in [
+        flow::share(&current, slots, options),
+        flow::share(&dense, slots, options),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some((cleaned, cost)) = clean(&shared, slots, options) {
+            if better(cost, current_cost) {
+                current = cleaned;
+                current_cost = cost;
+            }
+        }
+    }
     current
 }
 

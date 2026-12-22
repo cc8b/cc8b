@@ -11,6 +11,8 @@
 //! cannot change the private snapshots whose equalities we track. Explicit
 //! writes to private storage invalidate overlapping aliases, including bytes.
 use super::*;
+#[path = "indexed_flow.rs"]
+mod flow;
 #[path = "indexed_trials.rs"]
 mod trials;
 
@@ -261,14 +263,6 @@ impl State {
         }
     }
 
-    fn forget_registers(&mut self, writes: u8) {
-        for register in 0..7 {
-            if writes & (1 << register) != 0 {
-                self.set_byte(register, None);
-            }
-        }
-    }
-
     fn private_write(&mut self, start: usize, width: usize, value: Option<Known>) {
         self.memory
             .retain(|&at, _| at + 2 <= start || start + width <= at);
@@ -341,6 +335,7 @@ impl State {
                 let value = if let Some(expression) = memory(src) {
                     slots
                         .address(expression, 2)
+                        .filter(|&cell| !slots.pinned(cell, 2))
                         .map(|cell| self.private_read(cell, src, at))
                 } else {
                     number(src).map(Known::Constant)
@@ -358,7 +353,15 @@ impl State {
             if let Some(expression) = memory(dst) {
                 let width = if pair_id(src).is_some() { 2 } else { 1 };
                 if let Some(cell) = slots.address(expression, width) {
-                    self.private_write(cell, width, self.pair(src));
+                    let value = self.pair(src);
+                    self.private_write(cell, width, value);
+                    // A saved register pair is also a base for accesses made
+                    // directly through that pair before the first reload. IX
+                    // can take its snapshot immediately after the store.
+                    if width == 2 && value.is_none() && !slots.pinned(cell, width) {
+                        let base = self.private_read(cell, dst, at + 1);
+                        self.set_pair(src, Some(base));
+                    }
                 } else if let Some(Known::Constant(cell)) = self.pair(expression) {
                     self.numeric_write(cell, width, self.pair(src));
                 } else if let Some(cell) = number(expression) {
@@ -422,7 +425,16 @@ impl State {
             self.set_pair("hl", de);
             return;
         }
-        self.forget_registers(writes);
+        // Use the same byte transfer inside a block as on incoming edges.
+        // In particular, a zero produced in A can become the high byte of
+        // several field displacements. Update only written registers so an
+        // unrelated byte operation cannot destroy a tracked pointer pair.
+        let constants = constant_step(line, self.bytes, writes);
+        for (register, value) in constants.into_iter().enumerate() {
+            if writes & (1 << register) != 0 {
+                self.set_byte(register, value);
+            }
+        }
     }
 }
 
@@ -447,12 +459,13 @@ fn block(
     options: &MachineOptions,
     labels: &BTreeSet<&str>,
     constants: Constants,
+    min_accesses: usize,
 ) -> Vec<Line> {
     let state = analyze_block(lines, slots, options, labels, constants);
     let Some(base) = state
         .bases
         .iter()
-        .filter(|base| base.accesses.len() >= 3)
+        .filter(|base| base.accesses.len() >= min_accesses)
         .max_by_key(|base| base.accesses.len())
     else {
         return lines.to_vec();
@@ -514,6 +527,15 @@ pub(super) fn apply_trials(
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
+    select(lines, slots, options, 3)
+}
+
+fn select(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+    min_accesses: usize,
+) -> Vec<Line> {
     if !slots.retain_private || has_indexed(lines) {
         return lines.to_vec();
     }
@@ -535,6 +557,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
                 options,
                 &labels,
                 constants.get(start).copied().unwrap_or([None; 7]),
+                min_accesses,
             ));
             output.push(line.clone());
             start = at + 1;
@@ -546,6 +569,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         options,
         &labels,
         constants.get(start).copied().unwrap_or([None; 7]),
+        min_accesses,
     ));
     output
 }

@@ -1,11 +1,11 @@
-//! Retain exact accumulator values across the selected instruction CFG.
+//! Retain exact register values across the selected instruction CFG.
 //!
-//! Facts are relations between the current A and physical storage bytes, not
+//! Facts are relations between live registers and physical storage bytes, not
 //! static definition IDs: a loop can execute one definition many times. Joins
 //! intersect those relations, including when different branches put different
 //! values in both A and the same local. Only bounded private storage and byte
 //! immediates can supply removable loads. Observable accesses remain in place.
-use super::register_alloc::{Facts, Location};
+use super::register_alloc::{memory_writes, Facts, Location};
 use super::register_liveness::{Analysis, LineEffects};
 use super::{Address, Frame, Function, Inst, Program};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
@@ -123,7 +123,7 @@ enum Source {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Values {
-    /// Each listed byte currently equals A; their actual values may differ
+    /// Each listed byte currently equals the register; their actual values may differ
     /// between incoming paths. No relation is assumed for unlisted bytes.
     equal: BTreeSet<usize>,
     constant: Option<u8>,
@@ -137,6 +137,21 @@ impl Values {
         }
     }
 
+    fn load(&mut self, source: Source) {
+        if self.contains(source) {
+            return;
+        }
+        self.equal.clear();
+        self.constant = None;
+        match source {
+            Source::Byte(byte) => {
+                self.equal.insert(byte);
+            }
+            Source::Constant(value) => self.constant = Some(value),
+            Source::Other => (),
+        }
+    }
+
     fn contains(&self, source: Source) -> bool {
         match source {
             Source::Byte(byte) => self.equal.contains(&byte),
@@ -146,30 +161,9 @@ impl Values {
     }
 }
 
-fn memory_writes(opcode: Option<Opcode>) -> bool {
-    matches!(
-        opcode,
-        Some(
-            Opcode::Sta
-                | Opcode::Stx
-                | Opcode::Sty
-                | Opcode::Inc
-                | Opcode::Dec
-                | Opcode::Asl
-                | Opcode::Lsr
-                | Opcode::Rol
-                | Opcode::Ror
-        )
-    )
-}
-
 fn source(effect: &LineEffects, eligible: &BTreeSet<usize>, facts: &Facts) -> Source {
-    if let Some(value) = effect.operand.strip_prefix('#') {
-        let value = value.strip_prefix('$').map_or_else(
-            || value.parse::<u8>().ok(),
-            |hex| u8::from_str_radix(hex, 16).ok(),
-        );
-        return value.map_or(Source::Other, Source::Constant);
+    if let Some(value) = super::register_constants::immediate(&effect.operand) {
+        return Source::Constant(value);
     }
     match facts.location(&effect.operand, memory_writes(effect.opcode)) {
         Some(Location::Frame(byte)) if eligible.contains(&byte) => Source::Byte(byte),
@@ -177,78 +171,111 @@ fn source(effect: &LineEffects, eligible: &BTreeSet<usize>, facts: &Facts) -> So
     }
 }
 
-fn transfer_values(
-    incoming: &Values,
-    effect: &LineEffects,
-    source: Source,
-    bounded_memory: bool,
-) -> Values {
-    if !effect.known
-        || matches!(effect.flow, Flow::Call | Flow::Return)
-        || effect.flow == Flow::Jump && effect.operand.starts_with('(')
-        || effect.barrier && effect.opcode.is_some() && effect.flow == Flow::Next
-    {
-        return Values::default();
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Registers {
+    a: Values,
+    x: Values,
+    y: Values,
+}
+
+impl Registers {
+    fn meet(&self, other: &Self) -> Self {
+        Self {
+            a: self.a.meet(&other.a),
+            x: self.x.meet(&other.x),
+            y: self.y.meet(&other.y),
+        }
     }
-    let mut out = incoming.clone();
-    match effect.opcode {
-        Some(Opcode::Lda) => {
-            let same = incoming.contains(source);
-            if !same {
-                out.equal.clear();
-            }
-            match source {
-                Source::Byte(byte) => {
-                    out.equal.insert(byte);
-                    if !same {
-                        out.constant = None;
-                    }
-                }
-                Source::Constant(value) => out.constant = Some(value),
-                Source::Other => out.constant = None,
-            }
+
+    /// A register transfer has exactly the N/Z effects of the replaced load.
+    /// Only ordinary frame reads are eligible. Constant selection runs later.
+    fn replacement(&self, op: Option<Opcode>, source: Source) -> Option<Opcode> {
+        use Opcode::*;
+        if !matches!(source, Source::Byte(_)) {
+            return None;
         }
-        Some(Opcode::Sta) => {
-            if let Source::Byte(byte) = source {
-                out.equal.insert(byte);
-            } else if !bounded_memory {
-                out.equal.clear();
-            }
+        match op? {
+            Lda if self.x.contains(source) => Some(Txa),
+            Lda if self.y.contains(source) => Some(Tya),
+            Ldx if self.a.contains(source) => Some(Tax),
+            Ldy if self.a.contains(source) => Some(Tay),
+            _ => None,
         }
-        _ => {
-            if !matches!(
-                effect.memory,
-                MemoryEffect::None | MemoryEffect::Stack { .. }
-            ) {
+    }
+
+    fn transfer(&self, effect: &LineEffects, source: Source, bounded_memory: bool) -> Self {
+        use Opcode::*;
+        if !effect.known
+            || matches!(effect.flow, Flow::Call | Flow::Return)
+            || effect.flow == Flow::Jump && effect.operand.starts_with('(')
+            || effect.barrier && effect.opcode.is_some() && effect.flow == Flow::Next
+        {
+            return Self::default();
+        }
+        let mut out = self.clone();
+        if !matches!(
+            effect.memory,
+            MemoryEffect::None | MemoryEffect::Stack { .. }
+        ) {
+            // A store through one alias kills every register's relation to
+            // that byte. Only its source register gains a fresh relation.
+            for value in [&mut out.a, &mut out.x, &mut out.y] {
                 if !bounded_memory {
-                    out.equal.clear();
+                    value.equal.clear();
                 } else if memory_writes(effect.opcode) {
                     if let Source::Byte(byte) = source {
-                        out.equal.remove(&byte);
+                        value.equal.remove(&byte);
                     }
                 }
             }
-            if effect.writes.contains(State::A) {
-                let rhs = match source {
-                    Source::Constant(value) => Some(value),
-                    Source::Byte(_) if incoming.contains(source) => incoming.constant,
-                    _ => None,
-                };
-                out.constant =
-                    incoming
-                        .constant
-                        .zip(rhs)
-                        .and_then(|(left, right)| match effect.opcode {
-                            Some(Opcode::And) => Some(left & right),
-                            Some(Opcode::Ora) => Some(left | right),
-                            Some(Opcode::Eor) => Some(left ^ right),
-                            _ => None,
-                        });
-                out.equal.clear();
+        }
+        match effect.opcode {
+            Some(Lda) => out.a.load(source),
+            Some(Ldx) => out.x.load(source),
+            Some(Ldy) => out.y.load(source),
+            Some(Sta | Stx | Sty) => {
+                if let Source::Byte(byte) = source {
+                    let register = match effect.opcode {
+                        Some(Sta) => &mut out.a,
+                        Some(Stx) => &mut out.x,
+                        _ => &mut out.y,
+                    };
+                    register.equal.insert(byte);
+                }
+            }
+            Some(Tax) => out.x = self.a.clone(),
+            Some(Tay) => out.y = self.a.clone(),
+            Some(Txa) => out.a = self.x.clone(),
+            Some(Tya) => out.a = self.y.clone(),
+            _ => {
+                if effect.writes.contains(State::X) {
+                    out.x = Values::default();
+                }
+                if effect.writes.contains(State::Y) {
+                    out.y = Values::default();
+                }
+                if effect.writes.contains(State::A) {
+                    let rhs = match source {
+                        Source::Constant(value) => Some(value),
+                        Source::Byte(_) if self.a.contains(source) => self.a.constant,
+                        _ => None,
+                    };
+                    out.a.constant =
+                        self.a
+                            .constant
+                            .zip(rhs)
+                            .and_then(|(left, right)| match effect.opcode {
+                                Some(And) => Some(left & right),
+                                Some(Ora) => Some(left | right),
+                                Some(Eor) => Some(left ^ right),
+                                _ => None,
+                            });
+                    out.a.equal.clear();
+                }
             }
         }
+        out
     }
-    out
 }
 
 fn transfer_flags(incoming: bool, effect: &LineEffects, omitted: bool) -> bool {
@@ -347,7 +374,7 @@ fn dead_stores(
         for &next in &analysis.successors[at] {
             predecessors.get_mut(next)?.push(at);
         }
-        if removed_loads[at] {
+        if removed_loads[at] || analysis.effects[at].isolated_call {
             continue;
         }
         let effect = &analysis.effects[at];
@@ -355,8 +382,9 @@ fn dead_stores(
             effect.memory,
             MemoryEffect::None | MemoryEffect::Stack { .. }
         );
-        let address =
-            effect.operand.starts_with('#') && !matches!(sources[at], Source::Constant(_));
+        let address = effect.operand.starts_with('#')
+            && !matches!(sources[at], Source::Constant(_))
+            && !bounded[at];
         if !effect.known
             || effect.flow == Flow::Call
             || effect.flow == Flow::Jump && effect.operand.starts_with('(')
@@ -455,10 +483,21 @@ fn address_info(
         .effects
         .iter()
         .map(|effect| {
-            effect.global_write
-                || facts
-                    .location(&effect.operand, memory_writes(effect.opcode))
-                    .is_some()
+            // Taking a known object's address cannot expose a private byte.
+            // Keep the barrier for unknown expressions and frame addresses.
+            if let Some(arg) = effect
+                .operand
+                .strip_prefix("#<")
+                .or_else(|| effect.operand.strip_prefix("#>"))
+            {
+                let arg = arg
+                    .strip_prefix('(')
+                    .and_then(|a| a.strip_suffix(')'))
+                    .unwrap_or(arg);
+                facts.location(arg, false) == Some(Location::Other)
+            } else {
+                facts.access(effect).is_some()
+            }
         })
         .collect();
     (sources, bounded)
@@ -484,9 +523,12 @@ fn retain(
         return unchanged();
     }
     let (sources, bounded) = address_info(eligible, analysis, facts);
-    let Some(values) = solve(analysis, Values::default(), Values::meet, |at, incoming| {
-        transfer_values(incoming, &analysis.effects[at], sources[at], bounded[at])
-    }) else {
+    let Some(values) = solve(
+        analysis,
+        Registers::default(),
+        Registers::meet,
+        |at, incoming| incoming.transfer(&analysis.effects[at], sources[at], bounded[at]),
+    ) else {
         return unchanged();
     };
     let mut remove: Vec<_> = analysis
@@ -494,11 +536,26 @@ fn retain(
         .iter()
         .enumerate()
         .map(|(at, effect)| {
-            effect.opcode == Some(Opcode::Lda)
-                && !effect.barrier
+            !effect.barrier
                 && values[at]
                     .as_ref()
-                    .is_some_and(|state| state.contains(sources[at]))
+                    .is_some_and(|state| match effect.opcode {
+                        Some(Opcode::Lda) => state.a.contains(sources[at]),
+                        // Restoring an index load can invalidate N/Z-equals-A.
+                        // Only omit it when neither flag has a consumer.
+                        Some(Opcode::Ldx | Opcode::Ldy)
+                            if matches!(sources[at], Source::Byte(_))
+                                && !analysis.live_out[at].intersects(StateSet::N | StateSet::Z) =>
+                        {
+                            let index = if effect.opcode == Some(Opcode::Ldx) {
+                                &state.x
+                            } else {
+                                &state.y
+                            };
+                            index.contains(sources[at])
+                        }
+                        _ => false,
+                    })
         })
         .collect();
 
@@ -520,6 +577,17 @@ fn retain(
             && flags[at] != Some(true)
         {
             remove[at] = false;
+        }
+    }
+    // Replaced loads no longer observe the frame. Include them in the same
+    // backwards pass as deleted loads so their spills can disappear too.
+    let mut transfers = vec![None; lines.len()];
+    for (at, effect) in analysis.effects.iter().enumerate() {
+        if !remove[at] && !effect.barrier {
+            transfers[at] = values[at]
+                .as_ref()
+                .and_then(|r| r.replacement(effect.opcode, sources[at]));
+            remove[at] = transfers[at].is_some();
         }
     }
     let stores = dead_stores(analysis, &sources, &bounded, eligible, &remove)
@@ -545,6 +613,11 @@ fn retain(
             output.stats.stores_removed += usize::from(stores[at]);
             output.stats.bytes_saved += cost.bytes as usize;
             output.stats.cycles_saved += cost.cycles.expect("fixed load/store timing") as usize;
+            if let Some(op) = transfers[at] {
+                output.lines.push(format!("    {}", op.mnemonic()));
+                output.stats.bytes_saved -= 1;
+                output.stats.cycles_saved -= 2;
+            }
         } else {
             output.lines.push(lines[at].clone());
         }
@@ -611,6 +684,45 @@ mod tests {
         let output = run(input);
         assert_eq!(output.stats.loads_removed, 1);
         assert!(!output.lines.iter().any(|line| line == "lda test__local1"));
+    }
+
+    #[test]
+    fn transfers_require_agreement_on_every_incoming_path_and_refresh_nz() {
+        for (store, transfer, change) in [("stx", "txa", "inx"), ("sty", "tya", "iny")] {
+            let body = format!(
+                "{store} test__local1\nbeq join\nlda #0\njoin:\nlda __eb_frames+1\nphp\nrts"
+            );
+            let out = run(&body);
+            assert!(out.lines.iter().any(|line| line.trim() == transfer));
+            assert_eq!(out.stats.stores_removed, 1);
+            for clobber in [
+                change,
+                "inc test__local1",
+                "sta __eb_frames+1",
+                "jsr unknown",
+                "sta ($40),y",
+            ] {
+                let changed = run(&body.replace("lda #0", clobber));
+                assert!(
+                    changed.lines.iter().any(|line| line == "lda __eb_frames+1"),
+                    "{clobber}"
+                );
+                assert_eq!(changed.stats.stores_removed, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn index_reloads_need_dead_flags_or_an_equivalent_transfer() {
+        for (load, transfer) in [("ldx", "tax"), ("ldy", "tay")] {
+            let body = format!("sta test__local1\ncmp #4\n{load} test__local1\nphp\nrts");
+            let out = run(&body);
+            assert!(out.lines.iter().any(|line| line.trim() == transfer));
+            assert_eq!(out.stats.stores_removed, 1);
+            let same = format!("{load} test__local1\nlda #2\n{load} test__local1\nphp\nrts");
+            assert_eq!(run(&same).stats.loads_removed, 0);
+            assert_eq!(run(&same.replace("php", "nop")).stats.loads_removed, 1);
+        }
     }
 
     #[test]
@@ -783,6 +895,66 @@ mod tests {
     }
 
     #[test]
+    fn a_private_spill_needs_no_home_across_an_isolated_call() {
+        let (program, frame) = fixture();
+        let lines: Vec<_> = ["sta test__local1", "jsr leaf", "rts"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
+        for isolated in [false, true] {
+            analysis.effects[1].isolated_call = isolated;
+            let out = optimize(
+                &lines,
+                &BTreeSet::from([1]),
+                &analysis,
+                &program,
+                &program.functions[0],
+                &frame,
+            );
+            assert_eq!(out.stats.stores_removed, usize::from(isolated));
+            assert!(out.lines.iter().any(|line| line == "jsr leaf"));
+        }
+    }
+
+    #[test]
+    fn only_allocated_objects_and_full_index_spans_exclude_frame_observers() {
+        let (mut program, frame) = fixture();
+        program.objects.push(super::super::Object {
+            name: "data".into(),
+            data: vec![0; 256],
+            read_only: false,
+            placement: Default::default(),
+            relocations: vec![],
+            alignment: 1,
+        });
+        for (access, safe) in [
+            ("lda __eb_obj_data,x", true),
+            ("sta __eb_obj_data,y", true),
+            ("lda __eb_obj_data+1,x", false),
+            ("lda #<(__eb_obj_data+255)", true),
+            ("ldx #>__eb_obj_unknown", false),
+            ("lda #<(__eb_frames+1)", false),
+        ] {
+            let lines: Vec<_> = ["sta test__local1", access, "rts"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
+            let out = optimize(
+                &lines,
+                &BTreeSet::from([1]),
+                &analysis,
+                &program,
+                &program.functions[0],
+                &frame,
+            );
+            assert_eq!(out.stats.stores_removed, usize::from(safe), "{access}");
+            assert!(out.lines.iter().any(|line| line == access));
+        }
+    }
+
+    #[test]
     fn only_proven_global_writes_preserve_local_relations_and_dead_stores() {
         let before = "lda test__arg0\nsta test__local1\n";
         let after = "\njoin:\nlda test__local1\nsta test__result\nrts";
@@ -821,7 +993,10 @@ mod tests {
             "jsr unknown",
             "lda #<test__local1",
         ] {
-            let input = format!("lda test__arg0\nsta test__local1\nbeq end\n{observer}\nend:\nrts");
+            // Force a real read even when an index load could otherwise
+            // use A directly. No register still holds the stored value.
+            let input =
+                format!("lda test__arg0\nsta test__local1\nbeq end\nlda #9\n{observer}\nend:\nrts");
             assert_eq!(run(&input).stats.stores_removed, 0, "{observer}");
         }
         let looped = "lda test__arg0\nsta test__local1\nloop:\ninc test__local1\ndex\nbne loop\nlda test__local1\nrts";

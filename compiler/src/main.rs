@@ -54,6 +54,7 @@ Options:
   --whole-program   Compile aggregates, globals and calls with the static native ABI
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
+  --no-zp-frames    Keep call frames in ordinary RAM (6502 --link only)
   -o, --output PATH  Write assembly to PATH ('-' writes to stdout)
   -h, --help        Show this help
   --version         Show compiler version
@@ -114,6 +115,7 @@ struct Options {
     aggregate_copy: bool,
     defines: Vec<(String, String)>,
     link: bool,
+    zp_frames: bool,
 }
 
 enum Action {
@@ -146,6 +148,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut aggregate_copy = true;
     let mut defines = Vec::new();
     let mut link = false;
+    let mut zp_frames = true;
     while let Some(arg) = args.next() {
         if positional_only {
             positional.push(arg);
@@ -198,6 +201,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--no-flag-reuse" => z80_passes.flag_reuse = false,
             "--no-aggregate-copy" => aggregate_copy = false,
             "--link" => link = true,
+            "--no-zp-frames" => zp_frames = false,
             "-D" => {
                 let define = args.next().ok_or("-D needs a macro name")?;
                 let (name, value) = define.split_once('=').unwrap_or((&define, "1"));
@@ -340,6 +344,9 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if link && !whole_program {
         return Err("--link requires --whole-program".into());
     }
+    if !zp_frames && (!link || target != Target::Mos6502) {
+        return Err("--no-zp-frames requires --target 6502 and --link".into());
+    }
     if whole_program && (checked_c || search_objective.is_some()) {
         return Err(
             "whole-program mode does not yet support checked C output or evolutionary selection"
@@ -411,6 +418,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         aggregate_copy,
         defines,
         link,
+        zp_frames,
     }))
 }
 
@@ -470,8 +478,15 @@ fn run(options: Options) -> Result<(), String> {
                         options.link,
                         options.optimize,
                     )?
-                } else if options.link {
-                    backend::emit_flat_with_profile(&program, passes, &profile)?
+                } else if options.link && options.zp_frames {
+                    let flat = backend::emit_flat_with_diagnostics(&program, passes, &profile)?;
+                    if let Some(spill) = flat.frame_spill {
+                        eprintln!(
+                            "cc8b: warning: 6502 ZERO PAGE OVERFLOW\n  Call frames need {} bytes. Only {} bytes remain after scratch, globals and alignment.\n  All call frames moved to ordinary RAM. Code size and execution time may increase.",
+                            spill.required, spill.available
+                        );
+                    }
+                    flat.assembly
                 } else {
                     backend::emit_with_profile(&program, passes, &profile)?
                 }
@@ -937,6 +952,22 @@ mod tests {
             panic!()
         };
         assert!(!disabled.register_allocation);
+    }
+    #[test]
+    fn explicit_bss_frames_require_a_flat_6502_image() {
+        assert!(options(&["--whole-program", "--no-zp-frames", "core.c", "core.asm"]).is_err());
+        for cpu in ["6502", "65816", "z80"] {
+            let result = options(&[
+                "--target",
+                cpu,
+                "--whole-program",
+                "--link",
+                "--no-zp-frames",
+                "core.c",
+                "core.bin",
+            ]);
+            assert_eq!(result.is_ok(), cpu == "6502");
+        }
     }
     #[test]
     fn whole_program_defines_and_linking_are_explicit() {

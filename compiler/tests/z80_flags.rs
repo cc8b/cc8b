@@ -97,6 +97,27 @@ fn branch(condition: &str) -> String {
 }
 
 #[test]
+fn consecutive_equality_tests_shrink_and_run_faster_for_every_af() {
+    let fixture = Fixture::new();
+    let source = format!(
+        "entry:\n{PREFIX}cp 1\njr z,one\ncp 2\njr z,two\ncp 3\njr z,three\n\
+         ld a,19\njp done\none:\nld a,43\njp done\ntwo:\nld a,57\njp done\n\
+         three:\nld a,71\ndone:\nxor b\n{CAPTURE}"
+    );
+    let (mut old, old_size) = fixture.assemble("old", &clean(&source, false));
+    let (mut new, new_size) = fixture.assemble("new", &clean(&source, true));
+    assert_eq!(old_size - new_size, 3);
+    for a in 0..=255u8 {
+        for flags in 0..=255u8 {
+            run(&mut old, a, flags ^ a, flags);
+            run(&mut new, a, flags ^ a, flags);
+            equal(&old, &new, "countdown");
+            assert!(new.cycles < old.cycles);
+        }
+    }
+}
+
+#[test]
 fn logical_flags_match_hand_code_for_every_pair_and_all_af_bits() {
     let fixture = Fixture::new();
     for op in ["or b", "xor b"] {

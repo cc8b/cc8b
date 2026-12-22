@@ -1,4 +1,4 @@
-//! Proven readonly aggregate copies versus unchanged snapshot lowering,
+//! Proven disjoint aggregate copies versus unchanged snapshot lowering,
 //! independent host C, guarded machine execution and handwritten assembly.
 mod support;
 use eightbit_c::c99::{self, backend::EmitOptions, ir::Program};
@@ -190,7 +190,7 @@ uint8_t copy_selected(uint8_t selector) {{
 
 #[test]
 fn guarded_readonly_table_copies_match_hosts_and_original_snapshots() {
-    for width in [9, 12, 14, 16, 255, 256] {
+    for width in [5, 7, 8, 9, 12, 14, 16, 255, 256] {
         let source = source(width);
         let program = c99::compile(&source, &[], &["copy_selected".into()], true).unwrap();
         let mut native = [
@@ -245,6 +245,58 @@ int main(void) {{ uint16_t selector,i; for(selector=0;selector<256u;++selector) 
 }
 
 #[test]
+fn bounded_mutable_records_copy_both_ways_across_a_page() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t bytes[7]; } Record;
+        typedef struct { Record slots[38], current; } Records;
+        Records records;
+        void read_slot(uint8_t slot) {
+            if (slot >= 38u) return;
+            records.current = records.slots[slot];
+        }
+        void write_slot(uint8_t slot) {
+            if (slot >= 38u) return;
+            records.slots[slot] = records.current;
+        }
+    "#;
+    let program = c99::compile(
+        source,
+        &[],
+        &["read_slot".into(), "write_slot".into()],
+        true,
+    )
+    .unwrap();
+    let mut baseline = Native::new(&program, false, "");
+    let mut trial = Native::new(&program, true, "");
+    assert!(trial.code < baseline.code, "{}", trial.assembly);
+    for name in ["read_slot", "write_slot"] {
+        for slot in 0..=255usize {
+            let bytes: Vec<_> = (0..39 * 7).map(|i| (i * 37 + slot) as u8).collect();
+            let mut expected = bytes.clone();
+            if slot < 38 {
+                let (from, to) = if name == "read_slot" {
+                    (slot, 38)
+                } else {
+                    (38, slot)
+                };
+                expected.copy_within(from * 7..from * 7 + 7, to * 7);
+            }
+            for native in [&mut baseline, &mut trial] {
+                let start = usize::from(native.symbols["records"]);
+                native.cpu.memory[start..start + bytes.len()].copy_from_slice(&bytes);
+                native.call(name, name, &[slot as u32]);
+                assert_eq!(
+                    native.cpu.memory[start..start + bytes.len()],
+                    expected,
+                    "{name} {slot}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fixed_copy_matches_independent_same_helper_abi_assembly() {
     let program = c99::compile(&source(16), &[], &["copy_fixed".into()], true).unwrap();
     let extra = include_str!("fixtures/aggregate_copy_handwritten_6502.s");
@@ -278,6 +330,59 @@ fn fixed_copy_matches_independent_same_helper_abi_assembly() {
         "fixed aggregate CODE {} -> {}; cycles [snapshot,coalesced,hand] {cycles:?}",
         baseline.code, native.code
     );
+}
+
+#[test]
+fn aggregate_call_results_preserve_public_storage_and_volatile_store_order() {
+    for width in [3, 5, 7, 8, 9, 128, 129] {
+        let source = format!(
+            r#"
+            #include <stdint.h>
+            typedef struct {{ uint8_t data[{width}]; }} record;
+            record output;
+            record make_record(uint8_t seed) {{
+                record result;
+                uint8_t i;
+                for (i=0; i<{width}u; ++i) result.data[i]=(uint8_t)(seed+i);
+                return result;
+            }}
+            void save(uint8_t seed) {{ output=make_record(seed); }}
+            void observe(uint8_t seed) {{ *(volatile record *)&output=make_record(seed); }}
+            "#
+        );
+        let program = c99::compile(&source, &[], &[], true).unwrap();
+        let mut native = Native::new(&program, true, "");
+        let baseline = Native::new(&program, false, "");
+        let selected = native.assembly.matches("lda make_record__result,x").count();
+        assert_eq!(selected, usize::from(width <= 128), "width {width}");
+        if width <= 128 {
+            assert!(native.code < baseline.code);
+        }
+        let out = usize::from(native.symbols["output"]);
+        let result = usize::from(native.symbols["make_record__result"]);
+        native.cpu.trace_user_memory(true);
+        for seed in [0u8, 63, 255] {
+            let bytes = (0..width)
+                .map(|i| seed.wrapping_add(i as u8))
+                .collect::<Vec<_>>();
+            for entry in ["save", "observe"] {
+                native.cpu.memory[out..out + width].fill(0xa5);
+                native.call(entry, entry, &[u32::from(seed)]);
+                assert_eq!(&native.cpu.memory[out..out + width], bytes);
+                assert_eq!(&native.cpu.memory[result..result + width], bytes);
+                if entry == "observe" {
+                    let writes = native.cpu.memory_accesses().iter().filter_map(|a| {
+                        let MemoryAccess::Write { address, .. } = a else {
+                            return None;
+                        };
+                        let at = usize::from(*address);
+                        (out..out + width).contains(&at).then_some(at)
+                    });
+                    assert!(writes.eq(out..out + width), "volatile width {width}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

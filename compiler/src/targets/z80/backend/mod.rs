@@ -7,18 +7,27 @@ use crate::c99::{ir::*, verify};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 mod abi;
+mod arguments;
 mod cast;
 mod layout;
 mod machine;
 pub use machine::timing::FunctionCost;
 mod finish;
 mod hoist;
+mod inline;
 mod outline;
+mod placement;
 mod private;
+mod reroll;
+mod rom;
+pub use rom::{emit_rom_module, place_restart_calls, RestartLayout, RomLayout};
 mod rotate;
 mod rotate_shared;
+mod share_frames;
+mod stride;
 mod suffix;
 mod switch;
+mod thread_jumps;
 use layout::{Frame, Known};
 
 fn expression(name: &str, offset: i16) -> String {
@@ -158,13 +167,265 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<NativeOutput, String> {
-    let mut cache = TrialCache::default();
-    let result = select_dispatch(program, options, &mut cache)?;
-    Ok(if options.outline {
-        result.outlined(profile)
-    } else {
-        result
-    })
+    select_program(program, options, profile, TrialCache::default())
+}
+
+fn select_program(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    mut cache: TrialCache,
+) -> Result<NativeOutput, String> {
+    let mut selected = select_dispatch(program, options, &mut cache)?;
+    let loop_trial =
+        if options.cfg_registers && options.private_locals && options.register_arithmetic {
+            selected.with_loops(&mut cache)?
+        } else {
+            None
+        };
+    if !options.outline {
+        if let Some(trial) = loop_trial {
+            selected = selected.prefer(trial);
+        }
+        return Ok(selected.forwarded(&mut cache).unwrap_or(selected).output);
+    }
+
+    let mut best = selected.output.clone().outlined(profile);
+    if let Some(trial) = loop_trial {
+        let image = trial.output.clone().outlined(profile);
+        if matches!((image.image_cost(&trial.program), best.image_cost(program)),
+            (Some((new, ram)), Some((old, old_ram))) if new <= old && ram <= old_ram)
+        {
+            selected = trial;
+            best = image;
+        }
+    }
+    if options.cfg_registers {
+        let mut inline_base = program.clone();
+        if let Some(shared) = crate::c99::merge::candidate(program, profile) {
+            if let Ok(mut trial) = select_dispatch(&shared, options, &mut cache) {
+                if options.private_locals && options.register_arithmetic {
+                    if let Ok(Some(lt)) = trial.with_loops(&mut cache) {
+                        let lt_img = lt.output.clone().outlined(profile);
+                        let tr_img = trial.output.clone().outlined(profile);
+                        if matches!((lt_img.image_cost(&lt.program), tr_img.image_cost(&shared)),
+                            (Some((new, ram)), Some((old, old_ram))) if new <= old && ram <= old_ram)
+                        {
+                            trial = lt;
+                        }
+                    }
+                }
+                let image = trial.output.clone().outlined(profile);
+                // The flat linker rounds the RAM reservation to a page.
+                if matches!((image.image_cost(&trial.program), best.image_cost(&selected.program)),
+                    (Some((new, ram)), Some((old, old_ram))) if new < old
+                        && ram.div_ceil(256) <= old_ram.div_ceil(256))
+                {
+                    inline_base = shared;
+                    selected = trial;
+                    best = image;
+                }
+            }
+        }
+        if options.private_locals {
+            if let Ok(Some(inlined)) = inline::optimize(&inline_base, options, &mut cache) {
+                if let Ok(mut trial) = select_dispatch(&inlined.program, options, &mut cache) {
+                    if options.register_arithmetic {
+                        if let Ok(Some(lt)) = trial.with_loops(&mut cache) {
+                            let lt_img = lt.output.clone().outlined(profile);
+                            let tr_img = trial.output.clone().outlined(profile);
+                            if matches!((lt_img.image_cost(&lt.program), tr_img.image_cost(&trial.program)),
+                                (Some((new, ram)), Some((old, old_ram))) if new <= old && ram <= old_ram)
+                            {
+                                trial = lt;
+                            }
+                        }
+                    }
+                    let image = trial.output.clone().outlined(profile);
+                    if matches!((image.image_cost(&trial.program), best.image_cost(&selected.program)),
+                        (Some((new, ram)), Some((old, old_ram))) if new < old
+                            && ram.div_ceil(256) <= old_ram.div_ceil(256))
+                    {
+                        selected = trial;
+                        best = image;
+                    }
+                }
+            }
+        }
+    }
+
+    // Removing even a single instruction can break a sequence shared by
+    // many callers. Price both outlined images with the same profile.
+    if let Some(trial) = selected.forwarded(&mut cache) {
+        let image = trial.output.clone().outlined(profile);
+        if matches!((image.image_cost(&selected.program), best.image_cost(&selected.program)),
+            (Some((new, ram)), Some((old, old_ram))) if new < old && ram <= old_ram)
+        {
+            best = image;
+            selected = trial;
+        }
+    }
+
+    // Only retry the winning IR and ABI. Frame addresses participate in
+    // instruction selection, so changing equates after emission is unsafe.
+    if let Some(trial) = selected.share_frames(&mut cache) {
+        let image = trial.outlined(profile);
+        if matches!((image.image_cost(&selected.program), best.image_cost(&selected.program)),
+            (Some((new, ram)), Some((old, old_ram))) if new < old && ram <= old_ram)
+        {
+            return Ok(image);
+        }
+    }
+    Ok(best)
+}
+
+/// Keep the winning IR and its lowering options together. Only that layout
+/// needs a second allocation trial for longer-lived initializer values.
+struct Lowering {
+    program: Program,
+    options: EmitOptions,
+    output: NativeOutput,
+}
+
+impl Lowering {
+    fn prefer(self, candidate: Self) -> Self {
+        if matches!((candidate.output.cost(), self.output.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+        {
+            candidate
+        } else {
+            self
+        }
+    }
+
+    fn share_frames(&self, cache: &mut TrialCache) -> Option<NativeOutput> {
+        if !self.options.private_locals {
+            return None;
+        }
+        let code = self.output.code()?;
+        let (program, mut frames) = prepare_emission(&self.program, self.options, cache).ok()?;
+        if !share_frames::arrange(&program, &mut frames, code).ok()? {
+            return None;
+        }
+        emit_placed(&program, self.options, cache, frames).ok()
+    }
+
+    fn forwarded(&self, cache: &mut TrialCache) -> Option<Self> {
+        if !self.options.private_locals {
+            return None;
+        }
+        // A pointer local may already have a cheaper strided addressing
+        // plan. Discard growing functions before comparing entire images.
+        let trial = crate::c99::opt::forwarded_locals(&self.program)?;
+        let candidate = self.select_rewrites(trial, cache).ok()??;
+        (candidate.output.assembly != self.output.assembly).then_some(candidate)
+    }
+
+    fn with_loops(&self, cache: &mut TrialCache) -> Result<Option<Self>, String> {
+        let mut current: Option<Self> = None;
+        for allow_new_locals in [true, false] {
+            let base = current.as_ref().unwrap_or(self);
+            let candidate = super::loops::optimize(&base.program, allow_new_locals);
+            if candidate != base.program {
+                verify::verify(&candidate)?;
+                if let Some(mut trial) = base.select_rewrites(candidate, cache)? {
+                    for (enabled, optimize) in [
+                        (
+                            self.options.global_reuse,
+                            super::globals::optimize as fn(&Program) -> Program,
+                        ),
+                        (
+                            self.options.expression_reuse,
+                            super::cse::optimize as fn(&Program) -> Program,
+                        ),
+                    ] {
+                        if enabled {
+                            let reused = optimize(&trial.program);
+                            if reused != trial.program {
+                                verify::verify(&reused)?;
+                                if let Some(next) = trial.select_rewrites(reused, cache)? {
+                                    trial = next;
+                                }
+                            }
+                        }
+                    }
+                    current = Some(trial);
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    /// Keep rewrites only when their final native code and shared RAM do not grow.
+    /// A long-lived captured value can increase register pressure, so judging IR
+    /// instruction count alone would make a nominal optimization grow the binary.
+    fn select_rewrites(
+        &self,
+        mut optimized: Program,
+        cache: &mut TrialCache,
+    ) -> Result<Option<Self>, String> {
+        let original = &self.program;
+        let baseline = &self.output;
+        let Some(old_sizes) = baseline.function_code_sizes() else {
+            return Ok(None);
+        };
+        // Revert growing functions independently, then relower to account for
+        // shared helper and overlaid frame interactions.
+        for _ in 0..12 {
+            let candidate = emit_native(&optimized, self.options, cache)?;
+            let Some(new_sizes) = candidate.function_code_sizes() else {
+                return Ok(None);
+            };
+            let mut reverted = false;
+            for (function, old) in optimized.functions.iter_mut().zip(&original.functions) {
+                let grows = new_sizes
+                    .get(&function.name)
+                    .zip(old_sizes.get(&function.name))
+                    .is_none_or(|(new, old)| new > old);
+                if grows {
+                    *function = old.clone();
+                    reverted = true;
+                }
+            }
+            if reverted {
+                continue;
+            }
+            // Disjoint call paths share storage. Recover the excess only from
+            // paths that exceed the budget, keeping rewrites that fit in slack.
+            if candidate.ram_bytes > baseline.ram_bytes {
+                let paths = layout::frame_path_sizes(&optimized, &candidate.frames)?;
+                let peak = paths.iter().copied().max().unwrap_or(0);
+                let budget = peak.saturating_sub(candidate.ram_bytes - baseline.ram_bytes);
+                for ((function, old), path) in optimized
+                    .functions
+                    .iter_mut()
+                    .zip(&original.functions)
+                    .zip(paths)
+                {
+                    if path > budget
+                        && candidate.frames[&function.name] > baseline.frames[&function.name]
+                    {
+                        *function = old.clone();
+                        reverted = true;
+                    }
+                }
+                if reverted {
+                    continue;
+                }
+            }
+            if matches!((candidate.cost(), baseline.cost()),
+            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
+            {
+                return Ok(Some(Self {
+                    program: optimized,
+                    output: candidate,
+                    options: self.options,
+                }));
+            }
+            break;
+        }
+        Ok(None)
+    }
 }
 
 // Whole-image trials often change just a few functions. Cache the expensive
@@ -181,13 +442,14 @@ struct CleanupKey {
 struct TrialCache {
     cleanup: HashMap<CleanupKey, String>,
     proofs: super::copy::ProofCache,
+    rom: Option<RomLayout>,
 }
 
 fn select_dispatch(
     program: &Program,
     options: EmitOptions,
     cache: &mut TrialCache,
-) -> Result<NativeOutput, String> {
+) -> Result<Lowering, String> {
     verify::verify(program)?;
     if options.switch_tables
         && program.functions.iter().any(|function| {
@@ -203,12 +465,7 @@ fn select_dispatch(
         baseline_options.switch_tables = false;
         let baseline = emit_abi_selected(program, baseline_options, cache)?;
         let candidate = emit_abi_selected(program, options, cache)?;
-        if matches!((candidate.cost(), baseline.cost()),
-            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
-        {
-            return Ok(candidate);
-        }
-        return Ok(baseline);
+        return Ok(baseline.prefer(candidate));
     }
     emit_abi_selected(program, options, cache)
 }
@@ -217,26 +474,21 @@ fn emit_abi_selected(
     program: &Program,
     options: EmitOptions,
     cache: &mut TrialCache,
-) -> Result<NativeOutput, String> {
+) -> Result<Lowering, String> {
     if options.aggregate_returns
         && options.register_abi
         && program.functions.iter().any(|function| {
             function
                 .return_type
                 .is_some_and(|ty| matches!(ty.size, 3 | 5 | 6 | 7))
-                && abi::private_function(program, function)
+                && program.is_private(function)
         })
     {
         let mut baseline_options = options;
         baseline_options.aggregate_returns = false;
         let baseline = emit_layout_selected(program, baseline_options, cache)?;
         let candidate = emit_layout_selected(program, options, cache)?;
-        if matches!((candidate.cost(), baseline.cost()),
-            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
-        {
-            return Ok(candidate);
-        }
-        return Ok(baseline);
+        return Ok(baseline.prefer(candidate));
     }
     emit_layout_selected(program, options, cache)
 }
@@ -245,7 +497,7 @@ fn emit_layout_selected(
     program: &Program,
     options: EmitOptions,
     cache: &mut TrialCache,
-) -> Result<NativeOutput, String> {
+) -> Result<Lowering, String> {
     if options.aggregate_isolation
         && program
             .functions
@@ -259,12 +511,7 @@ fn emit_layout_selected(
         baseline_options.aggregate_isolation = false;
         let baseline = emit_selected(program, baseline_options, cache)?;
         let candidate = emit_selected(program, options, cache)?;
-        if matches!((candidate.cost(), baseline.cost()),
-            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
-        {
-            return Ok(candidate);
-        }
-        return Ok(baseline);
+        return Ok(baseline.prefer(candidate));
     }
     emit_selected(program, options, cache)
 }
@@ -273,9 +520,12 @@ fn emit_selected(
     program: &Program,
     options: EmitOptions,
     cache: &mut TrialCache,
-) -> Result<NativeOutput, String> {
-    let mut selected = program.clone();
-    let mut emitted = emit_native(&selected, options, cache)?;
+) -> Result<Lowering, String> {
+    let mut selected = Lowering {
+        program: program.clone(),
+        options,
+        output: emit_native(program, options, cache)?,
+    };
     // Select each pass against the previously accepted program. Rejection of
     // expression reuse must not discard profitable global-load reuse.
     for (enabled, optimize) in [
@@ -289,7 +539,7 @@ fn emit_selected(
         ),
     ] {
         if enabled {
-            let candidate = optimize(&selected);
+            let candidate = optimize(&selected.program);
             let operations = |program: &Program| {
                 program
                     .functions
@@ -298,81 +548,15 @@ fn emit_selected(
                     .filter(|inst| !matches!(inst, Inst::Copy { .. }))
                     .count()
             };
-            if operations(&candidate) < operations(&selected) {
+            if operations(&candidate) < operations(&selected.program) {
                 verify::verify(&candidate)?;
-                (selected, emitted) =
-                    select_rewrites(selected, candidate, emitted, options, cache)?;
-            }
-        }
-    }
-    Ok(emitted)
-}
-
-/// Keep rewrites only when their final native code and shared RAM do not grow.
-/// A long-lived captured value can increase register pressure, so judging IR
-/// instruction count alone would make a nominal optimization grow the binary.
-fn select_rewrites(
-    original: Program,
-    mut optimized: Program,
-    baseline: NativeOutput,
-    options: EmitOptions,
-    cache: &mut TrialCache,
-) -> Result<(Program, NativeOutput), String> {
-    let Some(old_sizes) = baseline.function_code_sizes() else {
-        return Ok((original, baseline));
-    };
-    // Revert growing functions independently, then relower to account for
-    // shared helper and overlaid frame interactions.
-    for _ in 0..3 {
-        let candidate = emit_native(&optimized, options, cache)?;
-        let Some(new_sizes) = candidate.function_code_sizes() else {
-            return Ok((original, baseline));
-        };
-        let mut reverted = false;
-        for (function, old) in optimized.functions.iter_mut().zip(&original.functions) {
-            let grows = new_sizes
-                .get(&function.name)
-                .zip(old_sizes.get(&function.name))
-                .is_none_or(|(new, old)| new > old);
-            if grows {
-                *function = old.clone();
-                reverted = true;
-            }
-        }
-        if reverted {
-            continue;
-        }
-        // Disjoint call paths share storage. Recover the excess only from
-        // paths that exceed the budget, keeping rewrites that fit in slack.
-        if candidate.ram_bytes > baseline.ram_bytes {
-            let paths = layout::frame_path_sizes(&optimized, &candidate.frames)?;
-            let peak = paths.iter().copied().max().unwrap_or(0);
-            let budget = peak.saturating_sub(candidate.ram_bytes - baseline.ram_bytes);
-            for ((function, old), path) in optimized
-                .functions
-                .iter_mut()
-                .zip(&original.functions)
-                .zip(paths)
-            {
-                if path > budget
-                    && candidate.frames[&function.name] > baseline.frames[&function.name]
-                {
-                    *function = old.clone();
-                    reverted = true;
+                if let Some(trial) = selected.select_rewrites(candidate, cache)? {
+                    selected = trial;
                 }
             }
-            if reverted {
-                continue;
-            }
         }
-        if matches!((candidate.cost(), baseline.cost()),
-            (Some((code, ram)), Some((old_code, old_ram))) if code <= old_code && ram <= old_ram)
-        {
-            return Ok((optimized, candidate));
-        }
-        break;
     }
-    Ok((original, baseline))
+    Ok(selected)
 }
 
 /// Pasmo source and static storage selected for this particular program.
@@ -414,12 +598,44 @@ impl NativeOutput {
         Some((self.code_bytes()?, self.ram_bytes))
     }
 
+    // A different IR program can introduce read-only initializer records.
+    // CODE begins on a page boundary, so actual object alignment depends on
+    // its size. Mutable initializers are identical in both candidates.
+    fn image_cost(&self, program: &Program) -> Option<(usize, usize)> {
+        let mut bytes = self.code_bytes()?;
+        for object in program.objects.iter().filter(|o| o.read_only) {
+            bytes = layout::align(bytes, usize::from(object.alignment)) + object.data.len();
+        }
+        Some((bytes, self.ram_bytes))
+    }
+
     /// Charge each table to its owner. Shared helpers belong only to CODE.
     pub fn function_code_sizes(&self) -> Option<BTreeMap<String, usize>> {
         self.function_bodies()?
             .into_iter()
             .map(|(name, code)| Some((name, machine::encoded_bytes(&code)?)))
             .collect()
+    }
+
+    pub(super) fn function_frame_accesses(&self) -> Option<BTreeMap<String, usize>> {
+        Some(
+            self.function_bodies()?
+                .into_iter()
+                .map(|(name, code)| {
+                    let count = code
+                        .lines()
+                        .filter(|line| {
+                            let trimmed = line.trim();
+                            line.contains("__eb_local_")
+                                || line.contains("__eb_value_")
+                                || trimmed.starts_with("push ")
+                                || trimmed.starts_with("pop ")
+                        })
+                        .count();
+                    (name, count)
+                })
+                .collect(),
+        )
     }
 
     /// Static count includes shared helpers and excludes table data.
@@ -484,36 +700,253 @@ impl NativeOutput {
     }
 }
 
+fn narrow_partial_loads(program: &Program) -> Option<Program> {
+    let mut updated = program.clone();
+    let mut any_changed = false;
+    for f in &mut updated.functions {
+        let single = verify::single_use_values(f);
+        let escaped = verify::escaped_values(f);
+        let mut defs = vec![0usize; f.values.len()];
+        for inst in &f.instructions {
+            if let Some(d) = verify::destination(inst) {
+                defs[d] += 1;
+            }
+        }
+        let mut constants = vec![None; f.values.len()];
+        let mut sole_user = vec![None; f.values.len()];
+        for (idx, inst) in f.instructions.iter().enumerate() {
+            if let Inst::Const { dst, value } = inst {
+                if defs[*dst] == 1 && !escaped.contains(dst) {
+                    constants[*dst] = Some(*value);
+                }
+            }
+            for u in verify::uses(inst) {
+                if single[u] {
+                    sole_user[u] = Some(idx);
+                }
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct NarrowPlan {
+            offset_bytes: u32,
+            cast_at: usize,
+            cast_dst: ValueId,
+            skip_shr: Option<usize>,
+        }
+        let mut plans = BTreeMap::<usize, NarrowPlan>::new();
+        let mut claimed_casts = BTreeSet::<usize>::new();
+        for (at, inst) in f.instructions.iter().enumerate() {
+            let Inst::Load {
+                dst: load_dst,
+                volatile: false,
+                ..
+            } = *inst
+            else {
+                continue;
+            };
+            let load_size = f.values[load_dst].size;
+            if !single[load_dst] || !matches!(load_size, 2 | 4) {
+                continue;
+            }
+            let Some(user_at) = sole_user[load_dst].filter(|&u| u > at) else {
+                continue;
+            };
+            match f.instructions[user_at] {
+                Inst::Cast {
+                    dst: cast_dst,
+                    src,
+                    boolean: false,
+                } if src == load_dst
+                    && matches!(f.values[cast_dst].size, 1 | 2)
+                    && f.values[cast_dst].size < load_size
+                    && !claimed_casts.contains(&user_at) =>
+                {
+                    claimed_casts.insert(user_at);
+                    plans.insert(
+                        at,
+                        NarrowPlan {
+                            offset_bytes: 0,
+                            cast_at: user_at,
+                            cast_dst,
+                            skip_shr: None,
+                        },
+                    );
+                }
+                Inst::Binary {
+                    dst: shr_dst,
+                    op: Binary::Shr,
+                    lhs,
+                    rhs,
+                } if lhs == load_dst && single[shr_dst] => {
+                    let Some(shift) = constants[rhs].filter(|&s| s > 0 && s % 8 == 0) else {
+                        continue;
+                    };
+                    let offset_bytes = shift / 8;
+                    let Some(cast_at) = sole_user[shr_dst].filter(|&u| u > user_at) else {
+                        continue;
+                    };
+                    if let Inst::Cast {
+                        dst: cast_dst,
+                        src,
+                        boolean: false,
+                    } = f.instructions[cast_at]
+                    {
+                        let new_size = f.values[cast_dst].size;
+                        if src == shr_dst
+                            && matches!(new_size, 1 | 2)
+                            && offset_bytes + u32::from(new_size) <= u32::from(load_size)
+                            && !claimed_casts.contains(&cast_at)
+                        {
+                            claimed_casts.insert(cast_at);
+                            plans.insert(
+                                at,
+                                NarrowPlan {
+                                    offset_bytes,
+                                    cast_at,
+                                    cast_dst,
+                                    skip_shr: Some(user_at),
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if plans.is_empty() {
+            continue;
+        }
+        any_changed = true;
+        let skip_shrs: BTreeSet<usize> = plans.values().filter_map(|p| p.skip_shr).collect();
+        let cast_rewrites: BTreeMap<usize, (ValueId, ValueId)> = plans
+            .iter()
+            .map(|(&load_at, p)| (p.cast_at, (load_at, p.cast_dst)))
+            .collect();
+        let mut load_results = BTreeMap::<usize, ValueId>::new();
+        let old = std::mem::take(&mut f.instructions);
+        let mut code = Vec::with_capacity(old.len() + plans.len() * 2);
+        for (idx, inst) in old.into_iter().enumerate() {
+            if skip_shrs.contains(&idx) {
+                continue;
+            }
+            if let Some(plan) = plans.get(&idx) {
+                let Inst::Load { address, .. } = inst else {
+                    unreachable!()
+                };
+                let final_addr = if plan.offset_bytes == 0 {
+                    address
+                } else {
+                    let off_id = f.values.len();
+                    f.values.push(ValueType::WORD);
+                    code.push(Inst::Const {
+                        dst: off_id,
+                        value: plan.offset_bytes,
+                    });
+                    let sum_id = f.values.len();
+                    f.values.push(ValueType::WORD);
+                    code.push(Inst::Binary {
+                        dst: sum_id,
+                        op: Binary::Add,
+                        lhs: address,
+                        rhs: off_id,
+                    });
+                    sum_id
+                };
+                let narrow_id = f.values.len();
+                f.values.push(f.values[plan.cast_dst]);
+                code.push(Inst::Load {
+                    dst: narrow_id,
+                    address: final_addr,
+                    volatile: false,
+                });
+                load_results.insert(idx, narrow_id);
+                continue;
+            }
+            if let Some(&(load_at, cast_dst)) = cast_rewrites.get(&idx) {
+                code.push(Inst::Copy {
+                    dst: cast_dst,
+                    src: load_results[&load_at],
+                });
+                continue;
+            }
+            code.push(inst);
+        }
+        f.instructions = code;
+    }
+    any_changed.then_some(updated)
+}
+
 fn emit_native(
     program: &Program,
     options: EmitOptions,
     cache: &mut TrialCache,
 ) -> Result<NativeOutput, String> {
-    let coalesced = options
-        .copy_coalescing
-        .then(|| super::copy::optimize(program, &mut cache.proofs));
-    let program = coalesced.as_ref().unwrap_or(program);
-    verify::verify(program)?;
+    let (program, frames) = prepare_emission(program, options, cache)?;
+    emit_placed(&program, options, cache, frames)
+}
+
+// Recreate the same IR and slot offsets for both frame placements.
+fn prepare_emission<'a>(
+    program: &'a Program,
+    options: EmitOptions,
+    cache: &mut TrialCache,
+) -> Result<(std::borrow::Cow<'a, Program>, Vec<Frame>), String> {
+    use std::borrow::Cow;
+    let mut program = Cow::Borrowed(program);
+    if options.spill_webs && options.instruction_combine {
+        if let Some(narrowed) = narrow_partial_loads(&program) {
+            program = Cow::Owned(narrowed);
+        }
+    }
+    if options.copy_coalescing {
+        program = Cow::Owned(super::copy::optimize(&program, &mut cache.proofs));
+    }
+    verify::verify(&program)?;
+    let frames = layout::frames_with_aggregate_isolation(&program, options.aggregate_isolation)?;
+    Ok((program, frames))
+}
+
+fn emit_placed(
+    program: &Program,
+    options: EmitOptions,
+    cache: &mut TrialCache,
+    mut frames: Vec<Frame>,
+) -> Result<NativeOutput, String> {
     let forward_copies = if options.copy_coalescing {
         super::copy::forward_plans(program, &mut cache.proofs)
     } else {
         BTreeMap::new()
     };
+    let rom_ram: Option<Vec<std::ops::Range<u16>>> = cache.rom.as_ref().map(|map| {
+        let mut ranges = vec![map.ram.clone()];
+        ranges.extend(map.fixed_bss.values().cloned());
+        ranges
+    });
     let bounded_writes = if options.address_retention || options.spill_promotion {
-        cache.proofs.bounded_writes(program)
+        cache
+            .proofs
+            .bounded_writes_with_rom(program, rom_ram.as_deref())
     } else {
         BTreeSet::new()
     };
     let abis = abi::plan_with_aggregates(program, options.register_abi, options.aggregate_returns);
+    let bounded_loads = (options.register_abi && options.instruction_combine).then(|| {
+        cache
+            .proofs
+            .bounded_loads_with_rom(program, rom_ram.as_deref())
+    });
     let stack = layout::stack_required(program)?;
-    let mut frames = layout::frames_with_aggregate_isolation(program, options.aggregate_isolation)?;
     let mut out=String::from("; Generated by cc8b: native Z80, byte/word/32-bit C; static nonrecursive ABI.\n; All registers and flags are caller-clobbered. Initialize DATA and BSS before entry.\n");
     writeln!(
         out,
         "__cc8b_stack_required equ {stack}\n__cc8b_stack_caller_allowance equ 16"
     )
     .unwrap();
-    let mut ram = 0x200usize;
+    let ram_origin = cache
+        .rom
+        .as_ref()
+        .map_or(0x200, |map| usize::from(map.ram.start));
+    let mut ram = ram_origin;
     let data_origin = ram;
     let initialized: Vec<_> = program
         .objects
@@ -532,6 +965,20 @@ fn emit_native(
         .iter()
         .filter(|o| !o.read_only && o.data.iter().all(|&b| b == 0) && o.relocations.is_empty())
     {
+        if let Some(range) = cache
+            .rom
+            .as_ref()
+            .and_then(|map| map.fixed_bss.get(&o.name))
+        {
+            writeln!(
+                out,
+                "{} equ {}",
+                layout::global(program, &o.name),
+                range.start
+            )
+            .unwrap();
+            continue;
+        }
         ram = layout::align(ram, usize::from(o.alignment));
         writeln!(out, "{} equ {ram}", layout::global(program, &o.name)).unwrap();
         ram += o.data.len();
@@ -601,14 +1048,39 @@ fn emit_native(
         writeln!(out, "__eb_contract_site equ {ram}").unwrap();
         ram += 2;
     }
-    if ram >= 0xff00 {
+    if ram > usize::from(u16::MAX) || (cache.rom.is_none() && ram >= 0xff00) {
         return Err(format!(
             "Z80 static RAM layout does not fit: {} bytes",
-            ram - 0x200
+            ram - ram_origin
         ));
     }
-    let origin = layout::align(ram, 256);
-    writeln!(out,"__cc8b_ram_origin equ 512\n__cc8b_ram_end equ {ram}\n__cc8b_data_origin equ {data_origin}\n__cc8b_data_end equ {data_end}\n__cc8b_bss_origin equ {bss_origin}\n__cc8b_bss_end equ {ram}\n    org {origin}\n__cc8b_code_start:").unwrap();
+    writeln!(
+        out,
+        "__cc8b_ram_origin equ {ram_origin}\n__cc8b_ram_end equ {ram}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "__cc8b_data_origin equ {data_origin}\n__cc8b_data_end equ {data_end}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "__cc8b_bss_origin equ {bss_origin}\n__cc8b_bss_end equ {ram}"
+    )
+    .unwrap();
+    if cache.rom.is_none() {
+        writeln!(out, "    org {}", layout::align(ram, 256)).unwrap();
+    }
+    writeln!(out, "__cc8b_code_start:").unwrap();
+    let fixed_bases = std::sync::Arc::new(
+        cache
+            .rom
+            .iter()
+            .flat_map(|map| &map.fixed_bss)
+            .map(|(name, range)| (layout::global(program, name), range.start))
+            .collect::<BTreeMap<_, _>>(),
+    );
     let global_sizes = std::sync::Arc::new(
         program
             .objects
@@ -645,9 +1117,22 @@ fn emit_native(
                 })
             })
             .collect();
-        let private_function = abi::private_function(program, f);
+        let private_function = program.is_private(f);
         let safe_locals = private::locals(f, &frames[id], private_function);
-        let private_frame = private_function && private::isolated(f, &frames[id]);
+        let non_escaped_root = options.outline
+            && !program.roots.is_empty()
+            && !program
+                .objects
+                .iter()
+                .any(|o| o.relocations.iter().any(|r| r.symbol == f.name))
+            && !program.functions.iter().any(|caller| {
+                caller.instructions.iter().any(|inst| {
+                    matches!(inst, Inst::Address { address: Address::Global(name), .. }
+                        if name == &f.name)
+                })
+            });
+        let private_frame =
+            (private_function || non_escaped_root) && private::isolated(f, &frames[id]);
         for &local in &abis[id].private_parameters {
             // An unbounded local-derived read can also observe neighboring
             // parameter records. Apply the same proof to the older ABI pass.
@@ -679,6 +1164,7 @@ fn emit_native(
             .collect();
         let machine_options = machine::MachineOptions {
             global_sizes: global_sizes.clone(),
+            fixed_bases: fixed_bases.clone(),
             private_frame,
             cfg_registers: options.cfg_registers,
             instruction_combine: options.instruction_combine,
@@ -691,6 +1177,18 @@ fn emit_native(
             indexed_trials: options.indexed_trials,
             word_promotion: options.word_promotion,
             flag_reuse: options.flag_reuse,
+            ordinary_loads: options.global_reuse
+                && !f.instructions.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        Inst::Load { volatile: true, .. }
+                            | Inst::Store { volatile: true, .. }
+                            | Inst::FarLoad { .. }
+                            | Inst::FarStore { .. }
+                            | Inst::Vram { .. }
+                    )
+                }),
+
             isolated_frame: private_frame && bounded_writes.contains(&f.name),
             return_registers: abis[id].return_registers(),
             calls: graph[id]
@@ -721,7 +1219,31 @@ fn emit_native(
         // the arms have to reload a value formerly kept live in those pairs.
         // Each candidate owns its helper set so rejected lowering cannot pull
         // an otherwise unused arithmetic routine into the final image.
-        let mut emit_function = |switch_tables| -> Result<_, String> {
+        let walks = if options.register_arithmetic
+            && options.private_locals
+            && machine_options.isolated_frame
+        {
+            stride::plans(f, &frames[id])
+        } else {
+            BTreeMap::new()
+        };
+        let arguments = bounded_loads
+            .and_then(|loads| loads.get(&f.name))
+            .map(|loads| {
+                arguments::plans(
+                    f,
+                    &frames[id],
+                    loads,
+                    &names,
+                    &abis,
+                    options.indexed_addressing,
+                )
+            })
+            .unwrap_or_default();
+        let mut emit_body = |switch_tables,
+                             strides: &BTreeMap<usize, stride::Action>,
+                             inputs: &arguments::Plans|
+         -> Result<_, String> {
             let mut helpers = BTreeSet::new();
             let mut e = Emitter {
                 out: String::new(),
@@ -737,15 +1259,24 @@ fn emit_native(
                 register_abi: options.register_abi,
                 cfg_registers: options.cfg_registers,
                 register_arithmetic: options.register_arithmetic,
+                spill_webs: options.spill_webs,
                 rotate_fusion: options.rotate_fusion,
                 variable_shifts: options.variable_shifts,
                 switch_tables,
                 forward_copies: forward_copies.get(&f.name),
             };
-            let tables = e.function(options.copy_coalescing)?;
+            let tables = e.function(options.copy_coalescing, strides, inputs)?;
+            let cache_slots = if machine_options.isolated_frame {
+                private_values
+                    .iter()
+                    .map(|(k, &(addr, sz))| (k.clone(), (0x10_0000 + (addr - frames[id].base), sz)))
+                    .collect()
+            } else {
+                private_values.clone()
+            };
             let key = CleanupKey {
                 source: e.out,
-                slots: private_values.clone(),
+                slots: cache_slots,
                 pinned: pinned.clone(),
                 options: machine_options.clone(),
             };
@@ -757,6 +1288,29 @@ fn emit_native(
                 })
                 .clone();
             Ok((body, tables, helpers))
+        };
+        let mut emit_function = |switch_tables| -> Result<_, String> {
+            let plain = arguments::Plans::default();
+            let no_walks = BTreeMap::new();
+            let mut best = emit_body(switch_tables, &no_walks, &plain)?;
+            for (walk, args) in [(false, true), (true, false), (true, true)] {
+                if walk && walks.is_empty() || args && arguments.omitted.is_empty() {
+                    continue;
+                }
+                let trial = emit_body(
+                    switch_tables,
+                    if walk { &walks } else { &no_walks },
+                    if args { &arguments } else { &plain },
+                )?;
+                if trial.1 == best.1
+                    && trial.2.is_subset(&best.2)
+                    && matches!((machine::encoded_bytes(&trial.0), machine::encoded_bytes(&best.0)),
+                        (Some(new), Some(old)) if new < old)
+                {
+                    best = trial;
+                }
+            }
+            Ok(best)
         };
         let candidate = emit_function(options.switch_tables)?;
         let mut selected = if candidate.1.is_empty() {
@@ -789,6 +1343,21 @@ fn emit_native(
             ) {
                 selected.0 = body;
                 spill_depth[id] += extra;
+            }
+        }
+        if options.instruction_combine && options.cfg_registers {
+            if let Some(body) =
+                machine::finish_transfers(&selected.0, &private_values, &pinned, &machine_options)
+            {
+                selected.0 = body;
+            }
+        }
+        if !selected.1.is_empty() {
+            if let Some((body, table)) =
+                machine::relative_table::compress(&selected.0, &selected.1, &machine_options)
+            {
+                selected.0 = body;
+                selected.1 = table;
             }
         }
         if options.call_preservation && options.cfg_registers {
@@ -863,6 +1432,7 @@ struct Emitter<'a> {
     register_abi: bool,
     cfg_registers: bool,
     register_arithmetic: bool,
+    spill_webs: bool,
     rotate_fusion: bool,
     variable_shifts: bool,
     switch_tables: bool,
@@ -970,9 +1540,17 @@ impl Emitter<'_> {
         }
     }
     fn zero(&mut self, dst: usize) {
-        self.line("xor", "a");
-        for byte in 0..self.size(dst) {
-            self.store_a(dst, byte);
+        let size = self.size(dst);
+        if self.register_arithmetic && self.spill_webs && matches!(size, 2 | 4) {
+            self.line("ld", "hl,0");
+            for byte in (0..size).step_by(2) {
+                self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+            }
+        } else {
+            self.line("xor", "a");
+            for byte in 0..size {
+                self.store_a(dst, byte);
+            }
         }
     }
     fn copy(&mut self, dst: usize, src: usize) {
@@ -1005,6 +1583,22 @@ impl Emitter<'_> {
         }
     }
     fn normalize(&mut self, dst: usize, src: usize, invert: bool) {
+        if self.register_arithmetic && self.spill_webs {
+            if self.size(src) == 1 {
+                self.load_a(src, 0);
+            } else {
+                self.test(src);
+            }
+            if invert {
+                self.line("sub", "1");
+            } else {
+                self.line("add", "a,255");
+            }
+            self.line("ld", "a,0");
+            self.line("adc", "a,a");
+            self.boolean(dst);
+            return;
+        }
         self.test(src);
         let end = self.fresh();
         self.line("ld", format!("a,{}", u8::from(invert)));
@@ -1108,10 +1702,34 @@ impl Emitter<'_> {
         let size = self.size(dst);
         let mut lhs = lhs;
         let mut rhs = rhs;
+        // Keep the computed term in HL. A relocatable base is an immediate
+        // too, so the displacement combiner can fold (p - origin) + base.
         if matches!(op, Binary::Add | Binary::And | Binary::Or | Binary::Xor)
             && self.frame.known[lhs].is_some()
             && self.frame.known[rhs].is_none()
         {
+            std::mem::swap(&mut lhs, &mut rhs);
+        }
+        if self.spill_webs
+            && size == 2
+            && op == Binary::Add
+            && matches!(self.frame.known[rhs], Some(Known::Address(..)))
+            && self.frame.known[lhs].is_none()
+            && self.function.instructions.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::Cast {
+                        dst,
+                        src,
+                        boolean: false
+                    } if *dst == lhs
+                        && self.size(*src) == 1
+                        && !self.function.values[*src].signed
+                )
+            })
+        {
+            // Keep zero-extended byte indices in DE (E=idx, D=0) and load the
+            // table base into HL so ADD HL,DE preserves DE for subsequent lookups.
             std::mem::swap(&mut lhs, &mut rhs);
         }
         if let Some(Known::Constant(n)) = self.frame.known[rhs] {
@@ -1170,6 +1788,54 @@ impl Emitter<'_> {
                     self.line("sbc", "hl,de");
                 }
                 self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+            }
+            return;
+        }
+        if self.register_arithmetic
+            && self.spill_webs
+            && matches!(size, 2 | 4)
+            && matches!(op, Binary::And | Binary::Or | Binary::Xor)
+        {
+            let mnemonic = match op {
+                Binary::And => "and",
+                Binary::Or => "or",
+                Binary::Xor => "xor",
+                _ => unreachable!(),
+            };
+            if let Some(Known::Constant(n)) = self.frame.known[rhs] {
+                for byte in (0..size).step_by(2) {
+                    self.load_pair_at(lhs, "hl", byte);
+                    for (sub, reg) in [(0usize, "l"), (1usize, "h")] {
+                        let imm = (n >> ((byte + sub) * 8)) & 255;
+                        if (op == Binary::And && imm == 0) || (op == Binary::Or && imm == 255) {
+                            self.line("ld", format!("{reg},{imm}"));
+                        } else if (op == Binary::And && imm == 255)
+                            || (matches!(op, Binary::Or | Binary::Xor) && imm == 0)
+                        {
+                        } else if op == Binary::Xor && imm == 255 {
+                            self.line("ld", format!("a,{reg}"));
+                            self.line("cpl", "");
+                            self.line("ld", format!("{reg},a"));
+                        } else {
+                            self.line("ld", format!("a,{reg}"));
+                            self.line(mnemonic, imm.to_string());
+                            self.line("ld", format!("{reg},a"));
+                        }
+                    }
+                    self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+                }
+            } else {
+                for byte in (0..size).step_by(2) {
+                    self.load_pair_at(lhs, "hl", byte);
+                    self.load_pair_at(rhs, "de", byte);
+                    self.line("ld", "a,l");
+                    self.line(mnemonic, "e");
+                    self.line("ld", "l,a");
+                    self.line("ld", "a,h");
+                    self.line(mnemonic, "d");
+                    self.line("ld", "h,a");
+                    self.line("ld", format!("({}),hl", self.slot(dst, byte)));
+                }
             }
             return;
         }
@@ -1257,7 +1923,18 @@ impl Emitter<'_> {
         };
 
         let signed = ty.signed && !equality;
-        if size == 2 && low == 0 {
+        if self.register_arithmetic && size == 4 && !signed && !equality && k.is_none() {
+            // Unsigned ordering needs only the final borrow. LD preserves
+            // carry between halves. DE and BC match the low and high words
+            // of an indirect dword load, so both can be forwarded.
+            self.load_pair(lhs, "hl");
+            self.load_pair(rhs, "de");
+            self.line("or", "a");
+            self.line("sbc", "hl,de");
+            self.load_pair_at(lhs, "hl", 2);
+            self.load_pair_at(rhs, "bc", 2);
+            self.line("sbc", "hl,bc");
+        } else if size == 2 && low == 0 {
             self.load_pair(lhs, "hl");
             if let Some(k) = k {
                 let bound = k as u16 ^ if signed { 0x8000 } else { 0 };
@@ -1309,6 +1986,39 @@ impl Emitter<'_> {
     }
 
     fn compare(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize) {
+        if self.register_arithmetic && self.spill_webs && matches!(op, Binary::Eq | Binary::Ne) {
+            if self.frame.known[rhs] == Some(Known::Constant(0)) {
+                self.normalize(dst, lhs, op == Binary::Eq);
+                return;
+            }
+            if self.frame.known[lhs] == Some(Known::Constant(0)) {
+                self.normalize(dst, rhs, op == Binary::Eq);
+                return;
+            }
+            if self.size(lhs) == 1 {
+                if let Some(imm) = self.immediate(rhs, 0) {
+                    self.load_a(lhs, 0);
+                    self.line("sub", imm);
+                } else if let Some(imm) = self.immediate(lhs, 0) {
+                    self.load_a(rhs, 0);
+                    self.line("sub", imm);
+                } else {
+                    self.load_a(rhs, 0);
+                    self.line("ld", "c,a");
+                    self.load_a(lhs, 0);
+                    self.line("sub", "c");
+                }
+                if op == Binary::Eq {
+                    self.line("sub", "1");
+                } else {
+                    self.line("add", "a,255");
+                }
+                self.line("ld", "a,0");
+                self.line("adc", "a,a");
+                self.boolean(dst);
+                return;
+            }
+        }
         let condition = self.comparison_flags(op, lhs, rhs);
         // LD preserves flags. Shift a single carry into an otherwise zero
         // byte, or increment only for the matching equality condition.
@@ -1354,6 +2064,16 @@ impl Emitter<'_> {
         let bits = count as usize % 8;
         if bytes == 0 {
             self.copy(dst, src);
+        } else if self.register_arithmetic && self.spill_webs && size == 2 && left && bytes == 1 {
+            if self.frame.known[src].is_some() {
+                self.load_a(src, 0);
+                self.line("ld", "h,a");
+            } else {
+                self.load_pair(src, "hl");
+                self.line("ld", "h,l");
+            }
+            self.line("ld", "l,0");
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
         } else if left {
             for byte in (bytes..size).rev() {
                 self.load_a(src, byte - bytes);
@@ -1447,7 +2167,18 @@ impl Emitter<'_> {
     fn high_byte_shift(&mut self, dst: usize, src: usize, count: usize) {
         let size = self.size(dst);
         let signed = self.function.values[src].signed;
-        self.load_a(src, size - 1);
+        if self.spill_webs && size == 2 && self.frame.known[src].is_none() {
+            self.load_pair(src, "hl");
+            if count == 0 && !signed {
+                self.line("ld", "l,h");
+                self.line("ld", "h,0");
+                self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+                return;
+            }
+            self.line("ld", "a,h");
+        } else {
+            self.load_a(src, size - 1);
+        }
         if signed && count == 7 {
             self.line("add", "a,a");
             self.line("sbc", "a,a");
@@ -1461,6 +2192,20 @@ impl Emitter<'_> {
             for _ in 0..count {
                 self.line(if signed { "sra" } else { "srl" }, "a");
             }
+        }
+        if self.spill_webs && size == 2 {
+            self.line("ld", "l,a");
+            if signed && count != 7 {
+                self.line("add", "a,a");
+                self.line("sbc", "a,a");
+                self.line("ld", "h,a");
+            } else if signed {
+                self.line("ld", "h,a");
+            } else {
+                self.line("ld", "h,0");
+            }
+            self.line("ld", format!("({}),hl", self.slot(dst, 0)));
+            return;
         }
         self.store_a(dst, 0);
         if size > 1 {
@@ -1977,6 +2722,13 @@ impl Emitter<'_> {
             self.store_a(dst, 0);
         }
     }
+    fn guard(&mut self, flags: &str, site: u32) -> Result<(), String> {
+        let pass = self.fresh();
+        self.line("jp", format!("{flags},{pass}"));
+        self.trap(site)?;
+        self.label(&pass);
+        Ok(())
+    }
     fn trap(&mut self, site: u32) -> Result<(), String> {
         if site == 0 || site > 65535 {
             return Err("Z80 contract site does not fit a nonzero word".into());
@@ -2164,6 +2916,24 @@ impl Emitter<'_> {
                 self.line("ld", format!("({a}),a"));
                 self.line("djnz", step);
             }
+            (Destination::Exchange(d), Source::Bytes(s)) => {
+                let repeat = self.fresh();
+                self.line("ld", format!("hl,{}", addr(s)));
+                self.line("ld", format!("de,{}", addr(d)));
+                self.line("ld", format!("b,{}", plan.len));
+                self.label(&repeat);
+                self.line("ld", "c,(hl)");
+                self.line("ld", "a,(de)");
+                self.line("ld", "(hl),a");
+                self.line("ld", "a,c");
+                self.line("ld", "(de),a");
+                self.line("inc", "hl");
+                self.line("inc", "de");
+                self.line("djnz", repeat);
+            }
+            (Destination::Exchange(_), Source::Fill(_)) => {
+                unreachable!("exchange requires two buffers")
+            }
             (Destination::Bytes(d), Source::Bytes(s)) => {
                 self.line("ld", format!("hl,{}", addr(s)));
                 self.line("ld", format!("de,{}", addr(d)));
@@ -2185,7 +2955,17 @@ impl Emitter<'_> {
             self.line("ld", format!("({}),a", layout::local(self.function, local)));
         }
     }
-    fn function(&mut self, coalesce: bool) -> Result<String, String> {
+    fn function(
+        &mut self,
+        coalesce: bool,
+        strides: &BTreeMap<usize, stride::Action>,
+        inputs: &arguments::Plans,
+    ) -> Result<String, String> {
+        let rerolled = if coalesce {
+            crate::c99::reroll::plans(self.program, self.function)
+        } else {
+            BTreeMap::new()
+        };
         let transfers = if coalesce {
             crate::c99::byte_loop::plans(self.program, self.function)
         } else {
@@ -2205,6 +2985,11 @@ impl Emitter<'_> {
                 uses[value] += 1;
             }
         }
+        let aggregate_copies = if coalesce {
+            crate::c99::aggregate_copy::plans(self.program, self.function, self.frame, &uses)
+        } else {
+            BTreeMap::new()
+        };
         let switches = if self.switch_tables {
             switch::plans(self.function, &self.frame.known, &uses)
         } else {
@@ -2218,12 +3003,41 @@ impl Emitter<'_> {
         let mut skip_until = 0;
         let mut skip = None;
         for (at, inst) in self.function.instructions.iter().enumerate() {
-            if skip == Some(at) || at < skip_until || omitted.contains(&at) {
+            if skip == Some(at)
+                || at < skip_until
+                || omitted.contains(&at)
+                || inputs.omitted.contains(&at)
+            {
                 continue;
+            }
+            match strides.get(&at) {
+                Some(stride::Action::Seed { slot, initial }) => {
+                    // Fallthrough only. The back edge targets the label below.
+                    self.line("ld", format!("hl,{initial}"));
+                    self.line("ld", format!("({slot}),hl"));
+                }
+                Some(stride::Action::Advance {
+                    slot,
+                    stride,
+                    result,
+                }) => {
+                    self.line("ld", format!("hl,({slot})"));
+                    self.line("ld", format!("de,{stride}"));
+                    self.line("add", "hl,de");
+                    self.line("ld", format!("({}),hl", self.slot(*result, 0)));
+                    skip = Some(at + 1);
+                    continue;
+                }
+                None => {}
             }
             if let Some(plan) = switches.get(&at) {
                 self.switch_dispatch(plan, &mut switch_output);
                 skip_until = plan.end + 1;
+                continue;
+            }
+            if let Some(plan) = rerolled.get(&at) {
+                self.reroll(plan);
+                skip_until = plan.end;
                 continue;
             }
             if let Some(plan) = transfers.get(&at) {
@@ -2231,10 +3045,32 @@ impl Emitter<'_> {
                 skip_until = plan.end;
                 continue;
             }
+            if let Some(copy) = aggregate_copies.get(&at) {
+                self.load_pair(copy.source, "hl");
+                self.load_pair(copy.output, "de");
+                self.line("ld", format!("bc,{}", copy.size));
+                self.line("ldir", "");
+                skip = Some(at + 1);
+                continue;
+            }
             if self.fused_rotation(at, &rotation_plan) {
                 continue;
             }
             if let Some(plan) = self.forward_copies {
+                if let Some(update) = plan.updates.get(&at) {
+                    self.load_pair(update.address, "hl");
+                    for byte in 0..usize::from(update.bytes) {
+                        // INC HL preserves the carry from the preceding DAA.
+                        if byte != 0 {
+                            self.line("inc", "hl");
+                        }
+                        self.load_a(update.rhs, byte);
+                        self.line(if byte == 0 { "add" } else { "adc" }, "a,(hl)");
+                        self.line("daa", "");
+                        self.line("ld", "(hl),a");
+                    }
+                    continue;
+                }
                 if let Some(copy) = plan.copies.get(&at) {
                     // The plan proves the original consecutive byte read/write
                     // order, including forward overlap and 16-bit wrap. Keep
@@ -2284,20 +3120,27 @@ impl Emitter<'_> {
                             .is_none_or(|v| self.frame.known[v].is_none())
                     });
                     if let Some(next) = next {
-                        if let Inst::Branch { condition, yes, no } =
-                            &self.function.instructions[next]
-                        {
-                            if condition == dst {
+                        match self.function.instructions[next] {
+                            Inst::Branch { condition, yes, no } if condition == *dst => {
                                 self.compare_branch(
                                     *op,
                                     *lhs,
                                     *rhs,
-                                    &self.block(*yes),
-                                    &self.block(*no),
+                                    &self.block(yes),
+                                    &self.block(no),
                                 );
                                 skip = Some(next);
                                 continue;
                             }
+                            Inst::Guard { condition, site } if condition == *dst => {
+                                // Use the comparison flags before any narrowing supplied by
+                                // the guard. Failure still reports the original site.
+                                let flags = self.comparison_flags(*op, *lhs, *rhs);
+                                self.guard(flags, site)?;
+                                skip = Some(next);
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2307,10 +3150,16 @@ impl Emitter<'_> {
             }
             match inst {
                 Inst::Const { dst, value } => {
+                    let size = self.size(*dst);
                     if *value == 0 {
                         self.zero(*dst);
+                    } else if self.register_arithmetic && self.spill_webs && matches!(size, 2 | 4) {
+                        for byte in (0..size).step_by(2) {
+                            self.line("ld", format!("hl,{}", (*value >> (byte * 8)) & 65535));
+                            self.line("ld", format!("({}),hl", self.slot(*dst, byte)));
+                        }
                     } else {
-                        for byte in 0..self.size(*dst) {
+                        for byte in 0..size {
                             self.line("ld", format!("a,{}", (value >> (byte * 8)) & 255));
                             self.store_a(*dst, byte);
                         }
@@ -2347,20 +3196,27 @@ impl Emitter<'_> {
                     count,
                 } => {
                     self.load_a(*value, 0);
-                    self.line("ld", "d,a");
+                    self.line("ld", "c,a");
                     self.load_pair(*address, "hl");
-                    self.load_pair(*count, "bc");
+                    self.load_pair(*count, "de");
                     let done = self.fresh();
                     let repeat = self.fresh();
-                    self.line("ld", "a,b");
-                    self.line("or", "c");
+                    self.line("ld", "a,d");
+                    self.line("or", "e");
                     self.line("jp", format!("z,{done}"));
+                    // Split n > 0 into 1 + high(n - 1) runs. The first
+                    // writes 1 + low(n - 1) bytes, then DJNZ starts each
+                    // full run at B=0 (256 trips). D=0 encodes 256 runs.
+                    // Keep the destination write-only, even for long fills.
+                    self.line("dec", "de");
+                    self.line("ld", "b,e");
+                    self.line("inc", "b");
+                    self.line("inc", "d");
                     self.label(&repeat);
-                    self.line("ld", "(hl),d");
+                    self.line("ld", "(hl),c");
                     self.line("inc", "hl");
-                    self.line("dec", "bc");
-                    self.line("ld", "a,b");
-                    self.line("or", "c");
+                    self.line("djnz", &repeat);
+                    self.line("dec", "d");
                     self.line("jp", format!("nz,{repeat}"));
                     self.label(&done);
                 }
@@ -2431,13 +3287,11 @@ impl Emitter<'_> {
                     self.line("jp", format!("nz,{}", self.block(*yes)));
                     self.line("jp", self.block(*no));
                 }
+                Inst::Refine { .. } => {}
                 Inst::Contract { .. } => return Err("unresolved Z80 source contract".into()),
                 Inst::Guard { condition, site } => {
                     self.test(*condition);
-                    let pass = self.fresh();
-                    self.line("jp", format!("nz,{pass}"));
-                    self.trap(*site)?;
-                    self.label(&pass);
+                    self.guard("nz", *site)?;
                 }
                 Inst::Trap { site } => self.trap(*site)?,
                 Inst::Call {
@@ -2446,7 +3300,9 @@ impl Emitter<'_> {
                     args,
                 } => {
                     let id = self.names[function.as_str()];
-                    self.pass_arguments(id, args);
+                    if !inputs.emit(self, at, id) {
+                        self.pass_arguments(id, args);
+                    }
                     let next = (at + 1..self.function.instructions.len()).find(|&i| {
                         verify::destination(&self.function.instructions[i])
                             .is_none_or(|v| self.frame.known[v].is_none())

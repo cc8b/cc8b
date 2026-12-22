@@ -2,7 +2,174 @@
 //! can travel in one stack word instead of two absolute RAM accesses.
 //! PUSH + POP is 2 bytes and 21 T-states, vs 6 bytes and 26 for A,
 //! 6 and 32 for HL, or 8 and 40 for BC/DE. No frame pointer is needed.
+//! Reloading a saved HL directly into IX costs 3 bytes and 25 T-states
+//! for the pair, down from 7 bytes and 36 T-states via a frame slot.
 use super::*;
+
+/// The body must enter through the comparison and reach the reload
+/// before it can leave. In particular a conditional RET, an external
+/// branch, or a second entry must never skip one half of PUSH/POP.
+fn closed_body(lines: &[Line], edges: &[Vec<usize>], first: usize, reload: usize) -> bool {
+    for (at, line) in lines.iter().enumerate().take(reload).skip(first) {
+        let successors = match line {
+            Line::Label(_) => 1,
+            Line::Op(op, args) => {
+                if args.iter().any(|s| matches!(s.as_str(), "sp" | "(sp)")) {
+                    return false;
+                }
+                match op.as_str() {
+                    "ret" | "halt" | "push" | "pop" | "db" | "dw" => return false,
+                    "jr" | "jp" => args.len(),
+                    "djnz" => 2,
+                    _ => 1,
+                }
+            }
+            _ => return false,
+        };
+        if edges[at].len() != successors || edges[at].iter().any(|n| !(first..=reload).contains(n))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A private byte counter already in A at the loop test need only be
+/// saved on iterations that enter the body. CP overwrites all flags on
+/// the next trip, so POP AF before the increment is unobservable.
+/// Select disjoint loops so the additional peak is one stack word.
+fn counter_spills(
+    lines: &[Line],
+    edges: &[Vec<usize>],
+    slots: &Slots<'_>,
+    live: &[Vec<u64>],
+) -> Option<Vec<Line>> {
+    if !slots.retain_private {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut start = 0;
+    for (back, line) in lines.iter().enumerate() {
+        if !matches!(line, Line::Op(op, args) if matches!(op.as_str(), "jr" | "jp") && args.len() == 1)
+        {
+            continue;
+        }
+        let &[head] = edges[back].as_slice() else {
+            continue;
+        };
+        if head <= start || head + 6 >= back {
+            continue;
+        }
+        let init = head - 1;
+        let first = head + 3;
+        let reload = back - 3;
+        let Some(counter) = slot_access(&lines[init], slots) else {
+            continue;
+        };
+        if slots.pinned(counter.at, counter.width) {
+            continue;
+        }
+        let same = |at: usize, write| {
+            slot_access(&lines[at], slots)
+                .is_some_and(|a| a.at == counter.at && a.register == "a" && a.write == write)
+        };
+        if !same(init, true)
+            || !same(reload, false)
+            || !same(back - 1, true)
+            || !matches!(&lines[head + 1], Line::Op(op, args) if op == "cp" && args.len() == 1)
+            || !matches!(&lines[back - 2], Line::Op(op, args) if matches!(op.as_str(), "inc" | "dec") && args == &["a"])
+        {
+            continue;
+        }
+        let test = first - 1;
+        match &lines[test] {
+            Line::Op(op, args) if op == "ret" && args.len() == 1 => {}
+            Line::Op(op, args)
+                if matches!(op.as_str(), "jr" | "jp")
+                    && args.len() == 2
+                    && edges[test].len() == 2
+                    && !(head..=back).contains(&edges[test][0])
+                    && !live_after(counter, &edges[test][..1], live, slots) => {}
+            _ => continue,
+        }
+        if edges.iter().enumerate().any(|(from, next)| {
+            !(init..=back).contains(&from) && next.iter().any(|to| (head..=back).contains(to))
+        }) || !closed_body(lines, edges, first, reload)
+            || lines[first..reload].iter().any(|line| {
+                slot_access(line, slots)
+                    .is_some_and(|a| (a.at..a.at + a.width).contains(&counter.at))
+            })
+        {
+            continue;
+        }
+        output.extend_from_slice(&lines[start..init]);
+        output.extend_from_slice(&lines[head..first]);
+        output.push(Line::Op("push".into(), vec!["af".into()]));
+        output.extend_from_slice(&lines[first..reload]);
+        output.push(Line::Op("pop".into(), vec!["af".into()]));
+        output.push(lines[back - 2].clone());
+        start = back;
+    }
+    if start == 0 {
+        return None;
+    }
+    output.extend_from_slice(&lines[start..]);
+    relative_ranges_valid(&output).then_some(output)
+}
+
+struct StackWeb {
+    group: BTreeSet<usize>,
+    active: Vec<bool>,
+    post: Vec<bool>,
+    saving: i32,
+}
+
+fn stack_access(a: SlotAccess<'_>) -> bool {
+    a.register == "a" || pair(a.register).is_some() || (!a.write && a.register == "ix")
+}
+
+fn reaches_self_while_active(start: usize, edges: &[Vec<usize>], active: &[bool]) -> bool {
+    let mut seen = vec![false; active.len()];
+    let mut pending = Vec::new();
+    for &next in &edges[start] {
+        if active[next] && !seen[next] {
+            seen[next] = true;
+            pending.push(next);
+        }
+    }
+    while let Some(at) = pending.pop() {
+        if at == start {
+            return true;
+        }
+        for &next in &edges[at] {
+            if active[next] && !seen[next] {
+                seen[next] = true;
+                pending.push(next);
+            }
+        }
+    }
+    false
+}
+
+fn compatible_webs(u: &StackWeb, w: &StackWeb) -> bool {
+    if u.group.iter().any(|at| w.group.contains(at)) {
+        return false;
+    }
+    let n = u.active.len();
+    let disjoint =
+        (0..n).all(|at| !(u.active[at] && w.active[at]) && !(u.post[at] && w.post[at]));
+    if disjoint {
+        return true;
+    }
+    let w_in_u = (0..n)
+        .all(|at| (!w.active[at] || u.active[at]) && (!w.post[at] || u.post[at]))
+        && u.group.iter().all(|&at| !w.active[at] && !w.post[at]);
+    if w_in_u {
+        return true;
+    }
+    (0..n).all(|at| (!u.active[at] || w.active[at]) && (!u.post[at] || w.post[at]))
+        && w.group.iter().all(|&at| !u.active[at] && !u.post[at])
+}
 
 pub(in super::super) fn apply(
     source: &str,
@@ -11,8 +178,11 @@ pub(in super::super) fn apply(
     budget: usize,
     options: &MachineOptions,
 ) -> Option<(String, usize)> {
+    if budget < 2 {
+        return None;
+    }
     let lines: Vec<_> = source.lines().map(Line::parse).collect();
-    if !complete_dispatches(&lines) {
+    if lines.is_empty() || !complete_dispatches(&lines) {
         return None;
     }
     let slots = Slots::with_options(values, pinned, &lines, options);
@@ -20,76 +190,269 @@ pub(in super::super) fn apply(
     let accesses: Vec<_> = lines.iter().map(|l| slot_access(l, &slots)).collect();
     let live = slot_liveness(&accesses, &edges, &slots)?;
     let flags = flag_liveness(&lines, &edges);
-    let mut pending = Vec::<(usize, SlotAccess<'_>)>::new();
-    let mut output = lines.clone();
-    let mut high_water = 0;
-    let mut depths = vec![0; lines.len()];
-    for (i, line) in lines.iter().enumerate() {
-        // Keep both endpoints in one straight-line region. Compiler-generated
-        // calls return with SP restored and have disjoint static frames.
-        if !matches!(line, Line::Op(op, args)
-            if !matches!(op.as_str(), "jp" | "jr" | "djnz" | "ret" | "push" | "pop" | "halt" | "dw")
-            && !args.iter().any(|a| matches!(a.as_str(), "sp" | "(sp)")))
-        {
-            pending.clear();
-            continue;
+    let byte_live = |at: usize, byte: usize| {
+        let bit = byte - slots.first;
+        live[at][bit / 64] & (1 << (bit % 64)) != 0
+    };
+    let mut cells = BTreeSet::new();
+    for a in accesses.iter().flatten() {
+        if !slots.pinned(a.at, a.width) && stack_access(*a) {
+            cells.insert((a.at, a.width));
         }
-        let Some(a) = accesses[i] else {
-            // A numeric or indirect access can reach a saved slot. Without
-            // frame isolation even a call can modify that value. In contrast
-            // to register forwarding, the original store disappears here.
-            if slots.web_barrier(line) {
-                pending.clear();
-            }
-            continue;
-        };
-        let mut matched = None;
-        pending.retain(|&(j, prev)| {
-            if prev.at == a.at && prev.width == a.width {
-                matched = Some((j, prev));
-            }
-            prev.at + prev.width <= a.at || a.at + a.width <= prev.at
-        });
-        if slots.pinned(a.at, a.width) || !(a.register == "a" || pair(a.register).is_some()) {
-            continue;
-        }
-        if a.write {
-            pending.push((i, a));
-            continue;
-        }
-        let Some((start, store)) = matched else {
-            continue;
-        };
-        // POP AF also restores the flags. None may reach a consumer, even
-        // through a successor block. A later read of either byte also vetoes.
-        if (a.register == "a" && edges[i].iter().any(|&n| flags[n] != 0))
-            || live_after(a, &edges[i], &live, &slots)
-        {
-            continue;
-        }
-        let next_depth = depths[start..i].iter().max()? + 2;
-        if next_depth > budget {
-            continue;
-        }
-        // Older saves may surround this pair. A save that started inside
-        // it and ends later would pop the wrong word.
-        pending.retain(|&(at, _)| at < start);
-        high_water = high_water.max(next_depth);
-        for d in &mut depths[start..i] {
-            *d += 2;
-        }
-        let pair = |r: &str| {
-            if r == "a" {
-                String::from("af")
-            } else {
-                r.into()
-            }
-        };
-        output[start] = Line::Op("push".into(), vec![pair(store.register)]);
-        output[i] = Line::Op("pop".into(), vec![pair(a.register)]);
     }
-    if high_water == 0 {
+    let mut candidates = Vec::<StackWeb>::new();
+    for (cell, width) in cells {
+        let touches = |a: SlotAccess<'_>| a.at < cell + width && cell < a.at + a.width;
+        let defs: Vec<_> = accesses
+            .iter()
+            .enumerate()
+            .map(|(at, a)| {
+                let a = (*a).filter(|&a| touches(a))?;
+                if a.write && a.at <= cell && cell + width <= a.at + a.width {
+                    Some((cell, true))
+                } else if a.write && width == 2 {
+                    let other = if a.at <= cell { cell + 1 } else { cell };
+                    Some((cell, !byte_live(at, other)))
+                } else {
+                    Some((cell, a.write))
+                }
+            })
+            .collect();
+        for group in webs::components(&defs, cell, &edges) {
+            if !group.iter().all(|&i| {
+                accesses[i].is_some_and(|a| a.at == cell && a.width == width && stack_access(a))
+            }) {
+                continue;
+            }
+            let mut active = vec![false; lines.len()];
+            loop {
+                let mut changed = false;
+                for at in (0..lines.len()).rev() {
+                    let after = edges[at].iter().any(|&to| active[to]);
+                    let before = if group.contains(&at) {
+                        !accesses[at].unwrap().write
+                    } else {
+                        after
+                    };
+                    changed |= active[at] != before;
+                    active[at] = before;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if active[0] {
+                continue;
+            }
+            let post: Vec<bool> = (0..lines.len())
+                .map(|at| edges[at].iter().any(|&to| active[to]))
+                .collect();
+            let mut valid = true;
+            let mut saving = 0i32;
+            for at in 0..lines.len() {
+                let in_group = group.contains(&at);
+                if !active[at] && !post[at] && !in_group {
+                    continue;
+                }
+                if edges[at].iter().any(|&to| active[to] != post[at]) {
+                    valid = false;
+                    break;
+                }
+                if active[at] && slots.web_barrier(&lines[at]) {
+                    valid = false;
+                    break;
+                }
+                match &lines[at] {
+                    Line::Label(name) => {
+                        if edges[at].len() != 1
+                            || (active[at] && !name.starts_with("__eb_label_"))
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Line::IndirectJump(_) => {
+                        if edges[at].is_empty() {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Line::Op(op, args) => {
+                        if args.iter().any(|s| matches!(s.as_str(), "sp" | "(sp)"))
+                            || matches!(
+                                op.as_str(),
+                                "ret" | "halt" | "push" | "pop" | "db" | "dw"
+                            )
+                            || (matches!(op.as_str(), "jr" | "jp")
+                                && edges[at].len() != args.len())
+                            || (op == "djnz" && edges[at].len() != 2)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Line::Other(s) if !s.trim().is_empty() => {
+                        valid = false;
+                        break;
+                    }
+                    Line::Other(_) => {}
+                }
+                if (active[at] || in_group)
+                    && !post[at]
+                    && live_after(
+                        SlotAccess {
+                            at: cell,
+                            width,
+                            write: false,
+                            register: "a",
+                        },
+                        &edges[at],
+                        &live,
+                        &slots,
+                    )
+                {
+                    valid = false;
+                    break;
+                }
+                if in_group {
+                    let a = accesses[at].unwrap();
+                    if a.write {
+                        if active[at] || !post[at] || edges[at].is_empty() {
+                            valid = false;
+                            break;
+                        }
+                    } else {
+                        if !active[at] {
+                            valid = false;
+                            break;
+                        }
+                        if a.register == "a" && edges[at].iter().any(|&to| flags[to] != 0) {
+                            valid = false;
+                            break;
+                        }
+                        if post[at]
+                            && matches!(a.register, "a" | "hl")
+                            && reaches_self_while_active(at, &edges, &active)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    let Some(old_bytes) = bytes(&lines[at]) else {
+                        valid = false;
+                        break;
+                    };
+                    // POP IX includes a prefix. Only use it on a final read:
+                    // POP IX + PUSH IX would cost 29T vs 20T for LD IX,(nn).
+                    let new_bytes = if a.register == "ix" {
+                        if post[at] {
+                            valid = false;
+                            break;
+                        }
+                        2
+                    } else {
+                        1 + i32::from(!a.write && post[at])
+                    };
+                    saving += old_bytes as i32 - new_bytes;
+                } else if active[at] != post[at] || accesses[at].is_some_and(touches) {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && saving > 0 {
+                candidates.push(StackWeb {
+                    group,
+                    active,
+                    post,
+                    saving,
+                });
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.saving
+            .cmp(&a.saving)
+            .then_with(|| a.group.first().cmp(&b.group.first()))
+    });
+    let mut selected = Vec::<StackWeb>::new();
+    let mut depths = vec![0usize; lines.len()];
+    let mut high_water = 0usize;
+    for candidate in candidates {
+        if !selected.iter().all(|u| compatible_webs(u, &candidate)) {
+            continue;
+        }
+        let peak = (0..lines.len())
+            .filter(|&at| candidate.active[at] || candidate.post[at])
+            .map(|at| depths[at] + 2)
+            .max()
+            .unwrap_or(2);
+        if peak > budget {
+            continue;
+        }
+        for at in 0..lines.len() {
+            if candidate.active[at] || candidate.post[at] {
+                depths[at] += 2;
+            }
+        }
+        high_water = high_water.max(peak);
+        selected.push(candidate);
+    }
+    let stack_pair = |r: &str| {
+        if r == "a" {
+            String::from("af")
+        } else {
+            r.into()
+        }
+    };
+    let mut replacements = BTreeMap::<usize, Vec<Line>>::new();
+    for web in &selected {
+        for &at in &web.group {
+            let a = accesses[at].unwrap();
+            let reg = stack_pair(a.register);
+            let ops = if a.write {
+                vec![Line::Op("push".into(), vec![reg])]
+            } else if web.post[at] {
+                vec![
+                    Line::Op("pop".into(), vec![reg.clone()]),
+                    Line::Op("push".into(), vec![reg]),
+                ]
+            } else {
+                vec![Line::Op("pop".into(), vec![reg])]
+            };
+            replacements.insert(at, ops);
+        }
+    }
+    let mut output = Vec::with_capacity(lines.len());
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(ops) = replacements.remove(&at) {
+            output.extend(ops);
+        } else {
+            output.push(line.clone());
+        }
+    }
+    if high_water + 2 <= budget {
+        let out_edges = successors(&output);
+        let out_acc: Vec<_> = output.iter().map(|l| slot_access(l, &slots)).collect();
+        if let Some(out_live) = slot_liveness(&out_acc, &out_edges, &slots) {
+            if let Some(patch) = counter_spills(&output, &out_edges, &slots, &out_live) {
+                output = patch;
+                high_water += 2;
+            }
+        }
+    }
+    if high_water == 0 || !relative_ranges_valid(&output) {
         return None;
+    }
+    if options.instruction_combine {
+        if let Some(patch) = shift_in::apply(&output, &slots, options) {
+            if relative_ranges_valid(&patch) {
+                output = patch;
+            }
+        }
+        let compacted = compact::apply(&output, &slots, options);
+        if compacted != output && relative_ranges_valid(&compacted) {
+            output = compacted;
+        }
     }
     let mut text = output.iter().map(Line::text).collect::<Vec<_>>().join("\n");
     text.push('\n');
@@ -112,6 +475,29 @@ mod tests {
             ..Default::default()
         };
         apply(body, &slots, &BTreeSet::new(), budget, &options)
+    }
+
+    #[test]
+    fn counters_require_balanced_paths_dead_exit_storage_and_a_free_stack_word() {
+        let body = "ld (lo),a\nhead:\ncp 5\njr nc,done\ninside:\nadd a,a\nld a,(lo)\ninc a\nld (lo),a\njr head\ndone:\nret\n";
+        assert!(trial(body, 2).is_some());
+        assert!(trial(body, 1).is_none());
+        for changed in [
+            format!("jr z,inside\n{body}"),
+            format!("jr z,head\n{body}"),
+            body.replace("add a,a", "ret z"),
+            body.replace("add a,a", "jr c,done"),
+            body.replace("add a,a", "jp c,external"),
+            body.replace("add a,a", "ld hl,(cell)"),
+            body.replace("add a,a", "ld (cell),hl"),
+            body.replace("add a,a", "ld hl,lo"),
+            body.replace("add a,a", "ld a,(528)"),
+            body.replace("add a,a", "ld hl,0\nadd hl,sp"),
+            body.replace("done:\nret", "done:\nld a,(lo)\nret"),
+            body.replace("cp 5", "adc a,5"),
+        ] {
+            assert!(trial(&changed, 2).is_none(), "{changed}");
+        }
     }
 
     #[test]
@@ -148,6 +534,34 @@ mod tests {
         assert_eq!(encoded_bytes(&text), Some(6));
         assert_eq!(encoded_bytes(source), Some(11));
         assert!(trial(source, 1).is_none());
+    }
+
+    #[test]
+    fn indexed_reloads_require_a_final_private_word_and_a_free_stack_word() {
+        let body = "ld (cell),hl\nld ix,(cell)\nret";
+        let (text, depth) = trial(body, 2).unwrap();
+        assert_eq!(depth, 2);
+        assert_eq!(text, "    push hl\n    pop ix\n    ret\n");
+        let lines: Vec<_> = text.lines().map(Line::parse).collect();
+        let cost = timing::cost(&lines).unwrap();
+        assert_eq!((cost.bytes, cost.t_states), (4, Some(35)));
+        assert_eq!(
+            clobbered_registers(&text, &MachineOptions::default()),
+            BTreeSet::from(["ix".into()])
+        );
+        assert!(trial(body, 1).is_none());
+        for rejected in [
+            "ld (cell),hl\nld ix,(cell)\nld de,(cell)\nret",
+            "ld (cell),hl\nld (lo),a\nld ix,(cell)\nret",
+            "ld (cell),hl\nld ix,(cell)\nld a,(cell+1)\nret",
+            "ld (cell),hl\nret z\nld ix,(cell)\nret",
+            "ld (cell),ix\nld de,(cell)\nret",
+        ] {
+            assert!(trial(rejected, 2).is_none(), "{rejected}");
+        }
+        for unsupported in ["pop iy", "pop ixh", "pop (ix)", "pop ix,hl"] {
+            assert_eq!(encoded_bytes(unsupported), None, "{unsupported}");
+        }
     }
 
     #[test]

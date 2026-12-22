@@ -22,8 +22,9 @@ pub fn emit_65816_with_profile(
     flat: bool,
     optimize: bool,
 ) -> Result<String, String> {
-    let backend::Layout { text: image, calls } =
-        backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
+    let backend::Layout {
+        text: image, calls, ..
+    } = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
     if !optimize {
         return Ok(image);
     }

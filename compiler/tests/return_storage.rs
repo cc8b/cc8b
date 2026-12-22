@@ -363,7 +363,14 @@ fn guarded_return_objects_match_independent_fields_in_both_modes() {
                 "opt={optimized}, {case:?}"
             );
         }
-        // The layout must not repurpose a parameter, volatile/escaped object, larger
+        // A five-byte local returned immediately can serve as its own result
+        // once optimization eliminates the intermediate snapshot.
+        assert_eq!(
+            native.locals[&("local_five".into(), "out".into())]
+                == native.symbols["local_five__result"],
+            optimized
+        );
+        // The layout must not repurpose a parameter, volatile/escaped object, partial
         // object, or object returned by only some paths as the ABI result slot.
         for (name, local) in [
             ("parameter_pair", "a"),
@@ -371,7 +378,6 @@ fn guarded_return_objects_match_independent_fields_in_both_modes() {
             ("marked_pair", "out"),
             ("volatile_word", "out"),
             ("escaped_pair", "out"),
-            ("local_five", "out"),
             ("early_pair", "out"),
             ("multiple_pair", "one"),
             ("multiple_pair", "two"),
@@ -389,6 +395,44 @@ fn guarded_return_objects_match_independent_fields_in_both_modes() {
             cases.len(),
             native.directory.display()
         );
+    }
+}
+
+#[test]
+fn return_storage_respects_the_inline_copy_limit_and_volatile_aliases() {
+    for width in [8, 9] {
+        let source = format!(
+            r#"
+            #include <stdint.h>
+            typedef struct {{ uint8_t bytes[{width}]; }} record;
+            record plain(uint8_t seed) {{
+                record out;
+                uint8_t i;
+                for (i=0; i<{width}u; ++i) out.bytes[i]=(uint8_t)(seed+i);
+                return out;
+            }}
+            record observed(uint8_t seed) {{
+                record out;
+                uint8_t i;
+                for (i=0; i<{width}u; ++i) out.bytes[i]=(uint8_t)(seed+i);
+                *(volatile uint8_t *)&out.bytes[0]=(uint8_t)~seed;
+                return out;
+            }}
+            "#
+        );
+        let mut native = Native::new(&source, &["plain".into(), "observed".into()], true, "");
+        for name in ["plain", "observed"] {
+            let local = native.locals[&(name.into(), "out".into())];
+            let result = native.symbols[&format!("{name}__result")];
+            assert_eq!(local == result, width == 8 && name == "plain");
+            for seed in 0..=255u8 {
+                let mut expected: Vec<_> = (0..width).map(|i| seed.wrapping_add(i)).collect();
+                if name == "observed" {
+                    expected[0] = !seed;
+                }
+                assert_eq!(native.call(name, name, &[u32::from(seed)]), expected);
+            }
+        }
     }
 }
 

@@ -26,6 +26,7 @@ mod register_globals;
 mod register_liveness;
 mod register_promotion;
 mod register_select;
+mod reroll;
 mod result_placement;
 mod rotate;
 mod selection;
@@ -77,6 +78,20 @@ impl CallEffects {
 pub(in crate::targets) struct Layout {
     pub text: String,
     pub calls: CallEffects,
+    frame_spill: Option<FrameSpill>,
+}
+
+/// The complete call-frame overlay must fit after scratch, globals and
+/// alignment. The flat linker cannot put just part of it in zero page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSpill {
+    pub required: usize,
+    pub available: usize,
+}
+
+pub struct FlatOutput {
+    pub assembly: String,
+    pub frame_spill: Option<FrameSpill>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +183,8 @@ fn global_symbol(program: &Program, name: &str) -> String {
 }
 #[cfg(test)]
 fn known_values(f: &Function, program: &Program) -> Vec<Option<Known>> {
-    let bounds = crate::c99::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    let bounds = crate::c99::range::index_operand_maxima(f, program, &mut Default::default())
+        .unwrap_or_default();
     known_values_with_global_stores(f, program, &[], &bounds)
 }
 fn known_values_with_global_stores(
@@ -231,6 +247,31 @@ fn known_values_with_global_stores(
                     Some(Known::Storage(_)) => None,
                     other => other.clone(),
                 },
+                // A small aggregate immediately returned by value has no
+                // intervening effect to snapshot. Keep larger values in
+                // memory for the copy helper, which takes a slot address.
+                Inst::Load {
+                    address,
+                    volatile: false,
+                    ..
+                } if (5..=8).contains(&f.values[dst].size)
+                    && uses[dst] == [position + 1]
+                    && matches!(f.instructions.get(position + 1),
+                        Some(Inst::Return(Some(v))) if *v == dst) =>
+                {
+                    match &known[*address] {
+                        Some(Known::Address(name, 0))
+                            if f.locals.iter().enumerate().any(|(id, l)| {
+                                !l.volatile
+                                    && l.size == f.values[dst].size
+                                    && local_symbol(f, id) == *name
+                            }) =>
+                        {
+                            Some(Known::Storage(name.clone()))
+                        }
+                        _ => None,
+                    }
+                }
                 Inst::Load {
                     address,
                     volatile: false,
@@ -392,7 +433,7 @@ fn bit_values(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
 /// retain separate storage; saved snapshots and mixed return paths do too.
 fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
     let result = f.return_type?;
-    if result.size > 4 {
+    if result.size > 8 {
         return None;
     }
     let mut candidate = None;
@@ -412,15 +453,17 @@ fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
     if f.params.contains(&local)
         || f.locals[local].volatile
         || f.locals[local].size != result.size
-        || crate::c99::opt::escaping_locals(f).0.contains(&local)
+        || register_flow::exposed_locals(f).contains(&local)
     {
         return None;
     }
     Some(local)
 }
 
+#[cfg(test)]
 fn frame(f: &Function, program: &Program) -> Result<Frame, String> {
-    let bounds = crate::c99::range::unsigned_operand_maxima(f, program).unwrap_or_default();
+    let bounds = crate::c99::range::index_operand_maxima(f, program, &mut Default::default())
+        .unwrap_or_default();
     frame_with_stores(f, program, &[], bounds)
 }
 fn frame_with_stores(
@@ -581,23 +624,62 @@ fn frame_with_stores(
     }
     Ok(frame)
 }
+struct CallGraph {
+    edges: Vec<BTreeSet<usize>>,
+    order: Vec<usize>,
+}
+
+#[cfg(test)]
 fn frames(program: &Program) -> Result<Vec<Frame>, String> {
-    let frames: Vec<_> = program
-        .functions
-        .iter()
-        .map(|function| frame(function, program))
-        .collect::<Result<_, _>>()?;
-    layout_frames(program, frames).map(|(frames, _)| frames)
+    initial_frames(program, &call_graph(program)?)
+}
+
+fn initial_frames(program: &Program, graph: &CallGraph) -> Result<Vec<Frame>, String> {
+    use crate::c99::range::{index_operand_maxima, IndexFacts};
+    let mut arguments = HashMap::<&str, Vec<u8>>::new();
+    let mut frames: Vec<_> = program.functions.iter().map(|_| Frame::default()).collect();
+    for &id in &graph.order {
+        let f = &program.functions[id];
+        let mut facts = IndexFacts::default();
+        if program.is_private(f) {
+            facts.inputs = arguments.remove(f.name.as_str()).unwrap_or_default();
+        }
+        let bounds = index_operand_maxima(f, program, &mut facts).unwrap_or_default();
+        // Every call contributes, including repeated calls from one caller.
+        // A missing analysis or unobserved site contributes the full domain.
+        for (at, inst) in f.instructions.iter().enumerate() {
+            if let Inst::Call { function, args, .. } = inst {
+                let maxima = arguments
+                    .entry(function)
+                    .or_insert_with(|| vec![0; args.len()]);
+                if let Some(site) = facts
+                    .calls
+                    .get(&at)
+                    .filter(|site| site.len() == maxima.len())
+                {
+                    for (max, &n) in maxima.iter_mut().zip(site) {
+                        *max = (*max).max(n);
+                    }
+                } else {
+                    maxima.fill(u8::MAX);
+                }
+            }
+        }
+        frames[id] = frame_with_stores(f, program, &[], bounds)?;
+    }
+    layout_frames(graph, &mut frames)?;
+    Ok(frames)
 }
 
 /// Refine loads once from independently proven store destinations. The proof
 /// comes from conservative frames, never from facts it enables itself.
 fn refine_frames(
     program: &Program,
+    graph: &CallGraph,
     original: Vec<Frame>,
     stores: &[Vec<bool>],
-) -> Result<(Vec<Frame>, Vec<usize>), String> {
-    let frames = program
+) -> Result<Vec<Frame>, String> {
+    let mut frames = program
         .functions
         .iter()
         .zip(original)
@@ -611,21 +693,20 @@ fn refine_frames(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    layout_frames(program, frames)
+    layout_frames(graph, &mut frames)?;
+    Ok(frames)
 }
 
-fn layout_frames(
-    program: &Program,
-    mut frames: Vec<Frame>,
-) -> Result<(Vec<Frame>, Vec<usize>), String> {
+fn call_graph(program: &Program) -> Result<CallGraph, String> {
     let names: HashMap<_, _> = program
         .functions
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.as_str(), i))
         .collect();
-    let mut edges = vec![BTreeSet::new(); frames.len()];
-    let mut incoming = vec![0; frames.len()];
+    let count = program.functions.len();
+    let mut edges = vec![BTreeSet::new(); count];
+    let mut incoming = vec![0; count];
     for (i, f) in program.functions.iter().enumerate() {
         for inst in &f.instructions {
             if let Inst::Call { function, .. } = inst {
@@ -638,26 +719,34 @@ fn layout_frames(
             }
         }
     }
-    let mut ready: Vec<_> = (0..frames.len()).filter(|&i| incoming[i] == 0).collect();
-    let mut order = Vec::with_capacity(frames.len());
+    let mut ready: Vec<_> = (0..count).filter(|&i| incoming[i] == 0).collect();
+    let mut order = Vec::with_capacity(count);
     while let Some(i) = ready.pop() {
         order.push(i);
-        let base = align(frames[i].base + frames[i].size, 4);
         for &next in &edges[i] {
-            frames[next].base = frames[next].base.max(base);
             incoming[next] -= 1;
             if incoming[next] == 0 {
                 ready.push(next);
             }
         }
     }
-    if order.len() != frames.len() {
+    if order.len() != count {
         return Err("recursive call graph is unsupported by static 6502 ABI".into());
+    }
+    Ok(CallGraph { edges, order })
+}
+
+fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> {
+    for &i in &graph.order {
+        let base = align(frames[i].base + frames[i].size, 4);
+        for &next in &graph.edges[i] {
+            frames[next].base = frames[next].base.max(base);
+        }
     }
     if frames.iter().any(|f| f.base + f.size > 65535) {
         return Err("activation arena exceeds 16-bit address space".into());
     }
-    Ok((frames, order))
+    Ok(())
 }
 /// Size/speed choices for native whole-program emission.
 #[derive(Clone, Copy, Debug)]
@@ -711,10 +800,59 @@ pub fn emit_flat_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    Ok(emit_layout(program, options, profile, true, MosCpu::Nmos6502)?.text)
+    Ok(emit_flat_with_diagnostics(program, options, profile)?.assembly)
+}
+
+/// Report placement only for the chosen layout. Discarded optimization
+/// trials and custom ABIs must never produce a flat-link warning.
+pub fn emit_flat_with_diagnostics(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+) -> Result<FlatOutput, String> {
+    let layout = emit_layout(program, options, profile, true, MosCpu::Nmos6502)?;
+    Ok(FlatOutput {
+        assembly: layout.text,
+        frame_spill: layout.frame_spill,
+    })
 }
 
 pub(in crate::targets) fn emit_layout(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    flat: bool,
+    cpu: MosCpu,
+) -> Result<Layout, String> {
+    let mut best = select_layout(program, options, profile, flat, cpu)?;
+    if !options.register_allocation {
+        return Ok(best);
+    }
+    let mut consider = |candidate: &Program| {
+        let Ok(trial) = select_layout(candidate, options, profile, flat, cpu) else {
+            return;
+        };
+        // A longer lifetime or changed call graph can spill the entire
+        // overlay. Charge the final placement, including aligned tables.
+        if (trial.frame_spill.is_none() || best.frame_spill.is_some())
+            && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&best.text)),
+                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom < old_rom)
+        {
+            best = trial;
+        }
+    };
+    if cpu == MosCpu::Nmos6502 && options.outline {
+        if let Some(shared) = crate::c99::merge::candidate(program, profile) {
+            consider(&shared);
+        }
+    }
+    if let Some(forwarded) = crate::c99::opt::forwarded_locals(program) {
+        consider(&forwarded);
+    }
+    Ok(best)
+}
+
+fn select_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
@@ -788,9 +926,10 @@ fn emit_selected(
             }
         }
     }
-    let conservative_frames = frames(program)?;
+    let graph = call_graph(program)?;
+    let conservative_frames = initial_frames(program, &graph)?;
     let proven_stores = global_writes::plans(program, &conservative_frames);
-    let (mut frames, order) = refine_frames(program, conservative_frames, &proven_stores)?;
+    let mut frames = refine_frames(program, &graph, conservative_frames, &proven_stores)?;
     if cpu == MosCpu::W65C816 {
         let bounds = global_writes::bounded_accesses(program, &frames);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
@@ -817,7 +956,8 @@ fn emit_selected(
     // 21 mandatory scratch bytes. Move the entire overlay or none of it:
     // aliases, array addresses and public argument offsets stay contiguous.
     out.push_str(".segment \"BSS\"\n");
-    if flat && align(zp_used, 4) + size <= super::link::ZP_BYTES {
+    let available = super::link::ZP_BYTES.saturating_sub(align(zp_used, 4));
+    if flat && size <= available {
         // The flat target can dereference a pointer right in its frame.
         // Make this layout explicit even if its source is reassembled
         // without the flat link driver's normal preamble.
@@ -952,15 +1092,23 @@ fn emit_selected(
     // allocation. Keep the original complete image if that reverses the win.
     let mut layout = Layout {
         text: finish(&bodies),
+        frame_spill: (flat && size > available).then_some(FrameSpill {
+            required: size,
+            available,
+        }),
         calls: CallEffects {
             inputs: call_inputs,
             summaries: BTreeMap::new(),
         },
     };
     if options.register_allocation {
-        if let Some(summaries) =
-            call_preservation::optimize(program, &frames, &order, &layout.calls.inputs, &mut bodies)
-        {
+        if let Some(summaries) = call_preservation::optimize(
+            program,
+            &frames,
+            &graph.order,
+            &layout.calls.inputs,
+            &mut bodies,
+        ) {
             let improved = finish(&bodies);
             if matches!((selection::image_bytes(&improved), selection::image_bytes(&layout.text)),
                 (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
@@ -1324,6 +1472,20 @@ impl Emitter<'_> {
         }
     }
     fn pointer(&mut self, v: ValueId, scratch: &str) {
+        if let Some(Known::Indexed(name, displacement, index)) = &self.frame.known[v] {
+            // Compute the start once, including the carry. Advancing a byte
+            // index itself would wrap when a record crosses offset 255.
+            let base = expression(name, *displacement);
+            let low = self.byte(*index, 0);
+            self.line("lda", low);
+            self.line("clc", "");
+            self.line("adc", format!("#<{base}"));
+            self.line("sta", scratch);
+            self.line("lda", format!("#>{base}"));
+            self.line("adc", "#0");
+            self.line("sta", format!("{scratch}+1"));
+            return;
+        }
         if let Some(Known::Relocated(name, displacement, index)) = &self.frame.known[v] {
             // Let the linker absorb the constant bias, including a borrow
             // from the low byte. Preserve the carry through both additions.
@@ -1626,7 +1788,7 @@ impl Emitter<'_> {
                     && (s.name != d.name || s.offset.abs_diff(d.offset) >= usize::from(plan.len))
             }
             (Destination::Bytes(_), Source::Fill(_)) => plan.len <= 128,
-            (Destination::Port(_), _) => false,
+            (Destination::Port(_) | Destination::Exchange(_), _) => false,
         };
         // Constant data to one port needs only a countdown, even above 128.
         let countdown = matches!(
@@ -1650,6 +1812,16 @@ impl Emitter<'_> {
             self.line("lda", addr(s));
         }
         let dest = match plan.dest {
+            Destination::Exchange(d) => {
+                let Source::Bytes(s) = plan.source else {
+                    unreachable!("exchange requires two buffers")
+                };
+                self.line("tay", "");
+                self.line("lda", addr(d));
+                self.line("sta", addr(s));
+                self.line("tya", "");
+                addr(d)
+            }
             Destination::Bytes(d) => addr(d),
             Destination::Port(a) => format!("${a:04x}"),
         };
@@ -1681,6 +1853,29 @@ impl Emitter<'_> {
         self.line("nop", "");
         self.line("jmp", &stopped);
     }
+    fn branch_from(&mut self, inst: &Inst, yes: &str, no: &str) -> bool {
+        match inst {
+            Inst::Binary { op, lhs, rhs, .. }
+                if matches!(
+                    op,
+                    Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
+                ) =>
+            {
+                self.compare_branch(*op, *lhs, *rhs, yes, no)
+            }
+            Inst::Unary {
+                op: Unary::LogicalNot,
+                src,
+                ..
+            } => self.branch_value(*src, no, yes),
+            Inst::Cast {
+                boolean: true, src, ..
+            } => self.branch_value(*src, yes, no),
+            _ => return false,
+        }
+        true
+    }
+
     fn function(
         &mut self,
         coalesce_aggregates: bool,
@@ -1694,6 +1889,11 @@ impl Emitter<'_> {
                 uses[value] += 1;
             }
         }
+        let rerolled = if coalesce_aggregates {
+            crate::c99::reroll::plans(self.program, self.function)
+        } else {
+            BTreeMap::new()
+        };
         let transfers = if coalesce_aggregates {
             crate::c99::byte_loop::plans(self.program, self.function)
         } else {
@@ -1725,6 +1925,11 @@ impl Emitter<'_> {
             if let Some(plan) = switches.get(&position) {
                 self.switch_dispatch(plan, &mut switch_output);
                 skip_until = plan.end + 1;
+                continue;
+            }
+            if let Some(plan) = rerolled.get(&position) {
+                self.reroll(plan);
+                skip_until = plan.end;
                 continue;
             }
             if let Some(plan) = transfers.get(&position) {
@@ -1778,7 +1983,7 @@ impl Emitter<'_> {
                         Some(Inst::Return(Some(value))) if value == dst
                     )
                 {
-                    self.widening_mul(None, *lhs, *rhs);
+                    self.widening_mul(position, None, *lhs, *rhs);
                     self.line("rts", "");
                     skip = Some(position + 1);
                     continue;
@@ -1802,45 +2007,28 @@ impl Emitter<'_> {
                     continue;
                 }
             }
-            if let Some(Inst::Branch { condition, yes, no }) =
-                self.function.instructions.get(position + 1)
-            {
-                if destination(inst) == Some(*condition) && uses[*condition] == 1 {
-                    let fused = match inst {
-                        Inst::Binary { op, lhs, rhs, .. }
-                            if matches!(
-                                op,
-                                Binary::Eq
-                                    | Binary::Ne
-                                    | Binary::Lt
-                                    | Binary::Le
-                                    | Binary::Gt
-                                    | Binary::Ge
-                            ) =>
-                        {
-                            self.compare_branch(*op, *lhs, *rhs, *yes, *no);
-                            true
+            // A comparison used only by the following guard or branch can
+            // select the successor directly, without storing a C boolean.
+            if let Some(dst) = destination(inst).filter(|&v| uses[v] == 1) {
+                match self.function.instructions.get(position + 1) {
+                    Some(Inst::Branch { condition, yes, no }) if *condition == dst => {
+                        if self.branch_from(inst, &self.block(*yes), &self.block(*no)) {
+                            skip = Some(position + 1);
+                            continue;
                         }
-                        Inst::Unary {
-                            op: Unary::LogicalNot,
-                            src,
-                            ..
-                        } => {
-                            self.branch_value(*src, *no, *yes);
-                            true
-                        }
-                        Inst::Cast {
-                            boolean: true, src, ..
-                        } => {
-                            self.branch_value(*src, *yes, *no);
-                            true
-                        }
-                        _ => false,
-                    };
-                    if fused {
-                        skip = Some(position + 1);
-                        continue;
                     }
+                    Some(Inst::Guard { condition, site }) if *condition == dst => {
+                        let pass = self.fresh();
+                        let fail = self.fresh();
+                        if self.branch_from(inst, &pass, &fail) {
+                            self.label(&fail);
+                            self.contract_trap(*site);
+                            self.label(&pass);
+                            skip = Some(position + 1);
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if destination(inst).is_some_and(|dst| self.frame.known[dst].is_some()) {
@@ -1932,9 +2120,13 @@ impl Emitter<'_> {
                         }
                     }
                 }
-                Inst::Binary { dst, op, lhs, rhs } => self.binary(*dst, *op, *lhs, *rhs)?,
+                Inst::Binary { dst, op, lhs, rhs } => {
+                    self.binary(position, *dst, *op, *lhs, *rhs)?
+                }
                 Inst::Rotate { dst, src, left } => self.rotate(Some(*dst), *src, *left),
-                Inst::WideningMul { dst, lhs, rhs } => self.widening_mul(Some(*dst), *lhs, *rhs),
+                Inst::WideningMul { dst, lhs, rhs } => {
+                    self.widening_mul(position, Some(*dst), *lhs, *rhs)
+                }
                 Inst::BcdAdd {
                     dst,
                     lhs,
@@ -1966,6 +2158,7 @@ impl Emitter<'_> {
                     self.contract_trap(*site);
                     self.label(&passed);
                 }
+                Inst::Refine { .. } => {}
                 Inst::Trap { site } => self.contract_trap(*site),
                 Inst::Contract { site, .. } => {
                     return Err(format!("unresolved contract site {site}"))
@@ -2001,6 +2194,12 @@ impl Emitter<'_> {
                     self.line("jsr", format!("__eb_fn_{function}"));
                     if let Some(dst) = dst {
                         if self.capture_register_result(callee, *dst) {
+                            continue;
+                        }
+                        if coalesce_aggregates
+                            && self.store_call_result(position, callee, *dst, &uses)
+                        {
+                            skip = Some(position + 1);
                             continue;
                         }
                         let size = self.ty(*dst).size;

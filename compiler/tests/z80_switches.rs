@@ -581,10 +581,14 @@ fn a_profitable_table_survives_beside_a_chain_with_a_live_word_in_hl() {
         "a larger pressure function should retain its original chain"
     );
     assert!(total_rom(&on) < total_rom(&off));
-    // The 32 word entries are code cost even though emitted after both bodies.
+    // The short targets in benefit fit a byte-offset table. Count every
+    // entry in CODE even though the assembler places it after both bodies.
+    let table = on.labels["__eb_z80_switch_table_benefit_0"];
+    assert_eq!(on.labels["__cc8b_code_end"] - table, 32);
+    assert!(assembly(&on).contains("    db __eb_label_benefit_"));
     assert_eq!(
         on.code,
-        function_body_size(&on, "benefit") + function_body_size(&on, "pressure") + 32 * 2
+        function_body_size(&on, "benefit") + function_body_size(&on, "pressure") + 32
     );
     eprintln!(
         "mixed switch: ROM {}->{}, benefit {}->{}, pressure {}->{}",

@@ -757,6 +757,34 @@ impl<'a> FunctionLower<'a> {
         field.ty = self.qualified_subobject(field.ty, qualifiers.constant, qualifiers.volatile)?;
         Ok(field)
     }
+    /// Resolve a run of embedded members before emitting address arithmetic.
+    /// Each dot contributes a constant displacement and inherits the parent
+    /// qualifiers. An arrow evaluates its pointer once and starts a new base.
+    fn member_path(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        arrow: bool,
+    ) -> Result<(ValueId, Field), String> {
+        let (address, parent, offset) = if arrow {
+            let pointer = self.expression(base)?;
+            let Kind::Pointer(ty) = self.env.types.0[pointer.ty].kind else {
+                return Err("arrow on nonpointer".into());
+            };
+            (pointer.id, ty, 0)
+        } else if let Expr::Member(object, member, indirect) = base {
+            let (address, field) = self.member_path(object, member, *indirect)?;
+            (address, field.ty, field.offset)
+        } else {
+            let place = self.place(base)?;
+            (place.address, place.ty, 0)
+        };
+        let mut field = self.member(parent, name)?;
+        field.offset = offset
+            .checked_add(field.offset)
+            .ok_or("member offset exceeds the address space")?;
+        Ok((address, field))
+    }
     fn require_modifiable(&self, place: &Place) -> Result<(), String> {
         fn contains_const(types: &Types, ty: Ty) -> bool {
             types.0[ty].constant
@@ -812,22 +840,8 @@ impl<'a> FunctionLower<'a> {
                 })
             }
             Expr::Member(base, name, arrow) => {
-                let parent = if *arrow {
-                    let p = self.expression(base)?;
-                    let ty = match self.env.types.0[p.ty].kind {
-                        Kind::Pointer(t) => t,
-                        _ => return Err("arrow on nonpointer".into()),
-                    };
-                    Place {
-                        address: p.id,
-                        ty,
-                        bits: None,
-                    }
-                } else {
-                    self.place(base)?
-                };
-                let field = self.member(parent.ty, name)?;
-                let address = self.offset(parent.address, field.offset);
+                let (base, field) = self.member_path(base, name, *arrow)?;
+                let address = self.offset(base, field.offset);
                 Ok(Place {
                     address,
                     ty: field.ty,

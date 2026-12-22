@@ -316,6 +316,67 @@ fn cfg_options(returns: &[&str], calls: &[(&str, &[&str])]) -> machine::MachineO
 }
 
 #[test]
+fn second_sweep_reuses_adjacent_addresses_exposed_by_memory_arithmetic() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let mut options = cfg_options(&[], &[]);
+    options.instruction_combine = true;
+    options.address_retention = true;
+    let source = "entry:\nld a,(INPUT+2)\n\
+                  ld b,a\nld a,(INPUT+1)\nld c,a\nld a,b\nadd a,c\n\
+                  ld b,a\nld a,(INPUT)\nld c,a\nld a,b\nadc a,c\nld (OUTPUT),a\nret\n";
+    let first = machine::clean_with_options(source, &slots, &BTreeSet::new(), &options);
+    options.spill_webs = true;
+    let second = machine::clean_with_options(source, &slots, &BTreeSet::new(), &options);
+    assert!(first.contains("add a,(hl)\n    ld hl,INPUT\n"), "{first}");
+    assert!(
+        second.contains("add a,(hl)\n    dec hl\n    adc a,(hl)"),
+        "{second}"
+    );
+    let (mut raw, _) = fixture.assemble("raw", source, &slots);
+    let (mut opt, _) = fixture.assemble("opt", &second, &slots);
+    for a in 0..=255u8 {
+        for input in [[a, !a, a], [a, !a, a.wrapping_add(1)]] {
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert_eq!(raw.f, opt.f);
+        }
+    }
+}
+
+#[test]
+fn late_pair_load_preserves_both_adjacent_private_byte_stores() {
+    let fixture = Fixture::new();
+    let slots = slots(&[("part0", 0x1000, 1), ("part1", 0x1001, 1)]);
+    let pinned = BTreeSet::new();
+    let mut options = cfg_options(&[], &[]);
+    options.instruction_combine = true;
+    options.spill_webs = true;
+    options.private_frame = true;
+    let source = "entry:\nld a,(INPUT)\nld (part0),a\nld a,(INPUT+1)\nld (part1),a\n\
+                  ld a,(INPUT+2)\nld (OUTPUT+2),a\n\
+                  ld a,(part0)\nld e,a\nld a,(part1)\nld d,a\nld (OUTPUT),de\nret\n";
+    // Keep cleanup before pairing. A two-byte read through the one-byte
+    // part0 symbol would hide part1 from private-slot liveness.
+    let clean = machine::clean_with_options(source, &slots, &pinned, &options);
+    let paired = machine::finish_transfers(&clean, &slots, &pinned, &options).unwrap();
+    assert!(
+        paired.contains("ld (part1),a") && paired.contains("ld de,(part0)"),
+        "{paired}"
+    );
+    let (mut raw, _) = fixture.assemble("raw", source, &slots);
+    let (mut opt, _) = fixture.assemble("opt", &paired, &slots);
+    for high in 0..=255u8 {
+        let input = [!high, high, high.rotate_left(1)];
+        run(&mut raw, &input);
+        run(&mut opt, &input);
+        equal(&raw, &opt);
+        assert_eq!(&opt.memory[0x9010..0x9013], &input);
+    }
+}
+
+#[test]
 fn cfg_partitions_retain_equal_values_at_diamonds_without_equating_different_inputs() {
     let fixture = Fixture::new();
     let slots = slots(&[("snapshot", 0x1000, 1)]);
@@ -574,6 +635,110 @@ fn runtime_pointer_relations_do_not_survive_changing_loop_iterations() {
                 &optimized.memory[0x9010..0x9012],
                 &base.wrapping_add(2 * iterations).to_le_bytes()
             );
+        }
+    }
+}
+
+fn retain_addresses(source: &str, storage: &Slots, isolated_frame: bool) -> String {
+    let options = machine::MachineOptions {
+        cfg_registers: true,
+        instruction_combine: true,
+        address_retention: true,
+        isolated_frame,
+        ..Default::default()
+    };
+    machine::clean_with_options(source, storage, &BTreeSet::new(), &options)
+}
+
+#[test]
+fn scaled_word_reuse_follows_nonsequential_fields_across_page_and_word_wrap() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("index", 0x1000, 2)]);
+    let address = "ld hl,(index)\nadd hl,hl\nadd hl,hl\nadd hl,de\n";
+    let source = format!(
+        "entry:
+        ld hl,(INPUT)
+        ld (index),hl
+        ld de,65533
+        {address}
+        ld (OUTPUT),hl
+        {address}
+        inc hl
+        inc hl
+        inc hl
+        ld (OUTPUT+2),hl
+        {address}
+        inc hl
+        ld (OUTPUT+4),hl
+        ret\n"
+    );
+    let code = retain_addresses(&source, &storage, true);
+    assert_eq!(code.matches("add hl,hl").count(), 2, "{code}");
+    let (mut raw, before) = fixture.assemble("scaled-raw", &source, &storage);
+    let (mut opt, after) = fixture.assemble("scaled-opt", &code, &storage);
+    assert!(after < before, "{code}");
+    for word in 0..=u16::MAX {
+        run(&mut raw, &word.to_le_bytes());
+        run(&mut opt, &word.to_le_bytes());
+        equal(&raw, &opt);
+        assert!(opt.cycles < raw.cycles);
+        for (at, offset) in [(0x9010, 0), (0x9012, 3), (0x9014, 1)] {
+            let expected = word.wrapping_mul(4).wrapping_sub(3).wrapping_add(offset);
+            assert_eq!(&opt.memory[at..at + 2], &expected.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn scaled_reuse_preserves_user_accesses_live_flags_and_overlapping_slots() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("index", 0x1000, 2), ("upper", 0x1001, 1)]);
+    let scale = "ld hl,(index)\nadd hl,hl\nadd hl,de\n";
+    let prefix =
+        format!("entry:\nld hl,(INPUT)\nld (index),hl\nld de,65535\n{scale}ld (OUTPUT),hl\n");
+    for (id, (between, after)) in [
+        ("ld a,(INPUT+2)\nld (upper),a\n", ""),
+        ("ld a,(INPUT+2)\nld e,a\n", ""),
+        ("ld a,(INPUT+2)\nld h,a\n", ""),
+        ("xor a\n", "push af\npop bc\nld (OUTPUT+4),bc\n"),
+        ("ld a,(INPUT+2)\nor a\njr z,skip\ninc hl\nskip:\n", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("{prefix}{between}{scale}{after}ld (OUTPUT+2),hl\nret\n");
+        let code = retain_addresses(&source, &storage, true);
+        let (mut raw, _) = fixture.assemble(&format!("guard-raw-{id}"), &source, &storage);
+        let (mut opt, _) = fixture.assemble(&format!("guard-opt-{id}"), &code, &storage);
+        for word in [0u16, 1, 0xff, 0x100, 0x7fff, 0x8000, 0xffff] {
+            for extra in 0..=u8::MAX {
+                let [lo, hi] = word.to_le_bytes();
+                run(&mut raw, &[lo, hi, extra]);
+                run(&mut opt, &[lo, hi, extra]);
+                equal(&raw, &opt);
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_store_can_overwrite_the_index_and_repeated_device_reads_are_observable() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("index", 0x1000, 2)]);
+    for operand in ["index", "INPUT"] {
+        let scale = format!("ld hl,({operand})\nadd hl,hl\nadd hl,de\n");
+        let source = format!(
+            "entry:\nld hl,(INPUT)\nld (index),hl\nld de,OUTPUT\nld bc,(INPUT+2)\n{scale}ld a,7\nld (bc),a\n{scale}ld (OUTPUT),hl\nret\n"
+        );
+        let code = retain_addresses(&source, &storage, false);
+        let (mut raw, _) = fixture.assemble(&format!("{operand}-raw"), &source, &storage);
+        let (mut opt, _) = fixture.assemble(&format!("{operand}-opt"), &code, &storage);
+        for target in [0x1000u16, 0x1001, 0x9000, 0x9001, 0x9018] {
+            let [lo, hi] = target.to_le_bytes();
+            let input = [0x78, 0x56, lo, hi];
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
         }
     }
 }

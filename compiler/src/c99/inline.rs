@@ -164,18 +164,6 @@ fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Op
     }
 }
 
-/// Mutable value IDs and address-taken temporaries need a reaching-definition
-/// proof. Restrict constant arguments and direct parameter pointers to
-/// single definitions that cannot be written through aliases.
-fn unique_values(f: &Function) -> Vec<bool> {
-    let mut unique = vec![true; f.values.len()];
-    let mut seen = escaped_values(f);
-    for dst in f.instructions.iter().filter_map(destination) {
-        unique[dst] = seen.insert(dst);
-    }
-    unique
-}
-
 /// A range-checked leaf can be a single load or store at a constant call
 /// site. Try that path on a private copy, leaving dynamic calls untouched.
 /// Never substitute a parameter whose address can escape or be modified.
@@ -280,7 +268,7 @@ pub(super) fn inline(program: &mut Program) -> bool {
                 && f.instructions.len() <= 2 * MAX_BODY
                 && f.instructions
                     .iter()
-                    .any(|i| matches!(i, Inst::Branch { .. }))
+                    .any(|i| matches!(i, Inst::Branch { .. } | Inst::Guard { .. }))
                 && !f
                     .instructions
                     .iter()

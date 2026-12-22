@@ -116,6 +116,327 @@ ret"
 }
 
 #[test]
+fn isolated_spills_cross_field_reads_and_disjoint_numeric_arguments() {
+    let cells = BTreeMap::from([
+        ("saved".into(), (0x1000, 1)),
+        ("unrelated".into(), (0x1001, 1)),
+    ]);
+    let pinned = BTreeSet::from(["unrelated".into()]);
+    let options = machine::MachineOptions {
+        cfg_registers: true,
+        instruction_combine: true,
+        address_retention: true,
+        word_promotion: true,
+        isolated_frame: true,
+        global_sizes: BTreeMap::from([("__eb_obj_io".into(), 8)]).into(),
+        ..Default::default()
+    };
+    for (setup, read, store, gain) in [
+        ("ld hl,(__eb_obj_io+5)", "(hl)", "ld (4090),a", true),
+        ("ld ix,4088", "(ix+1)", "ld (4090),a", true),
+        ("ld hl,4089", "(hl)", "ld (4094),hl", true),
+        // The high byte of this word overwrites saved.
+        ("ld hl,4089", "(hl)", "ld (4095),hl", false),
+    ] {
+        let code = format!(
+            "ld a,(__eb_obj_io)
+ld (saved),a
+{setup}
+ld a,{read}
+{store}
+ld (__eb_obj_io+3),a
+ld a,(saved)
+ld (__eb_obj_io+4),a
+ret"
+        );
+        let output = machine::clean_with_options(&code, &cells, &pinned, &options);
+        let (mut raw, old_bytes) = cpu(&code);
+        let (mut optimized, new_bytes) = cpu(&output);
+        assert_eq!(!output.contains("(saved)"), gain, "{output}");
+        if gain {
+            assert!(new_bytes < old_bytes, "{output}");
+        }
+        for x in 0..=u8::MAX {
+            for machine in [&mut raw, &mut optimized] {
+                machine.memory[0xff8..0x1002].fill(0);
+                machine.memory[0xff8] = x;
+                machine.memory[0xff9] = !x;
+                machine.memory[0xffd..0xfff].copy_from_slice(&0xff9u16.to_le_bytes());
+                machine.call(0x4000).unwrap();
+            }
+            assert_eq!(raw.accesses, optimized.accesses, "{x} {output}");
+            assert_eq!(&raw.memory[0xff8..0x1000], &optimized.memory[0xff8..0x1000]);
+            if gain {
+                assert!(optimized.cycles < raw.cycles);
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_pointer_survives_a_call_and_reloads_directly_into_ix() {
+    let values = BTreeMap::from([("saved".into(), (4096, 2))]);
+    let options = machine::MachineOptions {
+        isolated_frame: true,
+        address_retention: true,
+        instruction_combine: true,
+        ..Default::default()
+    };
+    let source = "ld hl,(__eb_obj_io)
+ld (saved),hl
+call __eb_fn_child
+ld ix,(saved)
+ld a,(ix-1)
+ld (__eb_obj_io+7),a
+ret
+__eb_fn_child:
+ld hl,0
+ld ix,0
+scf
+ret";
+    let (folded, depth) =
+        machine::stack_spills::apply(source, &values, &BTreeSet::new(), 2, &options).unwrap();
+    assert_eq!(depth, 2);
+    assert!(folded.contains("pop ix"), "{folded}");
+    let (mut raw, old) = cpu(source);
+    let (mut new, bytes) = cpu(&folded);
+    assert_eq!(old - bytes, 4);
+    for pointer in 0xffbu16..=0xfff {
+        for cpu in [&mut raw, &mut new] {
+            cpu.memory[0xff8..0xffa].copy_from_slice(&pointer.to_le_bytes());
+            cpu.memory[0xffa..0xfff].copy_from_slice(&[1, 3, 5, 7, 9]);
+            cpu.call(0x4000).unwrap();
+        }
+        assert_eq!(raw.accesses, new.accesses);
+        assert_eq!((raw.ix, raw.f, raw.sp), (new.ix, new.f, new.sp));
+        assert_eq!(raw.cycles - new.cycles, 11);
+    }
+}
+
+#[test]
+fn counted_loops_restore_the_counter_after_calls_and_both_diamond_paths() {
+    let values = BTreeMap::from([("saved".into(), (4096, 1))]);
+    let options = machine::MachineOptions {
+        isolated_frame: true,
+        address_retention: true,
+        ..Default::default()
+    };
+    for (update, test) in [("inc", "nc"), ("dec", "c")] {
+        let source = format!(
+            "ld a,(__eb_obj_io)
+ld (saved),a
+again:
+cp 127
+jr {test},done
+bit 0,a
+jr z,even_path
+call __eb_fn_emit
+jr advance
+even_path:
+ld (__eb_obj_io+1),a
+advance:
+ld a,(saved)
+{update} a
+ld (saved),a
+jr again
+done:
+ld (__eb_obj_io+2),a
+ret
+__eb_fn_emit:
+ld (__eb_obj_io+3),a
+xor a
+ret"
+        );
+        let (folded, depth) =
+            machine::stack_spills::apply(&source, &values, &BTreeSet::new(), 2, &options).unwrap();
+        assert_eq!(depth, 2);
+        assert!(
+            folded.contains("push af") && folded.contains("pop af"),
+            "{folded}"
+        );
+        let (mut raw, old) = cpu(&source);
+        let (mut new, bytes) = cpu(&folded);
+        assert_eq!(old - bytes, 7);
+        for start in 0..=255 {
+            for cpu in [&mut raw, &mut new] {
+                cpu.memory[0xff8] = start;
+                cpu.call(0x4000).unwrap();
+            }
+            assert_eq!(raw.accesses, new.accesses, "{start}");
+            assert_eq!((raw.a, raw.f, raw.sp), (new.a, new.f, new.sp));
+            assert!(new.cycles < raw.cycles);
+        }
+    }
+}
+
+#[test]
+fn shared_join_preserves_all_writes_and_flags_on_initial_and_repeat_paths() {
+    let options = machine::MachineOptions {
+        branch_fusion: true,
+        ..Default::default()
+    };
+    let fold = |source: &str| {
+        machine::finish_transfers(source, &BTreeMap::new(), &BTreeSet::new(), &options)
+    };
+    let source = "ld a,(__eb_obj_io)
+scf
+ld (__eb_obj_io+1),a
+adc a,0
+__eb_label_loop:
+cp 127
+ret nc
+bit 0,a
+jr nz,odd
+scf
+ld (__eb_obj_io+1),a
+adc a,0
+jr __eb_label_loop
+odd:
+inc a
+or a
+ld (__eb_obj_io+1),a
+adc a,0
+jp __eb_label_loop";
+    let folded = fold(source).unwrap();
+    assert_eq!(folded.matches("ld (__eb_obj_io+1),a").count(), 1);
+    let (mut raw, old) = cpu(source);
+    let (mut new, bytes) = cpu(&folded);
+    assert_eq!(old - bytes, 10);
+    for start in 0..=255 {
+        for machine in [&mut raw, &mut new] {
+            machine.memory[0xff8] = start;
+            machine.call(0x4000).unwrap();
+        }
+        assert_eq!(raw.accesses, new.accesses, "{start}");
+        assert_eq!(
+            (raw.a, raw.f, raw.sp, raw.cycles),
+            (new.a, new.f, new.sp, new.cycles)
+        );
+    }
+    // Entering the original label must never execute a newly shared store.
+    for entry in [
+        "jr z,__eb_label_loop",
+        "djnz __eb_label_loop",
+        "ld hl,__eb_label_loop+1",
+        "jp __eb_label_loop+1",
+        "jp (hl) ; cc8b targets: __eb_label_loop",
+    ] {
+        assert!(fold(&format!("{entry}\n{source}")).is_none(), "{entry}");
+    }
+    assert!(fold(&source.replace("__eb_label_loop", "public_entry")).is_none());
+    assert!(fold(&source.replacen("adc a,0", "adc a,1", 1)).is_none());
+}
+
+#[test]
+fn live_accumulator_updates_share_an_address_without_changing_flags_or_bus_order() {
+    let options = machine::MachineOptions {
+        memory_updates: true,
+        ..Default::default()
+    };
+    let fold = |source: &str| {
+        machine::finish_transfers(source, &BTreeMap::new(), &BTreeSet::new(), &options)
+    };
+    for calculation in ["inc a", "adc a,b", "and 240\nor c", "rra\nsbc a,e"] {
+        // Cpu::call resets every register. Load the operand and carry from
+        // the fixture so the full input space reaches the update.
+        let source = format!(
+            "ld a,(__eb_obj_io+1)
+ld b,a
+ld c,a
+ld e,a
+ld a,(__eb_obj_io+3)
+rrca
+ld a,(__eb_obj_io+2)
+{calculation}
+ld (__eb_obj_io+2),a
+ld (__eb_obj_io),a
+ret"
+        );
+        let output = fold(&source).unwrap();
+        let (mut raw, old) = cpu(&source);
+        let (mut new, bytes) = cpu(&output);
+        assert_eq!(old - bytes, 1, "{output}");
+        for word in 0..=u16::MAX {
+            let [value, operand] = word.to_le_bytes();
+            for carry in [0, 1] {
+                for machine in [&mut raw, &mut new] {
+                    machine.memory[0xff9..0xffc].copy_from_slice(&[operand, value, carry]);
+                    machine.call(0x4000).unwrap();
+                }
+                assert_eq!(raw.accesses, new.accesses);
+                assert_eq!((raw.a, raw.f), (new.a, new.f));
+                assert_eq!(raw.cycles - new.cycles, 2);
+            }
+        }
+    }
+    for source in [
+        "ld a,(saved)\nadd a,h\nld (saved),a\nret",
+        "ld a,(saved)\nand (hl)\nld (saved),a\nret",
+        "ld a,(saved)\ninc a\nld (saved+1),a\nret",
+        "ld a,(saved)\ninc a\nentry:\nld (saved),a\nret",
+        "ld a,(bc)\ninc a\nld (bc),a\nret",
+        "ld a,(ix+4)\ninc a\nld (ix+4),a\nret",
+        "ld a,(saved)\ninc a\nld (saved),a\njr z,done\nld l,a\ndone:\nld a,(hl)\nret",
+    ] {
+        assert!(fold(source).is_none(), "{source}");
+    }
+}
+
+#[test]
+fn paired_transfers_preserve_byte_bus_order_and_live_accumulator() {
+    let values = BTreeMap::from([("saved".into(), (4096, 1)), ("upper".into(), (4097, 1))]);
+    let fold = |source: &str| {
+        machine::finish_transfers(source, &values, &BTreeSet::new(), &Default::default())
+    };
+    for (lo, hi, pair) in [("l", "h", "hl"), ("e", "d", "de"), ("c", "b", "bc")] {
+        let source = format!(
+            "ld a,(__eb_obj_io)
+ld {lo},a
+ld a,(__eb_obj_io+1)
+ld {hi},a
+ld (__eb_obj_io+4),a
+ld a,{lo}
+ld (__eb_obj_io+2),a
+ld a,{hi}
+ld (__eb_obj_io+3),a
+ld (__eb_obj_io+5),a
+ret"
+        );
+        let output = fold(&source).unwrap();
+        assert!(
+            output.contains(&format!("ld {pair},(__eb_obj_io)")),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("ld (__eb_obj_io+2),{pair}")),
+            "{output}"
+        );
+        let (mut raw, old) = cpu(&source);
+        let (mut new, bytes) = cpu(&output);
+        assert!(bytes < old);
+        for word in 0..=u16::MAX {
+            for machine in [&mut raw, &mut new] {
+                machine.memory[0xff8..0xffa].copy_from_slice(&word.to_le_bytes());
+                machine.call(0x4000).unwrap();
+            }
+            assert_eq!(raw.accesses, new.accesses, "{word} {output}");
+            assert!(new.cycles < raw.cycles);
+        }
+    }
+    let source = "ld a,(saved)\nld l,a\nld a,(upper)\nld h,a\nret";
+    assert!(fold(source).unwrap().contains("ld hl,(saved)"));
+    for source in [
+        "ld a,(upper)\nld l,a\nld a,(saved)\nld h,a\nret",
+        "ld a,(saved)\nld l,a\nld a,(upper)\nld b,a\nret",
+        "ld a,(ix+1)\nld c,a\nld a,(ix+2)\nld b,a\nret",
+        "ld a,(400)\nld c,a\nld a,(402)\nld b,a\nret",
+        "ld a,(400)\nld c,a\nhere:\nld a,(401)\nld b,a\nret",
+    ] {
+        assert!(fold(source).is_none(), "{source}");
+    }
+}
+
+#[test]
 fn a_word_crossing_the_end_of_the_object_may_alias_the_frame() {
     let body = "ld a,(__eb_obj_io)
 ld (saved),a

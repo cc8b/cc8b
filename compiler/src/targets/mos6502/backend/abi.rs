@@ -36,26 +36,9 @@ pub(in crate::targets) fn return_live(program: &Program, function: &Function) ->
         }
 }
 
-pub(super) fn private_function(program: &Program, function: &Function) -> bool {
-    !(program.roots.contains(&function.name)
-        || program.objects.iter().any(|object| {
-            object
-                .relocations
-                .iter()
-                .any(|relocation| relocation.symbol == function.name)
-        })
-        || program.functions.iter().any(|caller| {
-            caller.instructions.iter().any(|instruction| {
-                matches!(instruction,
-                    Inst::Address { address: Address::Global(name), .. }
-                    if name == &function.name)
-            })
-        }))
-}
-
 pub(super) fn register_result(program: &Program, function: &Function) -> Option<u16> {
     let width = function.return_type?.size;
-    (matches!(width, 1 | 2) && private_function(program, function)).then_some(width)
+    (matches!(width, 1 | 2) && program.is_private(function)).then_some(width)
 }
 
 #[derive(Clone, Copy)]
@@ -71,8 +54,7 @@ pub(super) fn register_argument(
     function: &Function,
 ) -> Option<RegisterArgument> {
     let parameter = function.params.len().checked_sub(1)?;
-    if !private_function(program, function)
-        || function.params.iter().any(|&p| function.locals[p].volatile)
+    if !program.is_private(function) || function.params.iter().any(|&p| function.locals[p].volatile)
     {
         return None;
     }

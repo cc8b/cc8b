@@ -219,6 +219,71 @@ fn address_arithmetic_keeps_live_flags_and_live_pointer_registers() {
 }
 
 #[test]
+fn dead_address_arithmetic_obeys_call_abi_with_or_without_combining() {
+    let slots = Slots::new();
+    for combine in [false, true] {
+        let mut opts = options(combine);
+        opts.calls.insert("child".into(), Default::default());
+        let select = |tail: &str| {
+            // Replace HL before the call so only flag uses can keep ADD alive.
+            let body = format!("ld de,13\nadd hl,de\nld hl,0\n{tail}\nret\n");
+            machine::clean_with_options(&body, &slots, &BTreeSet::new(), &opts)
+        };
+        let dead = select("call child");
+        assert!(
+            !dead.contains("add hl,de") && !dead.contains("ld de,13"),
+            "{dead}"
+        );
+        for tail in [
+            "call unknown",
+            "call c,child",
+            "push af\npop bc\nld (OUTPUT),bc\ncall child",
+            "jr z,skip\ncall child\nskip:\nadc a,1\nld (OUTPUT),a",
+        ] {
+            let code = select(tail);
+            assert!(
+                code.contains("add hl,de"),
+                "{tail} lost carry or AF: {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn neutral_byte_operands_can_be_on_either_side_only_when_flags_are_dead() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (op, identity) in [("add a,", 0), ("or ", 0), ("xor ", 0), ("and ", 255)] {
+        for (side, setup) in [
+            ("left", format!("ld a,(INPUT)\nld b,a\nld a,{identity}")),
+            ("right", format!("ld b,{identity}\nld a,(INPUT)")),
+        ] {
+            for (flags, save) in [
+                ("dead", ""),
+                ("live", "push af\npop hl\nld (OUTPUT+1),hl\n"),
+            ] {
+                let source = format!("{setup}\n{op}b\n{save}ld (OUTPUT),a\nret\n");
+                let code = optimized(&source, &slots, true);
+                if flags == "dead" {
+                    assert_eq!(
+                        code.lines().map(str::trim).collect::<Vec<_>>(),
+                        ["ld a,(INPUT)", "ld (OUTPUT),a", "ret"]
+                    );
+                }
+                let case = format!("{}-{side}-{flags}", op.split_whitespace().next().unwrap());
+                let (mut raw, _) = fixture.assemble(&format!("raw-{case}"), &source, &slots);
+                let (mut actual, _) = fixture.assemble(&case, &code, &slots);
+                for value in 0..=255u8 {
+                    run(&mut raw, 0x4000, &[value]);
+                    run(&mut actual, 0x4000, &[value]);
+                    equal(&raw, &actual);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn cfg_joins_backedges_calls_and_unknown_aliases_keep_addresses_honest() {
     let fixture = Fixture::new();
     let slots = BTreeMap::from([
@@ -551,5 +616,414 @@ fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
         "call child\nexit:\nret\n",
     ] {
         assert!(select(body).contains("call"), "{body}");
+    }
+}
+
+#[test]
+fn direct_byte_updates_preserve_accumulator_and_captured_flags() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for op in ["inc", "dec"] {
+        for reg in ["b", "c", "d", "e", "h", "l"] {
+            let source = format!("entry:\nld a,(INPUT)\nld {reg},a\nscf\nld a,{reg}\n{op} a\nld {reg},a\npush af\nld a,{reg}\nld (OUTPUT),a\npop hl\nld (OUTPUT+1),hl\nret\n");
+            let code = optimized(&source, &slots, true);
+            let (mut raw, _) = fixture.assemble("raw-update", &source, &slots);
+            let (mut optimized, _) = fixture.assemble("direct-update", &code, &slots);
+            for value in 0..=255 {
+                run(&mut raw, 0x4000, &[value]);
+                run(&mut optimized, 0x4000, &[value]);
+                equal(&raw, &optimized);
+            }
+        }
+    }
+}
+
+#[test]
+fn countdown_exposes_djnz_only_if_accumulator_and_flags_are_dead() {
+    let slots = Slots::new();
+    let source = "entry:\nld a,(INPUT)\nld b,a\nrepeat:\nld a,(hl)\nld (OUTPUT),a\ninc hl\nld a,b\ndec a\nld b,a\njp nz,repeat\nret\n";
+    let code = optimized(source, &slots, true);
+    assert!(code.contains("djnz repeat"), "{code}");
+    for observe in ["ld (OUTPUT+1),a", "push af\npop hl\nld (OUTPUT+1),hl"] {
+        let live = source.replace("ret\n", &format!("{observe}\nret\n"));
+        assert!(!optimized(&live, &slots, true).contains("djnz repeat"));
+    }
+}
+
+#[test]
+fn half_clear_keeps_the_copied_zero_when_the_first_byte_is_overwritten() {
+    let slots = Slots::new();
+    let fixture = Fixture::new();
+    for (copy, replacement) in [
+        ("ld l,0\nld h,l\nld l,a", "ld h,0\n    ld l,a"),
+        ("ld h,0\nld l,h\nld h,a", "ld l,0\n    ld h,a"),
+    ] {
+        let source = format!("entry:\nld a,(INPUT)\n{copy}\nld (OUTPUT),hl\nret\n");
+        let code = optimized(&source, &slots, true);
+        assert!(code.contains(replacement), "{code}");
+        let (mut old, _) = fixture.assemble("clear-raw", &source, &slots);
+        let (mut new, _) = fixture.assemble("clear-compact", &code, &slots);
+        for x in 0..=255 {
+            run(&mut old, 0x4000, &[x]);
+            run(&mut new, 0x4000, &[x]);
+            equal(&old, &new);
+        }
+    }
+}
+
+#[test]
+fn pair_exchanges_require_both_source_bytes_to_be_dead() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (src, dst, copy) in [
+        ("de", "hl", "ld l,e\nld h,d"),
+        ("hl", "de", "ld d,h\nld e,l"),
+    ] {
+        let body = format!("entry:\nld {src},(INPUT)\nscf\n{copy}\nld (OUTPUT),{dst}\n");
+        for reg in src.chars() {
+            // Overwrite the copy so forwarding cannot satisfy the source
+            // read from the destination and make the source genuinely dead.
+            let live =
+                format!("{body}inc {dst}\nld (OUTPUT+3),{dst}\nld a,{reg}\nld (OUTPUT+2),a\nret\n");
+            let code = optimized(&live, &slots, true);
+            assert!(!code.contains("ex de,hl"), "{live}became\n{code}");
+            let (mut old, _) = fixture.assemble("raw-live", &live, &slots);
+            let (mut new, _) = fixture.assemble("combined-live", &code, &slots);
+            for x in 0..=255 {
+                run(&mut old, 0x4000, &[x, !x]);
+                run(&mut new, 0x4000, &[x, !x]);
+                equal(&old, &new);
+            }
+        }
+        let source = format!("{body}push af\npop hl\nld (OUTPUT+2),hl\nret\n");
+        let code = optimized(&source, &slots, true);
+        assert!(code.contains("ex de,hl"), "{code}");
+        let (mut old, _) = fixture.assemble("raw-copy", &source, &slots);
+        let (mut new, _) = fixture.assemble("pair-exchange", &code, &slots);
+        for x in 0..=255 {
+            run(&mut old, 0x4000, &[x, !x]);
+            run(&mut new, 0x4000, &[x, !x]);
+            equal(&old, &new);
+        }
+    }
+}
+
+#[test]
+fn shift_in_uses_carry_and_preserves_observable_or_flags() {
+    let fixture = Fixture::new();
+    for (i, condition) in [
+        "rlca\nand 1",
+        "rlca\nrlca\nand 3\nand 1",
+        "cp 153\nld a,0\nrla",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = format!("entry:\nld a,(INPUT)\nadd a,a\nld b,a\nld a,(INPUT+1)\n{condition}\nld c,a\nld a,b\nor c\npush af\npop hl\nld (OUTPUT),hl\nret\n");
+        let code = optimized(&body, &Slots::new(), true);
+        assert!(
+            code.contains("rla\n") && !code.contains("add a,a"),
+            "{code}"
+        );
+        let (mut reference, old) = fixture.assemble(&format!("before-{i}"), &body, &Slots::new());
+        let (mut fast, new) = fixture.assemble(&format!("after-{i}"), &code, &Slots::new());
+        assert!(new < old);
+        for x in 0..=255 {
+            for y in 0..=255 {
+                run(&mut reference, 0x4000, &[x, y]);
+                run(&mut fast, 0x4000, &[x, y]);
+                equal(&reference, &fast);
+            }
+        }
+        for reg in ["b", "c"] {
+            let observed = body.replace("ret\n", &format!("ld a,{reg}\nld (OUTPUT+2),a\nret\n"));
+            assert!(optimized(&observed, &Slots::new(), true).contains("add a,a"));
+        }
+    }
+}
+
+#[test]
+fn unsigned_window_tests_agree_for_every_input_and_preserve_live_results() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let source = "ld a,(INPUT)\ncp 40\njr c,outside\ncp 93\njr nc,outside\n\
+                  ld a,7\nld (OUTPUT),a\nret\noutside:\nxor a\nld (OUTPUT),a\nret\n";
+    let code = optimized(source, &slots, true);
+    assert!(
+        code.contains("sub 40\n") && code.contains("cp 53\n"),
+        "{code}"
+    );
+    let (mut reference, before) = fixture.assemble("range-before", source, &slots);
+    let (mut fast, after) = fixture.assemble("range-after", &code, &slots);
+    assert!(after < before);
+    for x in 0..=255 {
+        run(&mut reference, 0x4000, &[x]);
+        run(&mut fast, 0x4000, &[x]);
+        equal(&reference, &fast);
+    }
+    for guard in [
+        source.replace("xor a", "inc a"),
+        source.replace("ld a,7", "push af\npop hl\nld a,l"),
+        source.replace("cp 93", "cp 12"),
+        source
+            .replace("jr nc,outside", "jr nc,other")
+            .replace("outside:", "other:\nnop\noutside:"),
+    ] {
+        assert!(
+            !optimized(&guard, &slots, true).contains("sub 40\n"),
+            "{guard}"
+        );
+    }
+}
+
+#[test]
+fn absolute_address_cancellation_requires_a_proven_base_and_dead_scratch_and_flags() {
+    let slots = Slots::new();
+    let source = "ld hl,(INPUT)\nld de,__eb_obj_window-36864\nadd hl,de\nld (OUTPUT),hl\nret\n";
+    let rewrite = |source: &str, base| {
+        let mut config = options(true);
+        config.fixed_bases = BTreeMap::from([("__eb_obj_window".to_owned(), base)]).into();
+        machine::clean_with_options(source, &slots, &BTreeSet::new(), &config)
+    };
+    let code = rewrite(source, 0x9000);
+    assert!(!code.contains("add hl,de"), "{code}");
+    assert!(optimized(source, &slots, true).contains("add hl,de"));
+    assert!(rewrite(source, 0x9001).contains("add hl,de"));
+    for read in ["ld (OUTPUT+2),de", "push af\npop bc\nld (OUTPUT+2),bc"] {
+        let observed = source.replace("ret\n", &format!("{read}\nret\n"));
+        assert!(rewrite(&observed, 0x9000).contains("add hl,de"));
+    }
+}
+
+#[test]
+fn interval_checks_respect_block_entries_and_the_return_abi() {
+    let slots = Slots::new();
+    let probe = "ld a,(INPUT)\ncp 17\nret c\n__eb_label_upper:\ncp 29\nret nc\n\
+                 ld a,1\nld (OUTPUT),a\nret\n";
+    let code = optimized(probe, &slots, true);
+    assert!(
+        code.contains("sub 17\n") && code.contains("cp 12\n"),
+        "{code}"
+    );
+    let mut returns_a = options(true);
+    returns_a.return_registers.insert("a".to_owned());
+    let returned = machine::clean_with_options(probe, &slots, &BTreeSet::new(), &returns_a);
+    assert!(!returned.contains("sub 17\n"), "{returned}");
+    let two_entries = format!("ld a,(INPUT+1)\nor a\njr nz,__eb_label_upper\n{probe}");
+    let code = optimized(&two_entries, &slots, true);
+    assert!(!code.contains("sub 17\n"), "{code}");
+}
+
+const BYTE_DISTANCE: &str = "ld hl,(INPUT)
+    ld a,l
+    ld c,h
+    cp h
+    jr nc,__eb_label_ordered
+    ld c,a
+    ld a,h
+    jr __eb_label_join
+__eb_label_ordered:
+__eb_label_join:
+    sub c
+    ld (OUTPUT),a
+    ret
+";
+
+fn fold_distance(source: &str) -> String {
+    let mut opts = options(true);
+    opts.branch_fusion = true;
+    machine::finish_transfers(source, &Slots::new(), &BTreeSet::new(), &opts)
+        .unwrap_or_else(|| source.to_owned())
+}
+
+#[test]
+fn unsigned_distance_matches_every_byte_pair_including_wrapped_differences() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let code = fold_distance(BYTE_DISTANCE);
+    assert!(code.contains("sub h\n") && code.contains("neg\n"), "{code}");
+    let (mut raw, before) = fixture.assemble("distance-raw", BYTE_DISTANCE, &slots);
+    let (mut folded, after) = fixture.assemble("distance-opt", &code, &slots);
+    assert_eq!(before - after, 4);
+    for pair in 0..=u16::MAX {
+        let input = pair.to_le_bytes();
+        for cpu in [&mut raw, &mut folded] {
+            cpu.memory[0x9000..0x9002].copy_from_slice(&input);
+            cpu.call(0x4000).unwrap();
+            assert_eq!(cpu.memory[0x9010], input[0].abs_diff(input[1]));
+        }
+        equal(&raw, &folded);
+        let saved = if input[0] < input[1] { 20 } else { 8 };
+        assert_eq!(raw.cycles - folded.cycles, saved);
+    }
+}
+
+#[test]
+fn unsigned_distance_requires_a_private_join_dead_scratch_and_compatible_flags() {
+    let folded = |source: &str| fold_distance(source).contains("neg\n");
+    let split = BYTE_DISTANCE
+        .replace(
+            "    jr __eb_label_join",
+            "    sub c\n    jr __eb_label_join",
+        )
+        .replace("__eb_label_join:\n    sub c", "    sub c\n__eb_label_join:");
+    assert_eq!(fold_distance(&split), fold_distance(BYTE_DISTANCE));
+    let simple = BYTE_DISTANCE
+        .replace("    jr __eb_label_join\n", "")
+        .replace("__eb_label_join:\n", "");
+    assert!(folded(&simple));
+    for flag in ["z", "m"] {
+        assert!(folded(&simple.replace(
+            "ld (OUTPUT),a",
+            &format!("ret {flag}\nld (OUTPUT),a")
+        )));
+    }
+    for observer in [
+        "ret c",
+        "ret pe",
+        "daa",
+        "push af\npop de\nld (OUTPUT+2),de",
+        "ld (OUTPUT+2),bc",
+    ] {
+        let source = BYTE_DISTANCE.replace("sub c", &format!("sub c\n{observer}"));
+        assert!(!folded(&source), "{source}");
+    }
+    for source in [
+        format!("jp z,__eb_label_ordered\n{BYTE_DISTANCE}"),
+        format!("jp z,__eb_label_join\n{BYTE_DISTANCE}"),
+        format!("{BYTE_DISTANCE}dw __eb_label_join+1\n"),
+        format!("{BYTE_DISTANCE}jp (hl) ; cc8b targets: __eb_label_ordered\n"),
+        BYTE_DISTANCE.replace("jr nc,", "jr c,"),
+        BYTE_DISTANCE.replace("ld a,h", "ld a,d"),
+        BYTE_DISTANCE.replace("__eb_label_ordered", "external"),
+    ] {
+        assert!(!folded(&source), "{source}");
+    }
+}
+
+#[test]
+fn equality_can_compare_the_last_read_with_a_register() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let compare = "ld hl,INPUT\nld b,(hl)\nld a,(INPUT+1)\nld c,a\nld a,b\ncp c\n";
+    let source = format!("{compare}ld a,0\njr nz,miss\ninc a\nmiss:\nld (OUTPUT),a\nret\n");
+    let code = optimized(&source, &slots, true);
+    assert!(code.contains("cp b\n"), "{code}");
+    let (mut raw, before) = fixture.assemble("eq-raw", &source, &slots);
+    let (mut result, after) = fixture.assemble("eq-opt", &code, &slots);
+    assert!(after < before);
+    for inputs in 0..=u16::MAX {
+        let input = inputs.to_le_bytes();
+        for cpu in [&mut raw, &mut result] {
+            cpu.memory[0x9000..0x9002].copy_from_slice(&input);
+            cpu.call(0x4000).unwrap();
+            assert_eq!(cpu.memory[0x9010], u8::from(input[0] == input[1]));
+        }
+        equal(&raw, &result);
+        assert!(result.cycles < raw.cycles);
+    }
+    for use_result in [
+        "ret c",
+        "push af\npop hl\nld (OUTPUT),hl",
+        "ld (OUTPUT),a",
+        "ld (OUTPUT),bc",
+    ] {
+        let source = format!("{compare}{use_result}\nret\n");
+        let code = optimized(&source, &slots, true);
+        assert!(!code.contains("cp b\n"), "{code}");
+    }
+}
+
+const BYTE_INDEX: &str = "entry:
+    ld a,(INPUT)
+__eb_label_top:
+    ld hl,0x90fe
+    ld e,a
+    ld d,0
+    add hl,de
+    ld a,(hl)
+    or a
+    jr z,__eb_label_step
+    ld (OUTPUT+2),de
+    ret
+__eb_label_step:
+    ld a,e
+    inc a
+    cp 7
+    jr nz,__eb_label_top
+    push af
+    pop hl
+    ld (OUTPUT),hl
+    ret
+";
+
+fn carry_byte_index(source: &str) -> Option<String> {
+    let mut opts = options(true);
+    opts.address_retention = true;
+    machine::finish_transfers(source, &Slots::new(), &BTreeSet::new(), &opts)
+}
+
+#[test]
+fn widened_indices_survive_wrap_and_short_circuit_exits() {
+    let fixture = Fixture::new();
+    for (pair, lo, hi) in [("de", "e", "d"), ("bc", "c", "b")] {
+        for step in ["inc", "dec"] {
+            let source = BYTE_INDEX
+                .replace("ld e,a", &format!("ld {lo},a"))
+                .replace("ld d,0", &format!("ld {hi},0"))
+                .replace("ld a,e", &format!("ld a,{lo}"))
+                .replace(",de", &format!(",{pair}"))
+                .replace("inc a", &format!("{step} a"));
+            let code = carry_byte_index(&source).unwrap();
+            assert!(code.contains(&format!("{step} {lo}\n")), "{code}");
+            let (mut raw, old) = fixture.assemble("index-raw", &source, &Slots::new());
+            let (mut opt, new) = fixture.assemble("index-opt", &code, &Slots::new());
+            assert_eq!(old, new);
+            for cpu in [&mut raw, &mut opt] {
+                cpu.allow_memory(0x90fe, 256);
+                cpu.trace(0x90fe, 256);
+            }
+            for start in 0..=255 {
+                for hit in [None, Some(0), Some(255), Some(7)] {
+                    for cpu in [&mut raw, &mut opt] {
+                        cpu.memory[0x90fe..0x91fe].fill(0);
+                        if let Some(pos) = hit {
+                            cpu.memory[0x90fe + pos] = 1;
+                        }
+                        run(cpu, 0x4000, &[start]);
+                    }
+                    equal(&raw, &opt);
+                    let reads = raw
+                        .accesses
+                        .iter()
+                        .filter(|a| {
+                            matches!(
+                                a,
+                                z80_support::Access::Read {
+                                    address: 0x90fe..=0x91fd,
+                                    ..
+                                }
+                            )
+                        })
+                        .count();
+                    assert_eq!(raw.cycles - opt.cycles, 11 * (reads as u64 - 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn widened_indices_require_a_closed_loop_and_a_dead_exit_byte() {
+    for source in [
+        BYTE_INDEX.replace("push af", "ld (OUTPUT+4),de\npush af"),
+        BYTE_INDEX.replace("or a", "inc d\nor a"),
+        BYTE_INDEX.replace("or a", "call other\nor a"),
+        BYTE_INDEX.replace("entry:", "entry:\njp z,__eb_label_step"),
+        BYTE_INDEX.replace("entry:", "entry:\nld hl,__eb_label_top"),
+        BYTE_INDEX.replace("or a", "jp c,__eb_label_top\nor a"),
+        BYTE_INDEX.replace("cp 7", "cp e"),
+    ] {
+        assert!(carry_byte_index(&source).is_none(), "{source}");
     }
 }

@@ -26,12 +26,13 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
-fn immediate(text: &str) -> Option<u8> {
-    let number = text.strip_prefix('#')?;
-    number.strip_prefix('$').map_or_else(
-        || number.parse().ok(),
-        |hex| u8::from_str_radix(hex, 16).ok(),
-    )
+pub(super) fn immediate(operand: &str) -> Option<u8> {
+    let value = operand.strip_prefix('#')?;
+    if let Some(hex) = value.strip_prefix('$') {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        value.parse().ok()
+    }
 }
 
 fn load_register(opcode: Option<Opcode>) -> Option<usize> {

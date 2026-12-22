@@ -36,6 +36,10 @@ fn summaries_count_pair_halves_conditional_exits_tail_calls_and_index_registers(
         ("entry:\nret\n", vec![]),
         ("entry:\nld a,7\nret\n", vec!["a"]),
         ("entry:\nld c,7\nret\n", vec!["c"]),
+        (
+            "entry:\nret c\nld hl,1\nld (__eb_contract_site),hl\njp __eb_contract_fail\n",
+            vec!["h", "l"],
+        ),
         ("entry:\nld bc,257\nret\n", vec!["b", "c"]),
         ("entry:\ninc de\nret\n", vec!["d", "e"]),
         ("entry:\nex de,hl\nret\n", vec!["d", "e", "h", "l"]),

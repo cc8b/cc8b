@@ -637,6 +637,79 @@ fn reused_mutable_ir_operands_keep_earlier_products_and_colored_slots_intact() {
 }
 
 #[test]
+fn bounded_scale_keeps_the_ninth_bit_at_the_first_overflowing_index() {
+    let source = r#"
+        #include <stdint.h>
+        uint16_t small(uint8_t i) { if (i > 85u) return 0; return 3u * i; }
+        uint16_t large(uint8_t i) { if (i > 86u) return 0; return i * 3u; }
+        uint16_t joined(uint8_t i, uint8_t keep) {
+            if (i > 85u) return 0;
+            if (!keep) i = 86;
+            return 3u * i;
+        }
+    "#;
+    let mut native = Native::new(source, true, false);
+    for i in 0..=255 {
+        assert_eq!(native.call("small", &[i]), if i <= 85 { i * 3 } else { 0 });
+        assert_eq!(native.call("large", &[i]), if i <= 86 { i * 3 } else { 0 });
+        for keep in 0..=1 {
+            let expected = if i > 85 {
+                0
+            } else if keep == 0 {
+                258
+            } else {
+                i * 3
+            };
+            assert_eq!(native.call("joined", &[i, keep]), expected);
+        }
+    }
+    let size = |start: &str, end: &str| native.symbols[end] - native.symbols[start];
+    assert!(size("small", "large") < size("large", "joined"));
+}
+
+#[test]
+fn every_byte_scale_preserves_products_on_both_sides_of_the_widening_boundary() {
+    // Keep each native link small. Every coefficient has two functions, one
+    // that proves a byte result and one admitting the first larger product.
+    for first in (2..=255).step_by(16) {
+        let scales = first..=(first + 15).min(255);
+        let mut source = String::from("#include <stdint.h>\n");
+        for scale in scales.clone() {
+            let last = 255 / scale;
+            let next = last + 1;
+            source.push_str(&format!(
+                "uint16_t fit{scale}(uint8_t i) {{ if (i > {last}u) return 0; return i * {scale}u; }}
+                 uint16_t wide{scale}(uint8_t i) {{ if (i > {next}u) return 0; return {scale}u * i; }}\n"
+            ));
+        }
+        let mut native = Native::new(&source, true, false);
+        for scale in scales {
+            let last = 255 / scale;
+            for (name, limit) in [("fit", last), ("wide", last + 1)] {
+                let entry = format!("{name}{scale}");
+                for i in 0..=255 {
+                    let expected = if i <= limit { i * scale } else { 0 };
+                    assert_eq!(native.call(&entry, &[i]), expected, "{entry}({i})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_shift_add_uses_the_carry_cleared_by_each_shift() {
+    let native = Native::new(
+        "#include <stdint.h>\nuint16_t scale(uint8_t i) { if (i > 12u) return 0; return i * 21u; }",
+        true,
+        false,
+    );
+    let code = &native.assembly;
+    assert_eq!(code.matches("asl a").count(), 4, "{code}");
+    assert_eq!(code.matches("adc __eb_tmp").count(), 2, "{code}");
+    assert!(!code.contains("clc") && !code.contains("ror"), "{code}");
+}
+
+#[test]
 fn repeated_loop_products_follow_wrapped_byte_updates() {
     let source = r#"
         #include <stdint.h>

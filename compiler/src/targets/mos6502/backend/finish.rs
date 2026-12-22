@@ -3,6 +3,7 @@
 //! optional zero-page promotion, so new branches fit either frame layout.
 use super::selection::instruction_bytes;
 use std::collections::HashMap;
+mod placement;
 const ANCHOR: &str = "__cc8b_finish_";
 
 fn inverse(op: &str) -> Option<&'static str> {
@@ -119,6 +120,39 @@ impl<'a> Layout<'a> {
     fn terminal(&self, i: usize) -> bool {
         matches!(self.ops[i].0, "jmp" | "rts" | "rti")
     }
+
+    // NMOS lacks BRA. An immediate load establishes Z, while falling
+    // through a conditional branch proves the inverse condition. These
+    // facts survive stores, but never a label or an unknown instruction.
+    // Run last: the selected branch is no longer a syntactic terminator.
+    fn short_jumps(&self) -> Option<String> {
+        let mut taken = None;
+        let mut patch = HashMap::new();
+        for (at, &(op, arg)) in self.ops.iter().enumerate() {
+            taken = match op {
+                "lda" | "ldx" | "ldy" => super::register_constants::immediate(arg).map(|v| {
+                    if v == 0 {
+                        "beq"
+                    } else {
+                        "bne"
+                    }
+                }),
+                "clc" => Some("bcc"),
+                "sec" => Some("bcs"),
+                "sta" | "stx" | "sty" => taken,
+                "jmp" => {
+                    if let Some(branch) = taken {
+                        if self.target(arg).is_some_and(|to| self.fits(at, to, 1)) {
+                            patch.insert(at, format!("    {branch} {arg}"));
+                        }
+                    }
+                    None
+                }
+                _ => inverse(op),
+            };
+        }
+        self.render(patch)
+    }
     fn render(&self, patch: HashMap<usize, String>) -> Option<String> {
         if patch.is_empty() {
             return None;
@@ -140,7 +174,7 @@ impl<'a> Layout<'a> {
         let mut patch = HashMap::new();
         let mut dead = false;
         for (i, &(op, arg)) in self.ops.iter().enumerate() {
-            if op == "" && private(arg) && !self.uses.contains_key(arg) {
+            if op.is_empty() && private(arg) && !self.uses.contains_key(arg) {
                 continue;
             }
             if dead && (op == "rts" || op == "jmp" && self.labels.contains_key(arg)) {
@@ -238,11 +272,11 @@ impl<'a> Layout<'a> {
             let Some(&end) = self.labels.get(name) else {
                 continue;
             };
-            if end <= i + 1 {
-                continue;
-            }
             let mut n = 0;
-            while n < i && end - n > i + 1 {
+            // The jump can also be a loop backedge. The earlier suffix
+            // stops at the start of the image, the later one at the
+            // intervening label or JMP. Neither can cross the other.
+            while n < i && n < end {
                 let (src, dst) = (i - n - 1, end - n - 1);
                 let (op, arg) = self.ops[src];
                 if op.is_empty()
@@ -331,6 +365,12 @@ pub(super) fn optimize(source: &str) -> Option<String> {
     if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.returns() {
         best = Some(next);
     }
+    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.fallthrough() {
+        best = Some(next);
+    }
+    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.short_jumps() {
+        best = Some(next);
+    }
     best
 }
 
@@ -340,6 +380,30 @@ mod tests {
 
     fn code(body: &str) -> String {
         format!(".segment \"CODE\"\n__eb_fn_sample:\n{body}\n")
+    }
+
+    #[test]
+    fn short_jumps_need_a_unique_path_and_a_reachable_destination() {
+        for (prefix, branch) in [
+            ("lda #0\n    sta output", "beq"),
+            ("ldx #$ff", "bne"),
+            ("bcc elsewhere", "bcs"),
+        ] {
+            for gap in [127, 128] {
+                let text = code(&format!(
+                    "    {prefix}\n    jmp end\nelsewhere:\n{}end:\n    rts",
+                    "    nop\n".repeat(gap)
+                ));
+                let result = Layout::new(&text).unwrap().short_jumps().unwrap_or(text);
+                assert_eq!(result.contains(&format!("{branch} end")), gap == 127);
+            }
+        }
+        for extra in ["entry:", "    bit port", "    jsr other", "    lda input"] {
+            let text = code(&format!(
+                "    ldy #0\n{extra}\n    jmp end\n    nop\nend:\n    rts"
+            ));
+            assert!(Layout::new(&text).unwrap().short_jumps().is_none());
+        }
     }
 
     #[test]
@@ -368,10 +432,31 @@ mod tests {
         let body = "    sta port\n    lda next\n";
         let input=code(&format!("    bne sample__block2\n    lda #0\n{body}    jmp sample__block3\nsample__block2:\n    lda #1\n{body}sample__block3:\n    adc #2\n    rts"));
         let result = optimize(&input).unwrap();
-        assert!(result.contains("    jmp __cc8b_finish_join_"));
+        assert!(result.contains("    beq __cc8b_finish_join_"));
         assert_eq!(result.matches(body).count(), 1);
         assert!(result.contains(&format!("{body}sample__block3:")));
         assert!(optimize(&input.replacen("lda next", "lda elsewhere", 1)).is_none());
+    }
+
+    #[test]
+    fn loop_backedge_shares_the_initial_store_without_retargeting_other_entries() {
+        let input = code(
+            "    lda #0\n    sta port\nsample__block1:\n    adc #1\n    bcs done\n    sta port\n    jmp sample__block1\ndone:\n    rts",
+        );
+        let output = Layout::new(&input).unwrap().joins().unwrap();
+        assert_eq!(output.matches("sta port").count(), 1);
+        let target = output
+            .split_once("    jmp ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        assert!(output.contains(&format!("{target}:\n    sta port\nsample__block1:")));
+        for edit in ["    sta other", "    bcc sample__block1", "    pha"] {
+            let changed = input.replacen("    sta port", edit, 1);
+            assert!(Layout::new(&changed).unwrap().joins().is_none());
+        }
     }
 
     #[test]

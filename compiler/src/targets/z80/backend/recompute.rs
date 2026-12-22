@@ -1,0 +1,267 @@
+//! Reuse a live HL instead of rebuilding a scaled address from scratch.
+//!
+//! Number word sums by the two captured register values, never by a slot
+//! name or an instruction position. The normal forwarding transfer handles
+//! alias invalidation and retains modular offsets for pair steps. No memory
+//! operation outside a removable private load is deleted or reordered.
+use super::*;
+
+type Word = [Value; 2];
+
+fn adds_to_hl(line: &Line) -> bool {
+    matches!(line, Line::Op(op, args) if op == "add" && args.first().is_some_and(|r| r == "hl"))
+}
+
+#[derive(Default)]
+struct Sums {
+    values: BTreeMap<(Word, Word), Word>,
+    // Reuse the ordinary forwarding transfer without adopting any of its
+    // suggested replacements. Liveness refers to the original instructions.
+    scratch: Vec<Line>,
+}
+
+impl Sums {
+    fn add(&mut self, state: &mut Registers, src: &str) {
+        if let Some(KnownWord::Number(delta)) = KnownWord::from_pair(state, src) {
+            state.advance_pair("hl", delta);
+            return;
+        }
+        let inputs = (state.pair_values("hl"), state.pair_values(src));
+        let sum = self
+            .values
+            .entry(inputs)
+            .or_insert_with(|| [state.fresh(), state.fresh()]);
+        for (id, value) in pair("hl").unwrap().into_iter().zip(sum.iter()) {
+            state.bytes[id] = value.clone();
+        }
+    }
+
+    fn step(&mut self, line: &Line, state: &mut Registers, slots: &Slots<'_>) {
+        if let Line::Op(op, args) = line {
+            if adds_to_hl(line) && args.len() == 2 && pair(&args[1]).is_some() {
+                self.add(state, &args[1]);
+                return;
+            }
+            // A conditional exit preserves register values on fallthrough.
+            // Every entry label starts a new set of value identities.
+            if matches!(op.as_str(), "jp" | "jr") && args.len() == 2 {
+                return;
+            }
+        } else {
+            self.values.clear();
+        }
+        self.scratch.clear();
+        forward_into(
+            std::slice::from_ref(line),
+            slots,
+            state,
+            false,
+            &mut self.scratch,
+        );
+    }
+}
+
+/// A sequence of disposable writes to HL. Intervening instructions stay
+/// in place and must neither consume HL nor observe a discarded flag.
+struct Window {
+    initial: Word,
+    writes: Vec<usize>,
+}
+
+impl Window {
+    fn replacement(&self, lines: &[Line], state: &Registers) -> Option<Vec<Line>> {
+        if !self.writes.iter().any(|&at| adds_to_hl(&lines[at])) {
+            return None;
+        }
+        let result = state.pair_values("hl");
+        let delta = if self.initial == result {
+            0
+        } else {
+            let (base, from) = state.addresses.get(&self.initial)?;
+            let (other, to) = state.addresses.get(&result)?;
+            if base != other {
+                return None;
+            }
+            to.wrapping_sub(*from) as i16
+        };
+        let count = usize::from(delta.unsigned_abs());
+        let mut size = 0;
+        let mut clocks = 0;
+        for &at in &self.writes {
+            size += bytes(&lines[at])?;
+            clocks += timing::fixed(&lines[at])?;
+        }
+        let op = if delta < 0 { "dec" } else { "inc" };
+        let step = Line::Op(op.into(), vec!["hl".into()]);
+        if count * bytes(&step)? >= size || count as u32 * timing::fixed(&step)? >= clocks {
+            return None;
+        }
+        Some(vec![step; count])
+    }
+}
+
+fn disposable(line: &Line, effect: &InstructionEffects, live: CombineLive) -> bool {
+    let hl = register_mask("hl");
+    matches!(line, Line::Op(op, _) if matches!(op.as_str(), "ld" | "add" | "inc" | "dec"))
+        && effect.removable
+        && effect.write.registers & hl != 0
+        && effect.write.registers & !hl == 0
+        && effect.write.flags & live.flags == 0
+}
+
+fn boundary(line: &Line, effect: &InstructionEffects) -> bool {
+    let Line::Op(op, _) = line else { return true };
+    matches!(op.as_str(), "call" | "jp" | "jr" | "djnz" | "ret" | "halt")
+        || (effect.read.registers | effect.write.registers) & register_mask("hl") != 0
+}
+
+pub(super) fn apply(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> Option<Vec<Line>> {
+    // Skip liveness analysis when there is no repeated word arithmetic.
+    if lines
+        .iter()
+        .filter(|line| adds_to_hl(line))
+        .nth(1)
+        .is_none()
+    {
+        return None;
+    }
+    let (live, effects) = instruction_liveness(lines, slots, options);
+    let mut state = Registers::new();
+    state.address_retention = true;
+    let mut sums = Sums::default();
+    let mut window: Option<Window> = None;
+    let mut output = Vec::new();
+    let mut copied = 0;
+    for (at, (line, effect)) in lines.iter().zip(effects).enumerate() {
+        if disposable(line, &effect, live[at]) {
+            let pending = window.get_or_insert_with(|| Window {
+                initial: state.pair_values("hl"),
+                writes: Vec::new(),
+            });
+            pending.writes.push(at);
+        } else if boundary(line, &effect) {
+            if let Some(pending) = window.take() {
+                if let Some(steps) = pending.replacement(lines, &state) {
+                    // Keep all intervening operations, including setup of
+                    // other registers that might be live after this window.
+                    for index in pending.writes {
+                        output.extend_from_slice(&lines[copied..index]);
+                        copied = index + 1;
+                    }
+                    output.extend(steps);
+                }
+            }
+        }
+        sums.step(line, &mut state, slots);
+    }
+    if copied == 0 {
+        return None;
+    }
+    output.extend_from_slice(&lines[copied..]);
+    Some(output)
+}
+
+/// Carry a zero-extended byte index through a loop in BC or DE. The
+/// preheader still copies A and clears the high byte. The latch steps the
+/// low byte directly, then copies it into A for the original bound test.
+/// INC/DEC on either byte has identical flags, including on wraparound.
+pub(super) fn carry_index(
+    lines: &[Line],
+    values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+) -> Option<Vec<Line>> {
+    if !options.address_retention {
+        return None;
+    }
+    let mut facts = None;
+    let mut out = None;
+    let mut copied = 0;
+    for (head, start) in lines.windows(5).enumerate() {
+        let [Line::Label(label), base, low, high, sum] = start else {
+            continue;
+        };
+        if head < copied || !label.starts_with("__eb_label_") || !adds_to_hl(sum) {
+            continue;
+        }
+        let (lo, hi) = match sum {
+            Line::Op(_, args) if args == &["hl", "de"] => ("e", "d"),
+            Line::Op(_, args) if args == &["hl", "bc"] => ("c", "b"),
+            _ => continue,
+        };
+        if !matches!(base, Line::Op(op, args) if op == "ld" &&
+            matches!(args.as_slice(), [r, addr] if r == "hl" && KnownWord::parse(addr).is_some()))
+            || !matches!(low, Line::Op(op, args) if op == "ld" && args == &[lo, "a"])
+            || !matches!(high, Line::Op(op, args) if op == "ld" && args == &[hi, "0"])
+        {
+            continue;
+        }
+        let Some(back) = (head + 8..lines.len()).find(|&at| {
+            matches!(&lines[at], Line::Op(op, args) if matches!(op.as_str(), "jr" | "jp")
+                && args.len() == 2 && args[1] == *label)
+        }) else {
+            continue;
+        };
+        let [load, Line::Op(step, reg), test] = &lines[back - 3..back] else {
+            continue;
+        };
+        if !matches!(load, Line::Op(op, args) if op == "ld" && args == &["a", lo])
+            || !matches!(step.as_str(), "inc" | "dec")
+            || reg != &["a"]
+            || !matches!(test, Line::Op(op, args) if op == "cp" &&
+                matches!(args.as_slice(), [n] if number(n).is_some()))
+        {
+            continue;
+        }
+        let (live, effects) = facts.get_or_insert_with(|| {
+            instruction_liveness(
+                lines,
+                &Slots::with_options(values, pinned, lines, options),
+                options,
+            )
+        });
+        // The old low byte remains in the pair on the original exit. D or
+        // B must still be zero at the backedge, even after a nested call.
+        if live[back].registers & register_mask(lo) != 0
+            || effects[head + 5..back]
+                .iter()
+                .any(|e| e.write.registers & register_mask(hi) != 0)
+            || !single_entry(lines, head, back, label)
+        {
+            continue;
+        }
+        let result = out.get_or_insert_with(|| lines.to_vec());
+        result[head..head + 4].rotate_left(2);
+        result[back - 3] = Line::Op(step.clone(), vec![lo.into()]);
+        result[back - 2] = load.clone();
+        copied = back + 1;
+    }
+    out.filter(|result| relative_ranges_valid(result))
+}
+
+/// Every path through the latch must have executed the extension. Include
+/// dispatch tables and address operands, not just direct jumps.
+fn single_entry(lines: &[Line], head: usize, back: usize, label: &str) -> bool {
+    let mut interior = BTreeSet::new();
+    for line in &lines[head + 1..back] {
+        if let Line::Label(name) = line {
+            if !name.starts_with("__eb_label_") {
+                return false;
+            }
+            interior.insert(name.as_str());
+        }
+    }
+    lines.iter().enumerate().all(|(at, line)| {
+        label_operands(line).all(|name| {
+            if name == label {
+                at == back
+            } else {
+                (head..back).contains(&at) || !interior.contains(name)
+            }
+        })
+    })
+}

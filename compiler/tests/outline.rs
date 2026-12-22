@@ -243,6 +243,31 @@ tail_capture_state:
     }
 }
 #[test]
+fn a_checked_entry_keeps_shared_leaves_and_traps_before_the_store() {
+    let mut source = source();
+    source.push_str("void guarded(uint8_t i) { /*@ assert(i < 4u); @*/ cells[i] = 77u; }");
+    let mut entries = roots();
+    entries.push("guarded".into());
+    let base = Native::compile(&source, &entries, true, false, "");
+    let mut size = Native::compile(&source, &entries, true, true, "");
+    assert!(size.code < base.code);
+    let entry = size.symbols["guarded"];
+    let argument = usize::from(size.symbols["guarded__arg0"]);
+    let cells = usize::from(size.symbols["__eb_obj_cells"]);
+    let site = usize::from(size.symbols["__eb_contract_site"]);
+    for i in 0..4 {
+        size.cpu.memory[argument] = i;
+        size.cpu.call(entry, &[]).unwrap();
+        assert_eq!(size.cpu.memory[cells + usize::from(i)], 77);
+    }
+    size.cpu.memory[argument] = 4;
+    let error = size.cpu.call(entry, &[]).unwrap_err();
+    assert!(error.contains("unsupported opcode $00"), "{error}");
+    assert_eq!(&size.cpu.memory[site..site + 2], &[1, 0]);
+    assert_eq!(&size.cpu.memory[cells..cells + 4], &[77; 4]);
+}
+
+#[test]
 fn same_abi_costs_include_all_helpers_and_execute_every_byte() {
     let mut csv = String::from("mode,profile,code_bytes,cycles_per_call_min,cycles_per_call_max\n");
     for optimized in [false, true] {
@@ -269,13 +294,13 @@ fn same_abi_costs_include_all_helpers_and_execute_every_byte() {
         assert!(size.code < base.code);
         if optimized {
             // Retaining the private argument in A removes four reloads per
-            // routine. All volatile writes above still match the hand trace;
-            // an extra JMP to a shared terminal store saves four bytes
-            // across eight sites and costs three cycles per execution.
+            // routine. All volatile writes above still match the hand trace.
+            // The first site falls through to the shared terminal store.
+            // The other seven sites each pay for a three-cycle JMP.
             assert_eq!(base.code, 166);
-            assert_eq!(size.code, 82);
+            assert_eq!(size.code, 79);
             assert_eq!(hand_bytes, 86);
-            assert_eq!(ranges, [(30, 32), (45, 47), (42, 44)]);
+            assert_eq!(ranges, [(30, 32), (42, 47), (42, 44)]);
         }
         for (profile, bytes, range) in [
             ("default", base.code, ranges[0]),

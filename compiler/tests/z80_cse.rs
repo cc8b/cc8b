@@ -14,6 +14,57 @@ fn options(reuse: bool) -> z80::backend::EmitOptions {
         ..Default::default()
     }
 }
+
+#[test]
+fn reusing_an_initializer_must_preserve_profitable_record_walks() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t ready, samples[12]; } reading_t;
+        reading_t readings[8];
+        static uint16_t sum_ready(void) {
+            uint16_t sum = 0;
+            for (uint8_t i = 0; i < 8; ++i) {
+                const reading_t *r = &readings[i];
+                if (!r->ready) continue;
+                sum += r->samples[1] + r->samples[6] + r->samples[11];
+            }
+            return sum;
+        }
+        uint16_t total(void) { return sum_ready(); }
+    "#;
+    let p = c99::compile(source, &[], &["total".into()], true).unwrap();
+    for outline in [false, true] {
+        let options = z80::backend::EmitOptions {
+            outline,
+            ..Default::default()
+        };
+        let baseline = Native::program(
+            &p,
+            z80::backend::EmitOptions {
+                private_locals: false,
+                ..options
+            },
+        );
+        let mut selected = Native::program(&p, options);
+        assert!(selected.code <= baseline.code);
+        assert!(selected.bss <= baseline.bss);
+        for mask in 0..=255u8 {
+            let mut sum = 0u32;
+            let data = selected.region("readings", 8 * 13);
+            for (i, record) in data.chunks_exact_mut(13).enumerate() {
+                record[0] = (mask >> i) & 1;
+                for (j, byte) in record[1..].iter_mut().enumerate() {
+                    *byte = mask.wrapping_add((i * 27 + j) as u8);
+                }
+                if record[0] != 0 {
+                    sum += u32::from(record[2]) + u32::from(record[7]) + u32::from(record[12]);
+                }
+            }
+            assert_eq!(selected.call("total", &[]), sum, "mask {mask}");
+        }
+    }
+}
+
 const SOURCE: &str = r#"
 #include <cc8b.h>
 uint8_t output[64];
@@ -576,4 +627,63 @@ fn retaining_a_wide_conversion_cannot_increase_delivered_code_or_ram() {
             assert_eq!(n.data("out", 4), 0x11111110u32.to_le_bytes());
         }
     }
+}
+
+#[test]
+fn adjacent_fields_share_one_scaled_address_without_reordering_stores() {
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t a, b, c, d; } record_t;
+        record_t rows[256];
+        static void put_row(uint8_t i, uint8_t a, uint8_t d, uint8_t b, uint8_t c) {
+            rows[i].a = a;
+            rows[i].d = d;
+            rows[i].b = b;
+            rows[i].c = c;
+        }
+        void update(uint8_t i) {
+            put_row(i, 23, 44, 56, 78);
+            put_row(i + 1, 22, 33, 44, 55);
+            put_row(i + 2, 11, 33, 44, 55);
+        }
+    "#;
+    let program = c99::compile(source, &[], &["update".into()], true).unwrap();
+    let mut baseline = Native::program(
+        &program,
+        z80::backend::EmitOptions {
+            address_retention: false,
+            ..Default::default()
+        },
+    );
+    let mut selected = Native::program(&program, Default::default());
+    assert!(selected.code < baseline.code);
+    assert!(selected.bss <= baseline.bss);
+    let [selected_cycles, baseline_cycles] = [&mut selected, &mut baseline].map(|image| {
+        let mut cycles = 0;
+        let start = image.labels["rows"];
+        image.cpu.trace(start, 1024);
+        let mut expected = [0; 1024];
+        for i in 0..=u8::MAX {
+            let mut writes = vec![];
+            for (j, row) in [[23, 56, 78, 44], [22, 44, 55, 33], [11, 44, 55, 33]]
+                .into_iter()
+                .enumerate()
+            {
+                let at = usize::from(i.wrapping_add(j as u8)) * 4;
+                expected[at..at + 4].copy_from_slice(&row);
+                for field in [0, 3, 1, 2] {
+                    writes.push(Access::Write {
+                        address: start + (at + field) as u16,
+                        value: row[field],
+                    });
+                }
+            }
+            image.call("update", &[u32::from(i)]);
+            cycles += image.cpu.cycles;
+            assert_eq!(image.cpu.accesses, writes);
+            assert_eq!(image.data("rows", 1024), expected);
+        }
+        cycles
+    });
+    assert!(selected_cycles < baseline_cycles);
 }

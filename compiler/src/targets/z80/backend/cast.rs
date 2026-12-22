@@ -56,6 +56,17 @@ impl Emitter<'_> {
             }
         }
 
+        if self.cfg_registers
+            && self.spill_webs
+            && from == 2
+            && to == 1
+            && self.frame.known[src].is_none()
+        {
+            self.load_pair(src, "hl");
+            self.line("ld", "a,l");
+            self.store_a(dst, 0);
+            return;
+        }
         // Preserve the established lowering when the register pass is disabled,
         // and for truncation or same-width conversions. Source/destination live
         // ranges interfere in the frame allocator, including escaped snapshots.

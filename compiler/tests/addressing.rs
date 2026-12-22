@@ -325,12 +325,17 @@ fn byte_index_load_is_compared_with_handwritten_absolute_indexed_abi() {
     let mut native = Native::program(program, hand);
     let base = usize::from(native.symbols["data"]);
     assert!(native.assembly.contains("lda __eb_obj_data+0+0,y"));
-    // The remaining LDA/STA snapshots a byte multiply-by-one result. The
-    // addressing pass removes the word conversion but deliberately does not
-    // implement general arithmetic-copy forwarding.
+    // The register pass can now feed Y directly from the argument slot.
+    // Compare the actual encodings, including the resolved alias addresses.
     let hand_size = usize::from(native.symbols["hand_end"] - native.symbols["hand"]);
     assert_eq!(hand_size, 10);
-    assert_eq!(native.code, hand_size + 6);
+    assert_eq!(native.code, hand_size);
+    let generated_start = usize::from(native.symbols["read_index"]);
+    let hand_start = usize::from(native.symbols["hand"]);
+    assert_eq!(
+        &native.cpu.memory[generated_start..generated_start + native.code],
+        &native.cpu.memory[hand_start..hand_start + hand_size]
+    );
     for index in 0..=255u32 {
         native.cpu.memory[base + index as usize] = (index as u8).wrapping_mul(37);
         let wanted = u32::from(native.cpu.memory[base + index as usize]);
@@ -341,7 +346,7 @@ fn byte_index_load_is_compared_with_handwritten_absolute_indexed_abi() {
             native.cpu.last_cycles(),
             18 + u64::from((base & 255) + index as usize > 255)
         );
-        assert_eq!(generated, native.cpu.last_cycles() + 8);
+        assert_eq!(generated, native.cpu.last_cycles());
     }
     println!(
         "indexed byte read: generated{}B, handwritten{}B; {}",

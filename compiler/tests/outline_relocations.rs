@@ -361,15 +361,18 @@ fn code_relocations_and_immediate_addresses_resolve_after_helpers_move_functions
                 );
             }
             assert_eq!(n.call("relocated_entry", &[]), n.symbols["probe3"]);
-            // Indirect loads must remain at their original site. Helpers contain only
-            // complete expressions proven by the outliner's finite operand grammar.
+            // This fixture uses absolute frames. Only the compiler's complete
+            // zero-page scratch pointers may move into an outlined leaf.
             for leaf in n.assembly.split("\n__eb_outline_").skip(1) {
-                let body = leaf.split("    rts").next().unwrap();
-                for line in body.lines() {
-                    if let Some((_, operand)) = line.trim().split_once(char::is_whitespace) {
+                for line in leaf.lines().map(str::trim) {
+                    if line == "rts" || line.starts_with("jmp ") {
+                        break;
+                    }
+                    if let Some((_, operand)) = line.split_once(char::is_whitespace) {
                         assert!(
-                            !operand.trim().starts_with('('),
-                            "indirect operand moved: {line}"
+                            !operand.trim().starts_with('(')
+                                || matches!(line, "lda (__eb_src),y" | "sta (__eb_dst),y"),
+                            "unproven indirect operand in helper: {line}"
                         );
                     }
                 }

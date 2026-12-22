@@ -2,6 +2,7 @@
 //! Each replacement covers adjacent instructions, consumes only the original
 //! inputs and preserves the order and number of observable memory accesses.
 use super::super::peephole;
+use super::super::register_constants::immediate;
 use super::super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, StateSet};
 use std::collections::BTreeSet;
@@ -30,6 +31,43 @@ pub(super) struct Output {
     pub lines: Vec<String>,
     pub bytes: usize,
     pub cycles: usize,
+}
+
+/// A byte load already tests zero and bit 7. Use the corresponding flag
+/// when no successor observes the discarded comparison's other results.
+/// Keep the load itself, including an indexed or volatile access.
+fn flag_branch(analysis: &Analysis, i: usize) -> Option<String> {
+    use Opcode::*;
+    let [load, test, branch] = analysis.effects.get(i..i + 3)? else {
+        return None;
+    };
+    if !branch.known {
+        return None;
+    }
+    let live = analysis.live_out[i + 2];
+    let nz = StateSet::N | StateSet::Z;
+    let op = match (load.opcode?, test.opcode?) {
+        (Lda | Txa | Tya, And)
+            if !live.intersects(nz | StateSet::A) && immediate(&test.operand) == Some(128) =>
+        {
+            match branch.opcode? {
+                Beq => Bpl,
+                Bne => Bmi,
+                _ => return None,
+            }
+        }
+        (Lda | Txa | Tya, Cmp) | (Ldx, Cpx) | (Ldy, Cpy) if !live.intersects(nz | StateSet::C) => {
+            match (immediate(&test.operand)?, branch.opcode?) {
+                (1, Bcc) => Beq,
+                (1, Bcs) => Bne,
+                (128, Bcc) => Bpl,
+                (128, Bcs) => Bmi,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(operation(op, branch))
 }
 
 // Recover short register shuffles introduced while selecting the A/X word
@@ -147,7 +185,17 @@ pub(super) fn optimize(
         }
         let mut length = 2;
         let mut saved = 1;
+        let mut saved_cycles = 2;
         let mut extra = None;
+        if let Some(branch) = flag_branch(analysis, i) {
+            out.extend_from_slice(&lines[start..=i]);
+            out.push(branch);
+            bytes += 2;
+            cycles += 2;
+            i += 3;
+            start = i;
+            continue;
+        }
         let replacement = match (a.opcode, b.opcode) {
             // Round trips preserve the first transfer's N/Z exactly. The
             // first transfer may still supply a live index or branch flags.
@@ -212,6 +260,16 @@ pub(super) fn optimize(
                 saved = 2;
                 lines[i].clone()
             }
+            // LSR moves bit zero to carry. Only the branch may consume
+            // the test when the shifted byte and C/N/Z differ afterwards.
+            (Some(And), Some(Beq | Bne))
+                if immediate(&a.operand) == Some(1)
+                    && !live.intersects(StateSet::A | StateSet::C | StateSet::N | StateSet::Z) =>
+            {
+                extra = Some(operation(if b.opcode == Some(Beq) { Bcc } else { Bcs }, b));
+                saved_cycles = 0;
+                "    lsr a".into()
+            }
             _ => {
                 i += 1;
                 continue;
@@ -221,7 +279,7 @@ pub(super) fn optimize(
         out.push(replacement);
         out.extend(extra);
         bytes += saved;
-        cycles += 2;
+        cycles += saved_cycles;
         i += length;
         start = i;
     }
@@ -250,6 +308,43 @@ mod tests {
         let lines: Vec<String> = input.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), live);
         optimize(&lines, &analysis, private)
+    }
+
+    #[test]
+    fn bit_and_threshold_branches_preserve_reads_and_live_results() {
+        for (load, test, branch, replacement) in [
+            ("lda (__eb_src),y", "and #$80", "beq", "bpl"),
+            ("lda data,x", "and #128", "bne", "bmi"),
+            ("txa", "cmp #1", "bcc", "beq"),
+            ("ldx data", "cpx #$01", "bcs", "bne"),
+            ("ldy data", "cpy #128", "bcc", "bpl"),
+            ("lda data", "cmp #$80", "bcs", "bmi"),
+            ("lda data", "and #1", "beq", "bcc"),
+        ] {
+            let source = format!("{load}\n{test}\n{branch} done\nnop\ndone:\nrts");
+            let folded = run(&source, StateSet::EMPTY).unwrap();
+            assert_eq!(folded.lines[0], load);
+            assert!(folded.lines.contains(&format!("    {replacement} done")));
+            let live = if test.starts_with("and") {
+                StateSet::A
+            } else {
+                StateSet::C
+            };
+            // TXA/CMP can still become CPX. That preserves the original
+            // comparison flags and must leave the original branch intact.
+            for needed in [StateSet::N, StateSet::Z, live] {
+                if let Some(out) = run(&source, needed) {
+                    assert!(
+                        out.lines
+                            .iter()
+                            .any(|line| line.trim() == format!("{branch} done")),
+                        "{source} with {needed:?} became {:?}",
+                        out.lines
+                    );
+                }
+            }
+        }
+        assert!(run("and #1\nbne done\nnop\ndone:\nrts", StateSet::C).is_none());
     }
 
     #[test]

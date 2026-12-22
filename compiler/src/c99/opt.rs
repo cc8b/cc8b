@@ -13,6 +13,11 @@ mod loops;
 mod narrow;
 #[path = "rotate.rs"]
 mod rotate;
+#[path = "snapshots.rs"]
+mod snapshots;
+pub(crate) use snapshots::forwarded_locals;
+#[path = "static_calls.rs"]
+pub(crate) mod static_calls;
 
 fn mask(ty: ValueType) -> u32 {
     match ty.size {
@@ -139,6 +144,17 @@ impl Expression {
             }
         }
     }
+}
+
+/// A single definition can execute repeatedly in a loop. Consumers must
+/// still check that it supplies the particular use they want to rewrite.
+fn unique_values(f: &Function) -> Vec<bool> {
+    let mut unique = vec![false; f.values.len()];
+    let mut seen = escaped_values(f);
+    for dst in f.instructions.iter().filter_map(destination) {
+        unique[dst] = seen.insert(dst);
+    }
+    unique
 }
 
 #[derive(Clone, Copy)]
@@ -401,23 +417,32 @@ fn forward_locals(function: &mut Function) {
     }
 }
 
-/// Eliminate private, same-type scalar snapshots only while their source is
-/// still current in this straight-line region. Mutable IDs are not SSA: every
+/// Forward private scalar snapshots only while their source is still
+/// current in this straight-line region. Mutable IDs are not SSA: every
 /// explicit ValueId write kills aliases to its old contents. Neither alias
 /// endpoint is address-taken, so memory effects cannot modify these snapshots.
 /// Control/contract boundaries end the region; address-taking is never rewritten.
 fn forward_copies(function: &mut Function) {
+    #[derive(Clone, Copy)]
+    struct Alias {
+        source: ValueId,
+        truth_only: bool,
+    }
     // Forwarding a copy can extend the original Load's lifetime across an
     // effect. The backend must then retain its snapshot unless its separate
     // storage proof establishes that the backing bytes stayed unchanged.
     let escaped = escaped_values(function);
-    let mut aliases = vec![None; function.values.len()];
+    let mut aliases: Vec<Option<Alias>> = vec![None; function.values.len()];
     for inst in &mut function.instructions {
         if matches!(inst, Inst::Label(_)) {
             aliases.fill(None);
         }
         let rewrite = |value: &mut ValueId| {
-            if let Some(source) = aliases[*value] {
+            if let Some(Alias {
+                source,
+                truth_only: false,
+            }) = aliases[*value]
+            {
                 *value = source;
             }
         };
@@ -457,7 +482,13 @@ fn forward_copies(function: &mut Function) {
             }
             Inst::Branch { condition, .. }
             | Inst::Contract { condition, .. }
-            | Inst::Guard { condition, .. } => rewrite(condition),
+            | Inst::Guard { condition, .. } => {
+                // Both sign and zero extension preserve the zero/nonzero
+                // distinction. A numeric use still needs the original cast.
+                if let Some(alias) = aliases[*condition] {
+                    *condition = alias.source;
+                }
+            }
             Inst::Vram { args, .. } => {
                 for arg in args {
                     rewrite(arg);
@@ -468,14 +499,14 @@ fn forward_copies(function: &mut Function) {
                     rewrite(arg);
                 }
             }
-            Inst::Return(Some(value)) => rewrite(value),
+            Inst::Return(Some(value)) | Inst::Refine { value, .. } => rewrite(value),
             _ => {}
         }
         if let Some(dst) = destination(inst) {
             // Sources are flattened when recorded, so one invalidation removes
             // every alias depending on the destination's previous contents.
             for (value, source) in aliases.iter_mut().enumerate() {
-                if value == dst || *source == Some(dst) {
+                if value == dst || source.is_some_and(|alias| alias.source == dst) {
                     *source = None;
                 }
             }
@@ -486,13 +517,17 @@ fn forward_copies(function: &mut Function) {
                 ..
             } = *inst
             {
+                let (from, to) = (function.values[src], function.values[dst]);
                 if dst != src
-                    && function.values[dst] == function.values[src]
-                    && function.values[dst].size <= 4
+                    && (from == to || from.size < to.size)
+                    && to.size <= 4
                     && !escaped.contains(&dst)
                     && !escaped.contains(&src)
                 {
-                    aliases[dst] = Some(src);
+                    aliases[dst] = Some(Alias {
+                        source: src,
+                        truth_only: from != to,
+                    });
                 }
             }
         }
@@ -515,7 +550,7 @@ fn fold_block_locals(function: &mut Function) {
     let escaped = escaped_values(function);
     let mut constants = vec![None; function.values.len()];
     let mut expressions: Vec<(Expression, ValueId)> = vec![];
-    for inst in &mut function.instructions {
+    function.instructions.retain_mut(|inst| {
         if matches!(inst, Inst::Label(_)) {
             constants.fill(None);
             expressions.clear();
@@ -618,6 +653,12 @@ fn fold_block_locals(function: &mut Function) {
                 *inst = Inst::Jump(if value != 0 { yes } else { no });
             }
         }
+        // Specializing a leaf after contract resolution can make a runtime
+        // guard constant. Keep failing and unknown guards at their original
+        // sites. Unresolved contracts still belong to the range analysis.
+        if let Inst::Guard { condition, .. } = *inst {
+            return matches!(constants[condition], None | Some(0));
+        }
         if matches!(
             inst,
             Inst::Jump(_) | Inst::Branch { .. } | Inst::Return(_) | Inst::Trap { .. }
@@ -625,7 +666,8 @@ fn fold_block_locals(function: &mut Function) {
             constants.fill(None);
             expressions.clear();
         }
-    }
+        true
+    });
 }
 
 fn remove_unreachable(function: &mut Function) -> Result<(), String> {
@@ -685,7 +727,10 @@ fn remove_dead_values(function: &mut Function) -> Result<(), String> {
             if let Some(dst) = destination(inst) {
                 incoming.remove(&dst);
             }
-            incoming.extend(uses(inst));
+            // A range on a dead snapshot must never keep its evaluation alive.
+            if !matches!(inst, Inst::Refine { .. }) {
+                incoming.extend(uses(inst));
+            }
             if incoming != live[index] {
                 live[index] = incoming;
                 changed = true;
@@ -697,9 +742,13 @@ fn remove_dead_values(function: &mut Function) -> Result<(), String> {
     }
     let mut index = 0;
     function.instructions.retain_mut(|inst| {
-        let dead = destination(inst).is_some_and(|dst| {
-            !escaped.contains(&dst) && edges[index].iter().all(|next| !live[*next].contains(&dst))
-        });
+        let needed = |dst| edges[index].iter().any(|next| live[*next].contains(&dst));
+        if let Inst::Refine { value, .. } = inst {
+            let keep = needed(*value);
+            index += 1;
+            return keep;
+        }
+        let dead = destination(inst).is_some_and(|dst| !escaped.contains(&dst) && !needed(dst));
         index += 1;
         // A call can have observable effects even when no successor uses
         // its result. Drop only the capture, using the same CFG liveness
@@ -822,7 +871,81 @@ fn shake(program: &mut Program) {
         .retain(|object| reached.contains(&object.name));
 }
 
-fn compact(function: &mut Function) {
+/// Apply a complete renumbering without changing control flow or types.
+pub(super) fn remap(inst: &mut Inst, value_map: &[usize], local_map: &[usize]) {
+    match inst {
+        Inst::Const { dst, .. } => *dst = value_map[*dst],
+        Inst::Address { dst, address } => {
+            *dst = value_map[*dst];
+            match address {
+                Address::Value(value) => *value = value_map[*value],
+                Address::Local(local) => *local = local_map[*local],
+                Address::Global(_) => {}
+            }
+        }
+        Inst::Copy { dst, src }
+        | Inst::Cast { dst, src, .. }
+        | Inst::Unary { dst, src, .. }
+        | Inst::Rotate { dst, src, .. } => {
+            *dst = value_map[*dst];
+            *src = value_map[*src];
+        }
+        Inst::Load { dst, address, .. } => {
+            *dst = value_map[*dst];
+            *address = value_map[*address];
+        }
+        Inst::FarLoad { dst, bank, offset }
+        | Inst::FarStore {
+            src: dst,
+            bank,
+            offset,
+        } => {
+            *dst = value_map[*dst];
+            *bank = value_map[*bank];
+            *offset = value_map[*offset];
+        }
+        Inst::Store { address, src, .. } => {
+            *address = value_map[*address];
+            *src = value_map[*src];
+        }
+        Inst::Fill {
+            address,
+            value,
+            count,
+        } => {
+            *address = value_map[*address];
+            *value = value_map[*value];
+            *count = value_map[*count];
+        }
+        Inst::Binary { dst, lhs, rhs, .. }
+        | Inst::WideningMul { dst, lhs, rhs }
+        | Inst::BcdAdd { dst, lhs, rhs, .. } => {
+            *dst = value_map[*dst];
+            *lhs = value_map[*lhs];
+            *rhs = value_map[*rhs];
+        }
+        Inst::Branch { condition, .. }
+        | Inst::Contract { condition, .. }
+        | Inst::Guard { condition, .. } => *condition = value_map[*condition],
+        Inst::Vram { args, .. } => {
+            for arg in args {
+                *arg = value_map[*arg];
+            }
+        }
+        Inst::Call { dst, args, .. } => {
+            if let Some(dst) = dst {
+                *dst = value_map[*dst];
+            }
+            for arg in args {
+                *arg = value_map[*arg];
+            }
+        }
+        Inst::Return(Some(value)) | Inst::Refine { value, .. } => *value = value_map[*value],
+        _ => {}
+    }
+}
+
+pub(super) fn compact(function: &mut Function) {
     let mut values = HashSet::new();
     let mut locals: HashSet<_> = function.params.iter().copied().collect();
     for inst in &function.instructions {
@@ -872,76 +995,7 @@ fn compact(function: &mut Function) {
         *param = local_map[*param];
     }
     for inst in &mut function.instructions {
-        match inst {
-            Inst::Const { dst, .. } => *dst = value_map[*dst],
-            Inst::Address { dst, address } => {
-                *dst = value_map[*dst];
-                match address {
-                    Address::Value(value) => *value = value_map[*value],
-                    Address::Local(local) => *local = local_map[*local],
-                    Address::Global(_) => {}
-                }
-            }
-            Inst::Copy { dst, src }
-            | Inst::Cast { dst, src, .. }
-            | Inst::Unary { dst, src, .. }
-            | Inst::Rotate { dst, src, .. } => {
-                *dst = value_map[*dst];
-                *src = value_map[*src];
-            }
-            Inst::Load { dst, address, .. } => {
-                *dst = value_map[*dst];
-                *address = value_map[*address];
-            }
-            Inst::FarLoad { dst, bank, offset }
-            | Inst::FarStore {
-                src: dst,
-                bank,
-                offset,
-            } => {
-                *dst = value_map[*dst];
-                *bank = value_map[*bank];
-                *offset = value_map[*offset];
-            }
-            Inst::Store { address, src, .. } => {
-                *address = value_map[*address];
-                *src = value_map[*src];
-            }
-            Inst::Fill {
-                address,
-                value,
-                count,
-            } => {
-                *address = value_map[*address];
-                *value = value_map[*value];
-                *count = value_map[*count];
-            }
-            Inst::Binary { dst, lhs, rhs, .. }
-            | Inst::WideningMul { dst, lhs, rhs }
-            | Inst::BcdAdd { dst, lhs, rhs, .. } => {
-                *dst = value_map[*dst];
-                *lhs = value_map[*lhs];
-                *rhs = value_map[*rhs];
-            }
-            Inst::Branch { condition, .. }
-            | Inst::Contract { condition, .. }
-            | Inst::Guard { condition, .. } => *condition = value_map[*condition],
-            Inst::Vram { args, .. } => {
-                for arg in args {
-                    *arg = value_map[*arg];
-                }
-            }
-            Inst::Call { dst, args, .. } => {
-                if let Some(dst) = dst {
-                    *dst = value_map[*dst];
-                }
-                for arg in args {
-                    *arg = value_map[*arg];
-                }
-            }
-            Inst::Return(Some(value)) => *value = value_map[*value],
-            _ => {}
-        }
+        remap(inst, &value_map, &local_map);
     }
     // A jump to the following run of labels is just fallthrough.
     let remove: HashSet<_> = function
@@ -1016,6 +1070,42 @@ fn discard_private_results(program: &mut Program) -> Result<(), String> {
         }
         shake(program);
     }
+}
+
+pub(crate) fn clean_inlined_function(function: &mut Function) -> Result<(), String> {
+    for _ in 0..4 {
+        forward_copies(function);
+        fold_block_locals(function);
+        forward_locals(function);
+        rotate::recognize(function);
+        remove_unreachable(function)?;
+        remove_dead_values(function)?;
+        remove_unread_local_stores(function);
+    }
+    if function.locals.len() > function.params.len() {
+        let _ = snapshots::forward(function)?;
+    }
+    if loops::optimize(function) {
+        for _ in 0..2 {
+            forward_copies(function);
+            fold_block_locals(function);
+            forward_locals(function);
+            rotate::recognize(function);
+            remove_unreachable(function)?;
+            remove_dead_values(function)?;
+            remove_unread_local_stores(function);
+        }
+    }
+    for _ in 0..2 {
+        forward_copies(function);
+        fold_block_locals(function);
+        forward_locals(function);
+        remove_unreachable(function)?;
+        remove_dead_values(function)?;
+        remove_unread_local_stores(function);
+    }
+    compact(function);
+    Ok(())
 }
 
 fn simplify(program: &mut Program) -> Result<(), String> {
@@ -1317,6 +1407,60 @@ mod tests {
             result.instructions[0],
             Inst::Const { value: 7, .. }
         ));
+    }
+
+    #[test]
+    fn truth_forwarding_only_bypasses_a_live_extension_in_a_condition() {
+        let byte = ValueType::BYTE;
+        let word = ValueType::WORD;
+        let signed = ValueType {
+            signed: true,
+            ..byte
+        };
+        let branch = Inst::Branch {
+            condition: 1,
+            yes: 1,
+            no: 2,
+        };
+        let guard = Inst::Guard {
+            condition: 1,
+            site: 1,
+        };
+        let forwarded = |from, to, middle: Vec<Inst>, last| {
+            let mut code = vec![Inst::Cast {
+                dst: 1,
+                src: 0,
+                boolean: false,
+            }];
+            code.extend(middle);
+            code.push(last);
+            let mut f = function(vec![from, to, word], code);
+            forward_copies(&mut f);
+            uses(f.instructions.last().unwrap())[0]
+        };
+        for test in [branch, guard] {
+            for ty in [byte, signed] {
+                assert_eq!(forwarded(ty, word, vec![], test.clone()), 0);
+            }
+            // A word with only its high byte set becomes zero after truncation.
+            assert_eq!(forwarded(word, byte, vec![], test.clone()), 1);
+            for change in [
+                Inst::Const { dst: 0, value: 0 },
+                Inst::Const { dst: 1, value: 0 },
+                Inst::Address {
+                    dst: 2,
+                    address: Address::Value(0),
+                },
+                Inst::Address {
+                    dst: 2,
+                    address: Address::Value(1),
+                },
+                Inst::Label(3),
+            ] {
+                assert_eq!(forwarded(byte, word, vec![change], test.clone()), 1);
+            }
+        }
+        assert_eq!(forwarded(signed, word, vec![], Inst::Return(Some(1))), 1);
     }
 
     #[test]

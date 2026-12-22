@@ -18,7 +18,7 @@ fn mask(ty: ValueType) -> u32 {
         _ => u32::MAX,
     }
 }
-fn limits(ty: ValueType) -> (i64, i64) {
+pub(super) fn limits(ty: ValueType) -> (i64, i64) {
     if ty.signed && scalar(ty) {
         let sign = 1i64 << (ty.size * 8 - 1);
         (-sign, sign - 1)
@@ -208,6 +208,14 @@ fn is_comparison(op: Binary) -> bool {
         Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
     )
 }
+fn low_zero_prefix(zero: u32) -> u32 {
+    let tz = zero.trailing_ones();
+    if tz >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << tz) - 1
+    }
+}
 fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fact {
     use Binary::*;
     if is_comparison(op) {
@@ -217,21 +225,55 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
     }
     let bounded = |lo: i128, hi: i128| {
         let (min, max) = limits(ty);
-        if lo < i128::from(min) || hi > i128::from(max) {
-            Fact::full(ty)
-        } else {
+        if lo >= i128::from(min) && hi <= i128::from(max) {
             Fact::bounded(lo as i64, hi as i64, ty)
+        } else {
+            Fact::full(ty)
         }
     };
+    let modular_bounded = |lo: i128, hi: i128| {
+        let (min, max) = limits(ty);
+        if lo >= i128::from(min) && hi <= i128::from(max) {
+            return Fact::bounded(lo as i64, hi as i64, ty);
+        }
+        if !ty.signed && scalar(ty) && lo <= hi {
+            let modulus = 1i128 << (u32::from(ty.size) * 8);
+            if lo.div_euclid(modulus) == hi.div_euclid(modulus) {
+                return Fact::bounded(
+                    lo.rem_euclid(modulus) as i64,
+                    hi.rem_euclid(modulus) as i64,
+                    ty,
+                );
+            }
+        }
+        Fact::full(ty)
+    };
+    let with_bits = |base: Fact, zero: u32, one: u32| {
+        base.intersect(Fact::from_bits(zero, one, ty), ty)
+            .unwrap_or(base)
+    };
     match op {
-        Add => bounded(
-            i128::from(a.lo) + i128::from(b.lo),
-            i128::from(a.hi) + i128::from(b.hi),
-        ),
-        Sub => bounded(
-            i128::from(a.lo) - i128::from(b.hi),
-            i128::from(a.hi) - i128::from(b.lo),
-        ),
+        Add => {
+            let base = modular_bounded(
+                i128::from(a.lo) + i128::from(b.lo),
+                i128::from(a.hi) + i128::from(b.hi),
+            );
+            let ma = low_zero_prefix(a.zero);
+            let mb = low_zero_prefix(b.zero);
+            with_bits(
+                base,
+                (a.zero & mb) | (b.zero & ma),
+                (a.one & mb) | (b.one & ma),
+            )
+        }
+        Sub => {
+            let base = modular_bounded(
+                i128::from(a.lo) - i128::from(b.hi),
+                i128::from(a.hi) - i128::from(b.lo),
+            );
+            let mb = low_zero_prefix(b.zero);
+            with_bits(base, a.zero & mb, a.one & mb)
+        }
         Mul => {
             let products = [
                 i128::from(a.lo) * i128::from(b.lo),
@@ -239,10 +281,13 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
                 i128::from(a.hi) * i128::from(b.lo),
                 i128::from(a.hi) * i128::from(b.hi),
             ];
-            bounded(
+            let base = modular_bounded(
                 *products.iter().min().unwrap(),
                 *products.iter().max().unwrap(),
-            )
+            );
+            let tz = (a.zero.trailing_ones() + b.zero.trailing_ones()).min(32);
+            let low_zeros = if tz >= 32 { u32::MAX } else { (1u32 << tz) - 1 };
+            with_bits(base, low_zeros, 0)
         }
         And => Fact::from_bits(a.zero | b.zero, a.one & b.one, ty),
         Or => Fact::from_bits(a.zero & b.zero, a.one | b.one, ty),
@@ -269,8 +314,24 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
                 ty,
             )
         }
-        Shl if a.lo >= 0 && b.lo >= 0 && b.hi < i64::from(ty.size * 8) => {
-            bounded(i128::from(a.lo) << b.lo, i128::from(a.hi) << b.hi)
+        Shl if b.lo >= 0 && b.hi < i64::from(ty.size * 8) => {
+            let base = if a.lo >= 0 {
+                bounded(i128::from(a.lo) << b.lo, i128::from(a.hi) << b.hi)
+            } else {
+                Fact::full(ty)
+            };
+            let shift_lo = b.lo as u32;
+            let mut zero = if shift_lo >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << shift_lo) - 1
+            };
+            let mut one = 0;
+            if b.lo == b.hi {
+                zero |= a.zero.wrapping_shl(shift_lo);
+                one |= a.one.wrapping_shl(shift_lo);
+            }
+            with_bits(base, zero, one)
         }
         Shr if b.lo >= 0 && b.hi < i64::from(ty.size * 8) => {
             let values = [a.lo >> b.lo, a.lo >> b.hi, a.hi >> b.lo, a.hi >> b.hi];
@@ -440,6 +501,20 @@ impl State {
             self.overwrite(value, Fact::full(f.values[value]), None, None, None);
         }
     }
+    fn clobber_preserving_locals(&mut self, escaped: &HashSet<ValueId>, f: &Function) {
+        let keep = |cell: &Cell| matches!(cell.pointer.object, Object::Local(id) if !f.locals[id].volatile);
+        self.cells.retain(|cell, _| keep(cell));
+        self.stored_values
+            .retain(|cell, value| !escaped.contains(value) && keep(cell));
+        for load in &mut self.loads {
+            if !load.as_ref().is_some_and(keep) {
+                *load = None;
+            }
+        }
+        for &value in escaped {
+            self.overwrite(value, Fact::full(f.values[value]), None, None, None);
+        }
+    }
     fn truth(&self, value: ValueId) -> Option<bool> {
         if let Some(Expr::Compare(op, a, b)) = &self.expressions[value] {
             comparison(*op, self.facts[*a], self.facts[*b]).or_else(|| self.facts[value].truth())
@@ -453,6 +528,7 @@ struct Context<'a> {
     function: &'a Function,
     objects: &'a HashMap<String, u16>,
     escaped: HashSet<ValueId>,
+    isolated_locals: bool,
 }
 impl Context<'_> {
     fn cell(&self, state: &State, address: ValueId, ty: ValueType) -> Option<Cell> {
@@ -480,7 +556,10 @@ impl Context<'_> {
             state.alive = false;
             return;
         };
-        state.facts[value] = fact;
+        if state.facts[value] != fact {
+            state.facts[value] = fact;
+            self.refine_copies(state, value);
+        }
         if let Some(cell) = state.loads[value].clone() {
             state.cells.insert(cell, fact);
         }
@@ -520,6 +599,31 @@ impl Context<'_> {
             _ => {}
         }
     }
+    /// A guard can follow a snapshot of its operand. Carry the new bound
+    /// forward through still-current, type-preserving copies. Overwrite and
+    /// join already detach any recipe that may refer to a different value.
+    fn refine_copies(&self, state: &mut State, source: ValueId) {
+        let ty = self.function.values[source];
+        let mut pending = vec![source];
+        while let Some(value) = pending.pop() {
+            for (copy, expr) in state.expressions.iter().enumerate() {
+                if !matches!(expr, Some(Expr::Alias(id)) if *id == value)
+                    || self.function.values[copy] != ty
+                {
+                    continue;
+                }
+                let Some(narrow) = state.facts[copy].intersect(state.facts[value], ty) else {
+                    state.alive = false;
+                    return;
+                };
+                if narrow != state.facts[copy] {
+                    state.facts[copy] = narrow;
+                    pending.push(copy);
+                }
+            }
+        }
+    }
+
     fn refine(&self, state: &mut State, condition: ValueId, truth: bool, depth: usize) {
         if !state.alive || depth > 32 {
             return;
@@ -804,6 +908,9 @@ impl Context<'_> {
                     }
                 }
             }
+            Inst::Call { .. } | Inst::Fill { .. } if self.isolated_locals => {
+                state.clobber_preserving_locals(&self.escaped, self.function)
+            }
             Inst::Call { .. }
             | Inst::FarLoad { .. }
             | Inst::FarStore { .. }
@@ -822,6 +929,10 @@ impl Context<'_> {
             Inst::Guard { condition, .. } => {
                 seen.condition = state.truth(*condition);
                 self.refine(state, *condition, true, 0);
+            }
+            Inst::Refine { value, lo, hi } => {
+                let bound = Fact::bounded(*lo, *hi, types[*value]);
+                self.refine_value(state, *value, bound, 0);
             }
             Inst::Branch { condition, .. } => seen.condition = state.truth(*condition),
             Inst::Trap { .. } => state.alive = false,
@@ -900,9 +1011,51 @@ fn blocks(function: &Function) -> Result<Vec<Block>, String> {
     Ok(result)
 }
 
+/// Optional whole-program facts for address selection. The backend supplies
+/// a bound for each byte parameter only after visiting every possible caller.
+/// Outgoing bounds are keyed by call instruction, never by mutable value ID.
+#[derive(Default)]
+pub(crate) struct IndexFacts {
+    pub inputs: Vec<u8>,
+    pub calls: HashMap<usize, Vec<u8>>,
+}
+
+impl IndexFacts {
+    fn seed(&self, f: &Function, entry: &mut State) {
+        for (&id, &max) in f.params.iter().zip(&self.inputs) {
+            if max == u8::MAX || f.locals[id].size != 1 || f.locals[id].volatile {
+                continue;
+            }
+            // This is an initial memory fact, not a permanent assumption.
+            // All ordinary overlap, alias, call and volatile kills apply.
+            let cell = Cell {
+                pointer: Pointer {
+                    object: Object::Local(id),
+                    offset: 0,
+                },
+                size: 1,
+                signed: false,
+            };
+            entry
+                .cells
+                .insert(cell, Fact::bounded(0, i64::from(max), ValueType::BYTE));
+        }
+    }
+}
+
 fn analyze(
     function: &Function,
     objects: &HashMap<String, u16>,
+) -> Result<Vec<Observation>, String> {
+    analyze_with(function, objects, None, None, false)
+}
+
+fn analyze_with(
+    function: &Function,
+    objects: &HashMap<String, u16>,
+    mut indices: Option<&mut IndexFacts>,
+    mut refinements: Option<&mut HashMap<usize, Vec<Inst>>>,
+    isolated_locals: bool,
 ) -> Result<Vec<Observation>, String> {
     let blocks = blocks(function)?;
     let mut result = vec![Observation::default(); function.instructions.len()];
@@ -913,9 +1066,14 @@ fn analyze(
         function,
         objects,
         escaped: escaped_values(function),
+        isolated_locals,
     };
     let mut entries = vec![None; blocks.len()];
-    entries[0] = Some(State::full(function));
+    let mut entry = State::full(function);
+    if let Some(facts) = &indices {
+        facts.seed(function, &mut entry);
+    }
+    entries[0] = Some(entry);
     let mut changes = vec![0usize; blocks.len()];
     let mut pending = VecDeque::from([0]);
     let mut queued: HashSet<_> = [0].into_iter().collect();
@@ -948,7 +1106,10 @@ fn analyze(
                 continue;
             }
             let changed = if let Some(entry) = &mut entries[target] {
-                entry.join(&next, function, changes[target] >= 8)
+                // Every cycle crosses a backward edge in instruction order.
+                // Widen there, never on the forward edge into a guarded
+                // loop body: that would discard the header's bound again.
+                entry.join(&next, function, target <= id && changes[target] >= 8)
             } else {
                 entries[target] = Some(next);
                 true
@@ -971,7 +1132,47 @@ fn analyze(
                 .take(block.end)
                 .skip(block.start)
             {
+                if let (Some(facts), Inst::Call { args, .. }) = (indices.as_deref_mut(), inst) {
+                    let bounds = args
+                        .iter()
+                        .map(|&v| {
+                            let value = state.facts[v];
+                            if state.alive && function.values[v] == ValueType::BYTE && value.lo >= 0
+                            {
+                                u8::try_from(value.hi).unwrap_or(u8::MAX)
+                            } else {
+                                u8::MAX
+                            }
+                        })
+                        .collect();
+                    facts.calls.insert(index, bounds);
+                }
+                // Only a resolved release assumption loses its predicate.
+                // Keep the resulting intervals on the snapshots themselves,
+                // including still-current copies, never on future loads.
+                let before = (refinements.is_some()
+                    && matches!(
+                        inst,
+                        Inst::Contract {
+                            kind: ContractKind::Assume,
+                            ..
+                        }
+                    ))
+                .then(|| state.facts.clone());
                 result[index] = context.transfer(&mut state, inst);
+                if let (Some(old), Some(bounds)) = (before, refinements.as_deref_mut()) {
+                    if state.alive && result[index].condition.is_none() {
+                        for (value, (was, now)) in old.iter().zip(&state.facts).enumerate() {
+                            if (now.lo, now.hi) != (was.lo, was.hi) {
+                                bounds.entry(index).or_default().push(Inst::Refine {
+                                    value,
+                                    lo: now.lo,
+                                    hi: now.hi,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -986,27 +1187,70 @@ pub(crate) fn unsigned_operand_maxima(
     function: &Function,
     program: &Program,
 ) -> Result<Vec<[Option<u32>; 2]>, String> {
+    Ok(unsigned_bounds(function, program)?.operands)
+}
+
+/// Supply private call-site bounds only to native address selection.
+/// An entry point's contracts must hold independently of other callers.
+pub(crate) fn index_operand_maxima(
+    function: &Function,
+    program: &Program,
+    facts: &mut IndexFacts,
+) -> Result<Vec<[Option<u32>; 2]>, String> {
+    facts.calls.clear();
+    Ok(bounds_with(function, program, Some(facts), false)?.operands)
+}
+
+/// The two maps share a fixed point. A result belongs to its defining
+/// instruction, even if the same value slot is assigned again later.
+#[derive(Clone, Default)]
+pub(crate) struct UnsignedBounds {
+    pub operands: Vec<[Option<u32>; 2]>,
+    pub results: Vec<Option<(u32, u32)>>,
+}
+
+pub(crate) fn unsigned_bounds(
+    function: &Function,
+    program: &Program,
+) -> Result<UnsignedBounds, String> {
+    bounds_with(function, program, None, false)
+}
+
+pub(crate) fn unsigned_bounds_with_isolated_locals(
+    function: &Function,
+    program: &Program,
+) -> Result<UnsignedBounds, String> {
+    bounds_with(function, program, None, true)
+}
+
+fn bounds_with(
+    function: &Function,
+    program: &Program,
+    indices: Option<&mut IndexFacts>,
+    isolated_locals: bool,
+) -> Result<UnsignedBounds, String> {
     let objects = program
         .objects
         .iter()
         .filter_map(|object| Some((object.name.clone(), u16::try_from(object.data.len()).ok()?)))
         .collect();
-    Ok(analyze(function, &objects)?
-        .into_iter()
-        .map(|observation| {
-            if !observation.reachable {
-                return [None, None];
+    let interval = |fact: Fact| Some((u32::try_from(fact.lo).ok()?, u32::try_from(fact.hi).ok()?));
+    let mut bounds = UnsignedBounds::default();
+    for observation in analyze_with(function, &objects, indices, None, isolated_locals)? {
+        bounds.operands.push(match observation.operands {
+            Some((left, right)) if observation.reachable => {
+                [left, right].map(|fact| interval(fact).map(|(_, hi)| hi))
             }
-            let Some((left, right)) = observation.operands else {
-                return [None, None];
-            };
-            [left, right].map(|fact| {
-                (fact.lo >= 0)
-                    .then(|| u32::try_from(fact.hi).ok())
-                    .flatten()
-            })
-        })
-        .collect())
+            _ => [None, None],
+        });
+        bounds.results.push(
+            observation
+                .result
+                .filter(|_| observation.reachable)
+                .and_then(interval),
+        );
+    }
+    Ok(bounds)
 }
 
 fn cast_operand(
@@ -1217,11 +1461,23 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
         {
             continue;
         }
-        let observations = analyze(function, &objects)?;
+        let mut refinements = HashMap::new();
+        let observations = analyze_with(
+            function,
+            &objects,
+            None,
+            (!debug_contracts).then_some(&mut refinements),
+            false,
+        )?;
+        // A load on the far side of a join may be bounded even if every
+        // snapshot used in the predicates dies on its incoming edge. In a
+        // function losing predicates, retain those converged results too.
+        let keep_loads = !refinements.is_empty();
         let mut code = Vec::new();
-        for (inst, seen) in std::mem::take(&mut function.instructions)
+        for (index, (inst, seen)) in std::mem::take(&mut function.instructions)
             .into_iter()
             .zip(observations)
+            .enumerate()
         {
             if let Inst::Contract {
                 kind,
@@ -1251,7 +1507,30 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
                     (ContractKind::Assume, None) if debug_contracts => {
                         code.push(Inst::Guard { condition, site })
                     }
-                    _ => {}
+                    (ContractKind::Assume, None) => {
+                        if let Some(facts) = refinements.remove(&index) {
+                            code.extend(facts);
+                        }
+                    }
+                }
+            } else if let (
+                true,
+                Inst::Load {
+                    dst,
+                    volatile: false,
+                    ..
+                },
+                Some(fact),
+            ) = (keep_loads, &inst, seen.result)
+            {
+                let value = *dst;
+                code.push(inst);
+                if (fact.lo, fact.hi) != limits(function.values[value]) {
+                    code.push(Inst::Refine {
+                        value,
+                        lo: fact.lo,
+                        hi: fact.hi,
+                    });
                 }
             } else {
                 code.push(inst);
@@ -1455,6 +1734,74 @@ uint16_t masked(uint16_t value) {
     }
 
     #[test]
+    fn guard_refines_earlier_copy_chains_only_while_the_source_is_current() {
+        let byte = ValueType::BYTE;
+        let mut function = Function {
+            name: "checked_index".into(),
+            params: vec![0],
+            return_type: Some(ValueType::WORD),
+            locals: vec![Local {
+                name: "index".into(),
+                size: 1,
+                alignment: 1,
+                volatile: false,
+            }],
+            values: vec![
+                ValueType::WORD,
+                byte,
+                byte,
+                byte,
+                byte,
+                byte,
+                byte,
+                ValueType::WORD,
+            ],
+            instructions: vec![
+                Inst::Address {
+                    dst: 0,
+                    address: Address::Local(0),
+                },
+                Inst::Load {
+                    dst: 1,
+                    address: 0,
+                    volatile: false,
+                },
+                Inst::Copy { dst: 2, src: 1 },
+                Inst::Copy { dst: 3, src: 2 },
+                Inst::Const { dst: 4, value: 4 },
+                Inst::Binary {
+                    dst: 5,
+                    op: Binary::Lt,
+                    lhs: 1,
+                    rhs: 4,
+                },
+                Inst::Guard {
+                    condition: 5,
+                    site: 1,
+                },
+                Inst::Const { dst: 6, value: 7 },
+                Inst::WideningMul {
+                    dst: 7,
+                    lhs: 3,
+                    rhs: 6,
+                },
+                Inst::Return(Some(7)),
+            ],
+        };
+        let maximum = |f: &Function| {
+            let seen = analyze(f, &HashMap::new()).unwrap();
+            seen[seen.len() - 2].result.unwrap().hi
+        };
+        assert_eq!(maximum(&function), 3 * 7);
+        function
+            .instructions
+            .insert(4, Inst::Const { dst: 1, value: 0 });
+        assert_eq!(maximum(&function), 255 * 7);
+        function.instructions[4] = Inst::Const { dst: 3, value: 99 };
+        assert_eq!(maximum(&function), 99 * 7);
+    }
+
+    #[test]
     fn a_saved_comparison_does_not_constrain_a_reassigned_mutable_temp() {
         let ty = ValueType::WORD;
         let function = Function {
@@ -1503,6 +1850,18 @@ uint16_t masked(uint16_t value) {
         let seen = analyze(&function, &HashMap::new()).unwrap();
         assert_eq!(seen[5].condition, None);
         assert_eq!(seen[6].result.unwrap().constant(), Some(37));
+    }
+
+    #[test]
+    fn loop_widening_keeps_the_guard_but_covers_the_last_trip() {
+        for (limit, proven) in [(16, true), (15, false)] {
+            let mut program = parse(&format!(
+                "#include <stdint.h>\n#include <eightbit_contracts.h>\n\
+                 void test(void) {{ uint8_t i = 0; while (i < 16u) {{\
+                 EIGHTBIT_PROVE(i < {limit}u); ++i; }} }}"
+            ));
+            assert_eq!(resolve(&mut program, false).is_ok(), proven, "{limit}");
+        }
     }
 
     #[test]
@@ -1854,6 +2213,7 @@ uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
             function: &function,
             objects: &objects,
             escaped: HashSet::new(),
+            isolated_locals: false,
         };
         let mut state = State::full(&function);
         for a in 0..=255 {

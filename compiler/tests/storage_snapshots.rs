@@ -213,6 +213,62 @@ fn expected(op: u8, a: u16) -> Vec<u8> {
     bytes
 }
 #[test]
+fn loop_snapshots_keep_one_volatile_read_before_each_conditional_write() {
+    let source = r#"
+        #include <stdint.h>
+        volatile uint8_t port;
+        uint8_t samples[8];
+        static uint16_t capture_samples(uint8_t mask) {
+            uint16_t sum = 0;
+            for (uint8_t i = 0; i < 8; ++i) {
+                uint8_t before = port;
+                uint8_t old = samples[i];
+                if (mask & 1u) port = old;
+                else port = mask;
+                samples[i] = before;
+                sum += old;
+                mask >>= 1;
+            }
+            return sum;
+        }
+        uint16_t scan(uint8_t mask) { return capture_samples(mask); }
+    "#;
+    let program = c99::compile(source, &[], &["scan".into()], true).unwrap();
+    let mut native = Native::program(program, "");
+    let address = native.symbols["port"];
+    let base = usize::from(native.symbols["samples"]);
+    for mask in 0..=255u8 {
+        let mut bytes: [u8; 8] = std::array::from_fn(|i| mask.wrapping_add((37 * i) as u8));
+        let sum = bytes.iter().map(|&v| u32::from(v)).sum::<u32>();
+        native.cpu.memory[base..base + 8].copy_from_slice(&bytes);
+        let mut value = !mask;
+        native.cpu.memory[usize::from(address)] = value;
+        let mut expected = Vec::new();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            expected.push(MemoryAccess::Read { address, value });
+            let old = std::mem::replace(byte, value);
+            value = if mask >> i & 1 != 0 { old } else { mask >> i };
+            expected.push(MemoryAccess::Write { address, value });
+        }
+        native.cpu.trace_user_memory(true);
+        assert_eq!(native.call("scan", "scan", &[u32::from(mask)]), sum);
+        assert_eq!(native.cpu.memory[base..base + 8], bytes);
+        let trace: Vec<_> = native
+            .cpu
+            .memory_accesses()
+            .iter()
+            .copied()
+            .filter(|access| match access {
+                MemoryAccess::Read { address: a, .. } | MemoryAccess::Write { address: a, .. } => {
+                    *a == address
+                }
+            })
+            .collect();
+        assert_eq!(trace, expected, "mask {mask}");
+    }
+}
+
+#[test]
 fn native_snapshots_match_full_word_domains_and_effect_boundaries() {
     for optimized in [false, true] {
         let mut native = Native::source(SOURCE, optimized, "");

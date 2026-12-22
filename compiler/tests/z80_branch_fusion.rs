@@ -114,12 +114,13 @@ fn every_condition_and_flag_matches_raw_disabled_and_handwritten_inversion() {
             for unconditional in ["jp", "jr"] {
                 for aliases in [false, true] {
                     let target = if aliases { "yes_alias" } else { "yes" };
+                    let fallthrough = if aliases { "__eb_label_next:\n" } else { "" };
                     let aliases = if aliases {
                         "yes_alias:\n; adjacent aliases preserve the entry point\n"
                     } else {
                         ""
                     };
-                    let body=format!("entry:\n{PREFIX}{conditional} {cond},{target}\n; comment between the two branches\n{unconditional} no\n; fallthrough comment\nyes:\n{aliases}ld a,69\n{CAPTURE}no:\nld a,150\n{CAPTURE}");
+                    let body=format!("entry:\n{PREFIX}{conditional} {cond},{target}\n{fallthrough}; comment between the two branches\n{unconditional} no\n; fallthrough comment\nyes:\n{aliases}ld a,69\n{CAPTURE}no:\nld a,150\n{CAPTURE}");
                     let hand=format!("entry:\n{PREFIX}jp {inverse},no\nyes:\n{aliases}ld a,69\n{CAPTURE}no:\nld a,150\n{CAPTURE}");
                     let before = optimized(&body, false);
                     let after = optimized(&body, true);
@@ -155,6 +156,41 @@ fn every_condition_and_flag_matches_raw_disabled_and_handwritten_inversion() {
     }
     eprintln!("condition/alias opcode corpus CODE {old_total}→{new_total}");
 }
+#[test]
+fn private_fallthrough_labels_keep_addressed_and_dispatch_entries() {
+    for entry in [
+        "ld hl,__eb_label_arm+1\nld (OUTPUT),hl",
+        "ld a,LOW (__eb_label_arm+1)\nld (OUTPUT),a",
+        "jp (hl) ; cc8b targets: __eb_label_arm,yes",
+        "djnz __eb_label_arm",
+    ] {
+        let source = format!(
+            "{entry}\njp c,yes\n__eb_label_arm:\njp no\nyes:\nld a,1\n{CAPTURE}no:\nld a,2\n{CAPTURE}"
+        );
+        let after = optimized(&source, true);
+        assert!(after.contains("__eb_label_arm:"), "{entry}\n{after}");
+        assert!(!after.contains("nc,no"), "{entry}\n{after}");
+    }
+}
+
+#[test]
+fn unreachable_returns_stop_at_conditional_edges_and_independent_entries() {
+    for transfer in ["ret", "jp external", "jr loop_body"] {
+        let source = format!("loop_body:\nld (OUTPUT),a\n{transfer}\nret\n");
+        let after = optimized(&source, true);
+        assert_eq!(
+            after.lines().filter(|s| s.trim() == "ret").count(),
+            usize::from(transfer == "ret"),
+            "{after}"
+        );
+    }
+    for edge in ["jp c,external", "ret nc", "jp external\nalternate:"] {
+        let source = format!("entry:\n{edge}\nret\n");
+        let after = optimized(&source, true);
+        assert!(after.lines().any(|s| s.trim() == "ret"), "{after}");
+    }
+}
+
 #[test]
 fn same_target_folding_keeps_flags_and_all_memory_effects() {
     let fixture = Fixture::new();

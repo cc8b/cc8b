@@ -1,6 +1,8 @@
 //! Native differential tests for private-byte hardware register allocation.
 #[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;
+#[path = "z80_ir_support/mod.rs"]
+mod support;
 #[path = "z80_support/mod.rs"]
 mod z80_support;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +94,382 @@ fn options(enabled: bool) -> machine::MachineOptions {
         spill_promotion: enabled,
         isolated_frame: true,
         ..Default::default()
+    }
+}
+
+#[test]
+fn task_selection_preserves_record_reads_and_early_returns() {
+    use eightbit_c::{c99, z80::backend::EmitOptions};
+    use support::Native;
+    let source = r#"
+        #include <stdint.h>
+        typedef struct { uint8_t flags, a, b, c, d, payload[8]; } Task;
+        Task tasks[16];
+        uint8_t request, tag;
+
+        static uint8_t valid(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+            if (a == tag || b == tag) return 1;
+            if (c < request) return d > request;
+            return a + d >= b;
+        }
+        static uint8_t select_task(void) {
+            const Task *p = tasks;
+            uint8_t i;
+            for (i = 0; i < 16; ++p, ++i) {
+                if (!(p->flags & 8)) continue;
+                if (valid(p->a, p->b, p->c, p->d)) return i;
+            }
+            return 255;
+        }
+        uint8_t run(uint8_t i) { tag = i; return select_task(); }
+    "#;
+    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
+    let build = |spill_promotion| {
+        Native::program(
+            &program,
+            EmitOptions {
+                spill_promotion,
+                ..Default::default()
+            },
+        )
+    };
+    let (mut baseline, mut promoted) = (build(false), build(true));
+    assert!(promoted.code < baseline.code);
+    assert!(promoted.bss <= baseline.bss);
+    const STRIDE: usize = 13;
+    const SIZE: usize = 16 * STRIDE;
+    for image in [&mut baseline, &mut promoted] {
+        image.cpu.trace(image.labels["tasks"], SIZE);
+        image.region("request", 1)[0] = 2;
+        image.region("tasks", SIZE).fill(0);
+    }
+    // Only record 'hit' passes valid(). A hit of 16 forces a full scan.
+    let mut cycles = [0u64; 2];
+    for mask in 0..=u16::MAX {
+        let hit = usize::from(mask % 17);
+        let expected = if u32::from(mask) & (1 << hit) != 0 {
+            hit as u32
+        } else {
+            255
+        };
+        for (index, image) in [&mut baseline, &mut promoted].into_iter().enumerate() {
+            for (i, task) in image
+                .region("tasks", SIZE)
+                .chunks_exact_mut(STRIDE)
+                .enumerate()
+            {
+                task[0] = if mask & (1 << i) != 0 { 8 } else { 0 };
+                task[1] = u8::from(i == hit);
+            }
+            assert_eq!(image.call("run", &[1]), expected, "mask {mask:#06x}");
+            cycles[index] += image.cpu.cycles;
+        }
+        assert_eq!(
+            promoted.cpu.accesses, baseline.cpu.accesses,
+            "mask {mask:#06x}"
+        );
+    }
+    assert!(cycles[1] < cycles[0], "{cycles:?}");
+}
+
+// The helper can clobber all registers. The loop body also has a second
+// path to the latch, and the combine pass must preserve both exits.
+const WALK: &str = "entry:
+    ld hl,INPUT
+    ld (cursor),hl
+    xor a
+__eb_label_walk:
+    ld (counter),a
+    cp 5
+    jr nc,__eb_label_done
+    ld a,(hl)
+    rrca
+    jr nc,__eb_label_next
+    call use_item
+    or a
+    jr z,__eb_label_next
+    ld a,(counter)
+    ld (OUTPUT+1),a
+__eb_label_next:
+    ld hl,(cursor)
+    ld de,3
+    add hl,de
+    ld (cursor),hl
+    ld a,(counter)
+    inc a
+    jr __eb_label_walk
+__eb_label_done:
+    ld (OUTPUT+2),hl
+    ld (OUTPUT+4),a
+    ret
+";
+const HELPER: &str = "use_item:
+    inc hl
+    ld a,(hl)
+    ld (OUTPUT),a
+    ld hl,65535
+    ld de,0
+    ret
+";
+
+fn walk_options() -> machine::MachineOptions {
+    let mut abi = options(true);
+    abi.calls.insert(
+        "use_item".into(),
+        machine::CallAbi {
+            argument_registers: BTreeSet::from(["hl".into()]),
+        },
+    );
+    abi
+}
+
+// This loop starts one stride before the first record and returns its final
+// index to the caller. A second branch reaches the same latch
+// after the helper has clobbered the cursor and the scratch registers.
+const PRE_INCREMENT: &str = "entry:
+    xor a
+    ld (counter),a
+    ld hl,INPUT-3
+    ld (cursor),hl
+__eb_label_scan:
+    cp 5
+    ret nc
+    ld hl,(cursor)
+    ld de,3
+    add hl,de
+    ld (cursor),hl
+    ld a,(hl)
+    dec a
+    jr nz,__eb_label_latch
+    call use_item
+    or a
+    jr z,__eb_label_latch
+    ld a,(counter)
+    ld (OUTPUT+1),a
+    ld hl,(cursor)
+    ld (OUTPUT+2),hl
+__eb_label_latch:
+    ld a,(counter)
+    inc a
+    ld (counter),a
+    jr __eb_label_scan
+";
+
+#[test]
+fn pre_increment_walk_preserves_calls_order_and_final_index() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    let mut abi = walk_options();
+    abi.return_registers.insert("a".into());
+    let helper = HELPER.replace("ld de,0", "ld bc,65535\nld de,0");
+    for (id, (test, skip, active)) in [("dec a", "nz", 1), ("or a", "z", 255)]
+        .into_iter()
+        .enumerate()
+    {
+        let source = PRE_INCREMENT.replace("dec a\n    jr nz", &format!("{test}\n    jr {skip}"));
+        let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
+        assert!(code.contains("jr c,__eb_label_scan"), "{code}");
+        let (mut raw, old) = fixture.assemble(&format!("pre-{id}"), &(source + &helper), &storage);
+        let (mut opt, new) = fixture.assemble(&format!("rotate-{id}"), &(code + &helper), &storage);
+        assert!(new < old);
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, record) in input.chunks_exact_mut(3).enumerate() {
+                record[0] = if mask & (1 << i) != 0 { active } else { 0 };
+                record[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert_eq!(opt.a, 5);
+            assert!(opt.cycles < raw.cycles, "mask {mask}, {test}");
+        }
+    }
+}
+
+#[test]
+fn pre_increment_requires_nonempty_scan_free_scratch_and_private_slots() {
+    let storage = slots(&[
+        ("cursor", 0x1000, 2),
+        ("counter", 0x1002, 1),
+        ("high_byte", 0x1001, 1),
+    ]);
+    let reject = |source: &str, abi: &machine::MachineOptions, pinned| {
+        let result = machine::finish_transfers(source, &storage, &pinned, abi);
+        assert!(result.is_none(), "{source}\n{result:?}");
+    };
+    let abi = walk_options();
+    for source in [
+        PRE_INCREMENT.replace("cp 5", "cp 0"),
+        PRE_INCREMENT.replace("xor a", "ld a,(INPUT)"),
+        PRE_INCREMENT.replace("ld hl,INPUT-3", "ld hl,(counter)"),
+        PRE_INCREMENT.replace("call use_item", "ld (OUTPUT),a\ncall use_item"),
+        PRE_INCREMENT.replace("call use_item", "ld (OUTPUT),bc\ncall use_item"),
+        PRE_INCREMENT.replace("call use_item", "jr c,__eb_label_latch\ncall use_item"),
+        PRE_INCREMENT.replace("call use_item", "ld bc,__eb_label_scan\ncall use_item"),
+        PRE_INCREMENT.replace("ld de,3", "ld de,(INPUT)"),
+        PRE_INCREMENT.replace("(counter)", "(high_byte)"),
+    ] {
+        reject(&source, &abi, BTreeSet::new());
+    }
+    reject(
+        PRE_INCREMENT,
+        &abi,
+        BTreeSet::from(["high_byte".to_string()]),
+    );
+    for result in ["hl", "de", "bc"] {
+        let mut returns_pair = abi.clone();
+        returns_pair.return_registers.insert(result.into());
+        reject(PRE_INCREMENT, &returns_pair, BTreeSet::new());
+    }
+}
+
+#[test]
+fn guarded_walk_keeps_cursor_and_count_live_only_on_the_skip_edge() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    for (id, (test, jump, bit)) in [
+        ("rrca", "nc", 0),
+        ("rlca", "c", 7),
+        ("and 16", "z", 4),
+        ("and 2", "nz", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = WALK.replace("rrca", test).replace(
+            "jr nc,__eb_label_next",
+            &format!("jr {jump},__eb_label_next"),
+        );
+        let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
+            .unwrap();
+        assert!(code.contains(&format!("bit {bit},(hl)")), "{code}");
+        assert!(code.contains("jr c,__eb_label_walk"), "{code}");
+        let (mut raw, old) = fixture.assemble(&format!("walk-{id}"), &(source + HELPER), &storage);
+        let (mut opt, new) = fixture.assemble(&format!("split-{id}"), &(code + HELPER), &storage);
+        assert!(new < old);
+        // Every subset of five records, with both return paths per call.
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, record) in input.chunks_exact_mut(3).enumerate() {
+                record[0] = if mask & (1 << i) != 0 { 255 } else { 0 };
+                record[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert!(opt.cycles < raw.cycles, "mask {mask}, {test}");
+        }
+    }
+}
+
+#[test]
+fn guarded_walk_keeps_header_test_when_rotation_is_unsafe() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    for (id, source) in [
+        WALK.replace("cp 5", "cp 0"),
+        WALK.replace("xor a", "ld a,5"),
+        WALK.replace("xor a", "ld a,255"),
+        // DE is an input on the first iteration, even though the latch
+        // overwrites it and later iterations see a constant stride.
+        WALK.replace("ld hl,INPUT", "ld de,42\nld hl,INPUT")
+            .replace("call use_item", "ld (OUTPUT+5),de\ncall use_item"),
+        // The old bound check jumps over this instruction.
+        WALK.replace("__eb_label_done:", "ld a,77\n__eb_label_done:"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
+            .unwrap();
+        assert!(code.contains("bit 0,(hl)"), "{code}");
+        assert!(code.contains("jr nc,__eb_label_done"), "{code}");
+        let (mut raw, _) = fixture.assemble(&format!("before-{id}"), &(source + HELPER), &storage);
+        let (mut opt, _) = fixture.assemble(&format!("after-{id}"), &(code + HELPER), &storage);
+        for fill in [0, 1, 255] {
+            run(&mut raw, &[fill; 15]);
+            run(&mut opt, &[fill; 15]);
+            equal(&raw, &opt);
+        }
+    }
+}
+
+#[test]
+fn guarded_walk_requires_private_disjoint_slots_and_dead_test_results() {
+    let storage = slots(&[
+        ("cursor", 0x1000, 2),
+        ("counter", 0x1002, 1),
+        ("high_byte", 0x1001, 1),
+        ("word_alias", 0x1001, 2),
+    ]);
+    let mut abi = walk_options();
+    let reject = |source: &str, abi: &machine::MachineOptions, pinned| {
+        let result = machine::finish_transfers(source, &storage, &pinned, abi);
+        assert!(result.is_none(), "{source}\n{result:?}");
+    };
+    for source in [
+        WALK.replace("call use_item", "ld (OUTPUT),a\ncall use_item"),
+        WALK.replace("call use_item", "push af\ncall use_item\npop af"),
+        WALK.replace("ld (OUTPUT+4),a", "ld a,(counter)\nld (OUTPUT+4),a"),
+        WALK.replace("ld (OUTPUT+4),a", "ld a,(high_byte)\nld (OUTPUT+4),a"),
+        WALK.replace("ld (OUTPUT+4),a", "ld bc,(word_alias)\nld (OUTPUT+4),bc"),
+        WALK.replace("(counter)", "(high_byte)"),
+        WALK.replace("call use_item", "jp z,__eb_label_walk\ncall use_item"),
+        WALK.replace("call use_item", "ld de,__eb_label_walk\ncall use_item"),
+        WALK.replace("call use_item", "ld hl,counter\ncall use_item"),
+        WALK.replace("ld de,3", "ld de,(INPUT)"),
+        WALK.replace("rrca", "and 3"),
+    ] {
+        reject(&source, &abi, BTreeSet::new());
+    }
+    reject(WALK, &abi, BTreeSet::from(["high_byte".to_string()]));
+    abi.isolated_frame = false;
+    reject(WALK, &abi, BTreeSet::new());
+}
+
+#[test]
+fn shorter_loop_cannot_move_a_skip_target_out_of_branch_range() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    // Only the skip has a relative displacement. It fits before the two
+    // stores and two reloads move between the branch and its target.
+    let source = WALK
+        .replace("jr nc,__eb_label_done", "jp nc,__eb_label_done")
+        .replace("jr __eb_label_walk", "jp __eb_label_walk")
+        .replace(
+            "call use_item",
+            &format!("{}call use_item", "nop\n".repeat(108)),
+        );
+    fixture.assemble("long-body", &(source.clone() + HELPER), &storage);
+    assert!(
+        machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options()).is_none()
+    );
+}
+
+#[test]
+fn paired_load_at_exit_cannot_hide_an_adjacent_live_counter() {
+    let fixture = Fixture::new();
+    let storage = slots(&[
+        ("cursor", 0x1000, 2),
+        ("low_byte", 0x1002, 1),
+        ("counter", 0x1003, 1),
+    ]);
+    let source = WALK.replace(
+        "ld (OUTPUT+4),a",
+        "ld a,(low_byte)\nld e,a\nld a,(counter)\nld d,a\nld (OUTPUT+4),de",
+    );
+    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
+        .expect("adjacent loads can still be paired");
+    assert!(code.contains("ld de,(low_byte)"), "{code}");
+    assert!(!code.contains("bit 0,(hl)"), "{code}");
+    let (mut raw, _) = fixture.assemble("adjacent", &(source + HELPER), &storage);
+    let (mut opt, _) = fixture.assemble("paired", &(code + HELPER), &storage);
+    for fill in [0, 1, 255] {
+        run(&mut raw, &[fill; 15]);
+        run(&mut opt, &[fill; 15]);
+        equal(&raw, &opt);
+        assert_eq!(opt.memory[0x9015], 5);
     }
 }
 

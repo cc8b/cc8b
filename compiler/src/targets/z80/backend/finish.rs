@@ -4,7 +4,36 @@
 use super::machine::{bytes, Line};
 use std::collections::HashMap;
 
-fn terminal(s: &str) -> bool {
+// A branch around a single call or tail jump tests exactly the opposite
+// condition. No other edge may enter the skipped instruction.
+fn conditional(lines: &[&str]) -> Option<String> {
+    let branch = lines.first()?.trim();
+    let (test, dest) = branch
+        .strip_prefix("jr ")
+        .or_else(|| branch.strip_prefix("jp "))?
+        .split_once(',')?;
+    let inverse = match test {
+        "z" => "nz",
+        "nz" => "z",
+        "c" => "nc",
+        "nc" => "c",
+        _ => return None,
+    };
+    let (op, target) = lines.get(1)?.trim().split_once(' ')?;
+    if !matches!(op, "call" | "jp" | "jr")
+        || !target.starts_with("__eb_")
+        || target.contains([',', ' ', ';'])
+    {
+        return None;
+    }
+    lines[2..]
+        .iter()
+        .take_while(|s| s.ends_with(':'))
+        .any(|s| s.strip_suffix(':') == Some(dest))
+        .then(|| format!("    {op} {inverse},{target}"))
+}
+
+pub(super) fn terminal(s: &str) -> bool {
     let s = s.trim();
     s == "ret"
         || s.starts_with("jp (hl)")
@@ -24,7 +53,11 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
         {
             if terminal(w[0])
                 && name.starts_with("__eb_z80_outline_")
-                && dest.starts_with("__eb_label_suffix_")
+                && (dest.starts_with("__eb_label_suffix_")
+                    || dest.starts_with("__eb_z80_outline_")
+                    || dest.starts_with("__eb_fn_"))
+                && !dest.contains(',')
+                && dest != name
                 && w[3].ends_with(':')
             {
                 aliases.insert(name, dest);
@@ -71,6 +104,17 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
             saved += 1;
             continue;
         }
+        if let Some(replacement) = conditional(&raw[i..]) {
+            let target = replacement.split_once(',')?.1;
+            if !aliases.contains_key(target) {
+                saved += bytes(&Line::parse(line))?;
+                sizes.push(bytes(&Line::parse(&replacement))?);
+                lines.push(replacement);
+                dead = false;
+                skip = true;
+                continue;
+            }
+        }
         let rewritten;
         let line = if let Some(target) =
             super::outline::direct_call(line).or_else(|| line.trim().strip_prefix("jp "))
@@ -103,17 +147,19 @@ pub(super) fn optimize(source: &str, profile: &crate::profile::Profile) -> Optio
                 hot = false;
             }
             labels.insert(name, lines.len());
-        } else if !hot {
-            if line == raw[i] {
-                if let Some(args) = raw[i].trim().strip_prefix("jp ") {
-                    let target = match args.split_once(',') {
-                        Some(("nc" | "c" | "z" | "nz", target)) => Some(target),
-                        None => Some(args),
-                        _ => None,
-                    };
-                    if let Some(name) = target.filter(|s| s.starts_with("__eb_label_")) {
-                        jumps.push((lines.len(), name));
-                    }
+        } else if !hot && line == raw[i] {
+            if let Some(args) = raw[i].trim().strip_prefix("jp ") {
+                let target = match args.split_once(',') {
+                    Some(("nc" | "c" | "z" | "nz", target)) => Some(target),
+                    None => Some(args),
+                    _ => None,
+                };
+                if let Some(name) = target.filter(|s| {
+                    s.starts_with("__eb_label_")
+                        || s.starts_with("__eb_fn_")
+                        || s.starts_with("__eb_z80_outline_")
+                }) {
+                    jumps.push((lines.len(), name));
                 }
             }
         }
@@ -174,6 +220,29 @@ mod tests {
             .contains("jr z,"));
         assert!(optimize(&program(128), &Profile::default()).is_none());
         assert!(optimize(&program(5), &Profile::train([("f", 1)])).is_none());
+        let backward = |n| {
+            wrap(&format!(
+                "__eb_label_head:\n{}    jp nz,__eb_label_head\n    ret\n",
+                "    nop\n".repeat(n)
+            ))
+        };
+        assert!(optimize(&backward(126), &Profile::default())
+            .unwrap()
+            .contains("jr nz,"));
+        assert!(optimize(&backward(127), &Profile::default()).is_none());
+    }
+    #[test]
+    fn skip_one_call_or_jump_inverts_only_a_single_entry_path() {
+        for op in ["call", "jp", "jr"] {
+            let body = format!("    jr c,__eb_label_done\n    {op} __eb_fn_g\n__eb_label_done:\n    ret\n__eb_fn_g:\n    ret\n");
+            let result = optimize(&wrap(&body), &Profile::default()).unwrap();
+            assert!(result.contains(&format!("{op} nc,__eb_fn_g")));
+            let alternate = body.replace(
+                &format!("    {op} __eb_fn_g"),
+                &format!("__eb_label_enter:\n    {op} __eb_fn_g"),
+            );
+            assert!(conditional(&alternate.lines().collect::<Vec<_>>()).is_none());
+        }
     }
     #[test]
     fn collapse_trampolines_but_keep_address_taken_and_labelled_returns() {

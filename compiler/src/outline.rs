@@ -23,6 +23,17 @@ pub(crate) fn plan(
     sizes: &[usize],
     tail: impl Fn(usize) -> bool,
 ) -> Vec<Group> {
+    plan_if(tokens, sizes, tail, |_| true)
+}
+
+/// Let a backend decline an extraction after overlaps have been resolved,
+/// before reserving its sites. Other candidates can still use those sites.
+pub(crate) fn plan_if(
+    tokens: &[Option<usize>],
+    sizes: &[usize],
+    tail: impl Fn(usize) -> bool,
+    accept: impl Fn(&Group) -> bool,
+) -> Vec<Group> {
     let saving = |bytes: usize, length: usize, starts: &[usize]| {
         let returns = starts.iter().filter(|&&at| tail(at + length)).count();
         ((bytes - CALL) * starts.len() + RETURN * returns).saturating_sub(bytes + RETURN)
@@ -74,14 +85,17 @@ pub(crate) fn plan(
             queue.push((saved, bytes, length, std::cmp::Reverse(starts)));
             continue;
         }
-        for &at in &available {
-            used[at..at + length].fill(true);
-        }
-        groups.push(Group {
+        let group = Group {
             starts: available,
             length,
             saved,
-        });
+        };
+        if accept(&group) {
+            for &at in &group.starts {
+                used[at..at + length].fill(true);
+            }
+            groups.push(group);
+        }
     }
     groups
 }
@@ -89,6 +103,16 @@ pub(crate) fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_declined_group_does_not_block_profitable_subsequences() {
+        let tokens = [Some(0), Some(1), Some(2), None].repeat(3);
+        let groups = plan_if(&tokens, &[3, 3, 2], |_| false, |g| g.length < 3);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].length, 2);
+        assert_eq!(groups[0].starts, [0, 4, 8]);
+        assert_eq!(groups[0].saved, 2);
+    }
+
     #[test]
     fn even_short_sequences_are_useful_when_repeated() {
         let ids = [Some(0), Some(1), None].repeat(4);

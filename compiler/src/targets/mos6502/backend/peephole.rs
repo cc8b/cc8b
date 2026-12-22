@@ -1,5 +1,6 @@
 //! Machine cleanup restricted to compiler-private, non-address-taken storage.
 //! Neither volatile reads nor user objects participate in value forwarding.
+use super::register_constants::immediate;
 use super::*;
 
 fn parsed(line: &str) -> (&str, &str) {
@@ -12,14 +13,6 @@ pub(super) fn offset(operand: &str) -> Option<usize> {
         .strip_prefix("__eb_frames+")?
         .split('+')
         .try_fold(0usize, |sum, n| Some(sum + n.parse::<usize>().ok()?))
-}
-fn immediate(operand: &str) -> Option<u8> {
-    let value = operand.strip_prefix('#')?;
-    if let Some(hex) = value.strip_prefix('$') {
-        u8::from_str_radix(hex, 16).ok()
-    } else {
-        value.parse().ok()
-    }
 }
 fn key(operand: &str, private: &BTreeSet<usize>) -> Option<String> {
     if let Some(offset) = offset(operand) {

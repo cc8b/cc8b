@@ -68,19 +68,126 @@ fn accesses(lines: &[Line], slots: &Slots<'_>) -> Vec<Option<Access>> {
     result
 }
 
+fn web_candidates(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    edges: &[Vec<usize>],
+) -> Option<(Vec<Option<Access>>, Vec<BTreeSet<usize>>)> {
+    let raw: Vec<_> = lines.iter().map(|line| slot_access(line, slots)).collect();
+    let slot_live = slot_liveness(&raw, edges, slots)?;
+    let byte_live = |at: usize, byte: usize| {
+        let bit = byte - slots.first;
+        slot_live[at][bit / 64] & (1 << (bit % 64)) != 0
+    };
+    let mut word_accesses = vec![None; lines.len()];
+    let mut cells = BTreeSet::new();
+    for (at, access) in raw.iter().enumerate() {
+        let Some(a) = access else { continue };
+        if a.width == 2 && !slots.pinned(a.at, 2) {
+            let register = match a.register {
+                "bc" => "bc",
+                "de" => "de",
+                "hl" => "hl",
+                _ => continue,
+            };
+            word_accesses[at] = Some(Access {
+                cell: a.at,
+                write: a.write,
+                register,
+            });
+            cells.insert(a.at);
+        }
+    }
+    let mut groups = Vec::new();
+    for cell in cells {
+        let touches = |a: SlotAccess<'_>| a.at < cell + 2 && cell < a.at + a.width;
+        let defs: Vec<_> = raw
+            .iter()
+            .enumerate()
+            .map(|(at, a)| {
+                let a = (*a).filter(|&a| touches(a))?;
+                if a.write && a.at <= cell && cell + 2 <= a.at + a.width {
+                    Some((cell, true))
+                } else if a.write {
+                    let other = if a.at <= cell { cell + 1 } else { cell };
+                    Some((cell, !byte_live(at, other)))
+                } else {
+                    Some((cell, false))
+                }
+            })
+            .collect();
+        for group in webs::components(&defs, cell, edges) {
+            if !group
+                .iter()
+                .all(|&i| word_accesses[i].is_some_and(|a| a.cell == cell))
+            {
+                continue;
+            }
+            let mut live = vec![false; lines.len()];
+            loop {
+                let mut changed = false;
+                for at in (0..lines.len()).rev() {
+                    let after = edges[at].iter().any(|&to| live[to]);
+                    let before = if group.contains(&at) {
+                        !word_accesses[at].unwrap().write
+                    } else {
+                        after
+                    };
+                    changed |= live[at] != before;
+                    live[at] = before;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if live.first().copied().unwrap_or(false) {
+                continue;
+            }
+            let isolated = (0..lines.len()).all(|at| {
+                if live[at] && !group.contains(&at) && raw[at].is_some_and(touches) {
+                    return false;
+                }
+                if live[at] || group.contains(&at) {
+                    for &to in &edges[at] {
+                        if !live[to] && (byte_live(to, cell) || byte_live(to, cell + 1)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if isolated {
+                groups.push(group);
+            }
+        }
+    }
+    Some((word_accesses, groups))
+}
+
 fn promote_one(
     lines: &[Line],
     slots: &Slots<'_>,
     options: &MachineOptions,
     split: bool,
 ) -> Option<Vec<Line>> {
-    let accesses = accesses(lines, slots);
-    let cells: BTreeSet<_> = accesses.iter().flatten().map(|a| a.cell).collect();
-    let definitions: Vec<_> = accesses
-        .iter()
-        .map(|a| a.map(|a| (a.cell, a.write)))
-        .collect();
     let edges = successors(lines);
+    let (accesses, candidate_groups) = if split {
+        web_candidates(lines, slots, &edges)?
+    } else {
+        let accesses = accesses(lines, slots);
+        let cells: BTreeSet<_> = accesses.iter().flatten().map(|a| a.cell).collect();
+        let groups = cells
+            .into_iter()
+            .map(|cell| {
+                accesses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, access)| access.is_some_and(|a| a.cell == cell).then_some(at))
+                    .collect()
+            })
+            .collect();
+        (accesses, groups)
+    };
     let labels = lines
         .iter()
         .filter_map(|line| match line {
@@ -95,81 +202,74 @@ fn promote_one(
     let register_after = combine_liveness(lines, slots, options);
     let barriers: Vec<_> = lines.iter().map(|line| slots.web_barrier(line)).collect();
     let mut best: Option<(usize, BTreeSet<usize>, &'static str)> = None;
-    for cell in cells {
-        let groups = if split {
-            webs::components(&definitions, cell, &edges)
-        } else {
-            vec![accesses
-                .iter()
-                .enumerate()
-                .filter_map(|(at, access)| access.is_some_and(|a| a.cell == cell).then_some(at))
-                .collect()]
+    for group in candidate_groups {
+        let Some(&first_at) = group.first() else {
+            continue;
         };
-        for group in groups {
-            let mut live = vec![false; lines.len()];
-            loop {
-                let mut changed = false;
-                for at in (0..lines.len()).rev() {
-                    let after = edges[at].iter().any(|&to| live[to]);
-                    let before = match accesses[at].filter(|a| a.cell == cell) {
-                        Some(access) if access.write => false,
-                        Some(_) if group.contains(&at) => true,
-                        _ => after,
-                    };
-                    changed |= live[at] != before;
-                    live[at] = before;
-                }
-                if !changed {
-                    break;
+        let cell = accesses[first_at]?.cell;
+        let mut live = vec![false; lines.len()];
+        loop {
+            let mut changed = false;
+            for at in (0..lines.len()).rev() {
+                let after = edges[at].iter().any(|&to| live[to]);
+                let before = match accesses[at].filter(|a| a.cell == cell) {
+                    Some(access) if group.contains(&at) => !access.write,
+                    Some(access) if !split && access.write => false,
+                    _ => after,
+                };
+                changed |= live[at] != before;
+                live[at] = before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if live.first().copied().unwrap_or(false)
+            || live
+                .iter()
+                .zip(&barriers)
+                .any(|(used, blocked)| *used && *blocked)
+        {
+            continue;
+        }
+        let mut available = NORMAL_REGISTERS & !register_mask("a");
+        for at in 0..lines.len() {
+            let after = edges[at].iter().any(|&to| live[to]);
+            let (read, write, _) = effects[at];
+            let register_before = read | (register_after[at].registers & !write);
+            if live[at] {
+                // A final reload into the chosen pair disappears. Its
+                // destination cannot conflict with itself, but earlier
+                // hardware uses and all other clobbers still interfere.
+                let reload = group.contains(&at) && accesses[at].is_some_and(|a| !a.write);
+                available &= !register_before;
+                if !reload {
+                    available &= !write;
                 }
             }
-            if live.first().copied().unwrap_or(false)
-                || live
-                    .iter()
-                    .zip(&barriers)
-                    .any(|(used, blocked)| *used && *blocked)
-            {
+            if after {
+                available &= !(register_after[at].registers | write);
+            }
+            if group.contains(&at) && accesses[at].is_some_and(|a| a.write) {
+                available &= !register_after[at].registers;
+            }
+        }
+        for register in ["bc", "de", "hl"] {
+            let mask = register_mask(register);
+            if available & mask != mask {
                 continue;
             }
-            let mut available = NORMAL_REGISTERS & !register_mask("a");
-            for at in 0..lines.len() {
-                let after = edges[at].iter().any(|&to| live[to]);
-                let (read, write, _) = effects[at];
-                let register_before = read | (register_after[at].registers & !write);
-                if live[at] {
-                    // A final reload into the chosen pair disappears. Its
-                    // destination cannot conflict with itself, but earlier
-                    // hardware uses and all other clobbers still interfere.
-                    let reload = group.contains(&at) && accesses[at].is_some_and(|a| !a.write);
-                    available &= !register_before;
-                    if !reload {
-                        available &= !write;
-                    }
-                }
-                if after {
-                    available &= !(register_after[at].registers | write);
-                }
-                if group.contains(&at) && accesses[at].is_some_and(|a| a.write) {
-                    available &= !register_after[at].registers;
-                }
+            let mut saving = 0;
+            let mut reads = 0;
+            for &at in &group {
+                let access = accesses[at].unwrap();
+                let old = if access.register == "hl" { 3 } else { 4 };
+                let new = if access.register == register { 0 } else { 2 };
+                saving += old - new;
+                reads += usize::from(!access.write);
             }
-            for register in ["bc", "de", "hl"] {
-                let mask = register_mask(register);
-                if available & mask != mask {
-                    continue;
-                }
-                let mut saving = 0;
-                let mut reads = 0;
-                for &at in &group {
-                    let access = accesses[at].unwrap();
-                    let old = if access.register == "hl" { 3 } else { 4 };
-                    let new = if access.register == register { 0 } else { 2 };
-                    saving += old - new;
-                    reads += usize::from(!access.write);
-                }
-                if reads != 0 && best.as_ref().is_none_or(|(old, _, _)| saving > *old) {
-                    best = Some((saving, group.clone(), register));
-                }
+            if reads != 0 && best.as_ref().is_none_or(|(old, _, _)| saving > *old) {
+                best = Some((saving, group.clone(), register));
             }
         }
     }

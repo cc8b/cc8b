@@ -7,6 +7,17 @@ enum ByteMultiplyStep {
     Subtract,
 }
 
+const BYTE_CHAIN_BUDGET: u8 = 9;
+
+impl ByteMultiplyStep {
+    fn bytes(self) -> u8 {
+        match self {
+            Self::Shift => 1,
+            Self::Add | Self::Subtract => 3,
+        }
+    }
+}
+
 /// Search the 256 possible coefficients at compile time. A remains a multiple
 /// of the original byte modulo 256; each edge doubles it, adds it or subtracts
 /// it. Costs are actual NMOS instruction bytes, then cycles, with the original
@@ -27,15 +38,16 @@ fn byte_multiply_plan(coefficient: u8) -> Option<&'static [ByteMultiplyStep]> {
         {
             visited[current] = true;
             let (bytes, cycles) = cost[current].unwrap();
-            for (next, step, size, time) in [
-                ((current * 2) & 255, Shift, 1, 2),
-                ((current + 1) & 255, Add, 3, 5),
-                (current.wrapping_sub(1) & 255, Subtract, 3, 5),
+            for (next, step, time) in [
+                ((current * 2) & 255, Shift, 2),
+                ((current + 1) & 255, Add, 5),
+                (current.wrapping_sub(1) & 255, Subtract, 5),
             ] {
-                let candidate = (bytes + size, cycles + time);
+                let candidate = (bytes + step.bytes(), cycles + time);
                 // LDA source; STA saved; ...; STA destination costs eight
                 // bytes outside the chain. Both operands are read only once.
-                if candidate.0 <= 9 && cost[next].is_none_or(|old| candidate < old) {
+                if candidate.0 <= BYTE_CHAIN_BUDGET && cost[next].is_none_or(|old| candidate < old)
+                {
                     cost[next] = Some(candidate);
                     previous[next] = Some((current, step));
                 }
@@ -217,14 +229,58 @@ impl Emitter<'_> {
         }
     }
 
+    /// Even when the C product feeds a word address, a checked array
+    /// subscript can make the high byte identically zero. Only use facts
+    /// at this multiply, never a bound from a later use or loop trip.
+    fn bounded_product(&mut self, position: usize, lhs: ValueId, rhs: ValueId) -> bool {
+        let Some([Some(a), Some(b)]) = self.frame.operand_maxima.get(position) else {
+            return false;
+        };
+        let Some((source, scale)) = self.constant_factor(lhs, rhs) else {
+            return false;
+        };
+        if !matches!(scale, 2..=255) || u64::from(*a) * u64::from(*b) > 255 {
+            return false;
+        }
+        // Build the multiplier from its leading one, one bit at a time.
+        // Every prefix product and its intermediate double are bounded
+        // by the final product. ASL therefore always clears carry for the
+        // following ADC. This does not hold for modular subtraction chains.
+        let shifts = scale.ilog2();
+        let adds = scale.count_ones() - 1;
+        if adds != 0 {
+            let cost = shifts + 2 * adds;
+            let alternative = byte_multiply_plan(scale as u8).map_or(BYTE_CHAIN_BUDGET, |plan| {
+                plan.iter().map(|step| step.bytes()).sum()
+            });
+            if cost > u32::from(alternative) {
+                return self.byte_product(source, scale as u8);
+            }
+        }
+        self.line("lda", self.byte(source, 0));
+        if adds != 0 {
+            self.line("sta", "__eb_tmp");
+        }
+        for bit in (0..shifts).rev() {
+            self.line("asl", "a");
+            if scale & (1 << bit) != 0 {
+                self.line("adc", "__eb_tmp");
+            }
+        }
+        true
+    }
+
     /// Eight rounds suffice because both inputs are unsigned bytes. The
     /// nine-bit ADC carry rotates into A, so even 255*255 retains every bit.
     /// Delay both destination writes until all operand reads are finished:
     /// register coloring may reuse either last-use input's backing slot.
-    pub(super) fn widening_mul(&mut self, dst: Option<ValueId>, lhs: ValueId, rhs: ValueId) {
-        if self.constant_widening_multiply(dst, lhs, rhs) {
-            return;
-        }
+    pub(super) fn widening_mul(
+        &mut self,
+        position: usize,
+        dst: Option<ValueId>,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) {
         // A sole immediate return can store straight into the ABI result.
         let output = |byte| {
             dst.map_or_else(
@@ -234,6 +290,15 @@ impl Emitter<'_> {
         };
         let low = output(0);
         let high = output(1);
+        if self.bounded_product(position, lhs, rhs) {
+            self.line("sta", &low);
+            self.line("lda", "#0");
+            self.line("sta", &high);
+            return;
+        }
+        if self.constant_widening_multiply(dst, lhs, rhs) {
+            return;
+        }
         let repeat = self.fresh();
         let shift = self.fresh();
         self.line("lda", self.byte(rhs, 0));
@@ -312,24 +377,24 @@ impl Emitter<'_> {
         true
     }
 
-    pub(super) fn branch_value(&mut self, value: ValueId, yes: Label, no: Label) {
+    pub(super) fn branch_value(&mut self, value: ValueId, yes: &str, no: &str) {
         self.line("lda", self.byte(value, 0));
         for byte in 1..usize::from(self.ty(value).size) {
             self.line("ora", self.byte(value, byte));
         }
         let zero = self.fresh();
         self.line("beq", &zero);
-        self.line("jmp", self.block(yes));
+        self.line("jmp", yes);
         self.label(&zero);
-        self.line("jmp", self.block(no));
+        self.line("jmp", no);
     }
     pub(super) fn compare_branch(
         &mut self,
         op: Binary,
         lhs: ValueId,
         rhs: ValueId,
-        yes: Label,
-        no: Label,
+        yes: &str,
+        no: &str,
     ) {
         if matches!(op, Binary::Eq | Binary::Ne) {
             let zero = if matches!(self.frame.known[rhs], Some(Known::Constant(0))) {
@@ -353,9 +418,9 @@ impl Emitter<'_> {
                 self.line("cmp", self.byte(rhs, byte));
                 self.line("bne", &unequal);
             }
-            self.line("jmp", self.block(if op == Binary::Eq { yes } else { no }));
+            self.line("jmp", if op == Binary::Eq { yes } else { no });
             self.label(&unequal);
-            self.line("jmp", self.block(if op == Binary::Eq { no } else { yes }));
+            self.line("jmp", if op == Binary::Eq { no } else { yes });
             return;
         }
         let less = self.order_carry(op, lhs, rhs);
@@ -363,9 +428,9 @@ impl Emitter<'_> {
         // C already answers >=. Keep distant targets behind absolute jumps
         // until branch cleanup has the final layout.
         self.line(if less { "bcs" } else { "bcc" }, &other);
-        self.line("jmp", self.block(yes));
+        self.line("jmp", yes);
         self.label(&other);
-        self.line("jmp", self.block(no));
+        self.line("jmp", no);
     }
 
     /// Compare most-significant bytes first. The first unequal CMP (or the
@@ -908,6 +973,36 @@ impl Emitter<'_> {
         true
     }
 
+    fn constant_factor(&self, lhs: ValueId, rhs: ValueId) -> Option<(ValueId, u32)> {
+        self.scalar_constant(rhs)
+            .map(|n| (lhs, n))
+            .or_else(|| self.scalar_constant(lhs).map(|n| (rhs, n)))
+    }
+
+    /// Leave the low product in A. Capture the input before overwriting any
+    /// result storage, including partially overlapping colored frame slots.
+    fn byte_product(&mut self, source: ValueId, coefficient: u8) -> bool {
+        let Some(plan) = byte_multiply_plan(coefficient) else {
+            return false;
+        };
+        self.line("lda", self.byte(source, 0));
+        self.line("sta", "__eb_tmp");
+        for step in plan {
+            match step {
+                ByteMultiplyStep::Shift => self.line("asl", "a"),
+                ByteMultiplyStep::Add => {
+                    self.line("clc", "");
+                    self.line("adc", "__eb_tmp");
+                }
+                ByteMultiplyStep::Subtract => {
+                    self.line("sec", "");
+                    self.line("sbc", "__eb_tmp");
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn constant_multiply(
         &mut self,
         dst: ValueId,
@@ -915,11 +1010,7 @@ impl Emitter<'_> {
         rhs: ValueId,
         output: Option<&str>,
     ) -> bool {
-        let Some((source, coefficient)) = self
-            .scalar_constant(rhs)
-            .map(|n| (lhs, n))
-            .or_else(|| self.scalar_constant(lhs).map(|n| (rhs, n)))
-        else {
+        let Some((source, coefficient)) = self.constant_factor(lhs, rhs) else {
             return false;
         };
         let output: Vec<_> = (0..usize::from(self.ty(dst).size))
@@ -928,28 +1019,7 @@ impl Emitter<'_> {
             })
             .collect();
         match self.ty(source).size {
-            1 => {
-                let Some(plan) = byte_multiply_plan(coefficient as u8) else {
-                    return false;
-                };
-                // Save one input snapshot, including materialized volatile
-                // loads. No destination write occurs until all uses finish;
-                // arbitrary source/result slot overlap is therefore safe.
-                self.line("lda", self.byte(source, 0));
-                self.line("sta", "__eb_tmp");
-                for step in plan {
-                    match step {
-                        ByteMultiplyStep::Shift => self.line("asl", "a"),
-                        ByteMultiplyStep::Add => {
-                            self.line("clc", "");
-                            self.line("adc", "__eb_tmp");
-                        }
-                        ByteMultiplyStep::Subtract => {
-                            self.line("sec", "");
-                            self.line("sbc", "__eb_tmp");
-                        }
-                    }
-                }
+            1 if self.byte_product(source, coefficient as u8) => {
                 self.line("sta", &output[0]);
             }
             2 if matches!(coefficient, 3 | 5) => {
@@ -982,6 +1052,7 @@ impl Emitter<'_> {
 
     pub(super) fn binary(
         &mut self,
+        position: usize,
         dst: ValueId,
         op: Binary,
         lhs: ValueId,
@@ -997,6 +1068,12 @@ impl Emitter<'_> {
             }
             Binary::Shl | Binary::Shr => self.shift(dst, op, lhs, rhs),
             Binary::Mul | Binary::Div | Binary::Mod => {
+                if op == Binary::Mul && size == 2 && self.bounded_product(position, lhs, rhs) {
+                    self.line("sta", self.slot(dst, 0));
+                    self.line("lda", "#0");
+                    self.line("sta", self.slot(dst, 1));
+                    return Ok(());
+                }
                 if self.power_arithmetic(dst, op, lhs, rhs) {
                     return Ok(());
                 }
