@@ -149,11 +149,65 @@ enum RestartKind {
 }
 
 struct RestartCandidate {
-    sites: Vec<usize>,
+    sites: Vec<Range<usize>>,
     fragment: String,
     remove: Range<usize>,
-    benefit: usize,
+    per_site: usize,
+    reclaimed: usize,
     kind: RestartKind,
+}
+
+impl RestartCandidate {
+    // Charge the whole slot, padding included. Prefer an existing call
+    // by 50%, then break ties in favor of fewer trips to the vector.
+    fn rank(&self) -> Option<(usize, RestartKind, usize)> {
+        let saved = self.per_site * self.sites.len() + self.reclaimed;
+        let weight = if self.kind == RestartKind::Extract {
+            2
+        } else {
+            3
+        };
+        (saved > 8).then_some((weight * saved, self.kind, self.per_site))
+    }
+}
+
+/// Collect straight-line fragments that fit beside a RET. A zero width
+/// is a barrier (including labels, branches, SP uses and hot code).
+/// Keep disjoint occurrences even for runs such as six identical shifts.
+fn extract_candidates(lines: &[&str], widths: &[usize]) -> Vec<RestartCandidate> {
+    let mut runs = BTreeMap::<(&[&str], usize), Vec<Range<usize>>>::new();
+    let weights = outline::call_weights(lines);
+    for start in 0..lines.len() {
+        let mut bytes = 0;
+        for (at, &width) in widths.iter().enumerate().skip(start) {
+            bytes += width;
+            if width == 0 || bytes > 7 {
+                break;
+            }
+            // Require two original bytes per estimated round trip. In a
+            // loop or a twice-called function, keep a three-byte load
+            // inline but consider a four-byte address calculation.
+            if bytes / 2 >= weights[start] {
+                let sites = runs.entry((&lines[start..=at], bytes)).or_default();
+                if sites.last().is_none_or(|prior| prior.end <= start) {
+                    sites.push(start..at + 1);
+                }
+            }
+        }
+    }
+    runs.into_iter()
+        .filter_map(|((body, bytes), sites)| {
+            let per_site = bytes - 1;
+            (per_site * sites.len() > 8).then(|| RestartCandidate {
+                sites,
+                fragment: format!("{}\n    ret\n", body.join("\n")),
+                remove: 0..0,
+                per_site,
+                reclaimed: 0,
+                kind: RestartKind::Extract,
+            })
+        })
+        .collect()
 }
 
 fn restart_candidates(
@@ -163,7 +217,7 @@ fn restart_candidates(
     allow_new_calls: bool,
 ) -> Vec<RestartCandidate> {
     let mut calls = BTreeMap::<&str, Vec<usize>>::new();
-    let mut leaves = BTreeMap::<(&str, usize), Vec<usize>>::new();
+    let mut widths = vec![0; lines.len()];
     let mut hot = false;
     let mut in_function = false;
     for (index, &line) in lines.iter().enumerate() {
@@ -187,25 +241,26 @@ fn restart_candidates(
                 // than the 21 T-states for a new RST and RET.
                 if outline::branch_test(lines, index)
                     || line.trim().starts_with("ld a,")
-                        && outline::branch_test(lines, index + 1)
-                        && (lines[index + 1].trim().starts_with("cp ")
-                            || lines[index + 1].trim().ends_with(",a"))
+                        && outline::accumulator_test(lines, index + 1)
                 {
                     continue;
                 }
-                if let Some((_, width @ 2..=7)) = outline::leaf(line, &Default::default()) {
-                    leaves.entry((line, width)).or_default().push(index);
+                if let Some((_, width)) = outline::leaf(line, &Default::default()) {
+                    widths[index] = width;
                 }
             }
         }
     }
 
-    // Charge all eight bytes of a slot, including unused padding. Give a
-    // 50% preference to substitutions that already paid for a call.
-    let mut ranked = Vec::new();
+    let mut ranked = if allow_new_calls {
+        extract_candidates(lines, &widths)
+    } else {
+        Vec::new()
+    };
     for (target, sites) in calls {
-        let saved = 2 * sites.len();
-        if saved <= 8 {
+        // A moved leaf can reclaim at most eight additional bytes.
+        // A trampoline has no such credit.
+        if sites.len() <= 4 && !target.starts_with("__eb_z80_outline_") {
             continue;
         }
         let mut remove = 0..0;
@@ -232,32 +287,20 @@ fn restart_candidates(
             .filter_map(|line| super::machine::bytes(&super::machine::Line::parse(line)))
             .sum::<usize>();
         ranked.push(RestartCandidate {
-            sites,
+            sites: sites.into_iter().map(|at| at..at + 1).collect(),
             fragment,
             remove,
-            benefit: 3 * (saved + reclaimed),
+            per_site: 2,
+            reclaimed,
             kind,
         });
     }
-    for ((line, width), sites) in leaves {
-        let saved = (width - 1) * sites.len();
-        if saved > 8 {
-            ranked.push(RestartCandidate {
-                sites,
-                fragment: format!("{line}\n    ret\n"),
-                remove: 0..0,
-                benefit: 2 * saved,
-                kind: RestartKind::Extract,
-            });
-        }
-    }
-    ranked.sort_by_key(|c| Reverse((c.benefit, c.kind)));
     ranked
 }
 
-/// Relax direct CALLs and share frequent instructions in free ROM slots.
+/// Relax direct CALLs and share short instruction runs in free ROM slots.
 /// A direct vector saves six T-states over CALL, a trampoline costs four.
-/// Extracting an instruction adds 21 T-states and one return address.
+/// Extracting a run adds 21 T-states and one return address.
 /// Preserve profiled hot functions and require a proven stack allowance
 /// before introducing a new call.
 ///
@@ -280,16 +323,38 @@ pub fn place_restart_calls(
     let code = output.code().ok_or("missing Z80 code section")?;
     let lines: Vec<_> = code.lines().collect();
     let stack = outline::stack_bound(&output.assembly).filter(|&n| n <= 254);
-    let ranked = restart_candidates(&output.assembly, &lines, profile, stack.is_some());
+    let mut ranked = restart_candidates(&output.assembly, &lines, profile, stack.is_some());
     let mut vectors = BTreeMap::new();
     let mut replacements = BTreeMap::new();
     let mut removed = BTreeSet::new();
     let mut extra_stack = false;
-    for (address, candidate) in free.into_iter().zip(ranked) {
+    for address in free {
+        let Some((index, _)) = ranked
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.rank().map(|score| (i, Reverse(score))))
+            .min_by_key(|&(_, score)| score)
+        else {
+            break;
+        };
+        let candidate = ranked.remove(index);
         extra_stack |= candidate.kind == RestartKind::Extract;
         removed.extend(candidate.remove);
         vectors.insert(address, candidate.fragment);
-        replacements.extend(candidate.sites.into_iter().map(|index| (index, address)));
+        for site in candidate.sites {
+            replacements.insert(site.start, address);
+            removed.extend(site.skip(1));
+        }
+        // Shorter and longer fragments can share instructions. Reprice
+        // every remaining candidate using only intact occurrences.
+        if candidate.kind == RestartKind::Extract {
+            for other in &mut ranked {
+                other.sites.retain(|site| {
+                    site.clone()
+                        .all(|at| !removed.contains(&at) && !replacements.contains_key(&at))
+                });
+            }
+        }
     }
     // Removing code between surviving endpoints can only decrease branch
     // and dispatch displacements. Omit even selected calls in moved bodies.

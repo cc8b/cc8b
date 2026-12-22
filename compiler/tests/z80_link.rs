@@ -444,9 +444,18 @@ fn restart_selection_keeps_a_loaded_predicate_and_its_branch_inline() {
     assert!(adjacent.module.contains("stack_required equ 32"));
     assert_eq!(execute_restarts(&adjacent).cycles, 10 * (7 + 7 + 5) + 10);
     assert!(plan("bit 2,a", "ret z").vectors.is_empty());
+    for test in ["or a", "dec a", "inc a"] {
+        assert!(plan(test, "ret nz").vectors.is_empty());
+    }
     assert_eq!(plan("bit 2,b", "ret z").vectors.len(), 1);
     let unused = plan("cp 30", "or a");
-    assert_eq!(unused.vectors.len(), 2);
+    // Without a branch the whole block fits in one restart.
+    assert_eq!(unused.vectors.len(), 1);
+    assert_eq!(unused.module.matches("rst $08").count(), 10);
+    assert_eq!(
+        unused.vectors[&8],
+        "    ld a,31\n    cp 30\n    or a\n    ret\n"
+    );
     assert_eq!(execute_restarts(&unused).a, 31);
 }
 
@@ -456,14 +465,20 @@ fn restart_instruction_respects_the_stack_limit_hot_paths_and_live_flags() {
     use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
 
     let plan = |stack: &str, count| {
-        let load = "    ld a,31\n";
+        // Keep each load at a separate entry so this tests the threshold
+        // for one instruction, even with multi-instruction extraction.
+        let loads = |name: &str, n| {
+            (0..n)
+                .map(|i| format!("entry_{name}_{i}:\n    ld a,31\n"))
+                .collect::<String>()
+        };
         let output = NativeOutput {
             assembly: format!(
                 "__cc8b_stack_required equ {stack}\n__cc8b_code_start:\n\
                  __eb_fn_main:\n    scf\n{}    adc a,0\n    ret\n\
                  __eb_fn_hot:\n{}    ret\n__cc8b_code_end:\n",
-                load.repeat(count),
-                load.repeat(20),
+                loads("main", count),
+                loads("hot", 20),
             ),
             frames: BTreeMap::new(),
             ram_bytes: 0,
@@ -486,6 +501,65 @@ fn restart_instruction_respects_the_stack_limit_hot_paths_and_live_flags() {
     assert_eq!(cpu.a, 32);
     assert_eq!(cpu.sp, 0xfffe);
     assert_eq!(cpu.cycles, 4 + 9 * (11 + 7 + 10) + 7 + 10);
+}
+
+#[test]
+fn restart_runs_respect_internal_overlap_and_reprice_shared_prefixes() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+    let blocks = |name: &str, n, body: &str| {
+        (0..n)
+            .map(|i| format!("block_{name}_{i}:\n{body}"))
+            .collect::<String>()
+    };
+    let prefix = "    ld e,a\n    ld d,0\n    add hl,de\n";
+    let image = NativeOutput {
+        assembly: format!(
+            "__cc8b_stack_required equ 0\n__cc8b_code_start:\n__eb_fn_main:\n    ld hl,0\n    ld a,1\n{}{}{}    ret\n__cc8b_code_end:\n",
+            blocks("full", 10, &format!("{prefix}    inc a\n")),
+            blocks("short", 2, prefix),
+            blocks("repeat", 1, &"    inc a\n".repeat(15)),
+        ),
+        frames: BTreeMap::new(),
+        ram_bytes: 0,
+    };
+    let plan = place_restart_calls(&image, &[8, 16, 24], &Default::default()).unwrap();
+    assert_eq!(plan.vectors.len(), 2);
+    assert_eq!(plan.vectors[&8], format!("{prefix}    inc a\n    ret\n"));
+    assert_eq!(
+        plan.vectors[&16],
+        format!("{}    ret\n", "    inc a\n".repeat(7))
+    );
+    assert_eq!(plan.module.matches(prefix).count(), 2);
+    assert!(plan.module.contains("stack_required equ 2\n"));
+    let cpu = execute_restarts(&plan);
+    assert_eq!(cpu.a, 26);
+    assert_eq!(cpu.hl(), 77);
+    assert_eq!(cpu.sp, 0xfffe);
+}
+
+#[test]
+fn restart_runs_charge_loop_and_caller_frequency() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+    let plan = |calls, body: &str| {
+        let blocks = (0..10)
+            .map(|i| format!("__eb_label_cycle_{i}:\n{body}    djnz __eb_label_cycle_{i}\n"))
+            .collect::<String>();
+        let image = NativeOutput {
+            assembly: format!(
+                "__cc8b_stack_required equ 2\n__cc8b_code_start:\n__eb_fn_main:\n{}    ret\n\
+                 __eb_fn_scan:\n{blocks}    ret\n__cc8b_code_end:\n",
+                "    call __eb_fn_scan\n".repeat(calls)
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&image, &[8], &Default::default()).unwrap()
+    };
+    let load = "    ld hl,1234\n";
+    assert!(plan(1, load).vectors.is_empty());
+    let address = "    ld e,a\n    ld d,0\n    add hl,de\n";
+    assert_eq!(plan(1, address).vectors[&8], format!("{address}    ret\n"));
+    assert!(plan(2, address).vectors.is_empty());
 }
 
 #[test]

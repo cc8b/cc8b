@@ -3059,6 +3059,10 @@ fn clean_core(
             let slots = Slots::with_options(private_values, pinned, &next, options);
             if options.instruction_combine {
                 next = combine_instructions(&next, &slots, options);
+                // Remove the scratch-pair clobber before allocating spills.
+                if let Some(folded) = compact::page_bases(&next, &slots, options) {
+                    next = folded;
+                }
             }
             next = eliminate_register_writes(&eliminate_stores(&next, &slots), &slots, options);
             if next == lines {

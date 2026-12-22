@@ -122,31 +122,87 @@ pub(super) fn pair_transfers(
     Some(out)
 }
 
-/// A pointer already in the target address space often has the form
-/// base + (p - origin). Once base is fixed, its net displacement can
-/// vanish. ADD HL also writes flags and the scratch pair holds the delta.
-fn zero_displacement(lines: &[Line], live: &[CombineLive], options: &MachineOptions) -> bool {
+/// Resolve a scratch-pair displacement only when both the pair and all
+/// effects of ADD HL on flags can be discarded. Keep relocatable bases.
+fn fixed_displacement(
+    lines: &[Line],
+    live: &[CombineLive],
+    options: &MachineOptions,
+) -> Option<u16> {
     let [first, Line::Op(add, args), ..] = lines else {
-        return false;
+        return None;
     };
-    let Some((pair @ ("bc" | "de"), expr)) = ld(first) else {
-        return false;
+    let (pair @ ("bc" | "de"), expr) = ld(first)? else {
+        return None;
     };
     if add != "add"
         || args != &["hl", pair]
         || live[1].flags != 0
         || live[1].registers & register_mask(pair) != 0
     {
-        return false;
+        return None;
     }
-    match KnownWord::parse(expr) {
-        Some(KnownWord::Number(value)) => value == 0,
-        Some(KnownWord::Address(name, offset)) => options
-            .fixed_bases
-            .get(&name)
-            .is_some_and(|base| base.wrapping_add(offset) == 0),
-        None => false,
+    match KnownWord::parse(expr)? {
+        KnownWord::Number(value) => Some(value),
+        KnownWord::Address(name, offset) => {
+            Some(options.fixed_bases.get(&name)?.wrapping_add(offset))
+        }
     }
+}
+
+/// Fold a page-aligned base into the zero extension and doublings of a
+/// byte index. Seed H with the upper bits of the page number, then insert
+/// each remaining bit after its doubling. Carries from L are preserved
+/// even when the array crosses a page or the address wraps at 65536.
+pub(super) fn page_bases(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> Option<Vec<Line>> {
+    let mut live = None;
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for (at, line) in lines.iter().enumerate() {
+        if at < copied || ld(line) != Some(("h", "0")) {
+            continue;
+        }
+        let shifts = lines[at + 1..]
+            .iter()
+            .take_while(|l| matches!(l, Line::Op(op, args) if op == "add" && args == &["hl", "hl"]))
+            .count();
+        if !(1..=8).contains(&shifts) {
+            continue;
+        }
+        let end = at + 1 + shifts;
+        let after = live.get_or_insert_with(|| combine_liveness(lines, slots, options));
+        let Some(base) = fixed_displacement(&lines[end..], &after[end..], options) else {
+            continue;
+        };
+        let page = base >> 8;
+        // LD rr,nn / ADD HL,rr costs 4 bytes and 21 clocks. Each INC H
+        // costs one byte and four clocks. Require a strict saving in both.
+        let mask = (1 << shifts) - 1;
+        if base & 255 != 0 || (page & mask).count_ones() >= 4 {
+            continue;
+        }
+        out.extend_from_slice(&lines[copied..at]);
+        out.push(Line::Op(
+            "ld".into(),
+            vec!["h".into(), (page >> shifts).to_string()],
+        ));
+        for (bit, shift) in (0..shifts).rev().zip(&lines[at + 1..end]) {
+            out.push(shift.clone());
+            if page & (1 << bit) != 0 {
+                out.push(op("inc", "h"));
+            }
+        }
+        copied = end + 2;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.extend_from_slice(&lines[copied..]);
+    Some(out)
 }
 
 /// For lo < hi, unsigned (A - lo) < (hi - lo) selects exactly [lo, hi).
@@ -365,11 +421,16 @@ fn narrow_word_to_a(lines: &[Line], slots: &Slots<'_>, live: &[CombineLive]) -> 
     if slots.pinned(cell, 2) {
         return None;
     }
-    let target = KnownWord::parse(addr)?.add(KnownWord::Number(offset))?.text();
+    let target = KnownWord::parse(addr)?
+        .add(KnownWord::Number(offset))?
+        .text();
     if slots.address(&target, 1) != Some(cell + usize::from(offset)) {
         return None;
     }
-    Some(Line::Op("ld".into(), vec!["a".into(), format!("({target})")]))
+    Some(Line::Op(
+        "ld".into(),
+        vec!["a".into(), format!("({target})")],
+    ))
 }
 
 /// Bypass A in a byte transfer. Only (HL) and (IX+d) accept arbitrary
@@ -548,7 +609,10 @@ fn stack_shuffle(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Lin
             if (a1[0] == "hl" && a2[0] == "de" && live[1].registers & register_mask("hl") == 0)
                 || (a1[0] == "de" && a2[0] == "hl" && live[1].registers & register_mask("de") == 0)
             {
-                return Some((2, vec![Line::Op("ex".into(), vec!["de".into(), "hl".into()])]));
+                return Some((
+                    2,
+                    vec![Line::Op("ex".into(), vec!["de".into(), "hl".into()])],
+                ));
             }
         }
     }
@@ -559,19 +623,30 @@ fn stack_shuffle(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Lin
             && p2 == "pop"
             && ((a1 == &["hl"] && a2 == &["de"]) || (a1 == &["de"] && a2 == &["hl"]))
         {
-            return Some((3, vec![Line::Op("ex".into(), vec!["de".into(), "hl".into()])]));
+            return Some((
+                3,
+                vec![Line::Op("ex".into(), vec!["de".into(), "hl".into()])],
+            ));
         }
     }
     if let [c1, c2, Line::Op(pop_op, pop_args), c3, c4, ..] = lines {
-        if pop_op == "pop"
-            && pop_args.len() == 1
-            && live[4].registers & register_mask("bc") == 0
-        {
+        if pop_op == "pop" && pop_args.len() == 1 && live[4].registers & register_mask("bc") == 0 {
             let m = (ld(c1), ld(c2), pop_args[0].as_str(), ld(c3), ld(c4));
             if matches!(
                 m,
-                (Some(("c", "l")), Some(("b", "h")), "hl", Some(("e", "c")), Some(("d", "b")))
-                    | (Some(("b", "h")), Some(("c", "l")), "hl", Some(("e", "c")), Some(("d", "b")))
+                (
+                    Some(("c", "l")),
+                    Some(("b", "h")),
+                    "hl",
+                    Some(("e", "c")),
+                    Some(("d", "b"))
+                ) | (
+                    Some(("b", "h")),
+                    Some(("c", "l")),
+                    "hl",
+                    Some(("e", "c")),
+                    Some(("d", "b"))
+                )
             ) {
                 return Some((
                     5,
@@ -583,8 +658,19 @@ fn stack_shuffle(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Lin
             }
             if matches!(
                 m,
-                (Some(("c", "e")), Some(("b", "d")), "de", Some(("l", "c")), Some(("h", "b")))
-                    | (Some(("b", "d")), Some(("c", "e")), "de", Some(("l", "c")), Some(("h", "b")))
+                (
+                    Some(("c", "e")),
+                    Some(("b", "d")),
+                    "de",
+                    Some(("l", "c")),
+                    Some(("h", "b"))
+                ) | (
+                    Some(("b", "d")),
+                    Some(("c", "e")),
+                    "de",
+                    Some(("l", "c")),
+                    Some(("h", "b"))
+                )
             ) {
                 return Some((
                     5,
@@ -742,9 +828,7 @@ fn shuffled_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line
         return Some((6, vec![op("cp", x), zero, op("ret", "c"), op("ret", "z")]));
     }
     let ok = matches!(alu.as_str(), "add" | "adc" | "and" | "or" | "xor")
-        || (alu == "cp"
-            && live[2].registers & register_mask("a") == 0
-            && live[2].flags & !Z == 0);
+        || (alu == "cp" && live[2].registers & register_mask("a") == 0 && live[2].flags & !Z == 0);
     if !ok {
         return None;
     }
@@ -1282,7 +1366,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
     while at < lines.len() {
         let rest = &lines[at..];
         let state = &live[at..];
-        if zero_displacement(rest, state, options) {
+        if fixed_displacement(rest, state, options) == Some(0) {
             at += 2;
             continue;
         }

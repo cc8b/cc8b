@@ -93,6 +93,60 @@ fn countdowns(lines: &[Line], live: &[CombineLive]) -> BTreeSet<usize> {
     result
 }
 
+/// After OR A takes its zero branch, A and every flag (including parity
+/// and the undocumented result bits) already match XOR A. The private
+/// block must have no fallthrough or address uses. Every incoming edge
+/// must establish the same zero result.
+fn remove_zero_clears(lines: &mut Vec<Line>) {
+    let mut zero = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    for (at, line) in lines.iter().enumerate() {
+        if let Line::Op(op, args) = line {
+            if matches!(op.as_str(), "jp" | "jr")
+                && args.len() == 2
+                && args[0] == "z"
+                && args[1].starts_with("__eb_label_")
+                && args[1]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && at > 0
+                && matches!(&lines[at - 1], Line::Op(op, args) if op == "or" && args == &["a"])
+            {
+                zero.insert(args[1].as_str());
+                continue;
+            }
+        }
+        other.extend(label_operands(line));
+    }
+    if zero.is_empty() {
+        return;
+    }
+    let mut remove = Vec::new();
+    for (at, window) in lines.windows(3).enumerate() {
+        let [Line::Op(jump, args), Line::Label(label), Line::Op(clear, value)] = window else {
+            continue;
+        };
+        if matches!(jump.as_str(), "jp" | "jr")
+            && args.len() == 1
+            && zero.contains(label.as_str())
+            && !other.contains(label.as_str())
+            && clear == "xor"
+            && value == &["a"]
+        {
+            remove.push(at + 2);
+        }
+    }
+    if !remove.is_empty() {
+        let mut remove = remove.into_iter().peekable();
+        let mut at = 0;
+        lines.retain(|_| {
+            let keep = remove.next_if_eq(&at).is_none();
+            at += 1;
+            keep
+        });
+    }
+}
+
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
     let live = combine_liveness(lines, slots, options);
     let decrements = countdowns(lines, &live);
@@ -114,6 +168,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         equivalent = next_equivalence(line, equivalent, slots, options);
         output.push(line.clone());
     }
+    remove_zero_clears(&mut output);
     output
 }
 

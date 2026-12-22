@@ -327,11 +327,26 @@ pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
 /// For example, LD A,(nn) / CP n takes 20 T-states before a branch. A
 /// separate CALL/RET would cost another 27 on *both* branch outcomes.
 pub(super) fn branch_test(lines: &[&str], at: usize) -> bool {
+    predicate(lines, at, false)
+}
+
+/// The load before a zero test can also feed OR A or DEC A. Unlike CP
+/// and BIT those write the accumulator, so only use this for pricing
+/// the preceding load, never to infer that a test is flag-only.
+pub(super) fn accumulator_test(lines: &[&str], at: usize) -> bool {
+    predicate(lines, at, true)
+}
+
+fn predicate(lines: &[&str], at: usize, accumulator: bool) -> bool {
     let Some([test, transfer]) = lines.get(at..at + 2) else {
         return false;
     };
     let test = test.trim();
-    if !test.starts_with("cp ") && !test.starts_with("bit ") {
+    let bit = test.starts_with("bit ") && (!accumulator || test.ends_with(",a"));
+    if !(test.starts_with("cp ")
+        || bit
+        || accumulator && matches!(test, "or a" | "dec a" | "inc a"))
+    {
         return false;
     }
     let Some((op, args)) = transfer.trim().split_once(' ') else {

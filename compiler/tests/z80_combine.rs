@@ -958,6 +958,83 @@ fn absolute_address_cancellation_requires_a_proven_base_and_dead_scratch_and_fla
 }
 
 #[test]
+fn page_bases_preserve_index_carries_and_require_dead_flags_and_scratch() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let rewrite = |source: &str, base| {
+        let mut config = options(true);
+        config.address_retention = true;
+        config.fixed_bases = BTreeMap::from([("__eb_obj_window".to_owned(), base)]).into();
+        machine::clean_with_options(source, &slots, &BTreeSet::new(), &config)
+    };
+    for (base, shifts, pair) in [(0x6900u16, 2, "de"), (0xff00, 3, "bc"), (0x8100, 8, "de")] {
+        let double = "add hl,hl\n".repeat(shifts);
+        let source = format!(
+            "ld a,(INPUT)\nld l,a\nld h,0\n{double}ld {pair},__eb_obj_window+16\n\
+             add hl,{pair}\nld (OUTPUT),hl\nret\n"
+        );
+        let add = format!("add hl,{pair}");
+        let window = base - 16;
+        let code = rewrite(&source, window);
+        assert!(!code.contains(&add), "{code}");
+        let resolve = |body: &str| body.replace("__eb_obj_window", &window.to_string());
+        let (mut raw, before) = fixture.assemble("raw", &resolve(&source), &slots);
+        let (mut fast, after) = fixture.assemble("fast", &resolve(&code), &slots);
+        assert!(after < before);
+        for index in 0..=255u8 {
+            run(&mut raw, 0x4000, &[index]);
+            run(&mut fast, 0x4000, &[index]);
+            equal(&raw, &fast);
+            let address = base.wrapping_add(u16::from(index) << shifts);
+            assert_eq!(&fast.memory[0x9010..0x9012], &address.to_le_bytes());
+            assert!(fast.cycles < raw.cycles);
+        }
+        assert!(rewrite(&source, window + 1).contains(&add));
+        let unresolved = source.replace("__eb_obj_window", "__eb_obj_unfixed");
+        assert!(rewrite(&unresolved, window).contains(&add));
+        for read in [
+            format!("ld (OUTPUT+2),{pair}"),
+            "push af\npop bc\nld (OUTPUT+2),bc".into(),
+        ] {
+            let observed = source.replace("ret\n", &format!("{read}\nret\n"));
+            assert!(rewrite(&observed, window).contains(&add));
+        }
+    }
+}
+
+#[test]
+fn zero_branch_reuses_the_accumulator_and_all_flags_only_on_proven_edges() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let mut config = options(true);
+    config.flag_reuse = true;
+    let rewrite =
+        |source: &str| machine::clean_with_options(source, &slots, &BTreeSet::new(), &config);
+    let source = "ld a,(INPUT)\nor a\njr z,__eb_label_clear\ninc a\njr __eb_label_done\n\
+                  __eb_label_clear:\nxor a\n__eb_label_done:\npush af\npop hl\nld (OUTPUT),hl\nret\n";
+    let code = rewrite(source);
+    assert!(!code.contains("xor a"), "{code}");
+    let (mut raw, before) = fixture.assemble("raw", source, &slots);
+    let (mut fast, after) = fixture.assemble("fast", &code, &slots);
+    assert!(after < before);
+    for input in 0..=255 {
+        run(&mut raw, 0x4000, &[input]);
+        run(&mut fast, 0x4000, &[input]);
+        equal(&raw, &fast);
+    }
+    for guard in [
+        source.replacen("or a", "cp 1", 1),
+        source.replacen("or a", "jr c,__eb_label_clear\nor a", 1),
+        source.replacen("or a", "or a\njp z,__eb_label_clear+1\nor a", 1),
+        source.replacen("or a", "ld de,__eb_label_clear\nld (OUTPUT+2),de\nor a", 1),
+        source.replace("jr __eb_label_done", "jr nz,__eb_label_done"),
+    ] {
+        let code = rewrite(&guard);
+        assert!(code.contains("xor a"), "{code}");
+    }
+}
+
+#[test]
 fn interval_checks_respect_block_entries_and_the_return_abi() {
     let slots = Slots::new();
     let probe = "ld a,(INPUT)\ncp 17\nret c\n__eb_label_upper:\ncp 29\nret nc\n\

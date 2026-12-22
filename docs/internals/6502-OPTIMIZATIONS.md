@@ -30,6 +30,12 @@ image for each CPU before marking an item complete.
   Preserve each load and store in order. Stop at index changes, unproved
   writes, calls, volatile accesses or joins. Check offsets 255 and 256,
   page crossings and aliasing in [addressing_bounds.rs](../../compiler/tests/addressing_bounds.rs).
+- [ ] **Fold fixed page bases into scaled byte indices.** Compare indexed
+  addressing with seeding the high byte of a zero-page pointer before
+  ASL and ROL. Preserve every low-byte carry as in the
+  [Z80 fold](../../compiler/src/targets/z80/backend/compact.rs). Test all
+  256 indices, page crossings, live N/Z/C, 16-bit wrap and relocations.
+  On 65816 compare a native word shift and verify the data bank.
 - [ ] **Keep the pointer for a short sequence of field reads.** The
   [Z80 pass](../../compiler/src/targets/z80/backend/walk.rs) walks HL
   instead of copying the pointer into IX. Check whether the shared backend
@@ -134,6 +140,12 @@ image for each CPU before marking an item complete.
   lifetimes, preserve ordered reads and reject live carry or overflow.
   Verify M=1 on the 65816. Test all byte pairs, including differences
   above 127, and compare both branch costs.
+- [ ] **Reuse a known zero accumulator on a taken branch.** A BEQ can
+  remove LDA #0 only if Z describes the whole active accumulator and
+  all live output flags agree. Reject other incoming paths, fallthrough,
+  address-taken labels and Z from unrelated instructions such as BIT.
+  Check widths across REP and SEP. See the
+  [Z80 edge checks](../../compiler/src/targets/z80/backend/flags.rs).
 - [ ] **Price repeated subroutine calls in the outliner.** Use the
   [shared planner](../../compiler/src/outline.rs) to decline low savings
   before reserving overlapping sites. A near JSR and RTS cost 12 cycles
@@ -147,8 +159,10 @@ image for each CPU before marking an item complete.
   actual links before choosing a threshold. For equal placement scores,
   prefer the alternative with fewer transfers, as in the
   [Z80 restart allocator](../../compiler/src/targets/z80/backend/rom.rs).
-  The portable part is the tie-break. Price the 6502 or 65816 call form
-  and any bank transition using the actual linked instructions.
+  Compare whole sequences with single instructions and reprice the
+  surviving sites after every overlapping selection. Apply the loop and
+  caller estimates at final placement too. Price the 6502 or 65816 call
+  form and any bank transition using the actual linked instructions.
 - [ ] **Keep inexpensive comparisons close to their branches.** Measure
   CMP, CPX, CPY and BIT followed by a conditional branch before extracting
   a helper. Apply the same check to suffix sharing. Compare the saved

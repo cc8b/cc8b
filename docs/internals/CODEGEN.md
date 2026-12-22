@@ -256,13 +256,33 @@ code. No claim of optimal code generation follows from enabling `-O`.
   If a helper ends with CP or BIT and the caller branches on the result,
   the group must also save at least the sum of those tests' encoded sizes
   at the affected sites. [Restart placement](../../compiler/src/targets/z80/backend/rom.rs)
-  avoids introducing a 21 T-state RST/RET pair for a single such test or
-  the load of A that feeds it. On equal placement scores, a helper that
+  keeps those tests and their accumulator loads inline. This also protects
+  a load feeding OR A, INC A or DEC A followed by a zero or nonzero branch.
+  A new RST/RET costs 21 T-states. A straight-line sequence must fit in
+  seven bytes plus RET and cover two original bytes per estimated round
+  trip at each site. For example, a loop can share a four-byte address
+  calculation but keeps a three-byte load inline. Each replacement has
+  one entry and uses no stack-relative or location-dependent operands.
+  The allocator rejects overlaps, recalculates savings after each choice
+  and reserves two stack bytes for the new leaf calls.
+  On equal placement scores, a helper that
   fits directly in the vector takes priority over a jump to an existing
-  function, then a newly extracted instruction. Replacing CALL with a
+  function, then a newly extracted sequence. Replacing CALL with a
   direct RST saves at least six T-states. A jump through the vector adds
   four. The [link tests](../../compiler/tests/z80_link.rs) check both the
-  tied case and a higher-scoring jump.
+  tied case, a higher-scoring jump and overlapping sequences.
+- [Page-aligned bases](../../compiler/src/targets/z80/backend/compact.rs)
+  can enter a scaled byte index through H. For example, to form
+  `0x6900 + 4 * L`, load H with 0x1a, double HL twice and increment H.
+  Every carry out of L reaches H, including when the result spans more
+  than one page. The base must be fixed, the scratch pair and flags dead
+  and the new sequence smaller and faster than loading and adding a pair.
+- [Zero branches](../../compiler/src/targets/z80/backend/flags.rs)
+  can skip an XOR A at a private block entry if every incoming edge
+  tests OR A and takes the zero branch. Both instructions leave the same
+  accumulator and flags on that path. Fallthrough and address uses block
+  the change. The [execution tests](../../compiler/tests/z80_combine.rs)
+  compare all 256 inputs, including the full flag byte.
 - [Short field reads](../../compiler/src/targets/z80/backend/walk.rs)
   can use the pointer already in HL when PUSH HL and POP IX would only
   set up consecutive indexed loads. Both pairs must be dead afterwards.
