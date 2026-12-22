@@ -544,6 +544,8 @@ fn guarded_walk_keeps_header_test_when_rotation_is_unsafe() {
         WALK.replace("cp 5", "cp 0"),
         WALK.replace("xor a", "ld a,5"),
         WALK.replace("xor a", "ld a,255"),
+        // The first decrement wraps to 255 and must fail the header test.
+        WALK.replace("inc a", "dec a"),
         // DE is an input on the first iteration, even though the latch
         // overwrites it and later iterations see a constant stride.
         WALK.replace("ld hl,INPUT", "ld de,42\nld hl,INPUT")
@@ -599,6 +601,138 @@ fn guarded_walk_requires_private_disjoint_slots_and_dead_test_results() {
     reject(WALK, &abi, BTreeSet::from(["high_byte".to_string()]));
     abi.isolated_frame = false;
     reject(WALK, &abi, BTreeSet::new());
+}
+
+#[test]
+fn private_scan_counter_reaches_zero_without_changing_observable_indices() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    // Exercise both cursor conventions. The addition wraps for the last
+    // two rows. Every observable load must still see the ordinary index.
+    for (id, source) in [WALK, PRE_INCREMENT].into_iter().enumerate() {
+        let source = source
+            .replace("ld (OUTPUT+4),a", "xor a")
+            .replace("ld (OUTPUT+1),a", "add a,253\nld (OUTPUT+1),a");
+        let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
+            .unwrap();
+        assert!(code.contains("ld a,251"), "{code}");
+        assert!(code.contains("add a,2"), "{code}");
+        assert!(!code.contains("cp 5"), "{code}");
+        let (mut raw, old) = fixture.assemble(&format!("index-{id}"), &(source + HELPER), &storage);
+        let (mut opt, new) = fixture.assemble(&format!("biased-{id}"), &(code + HELPER), &storage);
+        assert!(new < old);
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, record) in input.chunks_exact_mut(3).enumerate() {
+                record[0] = u8::from(mask & (1 << i) != 0);
+                record[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert!(opt.cycles < raw.cycles, "mask {mask}");
+        }
+    }
+}
+
+#[test]
+fn private_scan_counter_converts_only_at_an_early_return() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    let mut abi = walk_options();
+    abi.return_registers.insert("a".into());
+    // Start at a nonzero index and include the largest byte bound.
+    let source = WALK
+        .replace("xor a", "ld a,250")
+        .replace("cp 5", "cp 255")
+        .replace("ld (OUTPUT+1),a", "ret")
+        .replace("ld (OUTPUT+4),a", "ld a,255");
+    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
+    assert!(code.contains("ld a,251"), "{code}");
+    assert!(code.contains("add a,255"), "{code}");
+    let (mut raw, _) = fixture.assemble("first", &(source + HELPER), &storage);
+    let (mut opt, _) = fixture.assemble("first-biased", &(code + HELPER), &storage);
+    for mask in 0..1024 {
+        let mut input = [0u8; 15];
+        for (i, record) in input.chunks_exact_mut(3).enumerate() {
+            record[0] = u8::from(mask & (1 << i) != 0);
+            record[1] = u8::from(mask & (32 << i) != 0);
+        }
+        run(&mut raw, &input);
+        run(&mut opt, &input);
+        equal(&raw, &opt);
+        assert_eq!(opt.a, raw.a, "mask {mask}");
+    }
+}
+
+#[test]
+fn private_scan_counter_requires_a_closed_body_and_dead_flags() {
+    let storage = slots(&[
+        ("cursor", 0x1000, 2),
+        ("counter", 0x1002, 1),
+        ("alias", 0x1002, 2),
+        ("adjacent", 0x1001, 1),
+    ]);
+    let candidate = WALK
+        .replace("ld (OUTPUT+4),a", "xor a")
+        .replace("ld (OUTPUT+1),a", "add a,10\nld (OUTPUT+1),a");
+    for source in [
+        candidate.replace("add a,10", "add a,10\nadc a,0"),
+        candidate.replace("add a,10", "add a,10\npush af\npop af"),
+        candidate.replace(
+            "ld a,(counter)\n    add",
+            "ld (counter),a\nld a,(counter)\n    add",
+        ),
+        candidate.replace("call use_item", "ld bc,(alias)\ncall use_item"),
+        candidate.replace("call use_item", "ld bc,(adjacent)\ncall use_item"),
+        candidate.replace("ld (OUTPUT+2),hl", "adc a,1\nld (OUTPUT+2),hl"),
+        candidate.replace("entry:", "entry:\njr z,__eb_label_next"),
+        candidate.replace("entry:", "entry:\nld de,__eb_label_next"),
+        candidate.replace("call use_item", "other_entry:\ncall use_item"),
+        candidate.replace("call use_item", "jp z,unknown_abi\ncall use_item"),
+        candidate.replace("add a,10", "jp unknown_abi"),
+        // An external tail can still observe carry after a local side exit.
+        candidate.replace("add a,10\nld (OUTPUT+1),a", "add a,255\njp escape")
+            + "escape:\nld (OUTPUT+1),a\njp unknown_abi\n",
+        candidate.replace("call use_item", "call use_item\njp z,escape")
+            + "escape:\nld a,(counter)\nret\n",
+    ] {
+        let result =
+            machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
+                .unwrap_or_else(|| source.clone());
+        assert!(result.contains("cp 5"), "{source}\n{result}");
+    }
+}
+
+#[test]
+fn biased_scan_recovers_a_tail_argument_before_passing_it_to_a_known_callee() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    let source = WALK
+        .replace("ld (OUTPUT+1),a", "jp accept")
+        .replace("ld (OUTPUT+4),a", "xor a");
+    let mut abi = walk_options();
+    abi.calls.insert(
+        "accept".into(),
+        machine::CallAbi {
+            argument_registers: BTreeSet::from(["a".into()]),
+        },
+    );
+    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
+    assert!(code.contains("add a,5"), "{code}");
+    let helper = format!("{HELPER}accept:\nld (OUTPUT+1),a\nret\n");
+    let (mut raw, _) = fixture.assemble("accept", &(source + &helper), &storage);
+    let (mut opt, _) = fixture.assemble("accept-biased", &(code + &helper), &storage);
+    for hit in 0..=5 {
+        let mut input = [0u8; 15];
+        for (i, record) in input.chunks_exact_mut(3).enumerate() {
+            record[0] = 1;
+            record[1] = u8::from(i == hit);
+        }
+        run(&mut raw, &input);
+        run(&mut opt, &input);
+        equal(&raw, &opt);
+    }
 }
 
 #[test]

@@ -287,12 +287,23 @@ code. No claim of optimal code generation follows from enabling `-O`.
   can keep a byte index in A and a pointer in HL across a bit test or
   a byte comparison against zero or one. Both pre-increment and
   post-increment scans save the index and pointer only on the path that
-  processes the record. The body still sees the original private slots,
-  including across calls. When the first iteration is certain and the
+  processes the record. When the first iteration is certain and the
   stride register pair is available, the loop can test the bound at the
-  bottom and retain the stride across skipped records. The pass checks
-  live flags, physical frame bytes and branch reach before merging
-  adjacent byte transfers. The
+  bottom and retain the stride across skipped records.
+
+  For a nonempty increasing byte range, the backend can store
+  `i - end` modulo 256 in A and in its private slot. Only the last
+  `INC A` sets Z. This removes a seven-clock `CP n` from each completed
+  iteration. Starting from zero costs three extra clocks at entry.
+  A constant offset absorbs the bias, while returning the index early
+  can require a seven-clock addition. Short searches can therefore lose
+  time. No record test, call or user-visible memory access is skipped.
+
+  The counter must be private, with no other way into the body or latch.
+  The pass checks every use against physical slot aliases and rejects
+  changes to live flags, a live exit index or an unrecognized use. It
+  rechecks branch reach and total bytes before merging adjacent byte
+  transfers. The
   [native scan tests](../../compiler/tests/z80_promotion.rs) exercise all
   65,536 activity masks for a 16-record selector and compare early exits,
   read order, linked size and aggregate cycles.

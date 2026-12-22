@@ -4,7 +4,8 @@
 //! HL or a byte test in a spare register leaves both intact. Only the body
 //! needs to save them to the frame and reload them at the latch. The body
 //! may call other functions, change either slot or leave the loop early.
-//! All its entries from the guard see exactly the original frame contents.
+//! With a private, read-only index we can also bias its saved value so
+//! that the final increment sets Z. Observable uses keep the C index.
 use super::*;
 
 fn operands<'a>(line: &'a Line, op: &str) -> Option<&'a [String]> {
@@ -28,9 +29,8 @@ fn stride_pair<'a>(stride: &'a Line, advance: &Line) -> Option<&'a str> {
     .then_some(pair)
 }
 
-/// The caller has verified an unsigned >= exit. With a proven nonempty
-/// loop, CP can move to the latch and its carry controls the backedge.
-fn nonempty_backedge(seed: &Line, compare: &Line, back: &Line) -> Option<Line> {
+/// An unsigned >= exit can move to the latch only if the first test passes.
+fn nonempty_range(seed: &Line, compare: &Line) -> Option<std::ops::Range<u8>> {
     let initial = match seed {
         Line::Op(op, args) if op == "xor" && args == &["a"] => 0,
         _ => {
@@ -46,12 +46,15 @@ fn nonempty_backedge(seed: &Line, compare: &Line, back: &Line) -> Option<Line> {
     let [n] = operands(compare, "cp")? else {
         return None;
     };
-    let limit = number(n)?;
-    let Line::Op(branch, target) = back else {
-        return None;
-    };
-    (initial < limit && limit <= 255)
-        .then(|| Line::Op(branch.clone(), vec!["c".into(), target[0].clone()]))
+    let limit = u8::try_from(number(n)?).ok()?;
+    let initial = u8::try_from(initial).ok()?;
+    (initial < limit).then_some(initial..limit)
+}
+
+struct Rotation {
+    seed: Line,
+    body: Vec<Line>,
+    tail: Vec<Line>,
 }
 
 /// Keep the original memory read. The caller checks that neither A nor
@@ -87,6 +90,8 @@ struct Scan<'a> {
     references: BTreeMap<&'a str, usize>,
     live: Vec<CombineLive>,
     slot_live: Vec<Vec<u64>>,
+    edges: Vec<Vec<usize>>,
+    options: &'a MachineOptions,
 }
 
 impl Scan<'_> {
@@ -113,6 +118,137 @@ impl Scan<'_> {
         let name = format!("{header}_advance");
         (!self.labels.contains_key(name.as_str()) && !self.references.contains_key(name.as_str()))
             .then_some(name)
+    }
+
+    /// Count only branches from the guard and its body. A second entry,
+    /// including a label used as data, could bring in an unbiased index.
+    /// No side exit may expose the changed slot or pass flags to an
+    /// unknown routine. External jumps to known C functions take no flags.
+    fn closed_counter(&self, body: &std::ops::Range<usize>, counter: SlotAccess<'_>) -> bool {
+        let region = body.start..=body.end; // Include the latch label.
+        let mut internal = BTreeMap::<&str, usize>::new();
+        for at in body.start - 1..body.end {
+            let line = &self.lines[at];
+            if let Some(target) = jump(line)
+                .or_else(|| operands(line, "djnz"))
+                .and_then(|args| args.last())
+            {
+                if !self.labels.contains_key(target.as_str())
+                    && !self.options.calls.contains_key(target)
+                {
+                    return false;
+                }
+                *internal.entry(target).or_default() += 1;
+            }
+            for &to in &self.edges[at] {
+                if !region.contains(&to) && live_after(counter, &[to], &self.slot_live, self.slots)
+                {
+                    return false;
+                }
+            }
+        }
+        self.lines[region].iter().all(|line| match line {
+            Line::Label(name) => {
+                name.starts_with("__eb_label_")
+                    && internal.get(name.as_str()) == self.references.get(name.as_str())
+            }
+            _ => true,
+        })
+    }
+
+    /// Store i - end in a private byte. Fold the inverse adjustment
+    /// into each constant offset, or recover i just before returning it.
+    /// Reject writes, overlapping word reads and flag-sensitive users.
+    fn biased_body(
+        &self,
+        body: std::ops::Range<usize>,
+        counter: SlotAccess<'_>,
+        limit: u8,
+    ) -> Option<Vec<Line>> {
+        if !self.closed_counter(&body, counter) {
+            return None;
+        }
+        let mut result = Vec::new();
+        let mut it = body;
+        while let Some(at) = it.next() {
+            let line = &self.lines[at];
+            result.push(line.clone());
+            let Some(access) = slot_access(line, self.slots) else {
+                continue;
+            };
+            if !(access.at..access.at + access.width).contains(&counter.at) {
+                continue;
+            }
+            if access.write || access.register != "a" {
+                return None;
+            }
+            let offset = match &self.lines[at + 1] {
+                Line::Op(op, args) if op == "add" && matches!(&args[..], [a, _] if a == "a") => {
+                    let add = it.next()?;
+                    if self.live[add].flags != 0 {
+                        return None;
+                    }
+                    u8::try_from(number(&args[1])?).ok()?
+                }
+                Line::Op(op, args)
+                    if self.live[at].flags == 0
+                        && ((op == "ret" && args.is_empty())
+                            || (op == "jp"
+                                && args.len() == 1
+                                && self.edges[at + 1].is_empty())) =>
+                {
+                    0
+                }
+                _ => return None,
+            };
+            result.push(Line::Op(
+                "add".into(),
+                vec!["a".into(), offset.wrapping_add(limit).to_string()],
+            ));
+        }
+        Some(result)
+    }
+
+    /// On the kth iteration the biased byte is start + k - end modulo
+    /// 256. The trip count is in 1..=255, so only the final INC sets Z.
+    /// Otherwise retain the ordinary index and compare on the backedge.
+    fn rotate(
+        &self,
+        seed: &Line,
+        compare: &Line,
+        back: &Line,
+        body: std::ops::Range<usize>,
+        save_index: &Line,
+        exit: Option<usize>,
+    ) -> Option<Rotation> {
+        let range = nonempty_range(seed, compare)?;
+        let Line::Op(branch, target) = back else {
+            return None;
+        };
+        let repeat =
+            |condition: &str| Line::Op(branch.clone(), vec![condition.into(), target[0].clone()]);
+        let dead = exit.map_or_else(
+            || named_registers(&self.options.return_registers) & register_mask("a") == 0,
+            |at| self.live[at].flags == 0 && self.live[at].registers & register_mask("a") == 0,
+        );
+        if dead {
+            let counter = slot_access(save_index, self.slots)?;
+            if let Some(body) = self.biased_body(body.clone(), counter, range.end) {
+                return Some(Rotation {
+                    seed: Line::Op(
+                        "ld".into(),
+                        vec!["a".into(), range.start.wrapping_sub(range.end).to_string()],
+                    ),
+                    body,
+                    tail: vec![repeat("nz")],
+                });
+            }
+        }
+        Some(Rotation {
+            seed: seed.clone(),
+            body: self.lines[body].to_vec(),
+            tail: vec![compare.clone(), repeat("c")],
+        })
     }
 
     fn post_increment(&self, head: usize) -> Option<(std::ops::Range<usize>, Vec<Line>)> {
@@ -181,18 +317,25 @@ impl Scan<'_> {
         // the saved branch bytes to carry a constant stride across skips,
         // but never overwrite a live incoming value of the pair.
         let repeat = if done == end
+            && operands(count, "inc").is_some()
             && exit_condition == "nc"
             && self.live[head].registers & register_mask(pair) == 0
         {
-            nonempty_backedge(seed, compare, back)
+            self.rotate(seed, compare, back, head + 7..latch, save_index, Some(done))
         } else {
             None
         };
-        let mut out = vec![seed.clone()];
-        if repeat.is_some() {
+        let mut out = Vec::new();
+        if let Some(rotation) = &repeat {
+            out.push(rotation.seed.clone());
             out.extend([stride.clone(), Line::Label(header.clone())]);
         } else {
-            out.extend([Line::Label(header.clone()), compare.clone(), exit.clone()]);
+            out.extend([
+                seed.clone(),
+                Line::Label(header.clone()),
+                compare.clone(),
+                exit.clone(),
+            ]);
         }
         out.extend([
             Line::Op("bit".into(), vec![bit.to_string(), "(hl)".into()]),
@@ -200,7 +343,11 @@ impl Scan<'_> {
             save_ptr.clone(),
             save_index.clone(),
         ]);
-        out.extend_from_slice(&self.lines[head + 7..latch]);
+        out.extend_from_slice(
+            repeat
+                .as_ref()
+                .map_or(&self.lines[head + 7..latch], |r| &r.body),
+        );
         out.extend([
             restore_label.clone(),
             reload_ptr.clone(),
@@ -212,9 +359,8 @@ impl Scan<'_> {
                 Line::Label(step),
                 advance.clone(),
                 count.clone(),
-                compare.clone(),
-                repeat,
             ]);
+            out.extend(repeat.tail);
         } else {
             out.extend([
                 Line::Label(step),
@@ -291,10 +437,10 @@ impl Scan<'_> {
         let Line::Op(branch, _) = skip else {
             return None;
         };
-        let repeat = nonempty_backedge(seed, compare, back)?;
+        let repeat = self.rotate(seed, compare, back, head + 10..latch, save_index, None)?;
         let step = self.step_label(header)?;
         let mut out = vec![
-            seed.clone(),
+            repeat.seed,
             base.clone(),
             stride.clone(),
             Line::Label(header.clone()),
@@ -312,7 +458,7 @@ impl Scan<'_> {
             save_ptr.clone(),
             save_index.clone(),
         ]);
-        out.extend_from_slice(&self.lines[head + 10..latch]);
+        out.extend(repeat.body);
         out.extend([
             restore_label.clone(),
             reload_ptr.clone(),
@@ -320,10 +466,9 @@ impl Scan<'_> {
             stride.clone(),
             Line::Label(step),
             count.clone(),
-            compare.clone(),
-            repeat,
-            Line::Op("ret".into(), vec![]),
         ]);
+        out.extend(repeat.tail);
+        out.push(Line::Op("ret".into(), vec![]));
         Some((start..latch + 5, out))
     }
 }
@@ -356,13 +501,16 @@ pub(super) fn apply(
         }
     }
     let accesses: Vec<_> = lines.iter().map(|line| slot_access(line, &slots)).collect();
+    let edges = successors(lines);
     let scan = Scan {
         lines,
         slots: &slots,
         labels,
         references,
         live: combine_liveness(lines, &slots, options),
-        slot_live: slot_liveness(&accesses, &successors(lines), &slots)?,
+        slot_live: slot_liveness(&accesses, &edges, &slots)?,
+        edges,
+        options,
     };
     let mut out = Vec::new();
     let mut copied = 0;

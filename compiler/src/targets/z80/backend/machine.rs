@@ -292,6 +292,16 @@ impl<'a> Slots<'a> {
                         && memory(arg)
                             .and_then(|address| result.address(address, width))
                             .is_some();
+                    // A word starting at the final byte of one slot also
+                    // touches the next physical byte. slot_access cannot
+                    // represent a transfer spanning two separate symbols.
+                    if !direct_private && width == 2 {
+                        if let Some(low) =
+                            memory(arg).and_then(|address| result.address(address, 1))
+                        {
+                            result.pinned.insert(low + 1);
+                        }
+                    }
                     // An expression outside the supported symbol+offset form
                     // may still read this object's storage. Pin its symbols;
                     // never mistake an unrecognized read for an absent read.
@@ -1916,6 +1926,18 @@ fn instruction_liveness(
                     if op == "call" && args.len() == 1 && options.calls.contains_key(&args[0]) =>
                 {
                     (0, u8::MAX)
+                }
+                // A tail transfer has no successor in this function. An
+                // unknown callee may read flags, even through a local exit.
+                Line::Op(op, args)
+                    if matches!(op.as_str(), "jp" | "jr" | "djnz")
+                        && args.last().is_some_and(|target| {
+                            !labels.contains(target.as_str())
+                                && !options.calls.contains_key(target)
+                                && target != "__eb_contract_fail"
+                        }) =>
+                {
+                    (u8::MAX, 0)
                 }
                 _ => combine_flag_effects(line),
             };

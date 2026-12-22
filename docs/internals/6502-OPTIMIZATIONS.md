@@ -40,6 +40,16 @@ image for each CPU before marking an item complete.
   instruction selection. After a field test, price the change from the
   offset already in Y on fallthrough. Recheck when moving a private spill
   exposes a redundant pointer reload. Stop at unknown writes or joins.
+- [ ] **Defer field reads until a short-circuit test needs them.**
+  Look for a private predicate whose first comparison rejects most
+  records. Try inlining the predicate and moving the remaining ordinary
+  field loads into the second comparison. Require a valid unchanged
+  address and no intervening alias, side effect or device access.
+  Compare the extra branch and pointer reloads with eager argument
+  setup. In the Donkey Kong replay only 6,196 of 60,058 Y tests reach
+  X. Splitting the predicate in C saved 115 clocks per active update on
+  6502 and 203 on 65816, but cost 32 on Z80. Measure both hit rates and
+  code growth on each target before choosing a lowering.
 - [ ] **Advance the offset in counted record loops.** A 32-row sum of
   `p->a + p->b` with `p = &rows[i]` still computes `7*i` on each iteration.
   Adapt Z80 `stride.rs` to compare a running byte offset with recomputation
@@ -61,7 +71,14 @@ image for each CPU before marking an item complete.
   known and gets the original value. Check aliases, calls, live flags
   and all exits. Price the conversion separately for sparse and dense
   lists. Converting in both directions on every active record can cost
-  more than the removed comparison.
+  more than the removed comparison. The
+  [Z80 implementation](../../compiler/src/targets/z80/backend/loop_spills.rs)
+  folds the adjustment into an existing offset or recovers the index
+  at a return. For 6502, test INX/INY with BNE and indexed addressing
+  separately. An adjusted base can add page crossings. On the 65816,
+  prove the index width at every increment and check bank boundaries.
+  Include first-record hits where setup costs dominate, wraparound
+  offsets, early exits and the last value visible to a caller.
 - [ ] **Save an index only on paths that overwrite it.** Use the same
   private lifetime proof for register promotion and call preservation as
   the [Z80 stack pass](../../compiler/src/targets/z80/backend/stack_spills.rs).
