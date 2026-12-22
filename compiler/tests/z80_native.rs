@@ -1735,6 +1735,48 @@ switch(op){{case 0:result=a+b;break;case 1:result=a-b;break;case 2:result=a&b;br
 }
 
 #[test]
+fn bounded_stride_products_preserve_the_first_high_bit() {
+    for (mask, stride, fits) in [
+        (15, 17, true), // Exactly 255.
+        (15, 18, false),
+        (31, 8, true),
+        (63, 8, false),
+        (7, 35, true),
+        (15, 35, false),
+    ] {
+        let source = format!(
+            "#include <stdint.h>\nuint16_t offset(uint8_t x) {{ return (uint16_t)(x & {mask}u) * {stride}u; }}"
+        );
+        let p = c99::compile(&source, &[], &["offset".into()], true).unwrap();
+        let mut image = Native::from_program(&p, "narrow");
+        let mut baseline = Native::from_program_options(
+            &p,
+            "wide",
+            z80::backend::EmitOptions {
+                address_retention: false,
+                ..Default::default()
+            },
+        );
+        let mut clocks = [0u64; 2];
+        for x in 0..=255u32 {
+            let expected = (x & mask) * stride;
+            for (slot, native) in [&mut image, &mut baseline].into_iter().enumerate() {
+                assert_eq!(native.call("offset", &[x]), expected, "{source} ({x})");
+                clocks[slot] += native.cpu.cycles;
+            }
+        }
+        if fits && !stride.is_power_of_two() {
+            assert!(clocks[0] < clocks[1], "{source}: {clocks:?}");
+            assert!(image.code_bytes <= baseline.code_bytes);
+        } else {
+            // A shift may already be the best byte sequence. Going beyond
+            // 255 must preserve the high product bits on every input.
+            assert!(clocks[0] <= clocks[1], "{source}: {clocks:?}");
+        }
+    }
+}
+
+#[test]
 fn exact_widening_multiply_constants_keep_every_high_product_bit() {
     use c99::ir::{Address, Function, Inst, Local, Program, ValueType};
     const CONSTANTS: &[u8] = &[0, 1, 2, 3, 5, 16, 32, 127, 128, 255];

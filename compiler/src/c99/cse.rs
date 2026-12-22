@@ -14,6 +14,8 @@
 use crate::c99::{ir::*, verify};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod offsets;
+
 type Number = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -345,11 +347,19 @@ pub(crate) fn optimize(program: &Program) -> Program {
     let mut result = program.clone();
     for (original, output) in program.functions.iter().zip(&mut result.functions) {
         let mut state = State::new(program, original);
-        for (inst, next) in original.instructions.iter().zip(&mut output.instructions) {
+        let mut offsets = offsets::Offsets::default();
+        for (at, (inst, next)) in original
+            .instructions
+            .iter()
+            .zip(&mut output.instructions)
+            .enumerate()
+        {
             if let Some(replacement) = state.step(inst) {
                 *next = replacement;
             }
+            offsets.record(program, &state, at, inst);
         }
+        offsets.apply(output);
     }
     result
 }

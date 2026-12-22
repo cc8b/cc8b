@@ -233,13 +233,13 @@ impl Emitter<'_> {
     /// subscript can make the high byte identically zero. Only use facts
     /// at this multiply, never a bound from a later use or loop trip.
     fn bounded_product(&mut self, position: usize, lhs: ValueId, rhs: ValueId) -> bool {
-        let Some([Some(a), Some(b)]) = self.frame.operand_maxima.get(position) else {
+        if !crate::c99::range::product_fits_byte(&self.frame.operand_maxima, position) {
             return false;
-        };
+        }
         let Some((source, scale)) = self.constant_factor(lhs, rhs) else {
             return false;
         };
-        if !matches!(scale, 2..=255) || u64::from(*a) * u64::from(*b) > 255 {
+        if !matches!(scale, 2..=255) {
             return false;
         }
         // Build the multiplier from its leading one, one bit at a time.

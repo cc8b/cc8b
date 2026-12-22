@@ -950,10 +950,14 @@ fn prepare_emission<'a>(
     Ok((program, frames))
 }
 
-/// Keep full base-plus-index expressions inside loops. The record
-/// walker and the block-search selector need the relocation and induction
-/// variable intact. Folding a page early can hide either recurrence.
-fn page_bounds(f: &Function, maxima: &[[Option<u32>; 2]]) -> Vec<[Option<u32>; 2]> {
+/// Preserve the relocation and induction variable for unit-stride
+/// searches and recognized record walks. A different scaled subscript
+/// can still use byte arithmetic inside a loop.
+fn page_bounds(
+    f: &Function,
+    maxima: &[[Option<u32>; 2]],
+    walks: &BTreeMap<usize, stride::Action>,
+) -> Vec<[Option<u32>; 2]> {
     if maxima.len() != f.instructions.len() {
         return Vec::new();
     }
@@ -968,7 +972,23 @@ fn page_bounds(f: &Function, maxima: &[[Option<u32>; 2]]) -> Vec<[Option<u32>; 2
                 start = start.min(to);
             }
         }
-        if at >= start {
+        if at < start {
+            continue;
+        }
+        let scaled = match f.instructions[at] {
+            Inst::WideningMul { .. } => !walks.contains_key(&at),
+            Inst::Binary {
+                op: Binary::Add,
+                lhs,
+                rhs,
+                ..
+            } if at > 0 => {
+                matches!(f.instructions[at - 1], Inst::WideningMul { dst, .. } if dst == lhs || dst == rhs)
+                    && !walks.contains_key(&(at - 1))
+            }
+            _ => false,
+        };
+        if !scaled {
             bounds[at] = [None; 2];
         }
     }
@@ -1318,7 +1338,7 @@ fn emit_placed(
         let page_maxima = facts
             .filter(|_| page_offsets)
             .and_then(|facts| facts.operand_maxima.get(&f.name))
-            .map_or_else(Vec::new, |bounds| page_bounds(f, bounds));
+            .map_or_else(Vec::new, |bounds| page_bounds(f, bounds, &walks));
         let mut emit_body = |switch_tables,
                              strides: &BTreeMap<usize, stride::Action>,
                              inputs: &arguments::Plans|
@@ -2734,7 +2754,14 @@ impl Emitter<'_> {
         self.line("ld", format!("({}),hl", self.slot(dst, 0)));
         self.line("ld", format!("({}),de", self.slot(dst, 2)));
     }
-    fn constant_multiply(&mut self, dst: usize, src: usize, constant: u32, widen: bool) -> bool {
+    fn constant_multiply(
+        &mut self,
+        dst: usize,
+        src: usize,
+        constant: u32,
+        widening: Option<usize>,
+    ) -> bool {
+        let widen = widening.is_some();
         let size = self.size(dst);
         if constant == 0 {
             self.zero(dst);
@@ -2748,7 +2775,12 @@ impl Emitter<'_> {
             }
             return true;
         }
-        if constant.is_power_of_two() {
+        // Both factors are unsigned. Every intermediate in a binary
+        // addition chain is at most the exact product. Use the range
+        // at this definition, never a later bound on a mutable value.
+        let narrow = widening
+            .is_some_and(|at| crate::c99::range::product_fits_byte(self.operand_maxima, at));
+        if constant.is_power_of_two() && !narrow {
             if widen {
                 self.cast(dst, src, false);
                 self.constant_shift(dst, dst, constant.trailing_zeros(), true);
@@ -2762,9 +2794,12 @@ impl Emitter<'_> {
         }
         // Binary addition chains keep the original multiplicand in C/DE and
         // accumulate in A/HL. Constant strides never call software multiply.
-        if size == 1 {
+        let byte = size == 1 || narrow;
+        if byte {
             self.load_a(src, 0);
-            self.line("ld", "c,a");
+            if !constant.is_power_of_two() {
+                self.line("ld", "c,a");
+            }
         } else {
             if widen {
                 self.load_a(src, 0);
@@ -2777,19 +2812,24 @@ impl Emitter<'_> {
             self.line("ld", "e,l");
         }
         for bit in (0..31 - constant.leading_zeros()).rev() {
-            self.line("add", if size == 1 { "a,a" } else { "hl,hl" });
+            self.line("add", if byte { "a,a" } else { "hl,hl" });
             if constant & (1 << bit) != 0 {
-                self.line("add", if size == 1 { "a,c" } else { "hl,de" });
+                self.line("add", if byte { "a,c" } else { "hl,de" });
             }
         }
         if size == 1 {
             self.store_a(dst, 0);
         } else {
+            if narrow {
+                self.line("ld", "l,a");
+                self.line("ld", "h,0");
+            }
             self.line("ld", format!("({}),hl", self.slot(dst, 0)));
         }
         true
     }
-    fn math(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize, widen: bool) {
+    fn math(&mut self, dst: usize, op: Binary, lhs: usize, rhs: usize, widening: Option<usize>) {
+        let widen = widening.is_some();
         if op == Binary::Mul {
             let constant = if let Some(Known::Constant(n)) = self.frame.known[rhs] {
                 Some((lhs, n))
@@ -2799,7 +2839,7 @@ impl Emitter<'_> {
                 None
             };
             if let Some((src, n)) = constant {
-                if self.constant_multiply(dst, src, n, widen) {
+                if self.constant_multiply(dst, src, n, widening) {
                     return;
                 }
             }
@@ -3459,12 +3499,12 @@ impl Emitter<'_> {
                     }
                     Binary::Shl | Binary::Shr => self.shift(*dst, *lhs, *rhs, *op == Binary::Shl),
                     Binary::Mul | Binary::Div | Binary::Mod => {
-                        self.math(*dst, *op, *lhs, *rhs, false)
+                        self.math(*dst, *op, *lhs, *rhs, None)
                     }
                 },
                 Inst::Rotate { dst, src, left } => self.rotate(*dst, *src, *left),
                 Inst::WideningMul { dst, lhs, rhs } => {
-                    self.math(*dst, Binary::Mul, *lhs, *rhs, true)
+                    self.math(*dst, Binary::Mul, *lhs, *rhs, Some(at))
                 }
                 Inst::BcdAdd {
                     dst,

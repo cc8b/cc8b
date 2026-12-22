@@ -1227,6 +1227,12 @@ fn object_sizes(program: &Program) -> HashMap<String, u16> {
         .collect()
 }
 
+/// Both operands must have nonnegative bounds at this exact multiply.
+/// Multiplying in u64 also covers the largest possible u32 bounds.
+pub(crate) fn product_fits_byte(operands: &[[Option<u32>; 2]], at: usize) -> bool {
+    matches!(operands.get(at), Some([Some(a), Some(b)]) if u64::from(*a) * u64::from(*b) <= 255)
+}
+
 /// Converged nonnegative operand maxima at each binary instruction. These are
 /// program-point facts, not properties of a mutable ValueId: backend clients
 /// must keep the captured operand unchanged until its delayed use. Unreachable

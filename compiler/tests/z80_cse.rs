@@ -212,6 +212,7 @@ fn repeated_record_address_products_match_handwritten_code_and_all_host_inputs()
         cycles[2] += new.cpu.cycles;
     }
     assert!(new.size("read_record") < old.size("read_record"));
+    assert!(cycles[1] < cycles[0]);
     assert!(new.code <= old.code);
     assert!(new.bss <= old.bss);
     eprintln!(
@@ -220,6 +221,62 @@ fn repeated_record_address_products_match_handwritten_code_and_all_host_inputs()
         new.size("read_record")
     );
     hosts(&format!("{SOURCE}\n#include <stdio.h>\nint main(void){{for(uint16_t x=0;x<256;x++){{read_record((uint8_t)x);fwrite(output,1,3,stdout);}}return 0;}}"),&expected);
+}
+
+#[test]
+fn field_addresses_follow_byte_wraparound_and_index_changes_in_order() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t left[256], right[256], output[7];
+        void visit(uint8_t i) {
+            output[0] = left[i];
+            output[1] = left[(uint8_t)(i + 1u)];
+            output[2] = right[(uint8_t)(i + 2u)];
+            i &= 63u;
+            output[3] = left[i + 3u];
+            output[4] = left[i + 1u];
+            output[5] = left[i + 2u];
+            output[6] = right[i + 3u];
+        }
+    "#;
+    for optimize in [false, true] {
+        let p = c99::compile(source, &[], &["visit".into()], optimize).unwrap();
+        let mut n = Native::program(&p, options(true));
+        let left = n.labels["left"];
+        let right = n.labels["right"];
+        for (base, name, seed) in [(left, "left", 0u8), (right, "right", 101)] {
+            for (i, b) in n.region(name, 256).iter_mut().enumerate() {
+                *b = (i as u8).wrapping_add(seed);
+            }
+            n.cpu.trace(base, 256);
+        }
+        for i in 0..=255u8 {
+            let j = i & 63;
+            let indices = [
+                (left, i),
+                (left, i.wrapping_add(1)),
+                (right, i.wrapping_add(2)),
+                (left, j + 3),
+                (left, j + 1),
+                (left, j + 2),
+                (right, j + 3),
+            ];
+            n.call("visit", &[i.into()]);
+            let expected = indices
+                .map(|(base, index)| index.wrapping_add(if base == right { 101 } else { 0 }));
+            assert_eq!(n.data("output", 7), expected, "index {i}");
+            let reads = n
+                .cpu
+                .accesses
+                .iter()
+                .filter_map(|access| match access {
+                    Access::Read { address, .. } => Some(*address),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reads, indices.map(|(base, index)| base + u16::from(index)));
+        }
+    }
 }
 #[test]
 fn typed_arithmetic_aliases_calls_loops_and_volatile_order_match_gcc_and_clang() {
