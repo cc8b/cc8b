@@ -1,6 +1,6 @@
-//! Bound a forward cursor in a post-tested countdown loop.
+//! Bound a forward cursor in a counted loop.
 //!
-//! This only feeds the transitive write proof. It does not license reordering
+//! The bounds can prove accesses are within objects. They do not license reordering
 //! loads, or assume the cursor cannot alias other globals. Both locals must
 //! have one dominating initialization and one unconditional update per trip.
 //! An unproved store anywhere in the function still rejects the whole proof.
@@ -10,6 +10,14 @@ pub(super) struct Walk {
     init: usize,
     last_offset: u32,
     loads: Vec<usize>,
+}
+
+struct Counter {
+    local: LocalId,
+    init: usize,
+    update: usize,
+    body: usize,
+    trips: u32,
 }
 
 struct Loop<'a> {
@@ -101,26 +109,7 @@ impl Loop<'_> {
         Some((init, read, src, self.constant(rhs)?))
     }
 
-    fn walk(
-        &self,
-        condition: ValueId,
-        ranges: &[Option<(u32, u32)>],
-        edges: &[Vec<usize>],
-        non_recursive: bool,
-    ) -> Vec<Walk> {
-        let Some(walks) = self.walk_inner(condition, ranges, edges, non_recursive) else {
-            return Vec::new();
-        };
-        walks
-    }
-
-    fn walk_inner(
-        &self,
-        condition: ValueId,
-        ranges: &[Option<(u32, u32)>],
-        edges: &[Vec<usize>],
-        non_recursive: bool,
-    ) -> Option<Vec<Walk>> {
+    fn countdown(&self, condition: ValueId, ranges: &[Option<(u32, u32)>]) -> Option<Counter> {
         let code = &self.f.instructions;
         let test = self.definitions[condition]?;
         let Inst::Binary {
@@ -166,22 +155,91 @@ impl Loop<'_> {
         if lo == 0 || hi < lo {
             return None;
         }
-        let cnt_init = init;
+        Some(Counter {
+            local: counter,
+            init,
+            update: decrement,
+            body: self.head,
+            trips: hi,
+        })
+    }
+
+    /// The header of an unsigned i < end loop executes one more time than
+    /// the body. Never use the last in-bounds record to justify a read there.
+    fn count_up(&self, edges: &[Vec<usize>]) -> Option<Counter> {
+        let code = &self.f.instructions;
+        let guard = (self.head..self.latch).find(|&at| edges[at] != [at + 1])?;
+        let Inst::Branch { condition, .. } = code[guard] else {
+            return None;
+        };
+        if edges[guard] != [guard + 1, self.latch + 1] {
+            return None;
+        }
+        let test = self.definitions[condition]?;
+        let Inst::Binary {
+            op: Binary::Lt,
+            lhs,
+            rhs,
+            ..
+        } = code[test]
+        else {
+            return None;
+        };
+        let read = self.definitions[lhs]?;
+        let Inst::Load {
+            address,
+            volatile: false,
+            ..
+        } = code[read]
+        else {
+            return None;
+        };
+        if !(self.head < read && read < test && test < guard)
+            || self.f.values[lhs] != ValueType::BYTE
+            || self.f.values[rhs] != ValueType::BYTE
+        {
+            return None;
+        }
+        let local = self.local(address)?;
+        let (init, update, _, step) = self.recurrence(local, Binary::Add)?;
+        let Inst::Store { src, .. } = code[init] else {
+            return None;
+        };
+        let start = u8::try_from(self.constant(src)?).ok()?;
+        let end = u8::try_from(self.constant(rhs)?).ok()?;
+        if start >= end || step != 1 || update <= guard {
+            return None;
+        }
+        Some(Counter {
+            local,
+            init,
+            update,
+            body: guard + 1,
+            trips: u32::from(end - start),
+        })
+    }
+
+    fn cursors(&self, counter: Counter, edges: &[Vec<usize>], non_recursive: bool) -> Vec<Walk> {
+        let code = &self.f.instructions;
         let mut found = Vec::new();
 
         for local in 0..self.f.locals.len() {
-            if local == counter || self.f.locals[local].size != 2 {
+            if local == counter.local || self.f.locals[local].size != 2 {
                 continue;
             }
             let Some((init, advance, _, stride)) = self.recurrence(local, Binary::Add) else {
                 continue;
             };
             if !non_recursive
-                && (cnt_init.min(init)..=self.latch).any(|i| matches!(code[i], Inst::Call { .. }))
+                && (counter.init.min(init)..=self.latch)
+                    .any(|i| matches!(code[i], Inst::Call { .. }))
             {
                 continue;
             }
-            let tail = advance.min(decrement);
+            let tail = advance.min(counter.update);
+            if tail < counter.body {
+                continue;
+            }
             // Only forward edges in the body. Exactly one entry via setup.
             // Paths may leave early, but no edge can skip part of the latch.
             let mut cfg_ok = true;
@@ -212,14 +270,16 @@ impl Loop<'_> {
             if !cfg_ok {
                 continue;
             }
-            let loads = (self.head..tail)
+            // The load feeding the increment still sees the current record.
+            // Local forwarding can reuse that same value for a field access.
+            let loads = (counter.body..=tail)
                 .filter(|&i| {
                     matches!(code[i], Inst::Load { address, dst, volatile: false }
                     if self.local(address) == Some(local) && self.f.values[dst].size == 2)
                 })
                 .collect::<Vec<_>>();
             if !loads.is_empty() {
-                if let Some(last_offset) = (hi - 1).checked_mul(stride) {
+                if let Some(last_offset) = (counter.trips - 1).checked_mul(stride) {
                     found.push(Walk {
                         init,
                         last_offset,
@@ -228,7 +288,7 @@ impl Loop<'_> {
                 }
             }
         }
-        (!found.is_empty()).then_some(found)
+        found
     }
 }
 
@@ -261,13 +321,13 @@ pub(super) fn walks(f: &Function, ranges: &[Option<(u32, u32)>], non_recursive: 
     }
     let mut result = vec![];
     for (latch, inst) in f.instructions.iter().enumerate() {
-        let Inst::Branch { condition, .. } = inst else {
-            continue;
+        let head = match inst {
+            Inst::Jump(_) if edges[latch][0] < latch => edges[latch][0],
+            Inst::Branch { .. } if edges[latch][0] < latch && edges[latch][1] > latch => {
+                edges[latch][0]
+            }
+            _ => continue,
         };
-        let head = edges[latch][0];
-        if head >= latch || edges[latch][1] <= latch {
-            continue;
-        }
         let setup = f.instructions[..head]
             .iter()
             .rposition(|i| {
@@ -288,7 +348,13 @@ pub(super) fn walks(f: &Function, ranges: &[Option<(u32, u32)>], non_recursive: 
             head,
             latch,
         };
-        result.extend(region.walk(*condition, ranges, &edges, non_recursive));
+        let counter = match inst {
+            Inst::Branch { condition, .. } => region.countdown(*condition, ranges),
+            _ => region.count_up(&edges),
+        };
+        if let Some(counter) = counter {
+            result.extend(region.cursors(counter, &edges, non_recursive));
+        }
     }
     result
 }
@@ -375,6 +441,92 @@ mod tests {
         assert!(!bounded(17, guard, "if (*p != 0u) p[1] = n;"));
         assert!(!bounded(16, guard, "if (*p != 0u) *p = n;"));
         assert!(!bounded(18, "if (n > 9u) return;", "*p = n;"));
+    }
+
+    #[test]
+    fn pretested_walks_bound_each_body_access_including_nonzero_starts() {
+        let within = |length, body: &str| {
+            let source = format!(
+                "#include <stdint.h>
+                uint8_t cells[{length}];
+                void entry(uint8_t n) {{
+                    uint8_t i;
+                    uint8_t *p = cells;
+                    for (i = 2; i < 10; ++i) {{
+                        {body}
+                        p += 2;
+                    }}
+                }}"
+            );
+            let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
+            ProofCache::default()
+                .bounded_writes(&program)
+                .contains("entry")
+        };
+        let body = "if (p[0] == n) break; p[1] = n;";
+        assert!(within(16, body));
+        assert!(!within(15, body));
+        assert!(within(15, "p[0] = n;"));
+        for altered in [
+            "if (n) ++p; p[1] = n;",
+            "if (n) --i; p[1] = n;",
+            "if (n) p = cells + 15; p[1] = n;",
+            "p[1] = n; if (n) continue;",
+            "while (n) { p[1] = n; --n; }",
+        ] {
+            assert!(!within(16, altered), "{altered}");
+        }
+    }
+
+    #[test]
+    fn pretested_walks_exclude_the_final_header_and_exit() {
+        let source = "#include <stdint.h>
+            uint8_t cells[16];
+            void entry(void) {
+                uint8_t i;
+                uint8_t *p = cells;
+                for (i = 0; i < 8u; ++i) {
+                    p[1] = i;
+                    p += 2;
+                }
+                *p = 0;
+            }";
+        let program = crate::c99::compile(source, &[], &["entry".into()], true).unwrap();
+        assert!(!ProofCache::default()
+            .bounded_writes(&program)
+            .contains("entry"));
+
+        let mut f = program.functions[0].clone();
+        let plans = walks(&f, &[], true);
+        assert_eq!(plans.len(), 1);
+        // Reuse the body cursor load as a separate header read, executed
+        // even on the final failing test. Only the body read has a bound.
+        let mut load = f.instructions[plans[0].loads[0]].clone();
+        let Inst::Load { dst, address, .. } = &mut load else {
+            unreachable!()
+        };
+        let mut addr = f
+            .instructions
+            .iter()
+            .find(|i| verify::destination(i) == Some(*address))
+            .unwrap()
+            .clone();
+        let Inst::Address { dst: base, .. } = &mut addr else {
+            unreachable!()
+        };
+        *base = f.values.len();
+        *address = *base;
+        *dst = *base + 1;
+        f.values.extend([ValueType::WORD; 2]);
+        let head = f
+            .instructions
+            .iter()
+            .position(|i| matches!(i, Inst::Label(_)))
+            .unwrap();
+        f.instructions.splice(head + 1..head + 1, [addr, load]);
+        let updated = walks(&f, &[], true);
+        assert_eq!(updated.len(), 1);
+        assert!(!updated[0].loads.contains(&(head + 2)));
     }
 
     #[test]
