@@ -44,11 +44,15 @@ def object_sections(path: Path) -> dict[str, tuple[int, int]]:
 
 
 def budget(manifest: dict, sections: dict[str, tuple[int, int]],
-           adapter_reserve: int = 4096, code_target: int = 32768) -> dict:
+           adapter_reserve: int = 4096, code_target: int = 32768,
+           zero_page_window: tuple[int, int] = (USER_ZP_START, USER_ZP_END)) -> dict:
     if not 0 <= adapter_reserve < FIXED_END - FIXED_START:
         raise ValueError("adapter reserve is outside fixed user RAM")
     if not 0 < code_target <= FIXED_END - FIXED_START:
         raise ValueError("code target is outside fixed user RAM")
+    zp_low, zp_high = zero_page_window
+    if not USER_ZP_START <= zp_low < zp_high <= USER_ZP_END:
+        raise ValueError("compiler window is outside X16 user zero page")
     keys = {"CODE": "code_bytes", "RODATA": "rodata_bytes",
             "DATA": "initialized_ram_bytes", "BSS": "bss_bytes",
             "ZEROPAGE": "zero_page_bytes"}
@@ -87,7 +91,7 @@ def budget(manifest: dict, sections: dict[str, tuple[int, int]],
         issues.append(f"CODE exceeds project target by {code_bytes - code_target:,} bytes")
     if bank_cursor > BANK_END:
         issues.append(f"resident data exceeds one RAM bank by {bank_cursor - BANK_END:,} bytes")
-    if zp_start < USER_ZP_START or zp_end > USER_ZP_END:
+    if zp_start < zp_low or zp_end > zp_high:
         issues.append("compiler scratch overlaps reserved X16 zero page")
     return {
         "fits_budget": not issues,
@@ -102,6 +106,7 @@ def budget(manifest: dict, sections: dict[str, tuple[int, int]],
         "resident_bytes_including_padding": bank_cursor - BANK_START,
         "resident_bank_free": BANK_END - bank_cursor,
         "zero_page_start": zp_start, "zero_page_end_exclusive": zp_end,
+        "zero_page_window_start": zp_low, "zero_page_window_end_exclusive": zp_high,
         "issues": issues,
         "scope": "Budget only. Requires an X16 linker/startup/adapter and bank-restore contract; the flat test binary is not an X16 executable.",
     }
@@ -112,12 +117,15 @@ def main() -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--adapter-reserve", type=lambda x: int(x, 0), default=4096)
     parser.add_argument("--code-target", type=lambda x: int(x, 0), default=32768)
+    parser.add_argument("--zero-page-window", type=lambda x: int(x, 0), nargs=2,
+                        metavar=("START", "END"), default=(USER_ZP_START, USER_ZP_END),
+                        help="limit compiler storage to [START, END) within user zero page")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
         report = budget(json.loads(args.manifest.read_text()),
                         object_sections(args.manifest.with_suffix(".o")),
-                        args.adapter_reserve, args.code_target)
+                        args.adapter_reserve, args.code_target, tuple(args.zero_page_window))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(2, f"Cannot check X16 budget: {error}\n")
     report["manifest"] = str(args.manifest)

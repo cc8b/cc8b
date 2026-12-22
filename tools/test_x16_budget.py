@@ -45,6 +45,17 @@ class X16BudgetTests(unittest.TestCase):
             manifest["zero_page_origin"] = origin
             self.assertFalse(budget(manifest, sections)["fits_budget"])
 
+    def test_adapter_window_can_restrict_but_never_extend_user_zero_page(self):
+        window = (0x40, 0x55)
+        self.assertTrue(budget(*inputs(zp=21), zero_page_window=window)["fits_budget"])
+        self.assertFalse(budget(*inputs(zp=22), zero_page_window=window)["fits_budget"])
+        manifest, sections = inputs(zp=1)
+        manifest["zero_page_origin"] = 0x3f
+        self.assertFalse(budget(manifest, sections, zero_page_window=window)["fits_budget"])
+        for invalid in [(0x21, 0x55), (0x40, 0x81), (0x55, 0x40), (0x40, 0x40)]:
+            with self.subTest(window=invalid), self.assertRaises(ValueError):
+                budget(*inputs(), zero_page_window=invalid)
+
     def test_stale_manifest_and_unaccounted_sections_are_errors(self):
         manifest, sections = inputs()
         manifest["code_bytes"] -= 1
