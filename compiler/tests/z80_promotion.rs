@@ -435,9 +435,15 @@ fn pre_increment_walk_preserves_calls_order_and_final_index() {
     let mut abi = walk_options();
     abi.return_registers.insert("a".into());
     let helper = HELPER.replace("ld de,0", "ld bc,65535\nld de,0");
-    for (id, (test, skip, active)) in [("dec a", "nz", 1), ("or a", "z", 255)]
-        .into_iter()
-        .enumerate()
+    for (id, (test, skip, active)) in [
+        ("dec a", "nz", 1),
+        ("or a", "z", 255),
+        ("rrca", "nc", 1),
+        ("rlca", "nc", 128),
+        ("and 16", "z", 16),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let source = PRE_INCREMENT.replace("dec a\n    jr nz", &format!("{test}\n    jr {skip}"));
         let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
@@ -501,22 +507,30 @@ fn pre_increment_requires_nonempty_scan_free_scratch_and_private_slots() {
 fn guarded_walk_keeps_cursor_and_count_live_only_on_the_skip_edge() {
     let fixture = Fixture::new();
     let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
-    for (id, (test, jump, bit)) in [
-        ("rrca", "nc", 0),
-        ("rlca", "c", 7),
-        ("and 16", "z", 4),
-        ("and 2", "nz", 1),
+    // Vary both stride pairs. Include 255 for INC wraparound and
+    // distinguish 1 from other nonzero values in the equality test.
+    for (id, (test, jump, guard, stride, values)) in [
+        ("rrca", "nc", "bit 0,(hl)", "de", [0, 255]),
+        ("rlca", "c", "bit 7,(hl)", "de", [0, 255]),
+        ("and 16", "z", "bit 4,(hl)", "de", [0, 255]),
+        ("and 2", "nz", "bit 1,(hl)", "de", [0, 255]),
+        ("or a", "z", "inc b", "de", [0, 255]),
+        ("dec a", "nz", "dec d", "bc", [255, 1]),
     ]
     .into_iter()
     .enumerate()
     {
-        let source = WALK.replace("rrca", test).replace(
-            "jr nc,__eb_label_next",
-            &format!("jr {jump},__eb_label_next"),
-        );
+        let source = WALK
+            .replace("ld de,3", &format!("ld {stride},3"))
+            .replace("add hl,de", &format!("add hl,{stride}"))
+            .replace("rrca", test)
+            .replace(
+                "jr nc,__eb_label_next",
+                &format!("jr {jump},__eb_label_next"),
+            );
         let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &walk_options())
             .unwrap();
-        assert!(code.contains(&format!("bit {bit},(hl)")), "{code}");
+        assert!(code.contains(guard), "{code}");
         assert!(code.contains("jr c,__eb_label_walk"), "{code}");
         let (mut raw, old) = fixture.assemble(&format!("walk-{id}"), &(source + HELPER), &storage);
         let (mut opt, new) = fixture.assemble(&format!("split-{id}"), &(code + HELPER), &storage);
@@ -525,7 +539,7 @@ fn guarded_walk_keeps_cursor_and_count_live_only_on_the_skip_edge() {
         for mask in 0..1024 {
             let mut input = [0u8; 15];
             for (i, record) in input.chunks_exact_mut(3).enumerate() {
-                record[0] = if mask & (1 << i) != 0 { 255 } else { 0 };
+                record[0] = values[(mask >> i) & 1];
                 record[1] = u8::from(mask & (32 << i) != 0);
             }
             run(&mut raw, &input);
@@ -583,7 +597,12 @@ fn guarded_walk_requires_private_disjoint_slots_and_dead_test_results() {
         let result = machine::finish_transfers(source, &storage, &pinned, abi);
         assert!(result.is_none(), "{source}\n{result:?}");
     };
+    let byte_test = WALK.replace("rrca\n    jr nc", "or a\n    jr z");
     for source in [
+        byte_test.replace("call use_item", "ld (OUTPUT),bc\ncall use_item"),
+        byte_test.replace("call use_item", "ld (OUTPUT),a\ncall use_item"),
+        byte_test.replace("call use_item", "jr c,__eb_label_next\ncall use_item"),
+        byte_test.replace("jr z,__eb_label_next", "jr nc,__eb_label_next"),
         WALK.replace("call use_item", "ld (OUTPUT),a\ncall use_item"),
         WALK.replace("call use_item", "push af\ncall use_item\npop af"),
         WALK.replace("ld (OUTPUT+4),a", "ld a,(counter)\nld (OUTPUT+4),a"),

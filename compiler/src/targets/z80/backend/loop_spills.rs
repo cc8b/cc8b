@@ -83,6 +83,42 @@ fn bit_test(test: &Line, condition: &str) -> Option<(u32, &'static str)> {
     }
 }
 
+/// Branch on the same single memory read while keeping the counter in A.
+/// Only the branch outcome is equivalent. Neither successor may observe
+/// the previous accumulator or flags, and the stride must survive a skip.
+fn guard(
+    test: &Line,
+    condition: &str,
+    live: &CombineLive,
+    stride: &str,
+) -> Option<(Vec<Line>, String)> {
+    if live.flags != 0 || live.registers & register_mask("a") != 0 {
+        return None;
+    }
+    if let Some((bit, when)) = bit_test(test, condition) {
+        return Some((
+            vec![Line::Op("bit".into(), vec![bit.to_string(), "(hl)".into()])],
+            when.into(),
+        ));
+    }
+    if !matches!(condition, "z" | "nz") {
+        return None;
+    }
+    let reserved = live.registers | register_mask(stride);
+    let tmp = ["b", "c", "d", "e"]
+        .into_iter()
+        .find(|r| reserved & register_mask(r) == 0)?;
+    let mut out = vec![Line::Op("ld".into(), vec![tmp.into(), "(hl)".into()])];
+    // DEC tests for one. INC followed by DEC tests for zero even for 255.
+    if matches!(operands(test, "or"), Some([a]) if a == "a") {
+        out.push(Line::Op("inc".into(), vec![tmp.into()]));
+    } else if operands(test, "dec")? != ["a"] {
+        return None;
+    }
+    out.push(Line::Op("dec".into(), vec![tmp.into()]));
+    Some((out, condition.into()))
+}
+
 struct Scan<'a> {
     lines: &'a [Line],
     slots: &'a Slots<'a>,
@@ -273,9 +309,7 @@ impl Scan<'_> {
         };
         let done = *self.labels.get(done.as_str())?;
         let latch = *self.labels.get(restore.as_str())?;
-        let (bit, when) = bit_test(test, condition)?;
-        let live = &self.live[head + 6];
-        if live.flags != 0 || live.registers & register_mask("a") != 0 || latch <= head + 6 {
+        if latch <= head + 6 {
             return None;
         }
         let [restore_label, reload_ptr, stride, advance, save_ptr, reload_index, count, back] =
@@ -294,6 +328,7 @@ impl Scan<'_> {
         // Move the reload of A before the stride calculation. Neither the
         // constant load nor ADD HL,rr consumes A or a prior flag.
         let pair = stride_pair(stride, advance)?;
+        let (test, when) = guard(test, condition, &self.live[head + 6], pair)?;
         let index = self.spill(save_index, reload_index, "a", &[done])?;
         let pointer = self.spill(save_ptr, reload_ptr, "hl", &[done])?;
         if pointer.contains(&index.start) {
@@ -337,9 +372,9 @@ impl Scan<'_> {
                 exit.clone(),
             ]);
         }
+        out.extend(test);
         out.extend([
-            Line::Op("bit".into(), vec![bit.to_string(), "(hl)".into()]),
-            Line::Op(branch.clone(), vec![when.into(), step.clone()]),
+            Line::Op(branch.clone(), vec![when, step.clone()]),
             save_ptr.clone(),
             save_index.clone(),
         ]);
@@ -395,7 +430,8 @@ impl Scan<'_> {
         }
         // We reload both pairs even on the final active iteration. Neither
         // may contribute to a return value. A and the final CP are unchanged.
-        let pairs = register_mask("hl") | register_mask(stride_pair(stride, advance)?);
+        let pair = stride_pair(stride, advance)?;
+        let pairs = register_mask("hl") | register_mask(pair);
         if self.live[head].registers & pairs != 0 {
             return None;
         }
@@ -422,18 +458,7 @@ impl Scan<'_> {
             return None;
         }
 
-        // Test in a scratch byte, leaving A as the loop index. INC followed
-        // by DEC tests zero even for 255. Only the Z flag is equivalent.
-        let live = &self.live[head + 9];
-        if !matches!(when.as_str(), "z" | "nz")
-            || live.flags != 0
-            || live.registers & register_mask("a") != 0
-        {
-            return None;
-        }
-        let tmp = ["b", "c", "d", "e"]
-            .into_iter()
-            .find(|r| (live.registers | pairs) & register_mask(r) == 0)?;
+        let (test, when) = guard(test, when, &self.live[head + 9], pair)?;
         let Line::Op(branch, _) = skip else {
             return None;
         };
@@ -445,16 +470,10 @@ impl Scan<'_> {
             stride.clone(),
             Line::Label(header.clone()),
             advance.clone(),
-            Line::Op("ld".into(), vec![tmp.into(), "(hl)".into()]),
         ];
-        if matches!(operands(test, "or"), Some([a]) if a == "a") {
-            out.push(Line::Op("inc".into(), vec![tmp.into()]));
-        } else if operands(test, "dec")? != ["a"] {
-            return None;
-        }
+        out.extend(test);
         out.extend([
-            Line::Op("dec".into(), vec![tmp.into()]),
-            Line::Op(branch.clone(), vec![when.clone(), step.clone()]),
+            Line::Op(branch.clone(), vec![when, step.clone()]),
             save_ptr.clone(),
             save_index.clone(),
         ]);

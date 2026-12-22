@@ -245,10 +245,12 @@ code. No claim of optimal code generation follows from enabling `-O`.
   [outliner](../../compiler/src/targets/z80/backend/outline.rs) and
   [suffix sharing](../../compiler/src/targets/z80/backend/suffix.rs) require
   at least one net byte saved per two additional round trips, rounded up.
-  A call inside a local backward branch counts twice. Inside an existing
-  helper, the estimate also counts each direct call or jump to its entry.
-  This keeps a later pass from trading a single byte for a nested call
-  executed by many callers. The estimate covers one level of callers.
+  A call inside a local backward branch counts twice. For both ordinary
+  C functions and extracted helpers, multiply this estimate by the number
+  of direct calls and jumps to the entry, with a minimum of one. A function
+  called from three sites therefore needs to save at least two bytes to
+  justify one new call outside a loop. This is a one-level estimate of
+  repeated cost. It does not predict branch frequencies.
   Tail transfers add no round trip. Rejected runs leave overlapping
   alternatives available.
   If a helper ends with CP or BIT and the caller branches on the result,
@@ -290,6 +292,12 @@ code. No claim of optimal code generation follows from enabling `-O`.
   processes the record. When the first iteration is certain and the
   stride register pair is available, the loop can test the bound at the
   bottom and retain the stride across skipped records.
+
+  Both loop orders can test a single bit directly in memory. For a byte
+  comparison the backend reads the record once into a spare byte register
+  outside the stride pair. DEC tests for one. INC followed by DEC tests
+  for zero, including when the input is 255. Both paths must discard the
+  old accumulator and flags. The scratch register must be dead too.
 
   For a nonempty increasing byte range, the backend can store
   `i - end` modulo 256 in A and in its private slot. Only the last

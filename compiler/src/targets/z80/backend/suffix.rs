@@ -268,26 +268,28 @@ mod tests {
     }
 
     #[test]
-    fn sharing_inside_an_outlined_helper_accounts_for_incoming_calls() {
-        let trial = |block: &str, after: &str| {
-            let source = format!(
-                "__cc8b_stack_required equ 32\n__cc8b_code_start:\n\
-                 __eb_fn_f:\n    call __eb_z80_outline_0\n    call __eb_z80_outline_0\n    jp __eb_z80_outline_0\n\
+    fn sharing_accounts_for_incoming_calls_to_functions_and_helpers() {
+        for helper in ["__eb_z80_outline_0", "__eb_fn_worker"] {
+            let trial = |block: &str, after: &str| {
+                let source = format!(
+                    "__cc8b_stack_required equ 32\n__cc8b_code_start:\n\
+                 __eb_fn_f:\n    call {helper}\n    call {helper}\n    jp {helper}\n\
                  __eb_fn_read:\n{block}    ret\n\
-                 __eb_z80_outline_0:\n{block}{after}    ret\n__cc8b_code_end:\n"
-            );
-            share(&source, &Profile::train([("read", 1)]))
-        };
-        // Three callers would each pay an extra round trip for one byte.
-        let short = "    ld a,(512)\n    inc a\n";
-        assert!(trial(short, "    ld b,a\n").is_none());
-        let longer = trial(&format!("{short}    inc a\n"), "    ld b,a\n").unwrap();
-        assert!(longer.contains("__eb_z80_outline_0:\n    call __eb_label_suffix_"));
-        assert!(longer.contains("stack_required equ 34"));
-        // A tail jump adds no return address.
-        let tail = trial(short, "").unwrap();
-        assert!(tail.contains("__eb_z80_outline_0:\n    jp __eb_label_suffix_"));
-        assert!(tail.contains("stack_required equ 32"));
+                 {helper}:\n{block}{after}    ret\n__cc8b_code_end:\n"
+                );
+                share(&source, &Profile::train([("read", 1)]))
+            };
+            // Three callers would each pay an extra round trip for one byte.
+            let short = "    ld a,(512)\n    inc a\n";
+            assert!(trial(short, "    ld b,a\n").is_none());
+            let longer = trial(&format!("{short}    inc a\n"), "    ld b,a\n").unwrap();
+            assert!(longer.contains(&format!("{helper}:\n    call __eb_label_suffix_")));
+            assert!(longer.contains("stack_required equ 34"));
+            // A tail jump adds no return address.
+            let tail = trial(short, "").unwrap();
+            assert!(tail.contains(&format!("{helper}:\n    jp __eb_label_suffix_")));
+            assert!(tail.contains("stack_required equ 32"));
+        }
     }
 
     #[test]

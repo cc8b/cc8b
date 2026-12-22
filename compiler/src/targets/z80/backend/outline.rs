@@ -279,10 +279,10 @@ fn optimize_body(source: &str, profile: &crate::profile::Profile) -> Option<Stri
     super::thread_jumps::optimize(best.as_deref().unwrap_or(source), profile).or(best)
 }
 
-/// Estimate how many round trips a new call adds. A helper can be shared
-/// by many sites even when its body has no backedge. Count direct incoming
-/// transfers once, without recursively expanding the call graph. Local
-/// backward branches estimate one extra iteration. Neither is a proof.
+/// Estimate how many round trips a new call adds. Both C functions and
+/// extracted helpers can be shared by many sites without a local backedge.
+/// Count direct transfers once, without recursively expanding the call
+/// graph. A local backedge estimates one extra iteration.
 pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
     let mut labels = HashMap::new();
     let mut incoming = HashMap::new();
@@ -298,7 +298,7 @@ pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
             line.trim().split_once(' ')
         {
             let target = args.rsplit(',').next().unwrap().trim();
-            if target.starts_with("__eb_z80_outline_") {
+            if target.starts_with("__eb_fn_") || target.starts_with("__eb_z80_outline_") {
                 *incoming.entry(target).or_insert(0) += 1;
             } else if let Some(&start) = labels.get(target).filter(|_| op != "call") {
                 ends[start] = at;

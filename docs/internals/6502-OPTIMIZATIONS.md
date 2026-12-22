@@ -59,6 +59,10 @@ image for each CPU before marking an item complete.
   [Z80 scan pass](../../compiler/src/targets/z80/backend/loop_spills.rs)
   moves private saves and reloads onto the path that processes the record.
   Look for loops where an indexed load and mask leave X or Y intact.
+  Test byte guards against zero and one as well as single-bit masks.
+  On both CPUs, LDA followed by BEQ can test zero directly. For a test
+  against one, price CMP and prove that the changed carry flag is dead.
+  Keep a single read even when the guard accesses a device.
   If the cursor advances before the test, keep that increment on both paths.
   Move only private spills past the test. Check the first and last records,
   early returns, aliases, live flags and the final index. Compare ordered
@@ -135,8 +139,9 @@ image for each CPU before marking an item complete.
   before reserving overlapping sites. A near JSR and RTS cost 12 cycles
   together on both CPUs. Price each extra round trip, including calls
   outside loops. Apply the same cost when a later pass shares a suffix.
-  Count incoming calls and jumps to existing helpers so a nested JSR is
-  priced at its callers. Test a shared address calculation that ends in
+  Count incoming calls and tail jumps to ordinary C functions as well
+  as extracted helpers. Use one level of callers to avoid expanding the
+  call graph recursively. Test a shared address calculation that ends in
   an extra load, with a shorter returning helper available as a donor.
   Measure backedges, tail jumps, zero-page access and page crossings on
   actual links before choosing a threshold. For equal placement scores,
