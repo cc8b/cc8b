@@ -294,6 +294,43 @@ fn transfer_flags(incoming: bool, effect: &LineEffects, omitted: bool) -> bool {
     }
 }
 
+/// Index promotion can produce LDA p / TAX / LDA q while X still holds q.
+/// Read X before replacing it, then load p directly into X. Both slots are
+/// private, and the new final load sets N/Z from the index instead of A.
+/// The Y case has identical constraints.
+fn index_order(
+    analysis: &Analysis,
+    values: &[Option<Registers>],
+    sources: &[Source],
+    at: usize,
+) -> Option<(Opcode, Opcode)> {
+    use Opcode::*;
+    let [load, copy, reload] = analysis.effects.get(at..at + 3)? else {
+        return None;
+    };
+    if load.opcode != Some(Lda)
+        || reload.opcode != Some(Lda)
+        || load.barrier
+        || copy.barrier
+        || reload.barrier
+        || !matches!(sources[at], Source::Byte(_))
+        || !matches!(sources[at + 2], Source::Byte(_))
+        || analysis.live_out[at + 2].intersects(StateSet::N | StateSet::Z)
+    {
+        return None;
+    }
+    let before = values[at].as_ref()?;
+    // Leave cheaper redundant loads and simple transfers to the usual pass.
+    if before.a.contains(sources[at]) || before.replacement(load.opcode, sources[at]).is_some() {
+        return None;
+    }
+    match copy.opcode? {
+        Tax if before.x.contains(sources[at + 2]) => Some((Txa, Ldx)),
+        Tay if before.y.contains(sources[at + 2]) => Some((Tya, Ldy)),
+        _ => None,
+    }
+}
+
 /// Forward must analysis. Unvisited predecessors are unreachable until their
 /// output exists; later loop/backedge discoveries trigger an intersection.
 /// The external function entry always contributes the supplied empty facts.
@@ -559,6 +596,14 @@ fn retain(
         })
         .collect();
 
+    // Index by the final reload. Its memory use disappears, and it no
+    // longer establishes N/Z = A for any subsequent redundant loads.
+    let mut reordered = vec![None; lines.len()];
+    for at in 0..lines.len().saturating_sub(2) {
+        if reordered[at].is_none() {
+            reordered[at + 2] = index_order(analysis, &values, &sources, at);
+        }
+    }
     // Deleting one load also deletes its N/Z definition. Compute flags with
     // *all* value-redundant loads omitted, then restore every live definition
     // which is still needed. Restoring a redundant LDA can only strengthen
@@ -567,7 +612,9 @@ fn retain(
         analysis,
         false,
         |a, b| *a && *b,
-        |at, incoming| transfer_flags(*incoming, &analysis.effects[at], remove[at]),
+        |at, incoming| {
+            reordered[at].is_none() && transfer_flags(*incoming, &analysis.effects[at], remove[at])
+        },
     ) else {
         return unchanged();
     };
@@ -583,7 +630,9 @@ fn retain(
     // backwards pass as deleted loads so their spills can disappear too.
     let mut transfers = vec![None; lines.len()];
     for (at, effect) in analysis.effects.iter().enumerate() {
-        if !remove[at] && !effect.barrier {
+        if reordered[at].is_some() {
+            remove[at] = true;
+        } else if !remove[at] && !effect.barrier {
             transfers[at] = values[at]
                 .as_ref()
                 .and_then(|r| r.replacement(effect.opcode, sources[at]));
@@ -613,7 +662,20 @@ fn retain(
             output.stats.stores_removed += usize::from(stores[at]);
             output.stats.bytes_saved += cost.bytes as usize;
             output.stats.cycles_saved += cost.cycles.expect("fixed load/store timing") as usize;
-            if let Some(op) = transfers[at] {
+            if let Some((transfer, load)) = reordered[at] {
+                // The first load and transfer remain, in reverse order and
+                // at their original combined cost. Only the reload is saved.
+                let [first, second] = output
+                    .lines
+                    .last_chunk_mut::<2>()
+                    .expect("index_order requires a retained load and transfer");
+                *first = format!("    {}", transfer.mnemonic());
+                *second = format!(
+                    "    {} {}",
+                    load.mnemonic(),
+                    analysis.effects[at - 2].operand
+                );
+            } else if let Some(op) = transfers[at] {
                 output.lines.push(format!("    {}", op.mnemonic()));
                 output.stats.bytes_saved -= 1;
                 output.stats.cycles_saved -= 2;
@@ -708,6 +770,40 @@ mod tests {
                     "{clobber}"
                 );
                 assert_eq!(changed.stats.stores_removed, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn consume_a_saved_index_before_loading_its_replacement() {
+        for (store, copy, transfer, load) in
+            [("stx", "tax", "txa", "ldx"), ("sty", "tay", "tya", "ldy")]
+        {
+            let body = format!("{store} test__local1\nlda test__arg0\n{copy}\nlda __eb_frames+1");
+            let result = run(&format!("{body}\nrts"));
+            assert_eq!(
+                result.lines,
+                [
+                    format!("    {transfer}"),
+                    format!("    {load} test__arg0"),
+                    "rts".to_owned()
+                ]
+            );
+            assert_eq!(result.stats.stores_removed, 1);
+            let live = run(&format!("{body}\nphp\nrts"));
+            assert!(live.lines.iter().any(|s| s == "lda __eb_frames+1"));
+            let refresh = run(&format!("{body}\nlda test__local1\nphp\nrts"));
+            assert!(refresh.lines.iter().any(|s| s == "lda test__local1"));
+            for altered in [
+                body.replace("test__arg0", "$d000"),
+                body.replace("test__arg0", "test__local1"),
+                body.replace("\nlda test__arg0", "\njsr unknown\nlda test__arg0"),
+            ] {
+                let out = run(&format!("{altered}\nrts"));
+                assert!(
+                    !out.lines.iter().any(|s| s.trim().starts_with(load)),
+                    "{altered}"
+                );
             }
         }
     }

@@ -5,6 +5,7 @@
 //! it never changes user reads, writes, stack traffic, or control flow. Each
 //! decision uses the original CFG liveness, so deleting several instructions
 //! together is conservative. A caller can reanalyze to expose another layer.
+use super::register_constants::immediate;
 use super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Cost, Flow, Instruction, MemoryEffect, Opcode, Operand, StateSet};
 
@@ -59,6 +60,14 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
     output.lines.clear();
     for (at, line) in lines.iter().enumerate() {
         let effect = &analysis.effects[at];
+        // A neutral mask may have been kept to refresh N/Z after an
+        // index load. The accumulator itself is unchanged.
+        let changed = match (effect.opcode, immediate(&effect.operand)) {
+            (Some(Opcode::Ora | Opcode::Eor), Some(0)) | (Some(Opcode::And), Some(255)) => {
+                effect.writes.without(StateSet::A)
+            }
+            _ => effect.writes,
+        };
         let removable = effect.known
             && effect.flow == Flow::Next
             && effect.memory == MemoryEffect::None
@@ -67,7 +76,7 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
             // effects are externally visible even before another I write.
             // Keep stack-state writes independently of the memory guard too.
             && !effect.writes.intersects(StateSet::I | StateSet::SP)
-            && !effect.writes.intersects(analysis.live_out[at]);
+            && !changed.intersects(analysis.live_out[at]);
         if let Some(cost) = removable.then(|| cost(effect)).flatten() {
             output.stats.instructions_removed += 1;
             output.stats.bytes_saved += cost.bytes as usize;
@@ -89,6 +98,20 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
         optimize(&lines, &analysis)
+    }
+
+    #[test]
+    fn neutral_byte_masks_can_still_supply_live_flags() {
+        for op in ["ora #0", "eor #$00", "and #255"] {
+            let text = format!("{op}\nrts");
+            assert_eq!(run(&text, StateSet::A).lines, ["rts"]);
+            for flag in [StateSet::N, StateSet::Z] {
+                assert_eq!(run(&text, StateSet::A | flag).lines, [op, "rts"]);
+            }
+        }
+        for op in ["ora #1", "eor #$ff", "and #254", "adc #0", "ora $2000"] {
+            assert_eq!(run(&format!("{op}\nrts"), StateSet::A).lines, [op, "rts"]);
+        }
     }
 
     #[test]
