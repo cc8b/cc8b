@@ -42,7 +42,7 @@ impl Fixture {
         );
     }
 
-    fn reassemble(&self, target: &str, origin: u16, source: &str, expected: &[u8]) {
+    fn reassemble(&self, target: &str, origin: u32, source: &str, expected: &[u8]) {
         fs::write(self.0.join("replay.asm"), source).unwrap();
         // No target switch and no output argument. The first-line CPU header
         // must be enough to reproduce the image with the native assembler.
@@ -54,11 +54,14 @@ impl Fixture {
             "as8b {target}\n{source}"
         );
         fs::remove_file(&binary).unwrap();
+        if matches!(target, "68000" | "mc6809") {
+            return;
+        }
         if target == "z80" {
             let pasmo = env::var_os("CC8B_PASMO").unwrap_or_else(|| "pasmo".into());
             self.check_tool(Command::new(pasmo).args(["--bin", "replay.asm", "replay.bin"]));
         } else {
-            let size = 65536 - usize::from(origin);
+            let size = 65536 - (origin as usize);
             let config = format!(
                 "MEMORY {{ ROM: start = ${origin:04x}, size = ${size:x}; }}\n\
                  SEGMENTS {{ CODE: load = ROM, type = ro; }}\n"
@@ -127,7 +130,9 @@ fn processor_registry_is_shared_and_never_falls_back_to_a_similar_chip() {
     assert!(list.status.success() && other.status.success());
     assert_eq!(list.stdout, other.stdout);
     assert!(text(&list.stdout).contains("z80\tavailable"));
-    for id in ["mc6809", "i8080", "8086", "MC68000"] {
+    assert!(text(&list.stdout).contains("mc6809\tavailable"));
+    assert!(text(&list.stdout).contains("68000\tavailable"));
+    for id in ["i8080", "8086"] {
         let unsupported = dir.cli(&["--cpu", id, "original.bin"]);
         assert!(!unsupported.status.success());
         assert!(text(&unsupported.stderr).contains("not implemented"));
@@ -150,7 +155,7 @@ struct Listings {
     summary: String,
 }
 
-fn round_trip(target: &str, origin: u16, image: &[u8], hints: &[&str]) -> Listings {
+fn round_trip(target: &str, origin: u32, image: &[u8], hints: &[&str]) -> Listings {
     let dir = Fixture::new(image);
     let address = format!("0x{origin:04x}");
     let mut args = vec!["--target", target, "--origin", &address, "original.bin"];
@@ -429,8 +434,8 @@ fn c64_prg_round_trips_with_basic_stub_and_explicit_overrides() {
     // Load at $0801: "10 SYS 2061" followed by 6502 routine at $080d.
     let mut prg = vec![
         0x01, 0x08, // PRG load address $0801
-        0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'1', 0x00, 0x00, 0x00,
-        0xa9, 0x42, // $080d: lda #$42
+        0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'1', 0x00, 0x00, 0x00, 0xa9,
+        0x42, // $080d: lda #$42
         0x8d, 0x20, 0xd0, // $080f: sta $d020
         0x60, // $0812: rts
     ];
@@ -500,6 +505,144 @@ fn c64_prg_round_trips_with_basic_stub_and_explicit_overrides() {
     let pure_asm = fs::read_to_string(dir.0.join("pure.asm")).unwrap();
     assert!(pure_asm.contains(".org $c000"));
     assert!(pure_asm.contains("sub_c000:"));
-    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).args(["pure.asm", "-o", "rebuilt.prg"]));
+    dir.check_tool(Command::new(env!("CARGO_BIN_EXE_as8b")).args([
+        "pure.asm",
+        "-o",
+        "rebuilt.prg",
+    ]));
     assert_eq!(fs::read(dir.0.join("rebuilt.prg")).unwrap(), pure);
+}
+
+#[test]
+fn m68000_linear32_vectors_relative_tables_and_symbolic_calls_round_trip() {
+    // Origin $03a000 (above 64 KiB):
+    //   $03a000: dc.l $0003a008  (32-bit pointer table entry -> reset_03a008)
+    //   $03a004: dc.w $001e,$0020 (relative word table @ $03a004 -> $03a022, $03a024)
+    //   $03a008: movem.l d0-d7/a0-a6,-(a7)
+    //   $03a00c: andi.b #$ffdf,$0728(a5)  (Capcom complement byte immediate)
+    //   $03a012: jsr $03a022.l
+    //   $03a018: jsr $03a024(pc)
+    //   $03a01c: dbf d0,$03a008
+    //   $03a020: bra.b $03a024
+    //   $03a022: nop
+    //   $03a024: rts
+    let image: &[u8] = &[
+        0x00, 0x03, 0xa0, 0x08, // $03a000: 32-bit pointer -> $03a008
+        0x00, 0x1e, 0x00,
+        0x20, // $03a004: 2 signed words relative to $03a004 -> $03a022, $03a024
+        0x48, 0xe7, 0xff, 0xfe, // $03a008: movem.l d0-d7/a0-a6,-(a7)
+        0x02, 0x2d, 0xff, 0xdf, 0x07, 0x28, // $03a00c: andi.b #$ffdf,$0728(a5)
+        0x4e, 0xb9, 0x00, 0x03, 0xa0, 0x22, // $03a012: jsr $03a022.l
+        0x4e, 0xba, 0x00, 0x0a, // $03a018: jsr $03a024(pc)
+        0x51, 0xc8, 0xff, 0xea, // $03a01c: dbf d0,$03a008
+        0x60, 0x02, // $03a020: bra.b $03a024
+        0x4e, 0x71, // $03a022: nop
+        0x4e, 0x75, // $03a024: rts
+    ];
+    let listing = round_trip(
+        "68000",
+        0x03a000,
+        image,
+        &[
+            "--table",
+            "$03a000:1",
+            "--rel-table",
+            "$03a004:2",
+            "--label",
+            "$03a008=reset",
+        ],
+    );
+    assert!(
+        listing.summary.contains(
+            "3 routines, 8 instructions, 30/38 bytes reached, 0 shared bytes, 0 stopped paths"
+        ),
+        "{}",
+        listing.summary
+    );
+    assert!(listing.annotated.contains("org $03a000"));
+    assert!(listing.annotated.contains("reset_03a008:"));
+    assert!(listing.annotated.contains("movem.l d0-d7/a0-a6,-(a7)"));
+    assert!(listing.annotated.contains("andi.b #$ffdf,$0728(a5)"));
+    assert!(listing.annotated.contains("jsr sub_03a022.l"));
+    assert!(listing.annotated.contains("jsr sub_03a024(pc)"));
+    assert!(listing.annotated.contains("dbf d0,reset_03a008"));
+    assert!(listing.annotated.contains("bra.b sub_03a024"));
+    assert!(listing.functions.contains("$03a008\treset\ttrue"));
+    assert!(listing
+        .functions
+        .contains("$03a022\tsub_03a022\tfalse\t$03a012\t$03a004"));
+    assert!(listing
+        .functions
+        .contains("$03a024\tsub_03a024\tfalse\t$03a018\t$03a006"));
+}
+
+#[test]
+fn mc6809_big_endian_vectors_indexed_modes_and_puls_pc_returns_round_trip() {
+    // Origin $e000:
+    //   $e000: fdb $e004        (big-endian routine table -> reset_e004)
+    //   $e002: fdb $001e        (relative word table -> $e020)
+    //   $e004: pshs a,b,x,y     (34 36)
+    //   $e006: lda #$48         (86 48)
+    //   $e008: tfr a,dp         (1f 8b)
+    //   $e00a: ldd <$10         (dc 10 — direct page)
+    //   $e00c: std $0010        (fd 00 10 — extended below $0100!)
+    //   $e00f: leax <$e020,pcr  (30 8c 0e)
+    //   $e012: ldy >$5000,x     (10 ae 89 50 00)
+    //   $e017: lbsr $e020       (17 00 06)
+    //   $e01a: lbne $e004       (10 26 ff e6)
+    //   $e01e: puls a,b,x,y,pc  (35 b6 — stops control flow before $ff padding)
+    //   $e020: rts              (39)
+    //   $e021: fcb $ff          (unreached data byte after puls ...,pc / rts)
+    let image: &[u8] = &[
+        0xe0, 0x04, // $e000: pointer -> $e004
+        0x00, 0x1e, // $e002: rel word -> $e020
+        0x34, 0x36, // $e004: pshs a,b,x,y
+        0x86, 0x48, // $e006: lda #$48
+        0x1f, 0x8b, // $e008: tfr a,dp
+        0xdc, 0x10, // $e00a: ldd <$10
+        0xfd, 0x00, 0x10, // $e00c: std $0010
+        0x30, 0x8c, 0x0e, // $e00f: leax <$e020,pcr
+        0x10, 0xae, 0x89, 0x50, 0x00, // $e012: ldy >$5000,x
+        0x17, 0x00, 0x06, // $e017: lbsr $e020
+        0x10, 0x26, 0xff, 0xe6, // $e01a: lbne $e004
+        0x35, 0xb6, // $e01e: puls a,b,x,y,pc
+        0x39, // $e020: rts
+        0xff, // $e021: unreached padding byte
+    ];
+    let listing = round_trip(
+        "mc6809",
+        0xe000,
+        image,
+        &[
+            "--table",
+            "$e000:1",
+            "--rel-table",
+            "$e002:1",
+            "--label",
+            "$e004=reset",
+        ],
+    );
+    assert!(
+        listing.summary.contains(
+            "2 routines, 11 instructions, 29/34 bytes reached, 0 shared bytes, 0 stopped paths"
+        ),
+        "{}",
+        listing.summary
+    );
+    assert!(listing.annotated.contains("org $e000"));
+    assert!(listing.annotated.contains("reset_e004:"));
+    assert!(listing.annotated.contains("pshs a,b,x,y"));
+    assert!(listing.annotated.contains("tfr a,dp"));
+    assert!(listing.annotated.contains("ldd <$10"));
+    assert!(listing.annotated.contains("std $0010"));
+    assert!(listing.annotated.contains("leax <$e020,pcr"));
+    assert!(listing.annotated.contains("ldy >$5000,x"));
+    assert!(listing.annotated.contains("lbsr sub_e020"));
+    assert!(listing.annotated.contains("lbne reset_e004"));
+    assert!(listing.annotated.contains("puls a,b,x,y,pc"));
+    assert!(listing.annotated.contains("fcb $ff"));
+    assert!(listing.functions.contains("$e004\treset\ttrue"));
+    assert!(listing
+        .functions
+        .contains("$e020\tsub_e020\tfalse\t$e017\t$e002"));
 }

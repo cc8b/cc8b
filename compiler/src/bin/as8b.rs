@@ -3,14 +3,30 @@
 mod asm_io;
 #[path = "../asm_target.rs"]
 mod asm_target;
-use asm_target::{select as cpu, Flat16 as Cpu};
+#[allow(dead_code)]
+#[path = "../dos_image.rs"]
+mod dos_image;
+#[allow(dead_code)]
+#[path = "../targets/i386/mod.rs"]
+mod i386;
+use asm_target::{select as cpu, Codec as Cpu};
 #[path = "../as8b/assemble.rs"]
 mod assemble;
+#[path = "../targets/m68k/assemble.rs"]
+mod m68k;
+#[path = "../targets/mc6809/assemble.rs"]
+mod mc6809;
 #[path = "../targets/mos6502/assemble.rs"]
 mod mos6502;
 #[path = "../targets/z80/assemble.rs"]
 mod z80;
 
+#[cfg(test)]
+#[path = "../targets/m68k/disassemble.rs"]
+mod m68k_decoder;
+#[cfg(test)]
+#[path = "../targets/mc6809/disassemble.rs"]
+mod mc6809_decoder;
 #[cfg(test)]
 #[path = "../targets/mos6502/disassemble.rs"]
 mod mos_decoder;
@@ -25,13 +41,13 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "as8b — assemble a flat binary or Commodore PRG from a da8b listing
-Usage: as8b [--target CPU] [--format raw|prg] input.asm [-o output.bin|output.prg]
+const HELP: &str = "as8b — assemble a flat binary, DOS MZ or Commodore PRG from a da8b listing
+Usage: as8b [--target CPU] [--format raw|prg|mz] input.asm [-o output.bin|output.prg]
   --target, --cpu CPU   Override the leading ; CPU: header
-  --format raw|prg      Override the leading ; Format: header (or output .prg extension)
+  --format raw|prg|mz   Override the leading ; Format: header (or output .prg extension)
   --list-targets        List available and reserved CPU identifiers
   -o, --output FILE     Default input name with .bin/.prg extension, or - for stdout
-Supports one origin, instructions, labels, bytes and native words.";
+Supports one origin, instructions, labels, bytes, words and 32-bit longs.";
 
 fn detect_format(source: &str) -> Result<Option<asm_io::Format>, String> {
     let mut selected = None;
@@ -82,6 +98,15 @@ fn number(text: &str) -> Result<u16, String> {
     value.map_err(|_| format!("unknown label or invalid 16-bit number '{text}'"))
 }
 
+fn number32(text: &str) -> Result<u32, String> {
+    let value = if let Some(hex) = text.strip_prefix('$').or_else(|| text.strip_prefix("0x")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        text.parse()
+    };
+    value.map_err(|_| format!("unknown label or invalid 32-bit number '{text}'"))
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let (mut input, mut output, mut target, mut format) = (None, None, None, None);
@@ -126,9 +151,13 @@ fn run() -> Result<(), String> {
             }
         }),
     };
+    if format == asm_io::Format::Prg && target.target().addressing != asm_target::Addressing::Flat16
+    {
+        return Err("PRG format requires a 16-bit target".into());
+    }
     let output = output.unwrap_or_else(|| {
         input.with_extension(match format {
-            asm_io::Format::Bin => "bin",
+            asm_io::Format::Bin | asm_io::Format::Mz => "bin",
             asm_io::Format::Prg => "prg",
         })
     });
@@ -139,7 +168,14 @@ fn run() -> Result<(), String> {
         assemble::assemble(source, target).map_err(|e| format!("{}: {e}", input.display()))?;
     let bytes = match format {
         asm_io::Format::Bin => binary,
-        asm_io::Format::Prg => asm_io::encode_prg(origin, &binary),
+        asm_io::Format::Mz => {
+            if target != Cpu::I386 || origin != 0 {
+                return Err("MZ requires --target 386 and origin zero".into());
+            }
+            dos_image::parse(&binary)?;
+            binary
+        }
+        asm_io::Format::Prg => asm_io::encode_prg(origin as u16, &binary),
     };
     if output.as_os_str() == "-" {
         io::stdout()
@@ -151,6 +187,7 @@ fn run() -> Result<(), String> {
     }
     Ok(())
 }
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -170,6 +207,8 @@ mod tests {
     fn header_must_be_metadata_before_the_first_statement() {
         assert_eq!(detect("\n; about\n ; cpu: Z80\norg $100"), Ok(Cpu::Z80));
         assert_eq!(detect("; CPU: 6502\n"), Ok(Cpu::Mos));
+        assert_eq!(detect("; CPU: mc6809\n"), Ok(Cpu::Mc6809));
+        assert_eq!(detect("; CPU: 68000\n"), Ok(Cpu::M68k));
         for text in [
             "; CPU: 8080",
             "; CPU: z80\n; CPU: 6502",
@@ -191,6 +230,19 @@ mod tests {
         assert_eq!(
             assemble(src, Cpu::Mos).unwrap(),
             (0x0100, vec![0x20, 5, 1, 0xd0, 0xfb, 0x60])
+        );
+        let src = "org $03a000\nloop: bsr.w done\ndbf d0,loop\ndc.l done\ndone: rts";
+        assert_eq!(
+            assemble(src, Cpu::M68k).unwrap(),
+            (
+                0x03a000,
+                vec![
+                    0x61, 0x00, 0x00, 0x0a, // bsr.w $03a00c
+                    0x51, 0xc8, 0xff, 0xfa, // dbf d0,$03a000
+                    0x00, 0x03, 0xa0, 0x0c, // dc.l $03a00c
+                    0x4e, 0x75, // rts
+                ]
+            )
         );
     }
     #[test]

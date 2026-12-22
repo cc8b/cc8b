@@ -1,5 +1,8 @@
 //! Reachable instruction starts form a graph. Bytes can belong to more than
 //! one node, so byte coverage is only used for rendering, never as a visited set.
+use super::asm_target::Addressing;
+#[path = "real_mode.rs"]
+mod real_mode;
 use super::{Cpu, Hints};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -8,38 +11,127 @@ use std::fmt::Write;
 enum Flow {
     Next,
     End,
-    Jump(u16, bool), // target, conditional
-    Call(u16, bool),
+    Jump(u32, bool), // target, conditional
+    Call(u32, bool),
 }
 
 // Only invoked after the decoder accepts the entire instruction.
-fn flow(cpu: Cpu, pc: u16, bytes: &[u8]) -> Flow {
+fn flow(cpu: Cpu, pc: u32, bytes: &[u8], hints: &Hints) -> Flow {
     use Flow::*;
-    let absolute = || u16::from_le_bytes([bytes[1], bytes[2]]);
-    let relative = || {
-        pc.wrapping_add(2)
-            .wrapping_add_signed(i16::from(bytes[1] as i8))
+    let absolute16 = || u32::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+    let relative16 = || {
+        u32::from(
+            (pc as u16)
+                .wrapping_add(2)
+                .wrapping_add_signed(i16::from(bytes[1] as i8)),
+        )
     };
     match cpu {
+        Cpu::I386 => real_mode::flow(pc, bytes, hints),
         Cpu::Mos => match bytes[0] {
-            0x20 => Call(absolute(), false),
-            0x4c => Jump(absolute(), false),
+            0x20 => Call(absolute16(), false),
+            0x4c => Jump(absolute16(), false),
             0x00 | 0x40 | 0x60 | 0x6c => End,
-            op if op & 0x1f == 0x10 => Jump(relative(), true),
+            op if op & 0x1f == 0x10 => Jump(relative16(), true),
             _ => Next,
         },
         Cpu::Z80 => match bytes[0] {
-            0xcd => Call(absolute(), false),
-            op if op & 0xc7 == 0xc4 => Call(absolute(), true),
-            op if op & 0xc7 == 0xc7 => Call(u16::from(op & 0x38), false),
-            0xc3 => Jump(absolute(), false),
-            op if op & 0xc7 == 0xc2 => Jump(absolute(), true),
-            op @ (0x10 | 0x18 | 0x20 | 0x28 | 0x30 | 0x38) => Jump(relative(), op != 0x18),
+            0xcd => Call(absolute16(), false),
+            op if op & 0xc7 == 0xc4 => Call(absolute16(), true),
+            op if op & 0xc7 == 0xc7 => Call(u32::from(op & 0x38), false),
+            0xc3 => Jump(absolute16(), false),
+            op if op & 0xc7 == 0xc2 => Jump(absolute16(), true),
+            op @ (0x10 | 0x18 | 0x20 | 0x28 | 0x30 | 0x38) => Jump(relative16(), op != 0x18),
             0xe9 | 0xc9 | 0x76 => End,
             0xdd | 0xfd if bytes[1] == 0xe9 => End,
             0xed if matches!(bytes[1], 0x45 | 0x4d) => End,
             _ => Next, // includes the untaken edge of conditional returns
         },
+        Cpu::Mc6809 => {
+            let be16 = |i: usize| u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            let rel8 = |len: u16, d: u8| {
+                u32::from(
+                    (pc as u16)
+                        .wrapping_add(len)
+                        .wrapping_add_signed(i16::from(d as i8)),
+                )
+            };
+            let rel16 = |len: u16, i: usize| {
+                let d = i16::from_be_bytes([bytes[i], bytes[i + 1]]);
+                u32::from((pc as u16).wrapping_add(len).wrapping_add_signed(d))
+            };
+            match bytes[0] {
+                0x0e | 0x39 | 0x3b => End,                    // direct jmp, rts, rti
+                0x35 | 0x37 if (bytes[1] & 0x80) != 0 => End, // puls/pulu ...,pc
+                0x1e if (bytes[1] & 0x0f) == 5 || (bytes[1] >> 4) == 5 => End, // exg ...,pc
+                0x1f if (bytes[1] & 0x0f) == 5 => End,        // tfr ...,pc
+                0x16 => Jump(rel16(3, 1), false),             // lbra
+                0x17 => Call(rel16(3, 1), false),             // lbsr
+                0x20 => Jump(rel8(2, bytes[1]), false),       // bra
+                0x21 => Next,                                 // brn (2-byte no-op / skip idiom)
+                0x22..=0x2f => Jump(rel8(2, bytes[1]), true),
+                0x6e => match bytes[1] {
+                    0x8c => Jump(rel8(3, bytes[2]), false), // jmp <dest,pcr
+                    0x8d => Jump(rel16(4, 2), false),       // jmp >dest,pcr
+                    _ => End,                               // indirect/indexed jmp
+                },
+                0x7e => Jump(be16(1), false),           // jmp extended
+                0x8d => Call(rel8(2, bytes[1]), false), // bsr
+                0xad => match bytes[1] {
+                    0x8c => Call(rel8(3, bytes[2]), false), // jsr <dest,pcr
+                    0x8d => Call(rel16(4, 2), false),       // jsr >dest,pcr
+                    _ => Next,                              // indirect/indexed jsr returns
+                },
+                0xbd => Call(be16(1), false), // jsr extended
+                0x10 if (0x22..=0x2f).contains(&bytes[1]) => Jump(rel16(4, 2), true),
+                _ => Next,
+            }
+        }
+        Cpu::M68k => {
+            let op = u16::from_be_bytes([bytes[0], bytes[1]]);
+            match op {
+                0x4afc | 0x4e72 | 0x4e73 | 0x4e75 | 0x4e77 => End,
+                0x6000..=0x6fff => {
+                    let cc = (op >> 8) & 15;
+                    let d8 = (op & 0xff) as u8 as i8;
+                    let target = if d8 == 0 {
+                        let d16 = i16::from_be_bytes([bytes[2], bytes[3]]);
+                        pc.wrapping_add(2).wrapping_add_signed(i32::from(d16))
+                    } else {
+                        pc.wrapping_add(2).wrapping_add_signed(i32::from(d8))
+                    };
+                    match cc {
+                        0 => Jump(target, false),
+                        1 => Call(target, false),
+                        _ => Jump(target, true),
+                    }
+                }
+                _ if (op & 0xf0f8) == 0x50c8 => {
+                    let d16 = i16::from_be_bytes([bytes[2], bytes[3]]);
+                    let target = pc.wrapping_add(2).wrapping_add_signed(i32::from(d16));
+                    Jump(target, true)
+                }
+                0x4e80..=0x4eff => {
+                    let is_call = (op & 0x0040) == 0;
+                    let target = match op & 0x003f {
+                        0x38 => Some((i16::from_be_bytes([bytes[2], bytes[3]]) as i32) as u32),
+                        0x39 => Some(u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])),
+                        0x3a => {
+                            let d16 = i16::from_be_bytes([bytes[2], bytes[3]]);
+                            Some(pc.wrapping_add(2).wrapping_add_signed(i32::from(d16)))
+                        }
+                        _ => None,
+                    };
+                    match (is_call, target) {
+                        (true, Some(dest)) => Call(dest, false),
+                        (true, None) => Next, // indirect jsr returns to the next instruction
+                        (false, Some(dest)) => Jump(dest, false),
+                        (false, None) => End,
+                    }
+                }
+                _ => Next,
+            }
+        }
     }
 }
 
@@ -52,72 +144,145 @@ struct Instruction {
 #[derive(Default)]
 struct Routine {
     entry: bool,
-    calls: BTreeSet<u16>,
-    slots: BTreeSet<u16>,
+    calls: BTreeSet<u32>,
+    slots: BTreeSet<u32>,
 }
 
 pub(super) struct Analysis<'a> {
     cpu: Cpu,
-    origin: u16,
+    origin: u32,
     image: &'a [u8],
     hints: Hints,
-    code: BTreeMap<u16, Instruction>,
+    code: BTreeMap<u32, Instruction>,
     coverage: Vec<u8>,
-    routines: BTreeMap<u16, Routine>,
-    branches: BTreeSet<u16>,
-    rejected: BTreeMap<u16, &'static str>,
-    notes: BTreeMap<u16, String>,
+    routines: BTreeMap<u32, Routine>,
+    branches: BTreeSet<u32>,
+    rejected: BTreeMap<u32, &'static str>,
+    notes: BTreeMap<u32, String>,
+}
+
+fn fmt_addr(cpu: Cpu, pc: u32) -> String {
+    if cpu.target().addressing != Addressing::Flat16 {
+        format!("${pc:06x}")
+    } else {
+        format!("${pc:04x}")
+    }
+}
+
+fn fmt_hex(cpu: Cpu, pc: u32) -> String {
+    if cpu.target().addressing != Addressing::Flat16 {
+        format!("{pc:06x}")
+    } else {
+        format!("{pc:04x}")
+    }
 }
 
 pub(super) fn analyze(
     cpu: Cpu,
-    origin: u16,
+    origin: u32,
     image: &[u8],
     mut hints: Hints,
 ) -> Result<Analysis<'_>, String> {
     let profile = cpu.target();
-    let base = usize::from(origin);
-    if image.is_empty() || image.len() > 65536 - base {
-        return Err("expected a nonempty image fitting in 16-bit address space".into());
+    let max_space: u64 = match profile.addressing {
+        Addressing::Flat16 => 65_536,
+        Addressing::Linear32 | Addressing::SegmentOffset => 0x1_0000_0000,
+    };
+    let base = u64::from(origin);
+    if image.is_empty() || base + (image.len() as u64) > max_space {
+        let label = if profile.addressing != Addressing::Flat16 {
+            "32-bit"
+        } else {
+            "16-bit"
+        };
+        return Err(format!(
+            "expected a nonempty image fitting in {label} address space"
+        ));
     }
-    let offset = |pc: u16| usize::from(pc.wrapping_sub(origin));
-    let inside = |pc: u16| pc >= origin && offset(pc) < image.len();
+    let offset = |pc: u32| (pc.wrapping_sub(origin)) as usize;
+    let inside = |pc: u32| pc >= origin && u64::from(pc) < base + (image.len() as u64);
     if hints.roots.is_empty() {
         hints.roots.insert(origin);
     }
     for &pc in hints.roots.iter().chain(hints.comments.keys()) {
         if !inside(pc) {
-            return Err(format!("address ${pc:04x} outside image"));
+            return Err(format!("address {} outside image", fmt_addr(cpu, pc)));
         }
     }
     let mut blocked = vec![false; image.len()];
     let mut notes = BTreeMap::new();
-    let mut routines = BTreeMap::<u16, Routine>::new();
+    let mut routines = BTreeMap::<u32, Routine>::new();
     for &pc in &hints.roots {
         routines.entry(pc).or_default().entry = true;
     }
     for &(start, count) in &hints.data {
+        if !inside(start) || count > image.len() - offset(start) {
+            return Err(format!(
+                "data range at {} outside image",
+                fmt_addr(cpu, start)
+            ));
+        }
         blocked
             .get_mut(offset(start)..offset(start) + count)
-            .ok_or_else(|| format!("data range at ${start:04x} outside image"))?
+            .ok_or_else(|| format!("data range at {} outside image", fmt_addr(cpu, start)))?
             .fill(true);
     }
+    let ptr_width = if profile.addressing != Addressing::Flat16 {
+        4usize
+    } else {
+        2usize
+    };
     for &(start, count) in &hints.tables {
-        let range = offset(start)..offset(start) + count * 2;
+        if !inside(start) || count > (image.len() - offset(start)) / ptr_width {
+            return Err(format!("table at {} outside image", fmt_addr(cpu, start)));
+        }
+        let range = offset(start)..offset(start) + count * ptr_width;
         let table = image
             .get(range.clone())
-            .ok_or_else(|| format!("table at ${start:04x} outside image"))?;
+            .ok_or_else(|| format!("table at {} outside image", fmt_addr(cpu, start)))?;
         blocked[range].fill(true);
-        for (i, word) in table.chunks_exact(2).enumerate() {
-            let slot = start + (i * 2) as u16;
-            let dest = u16::from_le_bytes(cpu.target().order.swap_if_big([word[0], word[1]]));
-            notes.insert(slot, format!("dispatch[{i}] -> ${dest:04x}"));
+        for (i, entry) in table.chunks_exact(ptr_width).enumerate() {
+            let slot = start + (i * ptr_width) as u32;
+            let dest = if cpu == Cpu::I386 {
+                real_mode::pointer(entry, slot, &hints)
+            } else if ptr_width == 4 {
+                u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]])
+            } else {
+                u32::from(u16::from_le_bytes(
+                    profile.order.swap_if_big([entry[0], entry[1]]),
+                ))
+            };
+            notes.insert(slot, format!("dispatch[{i}] -> {}", fmt_addr(cpu, dest)));
             if inside(dest) {
                 routines.entry(dest).or_default().slots.insert(slot);
             }
         }
     }
-    let mut pending: VecDeque<u16> = routines.keys().copied().collect();
+    for &(start, count, table_base) in &hints.rel_tables {
+        if !inside(start) || count > (image.len() - offset(start)) / 2 {
+            return Err(format!("table at {} outside image", fmt_addr(cpu, start)));
+        }
+        let range = offset(start)..offset(start) + count * 2;
+        let table = image
+            .get(range.clone())
+            .ok_or_else(|| format!("table at {} outside image", fmt_addr(cpu, start)))?;
+        blocked[range].fill(true);
+        let anchor = table_base.unwrap_or(start);
+        for (i, word) in table.chunks_exact(2).enumerate() {
+            let slot = start + (i * 2) as u32;
+            let delta = i16::from_le_bytes(profile.order.swap_if_big([word[0], word[1]]));
+            let dest = if profile.addressing != Addressing::Flat16 {
+                anchor.wrapping_add_signed(i32::from(delta))
+            } else {
+                u32::from((anchor as u16).wrapping_add_signed(delta))
+            };
+            notes.insert(slot, format!("dispatch[{i}] -> {}", fmt_addr(cpu, dest)));
+            if inside(dest) {
+                routines.entry(dest).or_default().slots.insert(slot);
+            }
+        }
+    }
+    let mut pending: VecDeque<u32> = routines.keys().copied().collect();
     let mut result = Analysis {
         cpu,
         origin,
@@ -135,7 +300,7 @@ pub(super) fn analyze(
             continue;
         }
         let i = offset(pc);
-        if !pc.is_multiple_of(u16::from(profile.instruction_alignment)) {
+        if !pc.is_multiple_of(u32::from(profile.instruction_alignment)) {
             result.rejected.insert(pc, "unaligned instruction address");
             continue;
         }
@@ -158,7 +323,7 @@ pub(super) fn analyze(
         for byte in &mut result.coverage[i..i + len] {
             *byte += 1;
         }
-        let flow = flow(cpu, pc, &image[i..i + len]);
+        let flow = flow(cpu, pc, &image[i..i + len], &result.hints);
         result.code.insert(pc, Instruction { len, text, flow });
         let mut next = i + len;
         match flow {
@@ -185,8 +350,8 @@ pub(super) fn analyze(
                         // into them is still allowed to establish an instruction.
                         if next < image.len() {
                             result.notes.insert(
-                                (base + next) as u16,
-                                format!("{size} inline bytes for ${target:04x}"),
+                                origin + next as u32,
+                                format!("{size} inline bytes for {}", fmt_addr(cpu, target)),
                             );
                         }
                         next += size;
@@ -195,21 +360,22 @@ pub(super) fn analyze(
             }
         }
         if next < image.len() {
-            pending.push_back((base + next) as u16);
+            pending.push_back(origin + next as u32);
         }
     }
     result.routines.retain(|pc, _| result.code.contains_key(pc));
     Ok(result)
 }
 
-fn addresses(set: &BTreeSet<u16>) -> String {
+fn addresses(cpu: Cpu, set: &BTreeSet<u32>) -> String {
     set.iter()
-        .map(|pc| format!("${pc:04x}"))
+        .map(|&pc| fmt_addr(cpu, pc))
         .collect::<Vec<_>>()
         .join(",")
 }
+
 impl Analysis<'_> {
-    fn label(&self, pc: u16) -> Option<String> {
+    fn label(&self, pc: u32) -> Option<String> {
         if self.hints.raw || !self.code.contains_key(&pc) {
             return None;
         }
@@ -226,25 +392,37 @@ impl Analysis<'_> {
         } else {
             return None;
         };
-        Some(format!("{prefix}_{pc:04x}"))
+        Some(format!("{prefix}_{}", fmt_hex(self.cpu, pc)))
     }
     fn mnemonic(&self, op: &Instruction) -> String {
+        if self.cpu == Cpu::I386 && op.text.contains(':') {
+            // Far immediates must preserve the particular segment:offset pair.
+            if !self.hints.raw {
+                if let Flow::Jump(dst, _) | Flow::Call(dst, _) = op.flow {
+                    if let Some(label) = self.label(dst) {
+                        return format!("{} ; -> {label}", op.text);
+                    }
+                }
+            }
+            return op.text.clone();
+        }
         if let Flow::Jump(target, _) | Flow::Call(target, _) = op.flow {
             if op.len > 1 {
                 if let Some(label) = self.label(target) {
-                    if let Some((lhs, _)) = op.text.rsplit_once('$') {
-                        return format!("{lhs}{label}");
+                    if let Some((lhs, rhs)) = op.text.rsplit_once('$') {
+                        let suffix = rhs.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+                        return format!("{lhs}{label}{suffix}");
                     }
                 }
             }
         }
         op.text.clone()
     }
-    fn overlaps(&self, pc: u16, op: &Instruction) -> bool {
-        let i = usize::from(pc - self.origin);
+    fn overlaps(&self, pc: u32, op: &Instruction) -> bool {
+        let i = (pc - self.origin) as usize;
         self.coverage[i..i + op.len].iter().any(|&n| n > 1)
     }
-    fn marker(&self, pc: u16) -> bool {
+    fn marker(&self, pc: u32) -> bool {
         self.code.contains_key(&pc)
             || self.rejected.contains_key(&pc)
             || self.notes.contains_key(&pc)
@@ -255,7 +433,15 @@ impl Analysis<'_> {
         if self.hints.format == super::asm_io::Format::Prg {
             output.push_str("; Format: prg\n");
         }
+        if self.hints.format == super::asm_io::Format::Mz {
+            output
+                .push_str("; Format: mz\n; MZ file offsets. Header and overlay bytes preserved.\n");
+        }
         let directive = match self.cpu {
+            Cpu::I386 => {
+                writeln!(output, "; Intel 386 (16-bit DOS)\norg ${:06x}", self.origin).unwrap();
+                "db"
+            }
             Cpu::Mos => {
                 writeln!(
                     output,
@@ -269,10 +455,20 @@ impl Analysis<'_> {
                 writeln!(output, "; Zilog Z80 (Pasmo)\norg ${:04x}", self.origin).unwrap();
                 "db"
             }
+            Cpu::Mc6809 => {
+                writeln!(output, "; Motorola 6809\norg ${:04x}", self.origin).unwrap();
+                "fcb"
+            }
+            Cpu::M68k => {
+                writeln!(output, "; Motorola 68000\norg ${:06x}", self.origin).unwrap();
+                "dc.b"
+            }
         };
+        let is_flat16 = self.cpu.target().addressing == Addressing::Flat16;
         let mut i = 0;
         while i < self.image.len() {
-            let pc = self.origin + i as u16;
+            let pc = self.origin + i as u32;
+            let addr_str = fmt_addr(self.cpu, pc);
             if !self.hints.raw {
                 if let Some(info) = self.routines.get(&pc) {
                     output.push('\n');
@@ -280,10 +476,12 @@ impl Analysis<'_> {
                         output.push_str("; entry\n");
                     }
                     if !info.calls.is_empty() {
-                        writeln!(output, "; called from {}", addresses(&info.calls)).unwrap();
+                        writeln!(output, "; called from {}", addresses(self.cpu, &info.calls))
+                            .unwrap();
                     }
                     if !info.slots.is_empty() {
-                        writeln!(output, "; table slots {}", addresses(&info.slots)).unwrap();
+                        writeln!(output, "; table slots {}", addresses(self.cpu, &info.slots))
+                            .unwrap();
                     }
                 }
                 for note in [self.hints.comments.get(&pc), self.notes.get(&pc)]
@@ -297,7 +495,7 @@ impl Analysis<'_> {
                 }
             }
             if let Some(reason) = self.rejected.get(&pc) {
-                writeln!(output, "; ${pc:04x} stopped: {reason}").unwrap();
+                writeln!(output, "; {addr_str} stopped: {reason}").unwrap();
             }
             let mut line = None;
             let mut n = 1;
@@ -305,19 +503,25 @@ impl Analysis<'_> {
                 let mnemonic = self.mnemonic(op);
                 // No assembler can emit two instructions at the same byte.
                 // Show all interpretations, splitting the raw span at every
-                // start. Also protect relative branches across the $ffff seam.
+                // start. Also protect relative branches across the $ffff seam on Flat16.
                 let reason = if self.overlaps(pc, op) {
                     Some("overlap")
-                } else if matches!(op.flow,Flow::Jump(t,_) if op.len==2 && !(-128..=127).contains(&(i32::from(t)-i32::from(pc)-2)))
+                } else if self.cpu == Cpu::I386
+                    && super::i386::encode(&op.text, pc).as_deref()
+                        != Ok(&self.image[i..i + op.len])
+                {
+                    Some("alternate encoding")
+                } else if is_flat16
+                    && matches!(op.flow, Flow::Jump(t, _) if op.len == 2 && !(-128..=127).contains(&(t as i64 - pc as i64 - 2)))
                 {
                     Some("address wrap")
-                } else if (1..op.len).any(|d| self.marker(pc + d as u16)) {
+                } else if (1..op.len).any(|d| self.marker(pc + d as u32)) {
                     Some("interior annotation")
                 } else {
                     None
                 };
                 if let Some(reason) = reason {
-                    writeln!(output, "; ${pc:04x} {reason}: {mnemonic}").unwrap();
+                    writeln!(output, "; {addr_str} {reason}: {mnemonic}").unwrap();
                 } else {
                     n = op.len;
                     line = Some(mnemonic);
@@ -326,7 +530,7 @@ impl Analysis<'_> {
             if line.is_none() {
                 while n < 8
                     && i + n < self.image.len()
-                    && !self.marker(pc + n as u16)
+                    && !self.marker(pc + n as u32)
                     && (self.coverage[i] == 0) == (self.coverage[i + n] == 0)
                 {
                     n += 1;
@@ -339,14 +543,14 @@ impl Analysis<'_> {
                     .map(|b| format!("{b:02x}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                writeln!(output, "    {line:<36} ; ${pc:04x}  {hex}").unwrap();
+                writeln!(output, "    {line:<36} ; {addr_str}  {hex}").unwrap();
             } else {
                 let values = bytes
                     .iter()
                     .map(|b| format!("${b:02x}"))
                     .collect::<Vec<_>>()
                     .join(",");
-                writeln!(output, "    {directive} {values:<32} ; ${pc:04x}").unwrap();
+                writeln!(output, "    {directive} {values:<32} ; {addr_str}").unwrap();
             }
             i += n;
         }
@@ -360,14 +564,15 @@ impl Analysis<'_> {
                 .names
                 .get(&pc)
                 .cloned()
-                .unwrap_or_else(|| format!("sub_{pc:04x}"));
+                .unwrap_or_else(|| format!("sub_{}", fmt_hex(self.cpu, pc)));
             let comment = self.hints.comments.get(&pc).map_or("", String::as_str);
             writeln!(
                 result,
-                "${pc:04x}\t{name}\t{}\t{}\t{}\t{comment}",
+                "{}\t{name}\t{}\t{}\t{}\t{comment}",
+                fmt_addr(self.cpu, pc),
                 info.entry,
-                addresses(&info.calls),
-                addresses(&info.slots)
+                addresses(self.cpu, &info.calls),
+                addresses(self.cpu, &info.slots)
             )
             .unwrap();
         }
@@ -376,8 +581,13 @@ impl Analysis<'_> {
     pub(super) fn summary(&self) -> String {
         let bytes = self.coverage.iter().filter(|&&n| n > 0).count();
         let shared = self.coverage.iter().filter(|&&n| n > 1).count();
-        format!("{} routines, {} instructions, {bytes}/{} bytes reached, {shared} shared bytes, {} stopped paths",
-            self.routines.len(),self.code.len(),self.image.len(),self.rejected.len())
+        format!(
+            "{} routines, {} instructions, {bytes}/{} bytes reached, {shared} shared bytes, {} stopped paths",
+            self.routines.len(),
+            self.code.len(),
+            self.image.len(),
+            self.rejected.len()
+        )
     }
 }
 
@@ -428,6 +638,11 @@ mod tests {
             (Cpu::Z80, &[0xed, 0x45]),
             (Cpu::Z80, &[0xed, 0x4d]),
             (Cpu::Z80, &[0xc3, 0, 0]),
+            (Cpu::Mc6809, &[0x39]),
+            (Cpu::Mc6809, &[0x35, 0x90]),
+            (Cpu::Mc6809, &[0x6e, 0x84]),
+            (Cpu::M68k, &[0x4e, 0xd0]),
+            (Cpu::M68k, &[0x4e, 0x75]),
         ] {
             let image = [insn, &[0, 0]].concat();
             let analysis = analyze(cpu, 0x2000, &image, Hints::default()).unwrap();

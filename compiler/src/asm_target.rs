@@ -24,13 +24,14 @@ pub enum Addressing {
     Linear32,
 }
 
-/// Only implemented flat 16-bit instruction sets can reach the existing
-/// parser and control-flow walker. A non-flat backend needs its own address
-/// arithmetic before it can participate in either tool.
+/// Implemented instruction codecs for the CLI assembly tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Flat16 {
+pub enum Codec {
     Mos,
     Z80,
+    Mc6809,
+    M68k,
+    I386,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +41,7 @@ pub struct Target {
     pub order: WordOrder,
     pub addressing: Addressing,
     pub instruction_alignment: u8,
-    pub codec: Option<Flat16>,
+    pub codec: Option<Codec>,
 }
 
 use Addressing::{Flat16 as Flat, Linear32, SegmentOffset};
@@ -53,7 +54,7 @@ pub const TARGETS: &[Target] = &[
         order: Little,
         addressing: Flat,
         instruction_alignment: 1,
-        codec: Some(Flat16::Mos),
+        codec: Some(Codec::Mos),
     },
     Target {
         id: "z80",
@@ -61,7 +62,7 @@ pub const TARGETS: &[Target] = &[
         order: Little,
         addressing: Flat,
         instruction_alignment: 1,
-        codec: Some(Flat16::Z80),
+        codec: Some(Codec::Z80),
     },
     Target {
         id: "mc6809",
@@ -69,7 +70,7 @@ pub const TARGETS: &[Target] = &[
         order: Big,
         addressing: Flat,
         instruction_alignment: 1,
-        codec: None,
+        codec: Some(Codec::Mc6809),
     },
     Target {
         id: "8080",
@@ -88,12 +89,20 @@ pub const TARGETS: &[Target] = &[
         codec: None,
     },
     Target {
+        id: "386",
+        aliases: &["80386", "i386", "i80386", "x86-16"],
+        order: Little,
+        addressing: SegmentOffset,
+        instruction_alignment: 1,
+        codec: Some(Codec::I386),
+    },
+    Target {
         id: "68000",
         aliases: &["mc68000", "m68000", "m68k"],
         order: Big,
         addressing: Linear32,
         instruction_alignment: 2,
-        codec: None,
+        codec: Some(Codec::M68k),
     },
 ];
 
@@ -108,18 +117,18 @@ pub fn lookup(name: &str) -> Result<&'static Target, String> {
         .ok_or_else(|| format!("unknown CPU target '{name}', see --list-targets"))
 }
 
-pub fn select(name: &str) -> Result<Flat16, String> {
+pub fn select(name: &str) -> Result<Codec, String> {
     let target = lookup(name)?;
-    match (target.addressing, target.codec) {
-        (Addressing::Flat16, Some(codec)) => Ok(codec),
-        _ => Err(format!(
+    match target.codec {
+        Some(codec) => Ok(codec),
+        None => Err(format!(
             "CPU target '{}' is recognized but not implemented",
             target.id
         )),
     }
 }
 
-impl Flat16 {
+impl Codec {
     pub fn target(self) -> &'static Target {
         TARGETS
             .iter()
