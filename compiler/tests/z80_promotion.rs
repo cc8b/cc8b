@@ -471,11 +471,18 @@ fn pre_increment_walk_preserves_calls_order_and_final_index() {
     .into_iter()
     .enumerate()
     {
-        let source = PRE_INCREMENT.replace("dec a\n    jr nz", &format!("{test}\n    jr {skip}"));
+        let body = PRE_INCREMENT.replace("dec a\n    jr nz", &format!("{test}\n    jr {skip}"));
+        // A fallthrough consumer can read both the final counter and CP's
+        // flags. A direct RET has no observable flag result.
+        for (kind, source) in [
+            ("ret", body.clone()),
+            ("branch", body.replace("ret nc", "jr nc,__eb_label_done")
+                + "__eb_label_done:\n    jr nz,__eb_label_bad\n    ret\n__eb_label_bad:\n    xor a\n    ret\n"),
+        ] {
         let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
         assert!(code.contains("jr c,__eb_label_scan"), "{code}");
-        let (mut raw, old) = fixture.assemble(&format!("pre-{id}"), &(source + &helper), &storage);
-        let (mut opt, new) = fixture.assemble(&format!("rotate-{id}"), &(code + &helper), &storage);
+        let (mut raw, old) = fixture.assemble(&format!("pre-{kind}-{id}"), &(source + &helper), &storage);
+        let (mut opt, new) = fixture.assemble(&format!("rotate-{kind}-{id}"), &(code + &helper), &storage);
         assert!(new < old);
         for mask in 0..1024 {
             let mut input = [0u8; 15];
@@ -488,6 +495,7 @@ fn pre_increment_walk_preserves_calls_order_and_final_index() {
             equal(&raw, &opt);
             assert_eq!(opt.a, 5);
             assert!(opt.cycles < raw.cycles, "mask {mask}, {test}");
+        }
         }
     }
 }
@@ -504,6 +512,14 @@ fn pre_increment_requires_nonempty_scan_free_scratch_and_private_slots() {
         assert!(result.is_none(), "{source}\n{result:?}");
     };
     let abi = walk_options();
+    let branch = PRE_INCREMENT.replace("ret nc", "jp nc,__eb_label_done");
+    for exit in [
+        "__eb_label_done:\n    ld a,(counter)\n    ret",
+        "__eb_label_done:\n    ld hl,(cursor)\n    ld a,(hl)\n    ret",
+        "    ld a,7\n__eb_label_done:\n    ret",
+    ] {
+        reject(&(branch.clone() + exit), &abi, BTreeSet::new());
+    }
     for source in [
         PRE_INCREMENT.replace("cp 5", "cp 0"),
         PRE_INCREMENT.replace("xor a", "ld a,(INPUT)"),

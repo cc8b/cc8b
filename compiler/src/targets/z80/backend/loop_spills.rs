@@ -418,7 +418,8 @@ impl Scan<'_> {
     }
 
     /// A scan that advances before testing can carry the stride across
-    /// skipped records too. The rotated exit here goes directly to RET.
+    /// skipped records too. Rotate only into a return or the original
+    /// fallthrough block, with neither private spill live on that edge.
     fn pre_increment(&self, head: usize) -> Option<(std::ops::Range<usize>, Vec<Line>)> {
         let start = head.checked_sub(4)?;
         let [seed, save_index, base, initial_ptr] = self.lines.get(start..head)? else {
@@ -432,7 +433,6 @@ impl Scan<'_> {
         if self.references.get(header.as_str()) != Some(&1)
             || !matches!(operands(base, "ld")?, [r,n] if r == "hl" && KnownWord::parse(n).is_some())
             || initial_ptr != save_ptr
-            || operands(exit, "ret")? != ["nc"]
             || operands(load, "ld")? != ["a", "(hl)"]
         {
             return None;
@@ -459,10 +459,20 @@ impl Scan<'_> {
         {
             return None;
         }
-        // The sole exit at the header is a return. The private slots are
-        // dead there, and every active body still sees both original stores.
-        let index = self.spill(save_index, reload_index, "a", &[])?;
-        let pointer = self.spill(save_ptr, reload_ptr, "hl", &[])?;
+        let done = if operands(exit, "ret").is_some_and(|args| args == ["nc"]) {
+            None
+        } else {
+            let [cc, target] = jump(exit)? else {
+                return None;
+            };
+            let at = *self.labels.get(target.as_str())?;
+            if cc != "nc" || at != latch + 5 {
+                return None;
+            }
+            Some(at)
+        };
+        let index = self.spill(save_index, reload_index, "a", done.as_slice())?;
+        let pointer = self.spill(save_ptr, reload_ptr, "hl", done.as_slice())?;
         if pointer.contains(&index.start) {
             return None;
         }
@@ -471,7 +481,7 @@ impl Scan<'_> {
         let Line::Op(branch, _) = skip else {
             return None;
         };
-        let repeat = self.rotate(seed, compare, back, head + 10..latch, save_index, None)?;
+        let repeat = self.rotate(seed, compare, back, head + 10..latch, save_index, done)?;
         let step = self.step_label(header)?;
         let mut out = vec![
             repeat.seed,
@@ -496,7 +506,9 @@ impl Scan<'_> {
             count.clone(),
         ]);
         out.extend(repeat.tail);
-        out.push(Line::Op("ret".into(), vec![]));
+        if done.is_none() {
+            out.push(Line::Op("ret".into(), vec![]));
+        }
         Some((start..latch + 5, out))
     }
 }

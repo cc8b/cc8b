@@ -1128,7 +1128,9 @@ fn forward_into(
                     state.write_reg(&args[0]);
                 } else if args[0] == "af" {
                     state.write_reg("a");
-                } else {
+                } else if !matches!(args[0].as_str(), "ix" | "iy") {
+                    // Neither index register participates in the byte
+                    // equality partition. An indexed read is always emitted.
                     state.reset();
                 }
             }
@@ -1232,6 +1234,14 @@ impl Facts {
 /// complete fixed point is computed before rewriting any instruction. If the
 /// bounded analysis cannot converge, retain the established local pass.
 fn forward_cfg(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
+    forward_from_entries(lines, slots, |_| false)
+}
+
+fn forward_from_entries(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    external_entry: impl Fn(&str) -> bool,
+) -> Vec<Line> {
     if lines.is_empty() {
         return Vec::new();
     }
@@ -1249,6 +1259,10 @@ fn forward_cfg(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
         }
     }
     let starts: Vec<_> = leaders.into_iter().collect();
+    let entries: Vec<_> = starts
+        .iter()
+        .map(|&at| at == 0 || matches!(&lines[at], Line::Label(name) if external_entry(name)))
+        .collect();
     let ends: Vec<_> = starts
         .iter()
         .copied()
@@ -1276,7 +1290,7 @@ fn forward_cfg(lines: &[Line], slots: &Slots<'_>) -> Vec<Line> {
                 .iter()
                 .filter_map(|&previous| outgoing[previous].as_ref())
                 .collect();
-            if block == 0 {
+            if entries[block] {
                 sources.push(&initial);
             }
             let Some(input) = Facts::meet(&sources) else {

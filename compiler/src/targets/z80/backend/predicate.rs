@@ -313,6 +313,27 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     (4 * new.saturating_sub(old) <= trips * (17 + 10 + 4)).then_some(out)
 }
 
+/// A former call is no longer a barrier. Reuse the register analysis, but
+/// supply no private memory slots after frame overlay. Branch targets have
+/// explicit predecessors. Public symbols, outlined calls and address-taken
+/// labels also have callers with unknown register contents.
+fn forward_registers(lines: &[Line]) -> Option<Vec<Line>> {
+    let entries: BTreeSet<_> = lines
+        .iter()
+        .filter(
+            |line| !matches!(line, Line::Op(op, _) if matches!(op.as_str(), "jp" | "jr" | "djnz")),
+        )
+        .flat_map(label_operands)
+        .collect();
+    let values = BTreeMap::new();
+    let slots = Slots::new(&values, &BTreeSet::new(), &[]);
+    let forwarded = forward_from_entries(lines, &slots, |name| {
+        !name.starts_with("__eb_label_") || entries.contains(name)
+    });
+    let size = |body: &[Line]| body.iter().map(bytes).sum::<Option<usize>>();
+    (size(&forwarded)? < size(lines)? && relative_ranges_valid(&forwarded)).then_some(forwarded)
+}
+
 pub(in super::super) fn apply(code: &str, private: &BTreeSet<&str>) -> Option<String> {
     if private.is_empty() || code.contains("__eb_label_inlined_") {
         return None;
@@ -335,7 +356,11 @@ pub(in super::super) fn apply(code: &str, private: &BTreeSet<&str>) -> Option<St
             changed = true;
         }
     }
-    changed.then(|| lines.iter().map(|l| l.text() + "\n").collect())
+    if !changed {
+        return None;
+    }
+    let lines = forward_registers(&lines).unwrap_or(lines);
+    Some(lines.iter().map(|l| l.text() + "\n").collect())
 }
 
 #[cfg(test)]
@@ -406,6 +431,26 @@ __eb_fn_below:
         }
         let live = SOURCE.replace("xor a\n    ld d,a", "xor a\n    ld b,d");
         assert!(rewrite(&live).unwrap().contains("ld d,0"));
+    }
+
+    #[test]
+    fn post_inline_constants_require_all_entries_to_agree() {
+        let source = SOURCE
+            .replace("xor a\n    ld d,a", "xor a\n    ld b,d")
+            .replace(
+                "    call __eb_fn_below",
+                "    ld de,7\n__eb_label_entry:\n    call __eb_fn_below",
+            )
+            .replace("    ld d,0", "    push hl\n    pop ix\n    ld d,0");
+        assert!(!rewrite(&source).unwrap().contains("ld d,0"));
+        for entry in [
+            "call __eb_label_entry",
+            "dw __eb_label_entry",
+            "jp __eb_label_entry",
+        ] {
+            let program = format!("{source}\n__eb_fn_other:\n    {entry}\n    ret");
+            assert!(rewrite(&program).unwrap().contains("ld d,0"), "{entry}");
+        }
     }
 
     #[test]
