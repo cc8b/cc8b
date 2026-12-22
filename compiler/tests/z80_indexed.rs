@@ -938,9 +938,9 @@ fn dominant_index_offset_constants_respect_diamonds_calls_loops_and_unreachable_
 
 #[test]
 fn record_walks_preserve_every_element_across_early_exits_and_continues() {
-    let source = r#"
+    let template = r#"
         #include <stdint.h>
-        typedef struct {uint8_t tag, data[22];} Record;
+        typedef struct {uint8_t tag, data[ROW_BYTES - 1];} Record;
         Record rows[11];
         static uint8_t scan(uint8_t stop) {
             uint8_t i, total=0u;
@@ -948,44 +948,54 @@ fn record_walks_preserve_every_element_across_early_exits_and_continues() {
                 Record *p = &rows[i];
                 if (!p->tag) continue;
                 if (p->tag==stop) break;
-                p->data[15] ^= i;
-                total += p->data[15];
+                p->data[ROW_BYTES - 8] ^= i;
+                total += p->data[ROW_BYTES - 8];
             }
             return total;
         }
         uint8_t run(uint8_t stop) {return scan(stop);}
     "#;
-    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
-    let mut native = Native::program(&program, options(true));
-    let mut plain = Native::program(&program, options(false));
-    assert!(native.code <= plain.code);
-    let asm = fs::read_to_string(native.dir.join("program.asm")).unwrap();
-    assert!(asm.contains("__eb_obj_rows-23"), "{asm}");
-    for stop in 0..=255u8 {
-        let mut expected = [0u8; 11 * 23];
-        for (i, row) in expected.chunks_exact_mut(23).enumerate() {
-            row[0] = if i % 3 == 1 { 0 } else { i as u8 + 1 };
-            row[16] = stop.wrapping_mul(11).wrapping_add(i as u8);
-        }
-        for image in [&mut native, &mut plain] {
-            image
-                .region("rows", expected.len())
-                .copy_from_slice(&expected);
-        }
-        let mut total = 0u8;
-        for (i, row) in expected.chunks_exact_mut(23).enumerate() {
-            if row[0] == 0 {
-                continue;
+    for stride in [23, 16] {
+        let source = format!("#define ROW_BYTES {stride}\n{template}");
+        let program = c99::compile(&source, &[], &["run".into()], true).unwrap();
+        let mut native = Native::program(&program, options(true));
+        let mut plain = Native::program(&program, options(false));
+        assert!(native.code <= plain.code);
+        let asm = fs::read_to_string(native.dir.join("program.asm")).unwrap();
+        assert!(asm.contains(&format!("__eb_obj_rows-{stride}")), "{asm}");
+        let mut cycles = 0u64;
+        for stop in 0..=255u8 {
+            let mut expected = vec![0u8; 11 * stride];
+            for (i, row) in expected.chunks_exact_mut(stride).enumerate() {
+                row[0] = if i % 3 == 1 { 0 } else { i as u8 + 1 };
+                row[stride - 7] = stop.wrapping_mul(11).wrapping_add(i as u8);
             }
-            if row[0] == stop {
-                break;
+            for image in [&mut native, &mut plain] {
+                image
+                    .region("rows", expected.len())
+                    .copy_from_slice(&expected);
             }
-            row[16] ^= i as u8;
-            total = total.wrapping_add(row[16]);
+            let mut total = 0u8;
+            for (i, row) in expected.chunks_exact_mut(stride).enumerate() {
+                if row[0] == 0 {
+                    continue;
+                }
+                if row[0] == stop {
+                    break;
+                }
+                row[stride - 7] ^= i as u8;
+                total = total.wrapping_add(row[stride - 7]);
+            }
+            for image in [&mut native, &mut plain] {
+                assert_eq!(image.call("run", &[stop.into()]), u32::from(total));
+                assert_eq!(image.data("rows", expected.len()), expected, "stop {stop}");
+            }
+            cycles += native.cpu.cycles;
         }
-        for image in [&mut native, &mut plain] {
-            assert_eq!(image.call("run", &[stop.into()]), u32::from(total));
-            assert_eq!(image.data("rows", expected.len()), expected, "stop {stop}");
-        }
+        assert!(native.code <= 59 && cycles < 500_000);
+        println!(
+            "Z80 record walk, stride {stride}, {} bytes, {cycles} clocks",
+            native.code
+        );
     }
 }

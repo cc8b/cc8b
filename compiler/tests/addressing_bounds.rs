@@ -610,34 +610,39 @@ mod record_scan;
 
 #[test]
 fn counted_record_scan_preserves_skips_reads_and_exit_index() {
-    let p = c99::compile(record_scan::SOURCE, &[], &["scan".into()], true).unwrap();
-    let assembly =
-        c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
-            .unwrap();
-    let mut image = Native::link(&p, assembly, "");
-    let base = image.symbols["rows"];
-    let start = usize::from(base);
-    image.cpu.trace_user_memory(true);
-    let clocks = record_scan::exercise(|rows, stop, seed, expected, reads| {
-        image.cpu.memory[start..start + rows.len()].copy_from_slice(rows);
-        let value = image.call("scan", "scan", &[stop.into(), seed.into()]);
-        assert_eq!(value, u32::from(expected));
-        let accesses = image.cpu.memory_accesses();
-        assert_eq!(accesses.len(), reads.len());
-        for (&access, &offset) in accesses.iter().zip(reads) {
-            assert_eq!(
-                access,
-                MemoryAccess::Read {
-                    address: base + offset as u16,
-                    value: rows[offset]
-                }
-            );
-        }
-        image.cpu.last_cycles()
-    });
-    // Independent multiplies took 118 bytes and 3,792 clocks per complete scan.
-    assert!(image.code <= 96 && clocks <= 1_100 * 65_536);
-    println!("NMOS record scan: {} bytes, {clocks} clocks", image.code);
+    for (stride, source) in record_scan::cases() {
+        let p = c99::compile(&source, &[], &["scan".into()], true).unwrap();
+        let assembly =
+            c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+                .unwrap();
+        let mut image = Native::link(&p, assembly, "");
+        let base = image.symbols["rows"];
+        let start = usize::from(base);
+        image.cpu.trace_user_memory(true);
+        let clocks = record_scan::exercise(stride, |rows, stop, seed, expected, reads| {
+            image.cpu.memory[start..start + rows.len()].copy_from_slice(rows);
+            let value = image.call("scan", "scan", &[stop.into(), seed.into()]);
+            assert_eq!(value, u32::from(expected));
+            let accesses = image.cpu.memory_accesses();
+            assert_eq!(accesses.len(), reads.len());
+            for (&access, &offset) in accesses.iter().zip(reads) {
+                assert_eq!(
+                    access,
+                    MemoryAccess::Read {
+                        address: base + offset as u16,
+                        value: rows[offset]
+                    }
+                );
+            }
+            image.cpu.last_cycles()
+        });
+        // Independent multiplies took 118 bytes and 3,792 clocks per complete scan.
+        assert!(image.code <= 96 && clocks <= 1_100 * 65_536);
+        println!(
+            "NMOS record scan, stride {stride}, {} bytes, {clocks} clocks",
+            image.code
+        );
+    }
 }
 
 #[path = "support/record_fields.rs"]

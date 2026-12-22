@@ -23,6 +23,7 @@ pub(super) enum Action {
         slot: String,
         stride: u8,
         result: ValueId,
+        store: usize,
     },
 }
 
@@ -41,11 +42,12 @@ pub(super) fn plans(program: &Program, f: &Function, frame: &Frame) -> Actions {
             },
         );
         actions.insert(
-            walk.multiply,
+            walk.address.start,
             Action::Advance {
                 slot,
                 stride: walk.stride,
                 result: walk.result,
+                store: walk.address.end,
             },
         );
     }
@@ -127,6 +129,52 @@ mod tests {
             "if (limit) *(volatile uint8_t *)&i=0u;",
         ] {
             assert_eq!(count_walks(body), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_walk_must_not_wrap_or_discard_a_shared_intermediate() {
+        let source = concat!(
+            "#define ROW_BYTES 16\n",
+            include_str!("../../../../tests/fixtures/record_scan.c")
+        );
+        let program = crate::c99::compile(source, &[], &["scan".into()], true).unwrap();
+        let walks = |p: &Program| {
+            let frame = &layout::frames(p).unwrap()[0];
+            crate::c99::stride::walks(p, &p.functions[0], frame)
+        };
+        let found = walks(&program);
+        let [plan] = found.as_slice() else {
+            panic!("expected one record walk")
+        };
+        let code = &program.functions[0].instructions;
+        let [Inst::Binary {
+            op: Binary::Mul,
+            dst: product,
+            ..
+        }, Inst::Cast { dst: extended, .. }, Inst::Binary {
+            op: Binary::Add, ..
+        }] = code[plan.address.clone()]
+        else {
+            panic!("expected a narrowed product and a zero extension");
+        };
+        // Model an explicitly byte-truncated subscript. The 17th element
+        // starts at byte zero again, not at the next page.
+        let mut wrapping = program.clone();
+        let Inst::Const { value, .. } = &mut wrapping.functions[0].instructions[plan.head + 3]
+        else {
+            unreachable!()
+        };
+        *value = 17;
+        assert!(walks(&wrapping).is_empty());
+        for src in [product, extended] {
+            let mut shared = program.clone();
+            let f = &mut shared.functions[0];
+            let dst = f.values.len();
+            f.values.push(f.values[src]);
+            f.instructions
+                .insert(plan.address.end + 1, Inst::Copy { dst, src });
+            assert!(walks(&shared).is_empty());
         }
     }
 

@@ -3250,12 +3250,13 @@ impl Emitter<'_> {
                     slot,
                     stride,
                     result,
+                    store,
                 }) => {
                     self.line("ld", format!("hl,({slot})"));
                     self.line("ld", format!("de,{stride}"));
                     self.line("add", "hl,de");
                     self.line("ld", format!("({}),hl", self.slot(*result, 0)));
-                    skip = Some(at + 1);
+                    skip_until = *store;
                     continue;
                 }
                 None => {}

@@ -9,14 +9,15 @@
 
 use super::{ir::*, layout::Layout, verify};
 use std::collections::BTreeSet;
+use std::ops::Range;
 
-/// The multiply and the following address addition can be replaced by
-/// advancing the pointer. The store immediately after them publishes it.
+/// Replace the address calculation by advancing the pointer. The store at
+/// `address.end` publishes it, including when narrowing inserted a cast.
 pub(crate) struct Walk {
     pub head: usize,
     pub body: Label,
     pub count: u8,
-    pub multiply: usize,
+    pub address: Range<usize>,
     pub slot: LocalId,
     pub object: usize,
     pub initial: i16,
@@ -29,6 +30,7 @@ struct Loop<'a> {
     program: &'a Program,
     frame: &'a dyn Layout,
     private: &'a BTreeSet<LocalId>,
+    single_use: &'a [bool],
     edges: &'a [Vec<usize>],
     head: usize,
     latch: usize,
@@ -87,7 +89,7 @@ impl Loop<'_> {
                 dst,
                 lhs,
                 rhs,
-            } if actual == op && op != Binary::Mul => (dst, lhs, rhs),
+            } if actual == op => (dst, lhs, rhs),
             Inst::WideningMul { dst, lhs, rhs } if op == Binary::Mul => (dst, lhs, rhs),
             _ => return None,
         };
@@ -99,6 +101,37 @@ impl Loop<'_> {
             return None;
         }
         Some((self.local(address, 1)?, self.constant(literal)?, result))
+    }
+
+    /// Narrowing may have turned the widening multiply into a byte product
+    /// followed by zero extension. Advancing a word cursor is equivalent
+    /// only if the product cannot wrap on any executed iteration.
+    fn product(&self, at: usize, count: u8) -> Option<(LocalId, u8, ValueId, usize)> {
+        let (index, stride, product) = self.byte_op(at, Binary::Mul)?;
+        if !self.single_use[product] {
+            return None;
+        }
+        let code = &self.f.instructions;
+        if matches!(code[at + 2], Inst::WideningMul { .. }) {
+            return Some((index, stride, product, at + 3));
+        }
+        let Inst::Cast {
+            dst,
+            src,
+            boolean: false,
+        } = code[at + 3]
+        else {
+            return None;
+        };
+        if src != product
+            || self.f.values[product] != ValueType::BYTE
+            || self.f.values[dst] != ValueType::WORD
+            || !self.single_use[dst]
+            || (count - 1).checked_mul(stride).is_none()
+        {
+            return None;
+        }
+        Some((index, stride, dst, at + 4))
     }
 
     fn counter(&self) -> Option<(LocalId, Label, u8)> {
@@ -165,13 +198,14 @@ impl Loop<'_> {
                         }
                 )
             })?;
-        let (index, stride, product) = self.byte_op(read, Binary::Mul)?;
+        let (index, stride, product, add) = self.product(read, count)?;
+        let store = add + 1;
         let Inst::Binary {
             dst: result,
             op: Binary::Add,
             lhs: base,
             rhs: addend,
-        } = code[read + 3]
+        } = code[add]
         else {
             return None;
         };
@@ -179,7 +213,7 @@ impl Loop<'_> {
             address: pointer,
             src,
             volatile: false,
-        } = code[read + 4]
+        } = code[store]
         else {
             return None;
         };
@@ -191,19 +225,10 @@ impl Loop<'_> {
             .iter()
             .position(|object| self.frame.global_name(self.program, &object.name) == global)?;
         if stride < 2
-            || stride.is_power_of_two()
             || index != counter
             || addend != product
             || result != src
             || self.f.values[result] != ValueType::WORD
-            || self
-                .f
-                .instructions
-                .iter()
-                .flat_map(verify::uses)
-                .filter(|&v| v == product)
-                .count()
-                != 1
             || !self.closed()
         {
             return None;
@@ -218,7 +243,7 @@ impl Loop<'_> {
             if let Inst::Store { address, .. } = inst {
                 if let Some((name, _)) = self.frame.address(*address) {
                     if (name == index_name && at != latch - 1)
-                        || (name == pointer_name && at != read + 4)
+                        || (name == pointer_name && at != store)
                     {
                         return None;
                     }
@@ -229,7 +254,7 @@ impl Loop<'_> {
             head,
             body,
             count,
-            multiply: read + 2,
+            address: read + 2..store,
             slot,
             object,
             initial: i16::try_from(offset).ok()?.checked_sub(i16::from(stride))?,
@@ -239,21 +264,29 @@ impl Loop<'_> {
     }
 }
 
+pub(crate) fn is_product(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::WideningMul { .. }
+            | Inst::Binary {
+                op: Binary::Mul,
+                ..
+            }
+    )
+}
+
 /// The caller must still prove that indirect writes and calls cannot
 /// change either local. Do not use these plans on an unproved frame.
 pub(crate) fn walks(program: &Program, f: &Function, frame: &dyn Layout) -> Vec<Walk> {
     let mut result = Vec::new();
-    if !f
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Inst::WideningMul { .. }))
-    {
+    if !f.instructions.iter().any(is_product) {
         return result;
     }
     let Ok(edges) = verify::successors(f) else {
         return result;
     };
     let private = frame.private_locals(f);
+    let single_use = verify::single_use_values(f);
     for (latch, inst) in f.instructions.iter().enumerate() {
         if matches!(inst, Inst::Jump(_)) {
             let walk = Loop {
@@ -261,6 +294,7 @@ pub(crate) fn walks(program: &Program, f: &Function, frame: &dyn Layout) -> Vec<
                 frame,
                 program,
                 private: &private,
+                single_use: &single_use,
                 edges: &edges,
                 head: edges[latch][0],
                 latch,

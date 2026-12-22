@@ -90,7 +90,7 @@ fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk) {
     // only the sum, so an in-place increment is legal even when the first
     // field read uses the result immediately.
     f.instructions.splice(
-        walk.multiply..walk.multiply + 3,
+        walk.address.start..=walk.address.end,
         [
             Inst::Load {
                 dst: current,
@@ -163,7 +163,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
         let products = f
             .instructions
             .iter()
-            .filter(|i| matches!(i, Inst::WideningMul { .. }))
+            .filter(|i| stride::is_product(i))
             .count();
         if products == 0 || !copy::direct_locals(f) {
             continue;

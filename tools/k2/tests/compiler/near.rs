@@ -179,28 +179,30 @@ mod record_scan;
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn counted_record_scan_preserves_skips_reads_and_exit_index() {
-    let mut image = Image::compile_source("-O1", &["scan"], record_scan::SOURCE);
-    let scan = image.routine("scan", 1, 2);
-    let start = image.symbols["rows"];
-    image.trace = start..start + record_scan::BYTES;
-    let clocks = record_scan::exercise(|rows, stop, seed, expected, reads| {
-        image.memory[image.trace.clone()].copy_from_slice(rows);
-        assert_eq!(
-            scan.run(&mut image, stop.into(), seed.into()),
-            u32::from(expected)
+    for (stride, source) in record_scan::cases() {
+        let mut image = Image::compile_source("-O1", &["scan"], &source);
+        let scan = image.routine("scan", 1, 2);
+        let start = image.symbols["rows"];
+        image.trace = start..start + stride * 16;
+        let clocks = record_scan::exercise(stride, |rows, stop, seed, expected, reads| {
+            image.memory[image.trace.clone()].copy_from_slice(rows);
+            assert_eq!(
+                scan.run(&mut image, stop.into(), seed.into()),
+                u32::from(expected)
+            );
+            assert_eq!(image.accesses.len(), reads.len());
+            for (&access, &offset) in image.accesses.iter().zip(reads) {
+                assert_eq!(access, ('R', (start + offset) as u32, rows[offset]));
+            }
+            image.cost.1
+        });
+        // Independent multiplies took 109 bytes and 3,742 clocks per complete scan.
+        assert!(image.code.len() <= 102 && clocks <= 1_250 * 65_536);
+        println!(
+            "W65C816 record scan, stride {stride}, {} bytes, {clocks} clocks",
+            image.code.len()
         );
-        assert_eq!(image.accesses.len(), reads.len());
-        for (&access, &offset) in image.accesses.iter().zip(reads) {
-            assert_eq!(access, ('R', (start + offset) as u32, rows[offset]));
-        }
-        image.cost.1
-    });
-    // Independent multiplies took 109 bytes and 3,742 clocks per complete scan.
-    assert!(image.code.len() <= 102 && clocks <= 1_250 * 65_536);
-    println!(
-        "W65C816 record scan: {} bytes, {clocks} clocks",
-        image.code.len()
-    );
+    }
 }
 
 #[path = "../../../../compiler/tests/support/record_fields.rs"]
