@@ -192,6 +192,26 @@ impl Scan<'_> {
         })
     }
 
+    /// Restoring an index on an exit costs one ADD per hit, even when
+    /// argument allocation schedules other copies after the index load.
+    /// Stop at the first possible transfer. A local jump can rejoin the
+    /// walk, and a conditional return can still take the backedge.
+    fn exits_after_copies(&self, remaining: std::ops::Range<usize>) -> bool {
+        for at in remaining {
+            match &self.lines[at] {
+                Line::Op(op, args) if op == "ld" && args.len() == 2 => continue,
+                Line::Op(op, args) if op == "ret" => return args.is_empty(),
+                Line::Op(op, args) if op == "jp" => {
+                    return args.len() == 1
+                        && self.options.calls.contains_key(&args[0])
+                        && self.edges[at].is_empty();
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Store i - end in a private byte. Fold the inverse adjustment
     /// into each constant offset, or recover i just before returning it.
     /// Reject writes, overlapping word reads and flag-sensitive users.
@@ -226,15 +246,7 @@ impl Scan<'_> {
                     }
                     u8::try_from(number(&args[1])?).ok()?
                 }
-                Line::Op(op, args)
-                    if self.live[at].flags == 0
-                        && ((op == "ret" && args.is_empty())
-                            || (op == "jp"
-                                && args.len() == 1
-                                && self.edges[at + 1].is_empty())) =>
-                {
-                    0
-                }
+                _ if self.live[at].flags == 0 && self.exits_after_copies(it.clone()) => 0,
                 _ => return None,
             };
             result.push(Line::Op(

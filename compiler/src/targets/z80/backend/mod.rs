@@ -473,6 +473,26 @@ impl Lowering {
     }
 }
 
+/// Keep the stack charge and helper dependencies of each trial with the
+/// code that incurred them. Losing trials must not affect the caller.
+struct FunctionBody {
+    code: String,
+    tables: String,
+    helpers: BTreeSet<(char, u16, bool)>,
+    spill_bytes: usize,
+}
+
+impl FunctionBody {
+    fn bytes(&self) -> Option<usize> {
+        machine::encoded_bytes(&self.code)?.checked_add(machine::encoded_bytes(&self.tables)?)
+    }
+
+    fn smaller_than(&self, other: &Self) -> bool {
+        self.helpers.is_subset(&other.helpers)
+            && matches!((self.bytes(), other.bytes()), (Some(new), Some(old)) if new < old)
+    }
+}
+
 // Whole-image trials often change just a few functions. Cache the expensive
 // machine pass by all its inputs, including physical slot aliases, pinned
 // values and callee clobbers. The cache belongs to one compilation only.
@@ -1356,6 +1376,10 @@ fn emit_placed(
             .filter(|_| page_offsets)
             .and_then(|facts| facts.operand_maxima.get(&f.name))
             .map_or_else(Vec::new, |bounds| page_bounds(f, bounds, &walks));
+        // Every alternative has the same child bound. A rejected body's
+        // saves must neither consume budget nor inflate the reported stack.
+        let child = graph[id].iter().map(|&c| spill_depth[c]).max().unwrap_or(0);
+        let budget = 256 - stack - child;
         let mut emit_body = |switch_tables,
                              strides: &BTreeMap<usize, stride::Action>,
                              inputs: &arguments::Plans|
@@ -1407,14 +1431,36 @@ fn emit_placed(
                 pinned: pinned.clone(),
                 options: machine_options.clone(),
             };
-            let body = cache
+            let mut body = cache
                 .cleanup
                 .entry(key)
                 .or_insert_with_key(|k| {
                     machine::clean_with_options(&k.source, &k.slots, &k.pinned, &k.options)
                 })
                 .clone();
-            Ok((body, tables, helpers))
+            // A cursor saved only across a call can beat a multiply after
+            // allocation even when the raw frame accesses look larger.
+            let spill_bytes = machine::stack_spills::allocate(
+                &mut body,
+                &private_values,
+                &pinned,
+                budget,
+                &machine_options,
+                (options.call_preservation && options.cfg_registers).then_some(&captures_hl),
+            );
+            if options.instruction_combine && options.cfg_registers {
+                if let Some(cleaned) =
+                    machine::finish_transfers(&body, &private_values, &pinned, &machine_options)
+                {
+                    body = cleaned;
+                }
+            }
+            Ok(FunctionBody {
+                code: body,
+                tables,
+                helpers,
+                spill_bytes,
+            })
         };
         let mut emit_function = |switch_tables| -> Result<_, String> {
             let plain = arguments::Plans::default();
@@ -1429,79 +1475,46 @@ fn emit_placed(
                     if walk { &walks } else { &no_walks },
                     if args { &arguments } else { &plain },
                 )?;
-                if trial.1 == best.1
-                    && trial.2.is_subset(&best.2)
-                    && matches!((machine::encoded_bytes(&trial.0), machine::encoded_bytes(&best.0)),
-                        (Some(new), Some(old)) if new < old)
-                {
+                if trial.tables == best.tables && trial.smaller_than(&best) {
                     best = trial;
                 }
             }
             Ok(best)
         };
-        let candidate = emit_function(options.switch_tables)?;
-        let mut selected = if candidate.1.is_empty() {
-            candidate
-        } else {
+        let mut selected = emit_function(options.switch_tables)?;
+        if !selected.tables.is_empty() {
             let baseline = emit_function(false)?;
-            let candidate_bytes = machine::encoded_bytes(&candidate.0).and_then(|body| {
-                machine::encoded_bytes(&candidate.1).and_then(|tables| body.checked_add(tables))
-            });
-            if matches!((candidate_bytes, machine::encoded_bytes(&baseline.0)),
-                (Some(new), Some(old)) if new < old)
-            {
-                candidate
-            } else {
-                baseline
-            }
-        };
-        // Charge every simultaneous spill along a call path, even for tail
-        // calls. A deep program can always keep its original static slots.
-        let child = graph[id].iter().map(|&c| spill_depth[c]).max().unwrap_or(0);
-        let budget = 256 - stack - child;
-        spill_depth[id] = child
-            + machine::stack_spills::allocate(
-                &mut selected.0,
-                &private_values,
-                &pinned,
-                budget,
+            if !selected.smaller_than(&baseline) {
+                selected = baseline;
+            } else if let Some((body, table)) = machine::relative_table::compress(
+                &selected.code,
+                &selected.tables,
                 &machine_options,
-                (options.call_preservation && options.cfg_registers).then_some(&captures_hl),
-            );
-        if options.instruction_combine && options.cfg_registers {
-            if let Some(body) =
-                machine::finish_transfers(&selected.0, &private_values, &pinned, &machine_options)
-            {
-                selected.0 = body;
+            ) {
+                selected.code = body;
+                selected.tables = table;
             }
         }
-        if !selected.1.is_empty() {
-            if let Some((body, table)) =
-                machine::relative_table::compress(&selected.0, &selected.1, &machine_options)
-            {
-                selected.0 = body;
-                selected.1 = table;
-            }
-        }
+        spill_depth[id] = child + selected.spill_bytes;
         if options.call_preservation && options.cfg_registers {
             let arguments = abis[id].argument_registers();
             if options.indexed_addressing && options.address_retention && !program.roots.is_empty()
             {
                 entry_copies.observe(
-                    &selected.0,
+                    &selected.code,
                     &private_values,
                     &pinned,
                     &machine_options,
                     &captures_hl,
                 );
                 if private_function && arguments.contains("h") && arguments.contains("l") {
-                    entry_copies.register(format!("__eb_fn_{}", f.name), &selected.0);
+                    entry_copies.register(format!("__eb_fn_{}", f.name), &selected.code);
                 }
             }
             if arguments.contains("h")
                 && arguments.contains("l")
                 && machine::hot_words::returns_argument(
-                    &selected.0,
+                    &selected.code,
                     &private_values,
                     &pinned,
                     &machine_options,
@@ -1510,15 +1523,15 @@ fn emit_placed(
             {
                 captures_hl.insert(format!("__eb_fn_{}", f.name));
             }
-            let writes = machine::clobbered_registers(&selected.0, &machine_options);
+            let writes = machine::clobbered_registers(&selected.code, &machine_options);
             preserved[id] = machine::PHYSICAL
                 .into_iter()
                 .filter(|&r| !writes.contains(r))
                 .map(str::to_owned)
                 .collect();
         }
-        bodies[id] = (selected.0, selected.1);
-        needed.extend(selected.2);
+        bodies[id] = (selected.code, selected.tables);
+        needed.extend(selected.helpers);
     }
     if let Some(extra) = spill_depth.into_iter().max().filter(|&n| n != 0) {
         out = out.replacen(
@@ -3779,6 +3792,51 @@ fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_walk_pricing_includes_only_the_selected_call_saves() {
+        // Inspect instruction selection before the independent IR loop
+        // rewrite. Both address products fit in a byte. Only the six-shift
+        // case is larger than a cursor saved around the predicate call.
+        for (stride, count, extra) in [(16, 8, 0), (64, 4, 2)] {
+            let source = format!(
+                r#"
+                #include <stdint.h>
+                typedef struct {{ uint8_t tag, x, y, weight, data[{stride}-4]; }} Row;
+                Row rows[{count}];
+                uint8_t limit;
+                static uint8_t matches(const Row *p) {{
+                    uint8_t d = p->y - p->x;
+                    return d < limit && (p->weight ^ p->y) == limit;
+                }}
+                static uint8_t lookup(void) {{
+                    uint8_t i;
+                    for (i = 0; i < {count}; ++i) {{
+                        Row *p = &rows[i];
+                        if (!(p->tag & 1)) continue;
+                        if (matches(p)) return i;
+                    }}
+                    return 255;
+                }}
+                uint8_t run(void) {{ return lookup(); }}
+                "#
+            );
+            let program = crate::c99::compile(&source, &[], &["run".into()], true).unwrap();
+            let options = EmitOptions {
+                call_preservation: false,
+                ..Default::default()
+            };
+            let image = emit_native(&program, options, &mut TrialCache::default()).unwrap();
+            let body = &image.function_bodies().unwrap()["lookup"];
+            let save = "push hl\n    call __eb_fn_matches\n    pop hl";
+            assert_eq!(body.contains(save), extra != 0, "{body}");
+            let stack = layout::stack_required(&program).unwrap() + extra;
+            assert!(image
+                .assembly
+                .lines()
+                .any(|line| line == format!("__cc8b_stack_required equ {stack}")));
+        }
+    }
 
     #[test]
     fn exact_z80_timing_needs_the_instruction_form_and_a_single_path() {

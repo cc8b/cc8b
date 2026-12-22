@@ -535,6 +535,61 @@ fn loop_cursor_is_saved_only_on_paths_that_call_the_clobbering_helper() {
 }
 
 #[test]
+fn early_exit_can_restore_a_private_word_before_deciding_to_reload_it() {
+    let source = "ld hl,INPUT
+    ld (word),hl
+    call helper
+    or a
+    ret nz
+    ld hl,(word)
+    ld (OUTPUT),hl
+    ret";
+    let helper = "helper:\nld a,(hl)\nand 1\nld hl,0x1234\nret\n";
+    let slots = BTreeMap::from([("word".into(), (0x1010, 2))]);
+    let mut opts = options(helper, true);
+    let allocate = |code: &str, budget, options: &machine::MachineOptions| {
+        machine::stack_spills::apply(code, &slots, &BTreeSet::new(), budget, options)
+    };
+    let (code, extra) = allocate(source, 2, &opts).unwrap();
+    assert_eq!(extra, 2);
+    assert!(!code.contains("(word)"), "{code}");
+    let fixture = Assembly::new();
+    let (mut raw, before) = fixture.build("early-raw", source, helper);
+    let (mut selected, after) = fixture.build("early-held", &code, helper);
+    assert_eq!(before - after, 4);
+    for n in 0..=u8::MAX {
+        let input = u16::from_le_bytes([n, !n]);
+        run(&mut raw, input);
+        run(&mut selected, input);
+        equal(&raw, &selected);
+        assert_eq!(
+            (raw.sp, raw.f, raw.a),
+            (selected.sp, selected.f, selected.a)
+        );
+        // The early exit now pays 21 T for the save instead of 16 T
+        // for the store. The continuing path also avoids a 16 T reload.
+        assert_eq!(
+            selected.cycles + if n & 1 == 0 { 16 } else { 0 },
+            raw.cycles + 5
+        );
+    }
+    assert!(allocate(source, 1, &opts).is_none());
+    for used in [
+        source.replace(
+            "ret nz",
+            "jr z,__eb_label_more\nld (PORT),hl\nret\n__eb_label_more:",
+        ),
+        source.replace("call helper", "call unknown"),
+        source.replace("call helper", "call helper\ncall helper"),
+        source.replace("or a", "__eb_label_split:\nld a,h\nor a"),
+    ] {
+        assert!(allocate(&used, 2, &opts).is_none(), "{used}");
+    }
+    opts.return_registers = registers(&["h", "l"]);
+    assert!(allocate(source, 2, &opts).is_none());
+}
+
+#[test]
 fn successive_walks_can_both_keep_their_cursor_across_a_call() {
     let helper = "helper:\nld hl,0x1234\nadd a,l\nld l,a\nret\n";
     let options = options(helper, true);

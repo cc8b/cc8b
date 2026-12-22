@@ -203,9 +203,9 @@ fn save_interval(
     interval
 }
 
-/// If every path to a loop reload already carries the word in its
-/// destination pair, only a clobbering path needs a stack save. One
-/// PUSH/POP costs 21 T versus at least 32 for a store and a reload.
+/// Protect a resident pair just across its clobber. Restoring before a
+/// branch balances the stack even when a successor skips the reload.
+/// One PUSH/POP costs 21 T versus at least 32 for a store and a reload.
 fn carry_pair(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Option<Vec<Line>> {
     if !slots.retain_private
         || !options.spill_webs
@@ -217,7 +217,7 @@ fn carry_pair(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Op
     }
     let edges = successors(lines);
     let mut facts = None;
-    for (pair, web) in word_promote::carried_pairs(lines, slots, &edges)? {
+    for (pair, web) in word_promote::same_pair_webs(lines, slots, &edges)? {
         let (after, effects) =
             facts.get_or_insert_with(|| instruction_liveness(lines, slots, options));
         let Some(save) = save_interval(lines, pair, &web, after, effects, options) else {

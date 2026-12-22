@@ -177,9 +177,10 @@ fn web_candidates(
     Some((word_accesses, groups))
 }
 
-/// Select loop-carried words already stored and reloaded through one
-/// pair. Every use must be reached by a definition in the same web.
-pub(super) fn carried_pairs(
+/// Select private words already stored and reloaded through one pair.
+/// Every use must be reached by a definition in the same web. A reload on
+/// only one side of a branch need not stay live across the loop backedge.
+pub(super) fn same_pair_webs(
     lines: &[Line],
     slots: &Slots<'_>,
     edges: &[Vec<usize>],
@@ -196,10 +197,7 @@ pub(super) fn carried_pairs(
                 {
                     return None;
                 }
-                let backedge = edges.iter().enumerate().any(|(from, next)| {
-                    web.live[from] && next.iter().any(|&to| to <= from && web.live[to])
-                });
-                backedge.then_some((reg, web))
+                Some((reg, web))
             })
             .collect(),
     )

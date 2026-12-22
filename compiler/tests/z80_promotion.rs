@@ -847,30 +847,36 @@ fn private_scan_counter_requires_a_closed_body_and_dead_flags() {
 fn biased_scan_recovers_a_tail_argument_before_passing_it_to_a_known_callee() {
     let fixture = Fixture::new();
     let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
-    let source = WALK
-        .replace("ld (OUTPUT+1),a", "jp accept")
-        .replace("ld (OUTPUT+4),a", "xor a");
     let mut abi = walk_options();
     abi.calls.insert(
         "accept".into(),
         machine::CallAbi {
-            argument_registers: BTreeSet::from(["a".into()]),
+            argument_registers: BTreeSet::from(["a".into(), "h".into(), "l".into()]),
         },
     );
-    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
-    assert!(code.contains("add a,5"), "{code}");
-    let helper = format!("{HELPER}accept:\nld (OUTPUT+1),a\nret\n");
-    let (mut raw, _) = fixture.assemble("accept", &(source + &helper), &storage);
-    let (mut opt, _) = fixture.assemble("accept-biased", &(code + &helper), &storage);
-    for hit in 0..=5 {
-        let mut input = [0u8; 15];
-        for (i, record) in input.chunks_exact_mut(3).enumerate() {
-            record[0] = 1;
-            record[1] = u8::from(i == hit);
+    for (id, tail) in ["jp accept", "ld l,7\nld h,3\njp accept"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = WALK
+            .replace("ld (OUTPUT+1),a", tail)
+            .replace("ld (OUTPUT+4),a", "xor a");
+        let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
+        assert!(code.contains("add a,5"), "{code}");
+        let helper = format!("{HELPER}accept:\nld (OUTPUT+1),a\nld (OUTPUT+2),hl\nret\n");
+        let (mut raw, _) = fixture.assemble(&format!("accept-{id}"), &(source + &helper), &storage);
+        let (mut opt, _) =
+            fixture.assemble(&format!("accept-biased-{id}"), &(code + &helper), &storage);
+        for hit in 0..=5 {
+            let mut input = [0u8; 15];
+            for (i, record) in input.chunks_exact_mut(3).enumerate() {
+                record[0] = 1;
+                record[1] = u8::from(i == hit);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
         }
-        run(&mut raw, &input);
-        run(&mut opt, &input);
-        equal(&raw, &opt);
     }
 }
 
