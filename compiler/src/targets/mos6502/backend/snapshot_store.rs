@@ -81,9 +81,7 @@ impl Emitter<'_> {
             if self.native_unbounded(source, width as u16) {
                 return false;
             }
-            let (base, offset) = self.indexed_address(source, width as u16);
-            let pointer = self.indirect_pointer(base, "__eb_src", Some(dst));
-            self.line("ldy", format!("#{offset}"));
+            let pointer = self.prepare_indirect(source, width as u16, "__eb_src", Some(dst));
             (vec![format!("({pointer}),y"); width], true)
         };
         for (byte, operand) in operands.iter().enumerate() {

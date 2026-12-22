@@ -331,6 +331,38 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
     }
 }
 
+fn check_indirect_call(
+    image: &mut Image,
+    entry: &str,
+    object: &str,
+    argument: u8,
+    data: &[u8],
+    expected: &[(char, u16, u8)],
+    result: u8,
+) -> u64 {
+    let base = image.symbols[object];
+    image.trace = base..base + data.len();
+    image.memory[image.trace.clone()].copy_from_slice(data);
+    image.memory[image.symbols[&format!("{entry}__arg0")]] = argument;
+    image.execute(image.symbols[entry] as u16, argument, |cpu, bus| {
+        cpu.step(bus)
+    });
+    assert_eq!(
+        image.memory[image.symbols[&format!("{entry}__result")]],
+        result
+    );
+    let accesses = image
+        .accesses
+        .iter()
+        .map(|&(kind, addr, value)| (kind, addr as u16 - base as u16, value));
+    assert_eq!(
+        accesses.collect::<Vec<_>>(),
+        expected,
+        "{entry}({argument})"
+    );
+    image.cost.1
+}
+
 #[path = "../../../../compiler/tests/support/parameter_copy.rs"]
 mod parameter_copy;
 
@@ -338,25 +370,45 @@ mod parameter_copy;
 #[ignore = "requires cc8b with the 65816 target"]
 fn forward_copy_preserves_overlap_and_returns_the_final_index() {
     let mut image = Image::compile_source("-O1", &["move_bytes"], parameter_copy::SOURCE);
-    let base = image.symbols["stream"];
-    image.trace = base..base + 512;
     let clocks = parameter_copy::exercise(|start, data, expected| {
-        image.memory[image.trace.clone()].copy_from_slice(data);
-        image.memory[image.symbols["move_bytes__arg0"]] = start;
-        image.execute(image.symbols["move_bytes"] as u16, start, |cpu, bus| {
-            cpu.step(bus)
-        });
-        assert_eq!(image.memory[image.symbols["move_bytes__result"]], 48);
-        let accesses = image
-            .accesses
-            .iter()
-            .map(|&(kind, addr, value)| (kind, addr as u16 - base as u16, value));
-        assert!(accesses.eq(expected.iter().copied()), "start {start}");
-        image.cost.1
+        check_indirect_call(
+            &mut image,
+            "move_bytes",
+            "stream",
+            start,
+            data,
+            expected,
+            48,
+        )
     });
     assert!(image.code.len() <= 47 && clocks < 240_000);
     println!(
         "W65C816 forward copy, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+}
+
+#[path = "../../../../compiler/tests/support/indirect_index.rs"]
+mod indirect_index;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn indirect_index_updates_bytes_and_words_in_bank_zero() {
+    let mut image = Image::compile_source("-O1", &["adjust_samples"], indirect_index::SOURCE);
+    let clocks = indirect_index::exercise(|shade, data, expected, result| {
+        check_indirect_call(
+            &mut image,
+            "adjust_samples",
+            "samples",
+            shade,
+            data,
+            expected,
+            result,
+        )
+    });
+    assert!(image.code.len() <= 142 && clocks < 1_000_000);
+    println!(
+        "W65C816 indirect index, {} bytes, {clocks} clocks",
         image.code.len()
     );
 }

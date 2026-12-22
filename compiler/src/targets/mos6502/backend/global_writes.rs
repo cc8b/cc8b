@@ -132,7 +132,7 @@ impl CallSummaries<'_> {
             tracked_locals: &[],
             advances: None,
         };
-        let answer = function_plan(context, self, |_, _, _| {}).preserves;
+        let answer = function_plan(context, self, |_, _, _, _| {}).preserves;
         self.active.remove(&id);
         self.cache.insert(key, answer);
         answer
@@ -144,9 +144,54 @@ struct Plan {
     preserves: bool,
 }
 
+/// Facts at an addition, before either operand can change. The bound
+/// includes both the caller's object and the remaining range of Y.
+pub(super) struct IndexedWindow {
+    pub base: ValueId,
+    pub index: ValueId,
+    pub width: u16,
+}
+
+#[derive(Default)]
+pub(super) struct AccessPlan {
+    pub stores: Vec<bool>,
+    pub indexed: BTreeMap<usize, IndexedWindow>,
+}
+
 impl Context<'_> {
     fn value(&self, state: &State, id: ValueId) -> Option<Window> {
         global(self.program, &self.frame.known[id]).or(state.values[id])
+    }
+
+    fn indexed_window(&self, state: &State, at: usize) -> Option<IndexedWindow> {
+        let Inst::Binary {
+            op: Binary::Add,
+            lhs,
+            rhs,
+            ..
+        } = self.function.instructions[at]
+        else {
+            return None;
+        };
+        let &[left, right] = self.frame.operand_maxima.get(at)?;
+        for (base, index, maximum) in [(lhs, rhs, right), (rhs, lhs, left)] {
+            let (Some(Known::Storage(_)), Some(maximum @ 0..=255)) =
+                (&self.frame.known[base], maximum)
+            else {
+                continue;
+            };
+            if let Some(window) = self.value(state, base) {
+                let end = window.after.min(256);
+                if maximum < u32::from(end) {
+                    return Some(IndexedWindow {
+                        base,
+                        index,
+                        width: end - maximum as u16,
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// An indirect,Y access on the 65816 carries into the next bank. A
@@ -339,7 +384,7 @@ impl Context<'_> {
 fn function_plan(
     context: Context<'_>,
     summaries: &mut CallSummaries<'_>,
-    mut visit: impl FnMut(&Context<'_>, &State, &Inst),
+    mut visit: impl FnMut(&Context<'_>, &State, usize, &Inst),
 ) -> Plan {
     let f = context.function;
     let n = f.instructions.len();
@@ -410,7 +455,7 @@ fn function_plan(
     for (at, entry) in entries.into_iter().enumerate() {
         if let Some(mut state) = entry {
             // Observe converged facts only, before this instruction's effects.
-            visit(&context, &state, &f.instructions[at]);
+            visit(&context, &state, at, &f.instructions[at]);
             let (store, retained) =
                 context.transfer(&mut state, at, &f.instructions[at], summaries);
             plan[at] = store;
@@ -591,7 +636,7 @@ pub(super) fn bounded_accesses(
                 *remaining.entry(address).or_default() += 1;
             }
         }
-        function_plan(context, &mut summaries, |context, state, inst| {
+        function_plan(context, &mut summaries, |context, state, _, inst| {
             if let Some(address) = context.bounded_access(state, inst) {
                 *remaining.get_mut(&address).unwrap() -= 1;
             }
@@ -625,7 +670,7 @@ pub(super) fn bounded_accesses(
     result
 }
 
-pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
+pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<AccessPlan> {
     let mut inputs: Vec<Vec<Option<Window>>> = program
         .functions
         .iter()
@@ -671,7 +716,8 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
         .zip(frames)
         .zip(&inputs)
         .map(|((function, frame), inputs)| {
-            function_plan(
+            let mut indexed = BTreeMap::new();
+            let plan = function_plan(
                 Context {
                     program,
                     function,
@@ -681,9 +727,16 @@ pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<Vec<bool>> {
                     advances: None,
                 },
                 &mut summaries,
-                |_, _, _| {},
-            )
-            .stores
+                |context, state, at, _| {
+                    if let Some(window) = context.indexed_window(state, at) {
+                        indexed.insert(at, window);
+                    }
+                },
+            );
+            AccessPlan {
+                stores: plan.stores,
+                indexed,
+            }
         })
         .collect()
 }
@@ -717,7 +770,7 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
         program.functions[index]
             .instructions
             .iter()
-            .zip(&all[index])
+            .zip(&all[index].stores)
             .filter_map(|(inst, flag)| matches!(inst, Inst::Store { .. }).then_some(*flag))
             .collect()
     }
@@ -1289,7 +1342,11 @@ static void middle(uint8_t *p,uint8_t n){{leaf(p,n);}}
                 let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
                 let frames = super::super::frames(&program).unwrap();
                 let stores = plans(&program, &frames);
-                assert_eq!(stores[0].iter().any(|&safe| safe), expected, "{source}");
+                assert_eq!(
+                    stores[0].stores.iter().any(|&safe| safe),
+                    expected,
+                    "{source}"
+                );
             }
         }
         let window = Window {
@@ -1329,7 +1386,11 @@ static void middle(uint8_t *p,uint8_t n){{leaf(p,n);}}
             let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
             let frames = super::super::frames(&program).unwrap();
             let stores = plans(&program, &frames);
-            assert_eq!(stores[0].iter().any(|&safe| safe), expected, "{source}");
+            assert_eq!(
+                stores[0].stores.iter().any(|&safe| safe),
+                expected,
+                "{source}"
+            );
         }
     }
 

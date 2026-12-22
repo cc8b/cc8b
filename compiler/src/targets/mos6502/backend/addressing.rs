@@ -1,4 +1,4 @@
-//! Bounded absolute-indexed memory operations. Keep the original index value
+//! Bounded indexed memory operations. Keep the original index value
 //! live until the access, and never turn arbitrary target addresses or volatile
 //! I/O into indexed bus accesses with their additional dummy-read behavior.
 use super::*;
@@ -40,7 +40,7 @@ impl AddressFacts<'_> {
         dst: ValueId,
         indexed: &Known,
     ) -> Option<(ValueId, ValueId)> {
-        let Known::Indexed(_, _, index) = indexed else {
+        let (Known::Indexed(_, _, index) | Known::IndirectIndex { index, .. }) = indexed else {
             return None;
         };
         if self.known[*index].is_some() || self.uses[*index] != [position] {
@@ -311,6 +311,54 @@ impl AddressFacts<'_> {
         bound.or_else(|| (ty.size == 1 && !ty.signed).then_some(255))
     }
 
+    /// Use (pointer),Y only while the caller's bounded pointer and the
+    /// byte-valued index are still the snapshots taken at the addition.
+    /// The base lives in permanent frame storage. Only the index needs a
+    /// temporary live range extended to each use of the deferred address.
+    pub(super) fn indirect(
+        &self,
+        position: usize,
+        dst: ValueId,
+        window: &global_writes::IndexedWindow,
+    ) -> Option<Known> {
+        let global_writes::IndexedWindow { base, index, width } = *window;
+        if self.function.values[dst].size != 2
+            || [base, index].iter().any(|&v| {
+                self.function.values[v].size != 2 || self.count[v] != 1 || self.address_taken[v]
+            })
+            || !matches!(self.known[base], Some(Known::Storage(_)))
+            || !matches!(self.known[index], None | Some(Known::Storage(_)))
+        {
+            return None;
+        }
+        let last = *self.uses[dst].last()?;
+        for &at in &self.uses[dst] {
+            let value = match self.function.instructions[at] {
+                Inst::Load {
+                    address,
+                    dst: result,
+                    volatile: false,
+                } if address == dst => result,
+                Inst::Store {
+                    address,
+                    src,
+                    volatile: false,
+                } if address == dst && src != dst => src,
+                _ => return None,
+            };
+            if at <= position || !(1..=width.min(8)).contains(&self.function.values[value].size) {
+                return None;
+            }
+        }
+        if self.function.instructions[position + 1..last]
+            .iter()
+            .any(barrier)
+        {
+            return None;
+        }
+        Some(Known::IndirectIndex { base, index })
+    }
+
     pub(super) fn indexed(
         &self,
         position: usize,
@@ -525,6 +573,72 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     fn indexed(program: &Program, object: &str) -> usize {
         let function = &program.functions[0];
         known_values(function,program).iter().filter(|value|matches!(value,Some(Known::Indexed(name,_,_))if name==&format!("__eb_obj_{object}"))).count()
+    }
+
+    fn indexed_parameter(program: &Program) -> bool {
+        let graph = call_graph(program).unwrap();
+        let initial = initial_frames(program, &graph).unwrap();
+        let plan = global_writes::plans(program, &initial);
+        let refined = refine_frames(program, &graph, initial, &plan).unwrap();
+        let id = program
+            .functions
+            .iter()
+            .position(|f| f.name == "touch")
+            .unwrap();
+        refined[id]
+            .known
+            .iter()
+            .any(|v| matches!(v, Some(Known::IndirectIndex { .. })))
+    }
+
+    #[test]
+    fn indirect_index_requires_an_unmodified_pointer_and_space_at_every_caller() {
+        let compile = |body: &str, second: &str| {
+            let source = format!(
+                "#include <stdint.h>\nuint8_t data[320];\n\
+                 static uint8_t touch(uint8_t *p, uint8_t i) {{ if (i == 17u) return 0u; {body} }}\n\
+                 uint8_t entry(uint8_t n, uint8_t *q) {{\n\
+                     if (n == 42u) return touch(data, n);\n\
+                     return touch({second}, n);\n\
+                 }}"
+            );
+            crate::c99::compile(&source, &[], &["entry".into()], true).unwrap()
+        };
+        let read = "return p[i];";
+        let mut exact = compile(read, "data + 64u");
+        assert!(indexed_parameter(&exact));
+        exact.roots.push("touch".into());
+        assert!(!indexed_parameter(&exact));
+        for arg in ["data + 65u", "q", "(uint8_t *)0x8000u"] {
+            assert!(!indexed_parameter(&compile(read, arg)), "{arg}");
+        }
+        for body in [
+            "p = data; return p[i];",
+            "return ((volatile uint8_t *)p)[i];",
+            "((volatile uint8_t *)p)[i] = i; return i;",
+            "return p[(uint16_t)i + 1u];",
+            "return p[(int8_t)i];",
+        ] {
+            assert!(!indexed_parameter(&compile(body, "data")), "{body}");
+        }
+    }
+
+    #[test]
+    fn indexed_words_must_fit_both_the_object_and_the_byte_index() {
+        let selected = |size: usize, index: &str| {
+            let source = format!(
+                "#include <stdint.h>\nuint16_t data[{size}];\n\
+                 static void touch(uint16_t *p, uint8_t n) {{\n\
+                     if (n == 17u) return;\n\
+                     p[{index}] += 0x8101u;\n\
+                 }}\n\
+                 void entry(uint8_t n) {{ touch(data, n); touch(data + 2u, n); }}"
+            );
+            indexed_parameter(&crate::c99::compile(&source, &[], &["entry".into()], true).unwrap())
+        };
+        assert!(selected(130, "n & 127u"));
+        assert!(!selected(129, "n & 127u"));
+        assert!(!selected(258, "n"));
     }
 
     #[test]

@@ -110,6 +110,11 @@ enum Known {
     Relocated(String, i32, ValueId),
     /// A bounded allocated-object address with a captured byte-valued index.
     Indexed(String, i32, ValueId),
+    /// An allocated object reached through a stable pointer slot plus Y.
+    IndirectIndex {
+        base: ValueId,
+        index: ValueId,
+    },
     /// A zero-extension used only by a proven deferred indexed address.
     ByteIndex(ValueId),
 }
@@ -157,7 +162,11 @@ fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
             loop {
                 value = match &known[value] {
                     Some(Known::Offset(base, _)) => *base,
-                    Some(Known::Indexed(_, _, index) | Known::Relocated(_, _, index)) => *index,
+                    Some(
+                        Known::Indexed(_, _, index)
+                        | Known::Relocated(_, _, index)
+                        | Known::IndirectIndex { index, .. },
+                    ) => *index,
                     Some(Known::ByteIndex(source)) => *source,
                     _ => break,
                 };
@@ -191,15 +200,15 @@ fn global_symbol(program: &Program, name: &str) -> String {
 fn known_values(f: &Function, program: &Program) -> Vec<Option<Known>> {
     let bounds = crate::c99::range::index_operand_maxima(f, program, &mut Default::default())
         .unwrap_or_default();
-    known_values_with_global_stores(f, program, &[], &bounds)
+    known_values_with_accesses(f, program, &Default::default(), &bounds)
 }
-fn known_values_with_global_stores(
+fn known_values_with_accesses(
     f: &Function,
     program: &Program,
-    global_write_flags: &[bool],
+    accesses: &global_writes::AccessPlan,
     operand_maxima: &[[Option<u32>; 2]],
 ) -> Vec<Option<Known>> {
-    let global_stores = storage::GlobalStores::new(f, global_write_flags);
+    let global_stores = storage::GlobalStores::new(f, &accesses.stores);
     let mut count = vec![0; f.values.len()];
     let mut address_taken = vec![false; f.values.len()];
     let mut uses = vec![Vec::new(); f.values.len()];
@@ -311,7 +320,10 @@ fn known_values_with_global_stores(
                             address_taken: &address_taken,
                             uses: &uses,
                         };
-                        if let Some(indexed) = facts.indexed(position, dst, *op, *lhs, *rhs) {
+                        let indexed = facts.indexed(position, dst, *op, *lhs, *rhs).or_else(|| {
+                            facts.indirect(position, dst, accesses.indexed.get(&position)?)
+                        });
+                        if let Some(indexed) = indexed {
                             let byte_snapshot = facts.byte_snapshot(position, dst, &indexed);
                             known[dst] = Some(indexed);
                             if let Some((cast, source)) = byte_snapshot {
@@ -470,16 +482,16 @@ fn returned_local(f: &Function, known: &[Option<Known>]) -> Option<LocalId> {
 fn frame(f: &Function, program: &Program) -> Result<Frame, String> {
     let bounds = crate::c99::range::index_operand_maxima(f, program, &mut Default::default())
         .unwrap_or_default();
-    frame_with_stores(f, program, &[], bounds)
+    frame_with_accesses(f, program, &Default::default(), bounds)
 }
-fn frame_with_stores(
+fn frame_with_accesses(
     f: &Function,
     program: &Program,
-    stores: &[bool],
+    accesses: &global_writes::AccessPlan,
     operand_maxima: Vec<[Option<u32>; 2]>,
 ) -> Result<Frame, String> {
     let mut frame = Frame {
-        known: known_values_with_global_stores(f, program, stores, &operand_maxima),
+        known: known_values_with_accesses(f, program, accesses, &operand_maxima),
         operand_maxima,
         ..Frame::default()
     };
@@ -671,28 +683,28 @@ fn initial_frames(program: &Program, graph: &CallGraph) -> Result<Vec<Frame>, St
                 }
             }
         }
-        frames[id] = frame_with_stores(f, program, &[], bounds)?;
+        frames[id] = frame_with_accesses(f, program, &Default::default(), bounds)?;
     }
     layout_frames(graph, &mut frames)?;
     Ok(frames)
 }
 
-/// Refine loads once from independently proven store destinations. The proof
+/// Refine loads and indexed addresses once from caller-proven windows. The proof
 /// comes from conservative frames, never from facts it enables itself.
 fn refine_frames(
     program: &Program,
     graph: &CallGraph,
     original: Vec<Frame>,
-    stores: &[Vec<bool>],
+    accesses: &[global_writes::AccessPlan],
 ) -> Result<Vec<Frame>, String> {
     let mut frames = program
         .functions
         .iter()
         .zip(original)
-        .zip(stores)
-        .map(|((function, mut frame), stores)| {
-            if stores.iter().any(|&known_global| known_global) {
-                frame_with_stores(function, program, stores, frame.operand_maxima)
+        .zip(accesses)
+        .map(|((function, mut frame), plan)| {
+            if !plan.indexed.is_empty() || plan.stores.iter().any(|&known_global| known_global) {
+                frame_with_accesses(function, program, plan, frame.operand_maxima)
             } else {
                 frame.base = 0;
                 Ok(frame)
@@ -977,8 +989,8 @@ fn emit_selected(
     }
     let graph = call_graph(program)?;
     let conservative_frames = initial_frames(program, &graph)?;
-    let proven_stores = global_writes::plans(program, &conservative_frames);
-    let mut frames = refine_frames(program, &graph, conservative_frames, &proven_stores)?;
+    let proven_accesses = global_writes::plans(program, &conservative_frames);
+    let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
     if cpu == MosCpu::W65C816 {
         let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
@@ -1088,8 +1100,15 @@ fn emit_selected(
         } else {
             BTreeMap::new()
         };
-        let mut selected =
-            selection::choose(program, f, frame, writes, &call_inputs, options, &transfers)?;
+        let mut selected = selection::choose(
+            program,
+            f,
+            frame,
+            &writes.stores,
+            &call_inputs,
+            options,
+            &transfers,
+        )?;
         helpers.append(&mut selected.helpers);
         indirect_edges.extend(selected.switches.edges.clone());
         bodies.push(selected);
@@ -1493,7 +1512,12 @@ impl Emitter<'_> {
                     "#0".into()
                 }
             }
-            Some(Known::Offset(..) | Known::Indexed(..) | Known::Relocated(..)) => {
+            Some(
+                Known::Offset(..)
+                | Known::Indexed(..)
+                | Known::IndirectIndex { .. }
+                | Known::Relocated(..),
+            ) => {
                 unreachable!("deferred address used as scalar")
             }
             None => self.slot(v, byte),
@@ -1514,6 +1538,7 @@ impl Emitter<'_> {
                 Known::Storage(_)
                 | Known::Offset(_, _)
                 | Known::Indexed(..)
+                | Known::IndirectIndex { .. }
                 | Known::Relocated(..)
                 | Known::ByteIndex(_),
             ) => None,
@@ -1612,6 +1637,7 @@ impl Emitter<'_> {
     fn native_unbounded(&self, address: ValueId, size: u16) -> bool {
         self.frame.cpu == MosCpu::W65C816
             && size > 1
+            && !matches!(self.frame.known[address], Some(Known::IndirectIndex { .. }))
             && !self.frame.bounded_accesses.contains(&address)
     }
 
@@ -1747,9 +1773,7 @@ impl Emitter<'_> {
                 self.line("sta", self.slot(dst, b));
             }
         } else {
-            let (base, offset) = self.indexed_address(address, size);
-            let pointer = self.indirect_pointer(base, "__eb_src", Some(dst));
-            self.line("ldy", format!("#{offset}"));
+            let pointer = self.prepare_indirect(address, size, "__eb_src", Some(dst));
             for b in 0..usize::from(size) {
                 self.line("lda", format!("({pointer}),y"));
                 self.line("sta", self.slot(dst, b));
@@ -1771,61 +1795,63 @@ impl Emitter<'_> {
         }
         if let Some(base) = self.direct_address(address) {
             self.value_to_memory(src, &base, size);
+        } else if size > 8 {
+            self.pointer(address, "__eb_dst");
+            if let Some(Known::Constant(0)) = self.frame.known[src] {
+                self.count(size);
+                self.helper("zero");
+            } else {
+                self.fixed_pointer(&self.slot(src, 0), "__eb_src");
+                self.copy_count(size);
+            }
+        } else if self.native_unbounded(address, size) {
+            self.pointer(address, "__eb_dst");
+            self.line("ldy", "#0");
+            for b in 0..usize::from(size) {
+                if b != 0 {
+                    self.advance_near("__eb_dst");
+                }
+                self.line("lda", self.byte(src, b));
+                self.line("sta", "(__eb_dst),y");
+            }
         } else {
-            let (base, offset) = if size <= 8 {
-                self.indexed_address(address, size)
-            } else {
-                (address, 0)
-            };
-            if size > 8 {
-                self.pointer(base, "__eb_dst");
-                if let Some(Known::Constant(0)) = self.frame.known[src] {
-                    self.count(size);
-                    self.helper("zero");
-                } else {
-                    self.fixed_pointer(&self.slot(src, 0), "__eb_src");
-                    self.copy_count(size);
-                }
-            } else if self.native_unbounded(address, size) {
-                self.pointer(address, "__eb_dst");
-                self.line("ldy", "#0");
-                for b in 0..usize::from(size) {
-                    if b != 0 {
-                        self.advance_near("__eb_dst");
-                    }
-                    self.line("lda", self.byte(src, b));
-                    self.line("sta", "(__eb_dst),y");
-                }
-            } else {
-                // Both paths immediately overwrite A/NZ with LDY/LDA. Reusing
-                // the pointer therefore need not reconstruct the setup's A.
-                let pointer = self.indirect_pointer(base, "__eb_dst", None);
-                self.line("ldy", format!("#{offset}"));
-                for b in 0..usize::from(size) {
-                    self.line("lda", self.byte(src, b));
-                    self.line("sta", format!("({pointer}),y"));
-                    if b + 1 < usize::from(size) {
-                        self.line("iny", "");
-                    }
+            // Both paths immediately overwrite A/NZ with LDY/LDA. Reusing
+            // the pointer therefore need not reconstruct the setup's A.
+            let pointer = self.prepare_indirect(address, size, "__eb_dst", None);
+            for b in 0..usize::from(size) {
+                self.line("lda", self.byte(src, b));
+                self.line("sta", format!("({pointer}),y"));
+                if b + 1 < usize::from(size) {
+                    self.line("iny", "");
                 }
             }
         }
     }
-    fn indexed_address(&self, address: ValueId, size: u16) -> (ValueId, u16) {
+    fn prepare_indirect(
+        &mut self,
+        address: ValueId,
+        size: u16,
+        scratch: &'static str,
+        result: Option<ValueId>,
+    ) -> String {
         // The 65816 adds Y to the full banked address. C pointer arithmetic
         // and peekw/pokew require the offset to wrap in 16 bits instead.
         // Materialize the word addition before accessing an unbounded base.
-        match self.frame.known[address] {
+        let (base, y) = match self.frame.known[address] {
+            Some(Known::IndirectIndex { base, index }) => (base, self.byte(index, 0)),
             Some(Known::Offset(base, offset))
                 if u32::from(offset) + u32::from(size) <= 256
                     && (offset == 0
                         || self.frame.cpu == MosCpu::Nmos6502
                         || self.frame.bounded_accesses.contains(&address)) =>
             {
-                (base, offset)
+                (base, format!("#{offset}"))
             }
-            _ => (address, 0),
-        }
+            _ => (address, "#0".to_owned()),
+        };
+        let pointer = self.indirect_pointer(base, scratch, result);
+        self.line("ldy", y);
+        pointer
     }
     fn fixed_address_value(&mut self, dst: ValueId, name: &str) {
         self.line("lda", format!("#<({name})"));

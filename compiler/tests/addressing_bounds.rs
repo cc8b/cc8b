@@ -788,6 +788,54 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
     }
 }
 
+fn indirect_image(program: &Program, flat: bool) -> Native {
+    let mut image = if flat {
+        let assembly = c99::backend::emit_flat_with_profile(
+            program,
+            EmitOptions::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        Native::link(program, assembly, "")
+    } else {
+        Native::new(program, "")
+    };
+    image.cpu.trace_user_memory(true);
+    image
+}
+
+fn check_indirect_call(
+    image: &mut Native,
+    entry: &str,
+    object: &str,
+    argument: u8,
+    data: &[u8],
+    expected: &[(char, u16, u8)],
+    result: u8,
+) -> u64 {
+    let base = image.symbols[object];
+    image.cpu.memory[base as usize..][..data.len()].copy_from_slice(data);
+    assert_eq!(
+        image.call(entry, entry, &[argument.into()]),
+        u32::from(result)
+    );
+    let accesses = image.cpu.memory_accesses().iter().filter_map(|&op| {
+        let (kind, address, value) = match op {
+            MemoryAccess::Read { address, value } => ('R', address, value),
+            MemoryAccess::Write { address, value } => ('W', address, value),
+        };
+        (base..base + data.len() as u16)
+            .contains(&address)
+            .then(|| (kind, address - base, value))
+    });
+    assert_eq!(
+        accesses.collect::<Vec<_>>(),
+        expected,
+        "{entry}({argument})"
+    );
+    image.cpu.last_cycles()
+}
+
 #[path = "support/parameter_copy.rs"]
 mod parameter_copy;
 
@@ -795,37 +843,59 @@ mod parameter_copy;
 fn forward_copy_preserves_overlap_in_zero_page_and_main_ram_frames() {
     let p = c99::compile(parameter_copy::SOURCE, &[], &["move_bytes".into()], true).unwrap();
     for flat in [false, true] {
-        let mut image = if flat {
-            let assembly = c99::backend::emit_flat_with_profile(
-                &p,
-                EmitOptions::default(),
-                &Default::default(),
-            )
-            .unwrap();
-            Native::link(&p, assembly, "")
-        } else {
-            Native::new(&p, "")
-        };
-        let base = image.symbols["stream"];
-        image.cpu.trace_user_memory(true);
+        let mut image = indirect_image(&p, flat);
         let clocks = parameter_copy::exercise(|start, data, expected| {
-            image.cpu.memory[base as usize..][..data.len()].copy_from_slice(data);
-            assert_eq!(image.call("move_bytes", "move_bytes", &[start.into()]), 48);
-            let accesses = image.cpu.memory_accesses().iter().filter_map(|&op| {
-                let (kind, address, value) = match op {
-                    MemoryAccess::Read { address, value } => ('R', address, value),
-                    MemoryAccess::Write { address, value } => ('W', address, value),
-                };
-                (base..base + 512)
-                    .contains(&address)
-                    .then(|| (kind, address - base, value))
-            });
-            assert!(accesses.eq(expected.iter().copied()), "start {start}");
-            image.cpu.last_cycles()
+            check_indirect_call(
+                &mut image,
+                "move_bytes",
+                "stream",
+                start,
+                data,
+                expected,
+                48,
+            )
         });
         assert!(image.code <= if flat { 47 } else { 67 } && clocks < 240_000);
         println!(
             "NMOS forward copy, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+    }
+}
+
+#[path = "support/indirect_index.rs"]
+mod indirect_index;
+
+#[test]
+fn indirect_index_updates_bytes_and_words_in_both_frame_layouts() {
+    let p = c99::compile(
+        indirect_index::SOURCE,
+        &[],
+        &["adjust_samples".into()],
+        true,
+    )
+    .unwrap();
+    for flat in [false, true] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = indirect_index::exercise(|shade, data, expected, result| {
+            check_indirect_call(
+                &mut image,
+                "adjust_samples",
+                "samples",
+                shade,
+                data,
+                expected,
+                result,
+            )
+        });
+        let (size_limit, clock_limit) = if flat {
+            (142, 1_000_000)
+        } else {
+            (194, 1_500_000)
+        };
+        assert!(image.code <= size_limit && clocks < clock_limit);
+        println!(
+            "NMOS indirect index, flat {flat}, {} bytes, {clocks} clocks",
             image.code
         );
     }
