@@ -47,6 +47,50 @@ pub(super) fn closed_save(lines: &[Line], edges: &[Vec<usize>], push: usize, pop
             }))
 }
 
+/// A reload followed by another save splits the lifetime of A. The
+/// second interval can often use a callee-preserved register even when
+/// the first one cannot. Two LDs have the same size as PUSH/POP AF and
+/// take 8 instead of 21 clocks. The original stack budget remains safe.
+fn register_saves(lines: &mut [Line], slots: &Slots<'_>, options: &MachineOptions) {
+    if !lines
+        .iter()
+        .any(|line| matches!(line, Line::Op(op, args) if op == "push" && args == &["af"]))
+    {
+        return;
+    }
+    let edges = successors(lines);
+    let effects = instruction_effects(lines, slots, options);
+    let live = solve_liveness(&edges, &effects);
+    let mut start = None;
+    for at in 0..lines.len() {
+        let Line::Op(op, args) = &lines[at] else {
+            continue;
+        };
+        if op == "push" {
+            start = (args == &["af"]).then_some(at);
+        } else if op == "pop" {
+            let Some(push) = start.take() else { continue };
+            if args != &["af"] || live[at].flags != 0 || !closed_save(lines, &edges, push, at) {
+                continue;
+            }
+            // Protect both the original contents of the chosen byte and
+            // the saved accumulator on every path, including calls.
+            let busy = effects[push + 1..at]
+                .iter()
+                .fold(live[push].registers, |mask, effect| {
+                    mask | effect.read.registers | effect.write.registers
+                });
+            if let Some(reg) = ["b", "c", "d", "e", "h", "l"]
+                .into_iter()
+                .find(|reg| busy & register_mask(reg) == 0)
+            {
+                lines[push] = Line::Op("ld".into(), vec![reg.into(), "a".into()]);
+                lines[at] = Line::Op("ld".into(), vec!["a".into(), reg.into()]);
+            }
+        }
+    }
+}
+
 /// A private byte counter already in A at the loop test need only be
 /// saved on iterations that enter the body. CP overwrites all flags on
 /// the next trip, so POP AF before the increment is unobservable.
@@ -582,6 +626,9 @@ pub(in super::super) fn apply(
     if high_water == 0 || !relative_ranges_valid(&output) {
         return None;
     }
+    if options.spill_webs && options.cfg_registers {
+        register_saves(&mut output, &slots, options);
+    }
     if options.instruction_combine {
         if let Some(patch) = recompute::chain_offsets(&output, &slots, options) {
             output = patch;
@@ -621,6 +668,33 @@ mod tests {
         let mut body = body.to_owned();
         let cost = allocate(&mut body, &slots, &BTreeSet::new(), budget, &options, None);
         (cost > 0).then_some((body, cost))
+    }
+
+    #[test]
+    fn register_saves_need_dead_flags_and_closed_stack_intervals() {
+        let moved = |body: &str| {
+            let mut lines: Vec<_> = body.lines().map(Line::parse).collect();
+            let values = BTreeMap::new();
+            let slots = Slots::new(&values, &BTreeSet::new(), &lines);
+            register_saves(&mut lines, &slots, &MachineOptions::default());
+            !lines.iter().any(|line| line.text().contains("push af"))
+        };
+        let body = "push af\nxor a\njr z,restore\ninc l\nrestore:\npop af\nor a\nret";
+        assert!(moved(body));
+        for unsafe_body in [
+            body.replace("or a\nret", "adc a,l\nret"),
+            body.replace("or a\nret", "ret z\nret"),
+            body.replace("or a\nret", "daa\nret"),
+            body.replace("inc l", "call unknown"),
+            body.replace("inc l", "add hl,sp"),
+            body.replace("inc l", "ret nz"),
+            body.replace("inc l", "jp nz,external"),
+            body.replace("inc l", "ex (sp),hl"),
+            body.replace("inc l", "push bc\npop bc"),
+            format!("jr c,restore\n{body}"),
+        ] {
+            assert!(!moved(&unsafe_body), "{unsafe_body}");
+        }
     }
 
     #[test]

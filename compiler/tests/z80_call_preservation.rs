@@ -719,6 +719,65 @@ fn loop_cursor_requires_an_isolated_word_and_one_balanced_save() {
 }
 
 #[test]
+fn a_split_accumulator_can_use_a_register_only_after_the_last_clobber() {
+    let source = "ld a,(INPUT)
+    ld (temp),a
+    call overwrite
+    ld a,(temp)
+    add a,13
+    call helper
+    ld a,(temp)
+    xor 78
+    ld (OUTPUT),a
+    ret";
+    let helper = "helper:\nld (PORT),a\nld b,a\nld de,0\nld hl,0\nxor a\nret\n";
+    let callees = format!("overwrite:\nld c,0\n{helper}");
+    let slots = BTreeMap::from([("temp".into(), (0x1000, 1))]);
+    let mut opts = options(helper, true);
+    opts.calls.insert("overwrite".into(), Default::default());
+    opts.calls.get_mut("helper").unwrap().argument_registers = registers(&["a"]);
+    let allocate = |code: &str, options: &machine::MachineOptions| {
+        machine::stack_spills::apply(code, &slots, &BTreeSet::new(), 2, options)
+            .unwrap_or_else(|| panic!("no spill for {code}"))
+            .0
+    };
+    let code = allocate(source, &opts);
+    assert_eq!(code.matches("push af").count(), 1, "{code}");
+    assert!(code.contains("pop af\n    ld c,a") && code.contains("ld a,c"));
+    let both = |body: &str| assert_eq!(body.matches("push af").count(), 2, "{body}");
+    both(&allocate(
+        &source.replace("add a,13", "inc c\nadd a,13"),
+        &opts,
+    ));
+    both(&allocate(&source.replace("xor 78", "xor c"), &opts));
+    let mut reads = opts.clone();
+    reads
+        .calls
+        .get_mut("helper")
+        .unwrap()
+        .argument_registers
+        .insert("c".into());
+    both(&allocate(source, &reads));
+    opts.call_preserved.clear();
+    let slower = allocate(source, &opts);
+    both(&slower);
+    let fixture = Assembly::new();
+    let (mut raw, _) = fixture.build("split-raw", source, &callees);
+    let (mut old, before) = fixture.build("split-stack", &slower, &callees);
+    let (mut opt, after) = fixture.build("split-held", &code, &callees);
+    assert_eq!(before, after);
+    for n in 0..=255 {
+        for cpu in [&mut raw, &mut old, &mut opt] {
+            run(cpu, n);
+        }
+        equal(&raw, &old);
+        equal(&raw, &opt);
+        assert_eq!(raw.f, opt.f);
+        assert_eq!(old.cycles - opt.cycles, 13);
+    }
+}
+
+#[test]
 fn byte_snapshots_cross_calls_using_a_preserved_half_but_words_need_both_halves() {
     let fixture = Assembly::new();
     let helper = "helper:\nld a,(INPUT+2)\nld b,a\nld d,a\nld e,a\nld h,a\nld l,a\nld ix,0x1234\nld (PORT),a\nret\n";
