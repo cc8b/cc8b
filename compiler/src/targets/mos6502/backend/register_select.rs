@@ -5,11 +5,12 @@
 //! identity and every potentially aliasing effect invalidates that memory fact.
 //! For a bounded sequence `LDA left; OP right`, compare the original with
 //! `OP left` when A already holds right. Only private snapshots and numeric
-//! immediates participate; no user or volatile access is removed or reordered.
+//! immediates can disappear. An allocated global on the left is still read
+//! exactly once, in its original order and with the same addressing mode.
 use super::register_alloc::{Facts, Location};
 use super::register_liveness::{Analysis, LineEffects};
 use super::{Frame, Function, Program};
-use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State};
+use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_LINES: usize = 65_536;
@@ -39,6 +40,8 @@ enum Atom {
 enum Source {
     Private(usize),
     Immediate(u8),
+    /// The load can become the ALU operand but never a reusable value.
+    Global,
 }
 
 #[derive(Default)]
@@ -63,6 +66,7 @@ impl Values {
         match source {
             Source::Immediate(value) => Some(Atom::Constant(value)),
             Source::Private(byte) => self.memory.get(&byte).copied(),
+            Source::Global => None,
         }
     }
 
@@ -77,7 +81,7 @@ impl Values {
                     value
                 }
             },
-            None => {
+            Some(Source::Global) | None => {
                 // The access is still emitted. Its value becomes a new exact
                 // snapshot, while its possible memory side effects are opaque.
                 self.memory.clear();
@@ -160,7 +164,14 @@ impl Values {
     }
 }
 
-fn source(operand: &str, private: &BTreeSet<usize>, facts: &Facts) -> Option<Source> {
+fn source(effect: &LineEffects, private: &BTreeSet<usize>, facts: &Facts) -> Option<Source> {
+    let operand = &effect.operand;
+    if effect.opcode == Some(Opcode::Lda)
+        && operand.starts_with("__eb_obj_")
+        && facts.access(effect) == Some(Location::Other)
+    {
+        return Some(Source::Global);
+    }
     if let Some(value) = operand.strip_prefix('#') {
         let value = if let Some(value) = value.strip_prefix('$') {
             i64::from_str_radix(value, 16).ok()?
@@ -179,23 +190,27 @@ fn source(operand: &str, private: &BTreeSet<usize>, facts: &Facts) -> Option<Sou
 
 fn cost(opcode: Opcode, source: Source) -> Option<(usize, usize)> {
     let operand = match source {
-        Source::Private(_) => Operand::Absolute(0x200),
+        // Indexed loads and their matching ALU operands incur the same
+        // page-crossing penalty, which cancels in the comparison.
+        Source::Private(_) | Source::Global => Operand::Absolute(0x200),
         Source::Immediate(value) => Operand::Immediate(value),
     };
     let cost = Instruction { opcode, operand }.cost().ok()?;
     Some((cost.bytes as usize, cost.cycles? as usize))
 }
 
-fn commutative(opcode: Option<Opcode>) -> bool {
-    matches!(
-        opcode,
-        Some(Opcode::Adc | Opcode::And | Opcode::Ora | Opcode::Eor)
-    )
+fn reversible(opcode: Option<Opcode>, live_out: StateSet) -> bool {
+    match opcode {
+        Some(Opcode::Adc | Opcode::And | Opcode::Ora | Opcode::Eor) => true,
+        // Equality is symmetric. Reversing CMP changes A and can change
+        // the ordering flags even when its only consumer is a BEQ/BNE.
+        Some(Opcode::Cmp) => !live_out.intersects(StateSet::A | StateSet::N | StateSet::C),
+        _ => false,
+    }
 }
 
-/// The two alternatives preserve C/V/N/Z/D: LDA changes only N/Z, which the
-/// final operation replaces; ADC's incoming carry is untouched and binary
-/// addition's complete arithmetic flags are symmetric in the two operands.
+/// LDA changes only N/Z, which the final operation replaces. ADC's incoming
+/// carry is untouched and binary addition's flags are symmetric in its inputs.
 pub(super) fn optimize(
     lines: &[String],
     private: &BTreeSet<usize>,
@@ -225,6 +240,7 @@ fn select(
     if lines.len() > MAX_LINES
         || analysis.effects.len() != lines.len()
         || analysis.successors.len() != lines.len()
+        || analysis.live_out.len() != lines.len()
     {
         output.lines = lines.to_vec();
         return output;
@@ -232,7 +248,7 @@ fn select(
     let sources: Vec<_> = analysis
         .effects
         .iter()
-        .map(|effect| source(&effect.operand, private, facts))
+        .map(|effect| source(effect, private, facts))
         .collect();
     let mut values = Values::default();
     let mut at = 0;
@@ -254,7 +270,7 @@ fn select(
                     if !op.known || op.barrier || op.flow != Flow::Next {
                         break;
                     }
-                    if commutative(op.opcode) {
+                    if reversible(op.opcode, analysis.live_out[next]) {
                         if let Some(right) = right {
                             if values.accumulator.is_some()
                                 && values.accumulator == values.known(right)
@@ -296,7 +312,11 @@ fn select(
             output
                 .lines
                 .push(format!("    {} {}", opcode.mnemonic(), effect.operand));
-            values.arithmetic(opcode, Some(left));
+            if matches!(left, Source::Global) || opcode == Opcode::Cmp {
+                values.clear();
+            } else {
+                values.arithmetic(opcode, Some(left));
+            }
             output.stats.commuted_operations += 1;
             output.stats.loads_removed += 1;
             output.stats.bytes_saved += bytes;
@@ -316,7 +336,7 @@ mod tests {
     use super::super::frame;
     use super::super::register_liveness::analyze;
     use super::*;
-    use crate::c99::ir::{Local, ValueType};
+    use crate::c99::ir::{Local, Object, ValueType};
 
     fn run(text: &str) -> Output {
         let function = Function {
@@ -342,6 +362,14 @@ mod tests {
         };
         let program = Program {
             functions: vec![function],
+            objects: vec![Object {
+                name: "data".into(),
+                data: vec![0; 32],
+                placement: Default::default(),
+                read_only: false,
+                alignment: 1,
+                relocations: vec![],
+            }],
             ..Program::default()
         };
         let function = &program.functions[0];
@@ -365,6 +393,43 @@ mod tests {
 
     const CAPTURES: &str =
         "lda test__arg0\neor #129\nsta __eb_frames+8\nlda test__arg1\neor #66\nsta __eb_frames+9\n";
+
+    #[test]
+    fn arithmetic_keeps_the_only_global_read_and_its_index() {
+        for (operand, marker) in [
+            ("__eb_obj_data+3", ""),
+            ("__eb_obj_data+3,y", " ; cc8b:global-load"),
+        ] {
+            for op in ["adc", "and", "ora", "eor"] {
+                let code = format!("{CAPTURES}lda {operand}{marker}\nclc\n{op} __eb_frames+9\nrts");
+                let result = run(&code);
+                assert_eq!(result.stats.commuted_operations, 1, "{code}");
+                assert_eq!(
+                    result.lines.join("\n"),
+                    format!("{CAPTURES}clc\n    {op} {operand}\nrts")
+                );
+            }
+        }
+        for unproved in ["__eb_obj_missing", "__eb_obj_data+32", "__eb_obj_data+3,y"] {
+            let code = format!("{CAPTURES}lda {unproved}\nora __eb_frames+9\nrts");
+            assert_eq!(run(&code).lines.join("\n"), code);
+        }
+    }
+
+    #[test]
+    fn reversing_a_compare_requires_dead_ordering_flags_and_accumulator() {
+        let prefix = format!("{CAPTURES}lda __eb_obj_data+3\ncmp __eb_frames+9");
+        let result = run(&format!("{prefix}\nbeq end\nend:\nrts"));
+        assert_eq!(result.stats.commuted_operations, 1);
+        assert!(result
+            .lines
+            .iter()
+            .any(|s| s.trim() == "cmp __eb_obj_data+3"));
+        for observer in ["sta test__arg1", "bcs end", "bmi end", "eor #7"] {
+            let source = format!("{prefix}\n{observer}\nend:\nrts");
+            assert_eq!(run(&source).lines.join("\n"), source);
+        }
+    }
 
     #[test]
     fn trusted_global_store_preserves_private_capture_identities_only() {

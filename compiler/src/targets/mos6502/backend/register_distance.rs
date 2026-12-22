@@ -4,15 +4,17 @@
 //! before register allocation erases operand identities. In binary mode SBC
 //! leaves C clear on the negative arm. EOR preserves that carry, so ADC #1
 //! finishes the negation. A, N and Z agree on both exits. C and V may differ.
-use super::register_alloc::Facts;
+use super::register_alloc::{Facts, Location};
 use super::register_liveness::Analysis;
 use super::{register_globals, Frame, Function, Program};
 use crate::machine::{Opcode, StateSet};
+use std::collections::BTreeSet;
 
 struct Code<'a> {
     lines: &'a [String],
     live: &'a Analysis,
     facts: Facts,
+    private: &'a BTreeSet<usize>,
     incoming: Vec<usize>,
 }
 
@@ -83,9 +85,23 @@ impl Code<'_> {
             Rts if effects.get(self.skip_labels(join))?.opcode == Some(Rts) => {}
             _ => return None,
         }
-        out.push(self.lines[at].clone());
+        // The absolute value is symmetric. If the right input has just
+        // been saved from A, subtract the left input directly instead.
+        // Ordinary dead-store analysis can then remove the private spill.
+        let resident = at > 0
+            && self.incoming[at] == 1
+            && effects[at - 1].opcode == Some(Sta)
+            && matches!(self.facts.location(&rhs.operand, false),
+                Some(Location::Frame(byte)) if self.private.contains(&byte)
+                    && self.facts.location(&effects[at - 1].operand, true) == Some(Location::Frame(byte)));
+        let subtrahend = if resident {
+            &lhs.operand
+        } else {
+            out.push(self.lines[at].clone());
+            &rhs.operand
+        };
         out.push("    sec".into());
-        out.push(format!("    sbc {}", rhs.operand));
+        out.push(format!("    sbc {subtrahend}"));
         out.push(format!("    bcs {}", branch.operand));
         out.extend_from_slice(&self.lines[at + 3..first]);
         out.push("    eor #$ff".into());
@@ -99,6 +115,7 @@ impl Code<'_> {
 pub(super) fn optimize(
     lines: &[String],
     live: &Analysis,
+    private: &BTreeSet<usize>,
     program: &Program,
     f: &Function,
     frame: &Frame,
@@ -120,6 +137,7 @@ pub(super) fn optimize(
         lines,
         live,
         facts: Facts::new(program, f, frame),
+        private,
         incoming,
     };
     let mut out = Vec::new();
@@ -165,7 +183,7 @@ sta __eb_frames+2
 end:
 rts";
 
-    fn folds(source: &str, result: StateSet) -> bool {
+    fn run(source: &str, result: StateSet, private: &BTreeSet<usize>) -> Option<Vec<String>> {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let live = super::super::register_liveness::analyze(
             &lines,
@@ -185,7 +203,28 @@ rts";
             size: 3,
             ..Frame::default()
         };
-        optimize(&lines, &live, &Program::default(), &f, &frame).is_some()
+        optimize(&lines, &live, private, &Program::default(), &f, &frame)
+    }
+
+    fn folds(source: &str, result: StateSet) -> bool {
+        run(source, result, &BTreeSet::new()).is_some()
+    }
+
+    #[test]
+    fn use_an_already_captured_right_input_only_after_its_own_private_store() {
+        for (before, private, expected) in [
+            ("sta __eb_frames+1+0", 1, "sbc __eb_frames+0"),
+            ("sta __eb_frames+1", 0, "sbc __eb_frames+1"),
+            ("sta __eb_frames+2", 1, "sbc __eb_frames+1"),
+            ("sta __eb_frames+1\nagain2:", 1, "sbc __eb_frames+1"),
+        ] {
+            let source = format!("{before}\n{SOURCE}");
+            let lines = run(&source, StateSet::A, &BTreeSet::from([private])).unwrap();
+            assert_eq!(
+                lines.iter().find(|l| l.contains("sbc ")).unwrap().trim(),
+                expected
+            );
+        }
     }
 
     #[test]

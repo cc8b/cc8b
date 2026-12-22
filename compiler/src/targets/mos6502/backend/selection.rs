@@ -58,7 +58,9 @@ pub(super) fn emit(
             (lines, live)
         };
         let (mut lines, mut live) = listing(&text);
-        if let Some(folded) = register_distance::optimize(&lines, &live, program, f, frame) {
+        if let Some(folded) =
+            register_distance::optimize(&lines, &live, &private, program, f, frame)
+        {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;
