@@ -355,6 +355,42 @@ fn loop_cursor_is_saved_only_on_paths_that_call_the_clobbering_helper() {
 }
 
 #[test]
+fn successive_walks_can_both_keep_their_cursor_across_a_call() {
+    let helper = "helper:\nld hl,0x1234\nadd a,l\nld l,a\nret\n";
+    let options = options(helper, true);
+    let slots = BTreeMap::from([("word".into(), (0x1010, 2))]);
+    let second = CURSOR
+        .replace("__eb_label_", "__eb_label_second_")
+        .replace("INPUT-1", "INPUT+7");
+    let source = CURSOR.replace("    ret\n", &second);
+    let allocate = |budget| {
+        machine::stack_spills::apply(&source, &slots, &BTreeSet::new(), budget, &options).unwrap()
+    };
+    let (partial, used) = allocate(2);
+    assert_eq!(used, 2);
+    assert!(partial.contains("(word)"));
+    let (code, upper_bound) = allocate(4);
+    assert!(upper_bound <= 4);
+    assert!(!code.contains("(word)"), "{code}");
+    let fixture = Assembly::new();
+    let (mut raw, before) = fixture.build("two-raw", &source, helper);
+    let (mut opt, after) = fixture.build("two-held", &code, helper);
+    assert!(after < before);
+    for mask in 0..=u8::MAX {
+        for cpu in [&mut raw, &mut opt] {
+            for i in 0..8 {
+                cpu.memory[0x9000 + i] = mask & (1 << i);
+                cpu.memory[0x9008 + i] = !mask & (1 << i);
+            }
+            cpu.call(0x4000).unwrap();
+        }
+        equal(&raw, &opt);
+        assert_eq!(raw.f, opt.f);
+        assert!(opt.cycles < raw.cycles);
+    }
+}
+
+#[test]
 fn loop_cursor_requires_an_isolated_word_and_one_balanced_save() {
     let opts = options("helper:\nld hl,0x1234\nret\n", true);
     let slots = BTreeMap::from([("word".into(), (0x1010, 2)), ("high".into(), (0x1011, 1))]);

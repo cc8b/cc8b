@@ -528,11 +528,15 @@ pub(in super::super) fn apply(
             }
         }
     }
-    if high_water + 2 <= budget {
-        if let Some(patch) = carry_pair(&output, &slots, options) {
-            output = patch;
-            high_water += 2;
-        }
+    // Protect each profitable cursor, including successive walks in
+    // one function. Recompute interference after inserting a save. Each
+    // accepted web removes frame accesses and costs at most one word.
+    while high_water + 2 <= budget {
+        let Some(patch) = carry_pair(&output, &slots, options) else {
+            break;
+        };
+        output = patch;
+        high_water += 2;
     }
     if high_water == 0 || !relative_ranges_valid(&output) {
         return None;

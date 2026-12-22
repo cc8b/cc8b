@@ -312,12 +312,20 @@ impl Scan<'_> {
         if latch <= head + 6 {
             return None;
         }
-        let [restore_label, reload_ptr, stride, advance, save_ptr, reload_index, count, back] =
-            self.lines.get(latch..latch + 8)?
-        else {
+        // A preceding pass may already carry the cursor through the body
+        // in HL. In that case only the index needs a shorter live range.
+        let restore_label = &self.lines[latch];
+        let (cursor, stride, advance, tail) = match &self.lines[latch + 1..] {
+            [stride, advance, tail @ ..] if stride_pair(stride, advance).is_some() => {
+                (None, stride, advance, tail)
+            }
+            [load, stride, advance, save, tail @ ..] => (Some((load, save)), stride, advance, tail),
+            _ => return None,
+        };
+        let [reload_index, count, back, rest @ ..] = tail else {
             return None;
         };
-        let end = latch + 8;
+        let end = self.lines.len() - rest.len();
         if done < end
             || jump(back)? != [header.as_str()]
             || !matches!(count, Line::Op(op, args)
@@ -330,17 +338,18 @@ impl Scan<'_> {
         let pair = stride_pair(stride, advance)?;
         let (test, when) = guard(test, condition, &self.live[head + 6], pair)?;
         let index = self.spill(save_index, reload_index, "a", &[done])?;
-        let pointer = self.spill(save_ptr, reload_ptr, "hl", &[done])?;
-        if pointer.contains(&index.start) {
-            return None;
+        let start = head.checked_sub(1 + usize::from(cursor.is_some()))?;
+        if let Some((reload, save)) = cursor {
+            // The initial store and latch store must establish the same
+            // RAM/HL equality, independent of the byte holding the index.
+            let pointer = self.spill(save, reload, "hl", &[done])?;
+            if pointer.contains(&index.start) || self.lines[start] != *save {
+                return None;
+            }
         }
-        // The initial pointer store and the latch store establish identical
-        // RAM/HL equalities. Only a constant counter seed may intervene.
-        let start = head.checked_sub(2)?;
-        let seed = &self.lines[start + 1];
-        if self.lines[start] != *save_ptr
-            || !(matches!(operands(seed, "xor"), Some([a]) if a == "a")
-                || matches!(operands(seed, "ld"), Some([a,n]) if a == "a" && number(n).is_some()))
+        let seed = &self.lines[head - 1];
+        if !(matches!(operands(seed, "xor"), Some([a]) if a == "a")
+            || matches!(operands(seed, "ld"), Some([a,n]) if a == "a" && number(n).is_some()))
         {
             return None;
         }
@@ -373,21 +382,21 @@ impl Scan<'_> {
             ]);
         }
         out.extend(test);
-        out.extend([
-            Line::Op(branch.clone(), vec![when, step.clone()]),
-            save_ptr.clone(),
-            save_index.clone(),
-        ]);
+        out.push(Line::Op(branch.clone(), vec![when, step.clone()]));
+        if let Some((_, save)) = cursor {
+            out.push(save.clone());
+        }
+        out.push(save_index.clone());
         out.extend_from_slice(
             repeat
                 .as_ref()
                 .map_or(&self.lines[head + 7..latch], |r| &r.body),
         );
-        out.extend([
-            restore_label.clone(),
-            reload_ptr.clone(),
-            reload_index.clone(),
-        ]);
+        out.push(restore_label.clone());
+        if let Some((reload, _)) = cursor {
+            out.push(reload.clone());
+        }
+        out.push(reload_index.clone());
         if let Some(repeat) = repeat {
             out.extend([
                 stride.clone(),
@@ -554,5 +563,14 @@ pub(super) fn apply(
     }
     out.extend_from_slice(&lines[copied..]);
     let size = |code: &[Line]| code.iter().map(bytes).sum::<Option<usize>>();
-    (size(&out)? < size(lines)? && relative_ranges_valid(&out)).then_some(out)
+    // Price the split *after* allocation. Without a cursor spill the
+    // extra stride load can cost more than the branch it replaces, until
+    // the index fits in a preserved byte on the taken path.
+    let slots = Slots::with_options(values, pinned, &out, options);
+    let promoted = promote::apply(&out, &slots, options);
+    let limit = size(lines)?;
+    if size(&promoted)? < limit && relative_ranges_valid(&promoted) {
+        return Some(promoted);
+    }
+    (size(&out)? < limit && relative_ranges_valid(&out)).then_some(out)
 }

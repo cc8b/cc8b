@@ -2777,17 +2777,6 @@ pub(super) fn finish_transfers(
     // Slot liveness needs the original access widths. A paired load may
     // span two independent byte slots and name only the lower one.
     let scan = loop_spills::apply(lines, values, pinned, options);
-    // Splitting the loop shortens the counter's lifetime to the taken
-    // path. A callee-preserved byte can now be free for the whole interval.
-    let scan = scan.map(|body| {
-        let slots = Slots::with_options(values, pinned, &body, options);
-        let promoted = promote::apply(&body, &slots, options);
-        if relative_ranges_valid(&promoted) {
-            promoted
-        } else {
-            body
-        }
-    });
     // Moving a cursor store into the loop can expose a private reload
     // on the same fallthrough path as the saved pointer.
     let recomputed = scan.as_deref().and_then(|body| {
@@ -3048,9 +3037,10 @@ fn clean_core(
         } else {
             None
         };
-        let input = rotated.as_deref().unwrap_or(&lines);
-        let slots = Slots::with_options(private_values, pinned, input, options);
-        let promoted = promote::apply(input, &slots, options);
+        let promoted = rotated.unwrap_or_else(|| {
+            let slots = Slots::with_options(private_values, pinned, &lines, options);
+            promote::apply(&lines, &slots, options)
+        });
         if promoted == lines {
             return baseline;
         }

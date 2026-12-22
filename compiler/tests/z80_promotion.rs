@@ -586,6 +586,49 @@ fn a_preserved_byte_does_not_displace_the_cursor_on_skipped_records() {
 }
 
 #[test]
+fn a_resident_cursor_still_gets_a_fast_skip_path_when_the_callee_preserves_one_byte() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("counter", 0x1002, 1)]);
+    let mut abi = walk_options();
+    abi.spill_webs = true;
+    abi.call_preserved.insert(
+        "use_item".into(),
+        BTreeSet::from(["h".into(), "l".into(), "e".into()]),
+    );
+    // With the pointer already in HL there are no frame transfers for the
+    // pointer. The stride's low byte is free only inside the guarded body.
+    let source = WALK
+        .replace("    ld (cursor),hl\n", "")
+        .replace("    ld hl,(cursor)\n", "")
+        .replace("ld (OUTPUT+4),a", "xor a")
+        .replace("ld (OUTPUT+1),a", "add a,3\nld (OUTPUT+1),a");
+    let helper = "use_item:\ninc hl\nld a,(hl)\ndec hl\nld (OUTPUT),a\nld bc,0\nld d,255\nret\n";
+    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
+    assert!(
+        code.contains("bit 0,(hl)") && code.contains("ld e,a"),
+        "{code}"
+    );
+    assert!(
+        !code.contains("(counter)") && !code.contains("cp 5"),
+        "{code}"
+    );
+    let (mut raw, before) = fixture.assemble("resident", &(source + helper), &storage);
+    let (mut opt, after) = fixture.assemble("split", &(code + helper), &storage);
+    assert!(after < before);
+    for mask in 0..1024 {
+        let mut input = [0u8; 15];
+        for (i, row) in input.chunks_exact_mut(3).enumerate() {
+            row[0] = u8::from(mask & (1 << i) != 0);
+            row[1] = u8::from(mask & (32 << i) != 0);
+        }
+        run(&mut raw, &input);
+        run(&mut opt, &input);
+        equal(&raw, &opt);
+        assert!(opt.cycles < raw.cycles);
+    }
+}
+
+#[test]
 fn guarded_walk_keeps_header_test_when_rotation_is_unsafe() {
     let fixture = Fixture::new();
     let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);

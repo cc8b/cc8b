@@ -46,6 +46,19 @@ image for each CPU before marking an item complete.
   instruction selection. After a field test, price the change from the
   offset already in Y on fallthrough. Recheck when moving a private spill
   exposes a redundant pointer reload. Stop at unknown writes or joins.
+- [ ] **Reuse a running address for displaced stores.** The
+  [Z80 address pass](../../compiler/src/targets/z80/backend/recompute.rs)
+  folds repeated saves of an index into differences between offsets of
+  the same object. On both MOS targets try a single zero-page base with
+  changes to Y, or several absolute operands sharing one index. Preserve
+  flags, relocation identity and bus order. Include descending strides
+  and page and bank boundaries.
+- [ ] **Extract a byte across a word boundary.** When a constant shift
+  feeds only a byte cast, the [Z80 selection](../../compiler/src/targets/z80/backend/cast.rs)
+  needs just two source bytes. Compare carry propagation with shifting
+  the two pieces separately on 6502. On 65816 include the cost of changing
+  accumulator width. Check signed operands, boolean casts and concurrent
+  uses of the full result against the [execution tests](../../compiler/tests/z80_native.rs).
 - [ ] **Defer field reads until a short-circuit test needs them.**
   Look for a private predicate whose first comparison rejects most
   records. Try inlining the predicate and moving the remaining ordinary
@@ -94,7 +107,9 @@ image for each CPU before marking an item complete.
   allocating X or Y again after the record guard shortens a counter's
   lifetime. If argument setup uses the register temporarily, delay the
   transfer from A until the last conflicting use. Check N and Z, argument
-  reads and callee writes. Measure both skipped and active records against
+  reads and callee writes. Include loops whose pointer already stays in
+  registers. Price the resulting code after allocating the shorter
+  lifetime. Measure both skipped and active records against
   the [Z80 scan test](../../compiler/tests/z80_promotion.rs).
 - [ ] **Track the value a callee leaves in a register.** Extend
   `call_preservation.rs` to distinguish an untouched register from a known
@@ -111,7 +126,8 @@ image for each CPU before marking an item complete.
   Compare a zero-page save with transfers through A on NMOS 6502. On 65816,
   price PHX/PLX or PHY/PLY using the actual index width. Check N and Z on
   restore, caller arguments, stack depth and every exit. Reject a save
-  repeated inside a nested loop. Exercise all 256 masks from the
+  repeated inside a nested loop. Check successive independent walks as
+  well as nested ones. Exercise all 256 masks from the
   [call preservation tests](../../compiler/tests/z80_call_preservation.rs).
 - [ ] **Reduce address arithmetic in searches over parallel byte arrays.**
   Try one running X or Y index with a fixed base per array in `addressing.rs`.
