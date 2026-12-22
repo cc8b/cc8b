@@ -3,7 +3,8 @@
 //! A fact holds only while both the destination register and the effective
 //! address are unchanged. Any possible write kills all memory facts. In
 //! particular, indirect operands are never considered disjoint by spelling.
-//! Calls and unmodelled instructions kill the entire state.
+//! Calls and unmodelled instructions kill the entire state. At a join a
+//! required reload can sometimes stay on the fallthrough path alone.
 use super::*;
 use std::collections::VecDeque;
 
@@ -131,6 +132,35 @@ fn transfer<'a>(
     }
 }
 
+/// A jump to a private label can bypass the next load if every explicit
+/// reference has that exact value in the destination register. Check all
+/// references, including address expressions and indirect dispatch. Only
+/// JP and JR preserve the complete input state on the taken edge.
+fn jump_inputs<'a>(
+    lines: &'a [Line],
+    before: &[Option<Vec<Available<'a>>>],
+) -> BTreeMap<&'a str, Vec<Available<'a>>> {
+    let mut inputs = BTreeMap::<_, Vec<Available>>::new();
+    for (line, state) in lines.iter().zip(before) {
+        for name in label_operands(line) {
+            let facts = match line {
+                Line::Op(op, args)
+                    if matches!(op.as_str(), "jp" | "jr")
+                        && args.last().is_some_and(|target| target == name) =>
+                {
+                    state.as_deref().unwrap_or_default()
+                }
+                _ => &[],
+            };
+            inputs
+                .entry(name)
+                .and_modify(|all| all.retain(|f| facts.contains(f)))
+                .or_insert_with(|| facts.to_vec());
+        }
+    }
+    inputs
+}
+
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
     if lines.is_empty() {
         return vec![];
@@ -156,7 +186,8 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         }
     }
     let mut result = Vec::with_capacity(lines.len());
-    for (line, input) in lines.iter().zip(before) {
+    let inputs = std::cell::OnceCell::new();
+    for (line, input) in lines.iter().zip(&before) {
         if let (Some(input), Some(loaded)) = (input, fact(line, slots)) {
             if matches!(line,Line::Op(_,args) if args[0]==loaded.register) {
                 if input.contains(&loaded) {
@@ -171,6 +202,18 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
                             "ld".into(),
                             vec![loaded.register.into(), prev.register.into()],
                         ));
+                        continue;
+                    }
+                }
+                if let Some(Line::Label(name)) = result.last() {
+                    let jumps = inputs.get_or_init(|| jump_inputs(lines, &before));
+                    if jumps
+                        .get(name.as_str())
+                        .is_some_and(|s| s.contains(&loaded))
+                    {
+                        // Slide only the label. No extra branch, speculative
+                        // read, or duplication of the fallthrough reload.
+                        result.insert(result.len() - 1, line.clone());
                         continue;
                     }
                 }
@@ -211,6 +254,37 @@ mod tests {
                 )),
                 count,
                 "{between}"
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_requires_a_proof_at_every_reference_to_the_private_label() {
+        for (extra, bypass) in [
+            ("", true),
+            ("jp c,__eb_label_join", true),
+            ("inc hl\njr c,__eb_label_join", false),
+            ("ld (bc),a\njr c,__eb_label_join", false),
+            ("inc a\njp c,__eb_label_join", false),
+            ("djnz __eb_label_join", false),
+            ("ld de,__eb_label_join+1", false),
+            (
+                "jr c,mutate\njp (hl) ; cc8b targets: __eb_label_join\nmutate:",
+                false,
+            ),
+        ] {
+            let body = format!(
+                "ld a,(hl)\nor a\njr z,__eb_label_join\n{extra}\ncall change\n\
+                 __eb_label_join:\nld a,(hl)\nret"
+            );
+            let lines: Vec<_> = body.lines().map(Line::parse).collect();
+            let values = BTreeMap::new();
+            let slots = Slots::new(&values, &BTreeSet::new(), &lines);
+            let result = apply(&lines, &slots, &MachineOptions::default());
+            assert_eq!(
+                result[result.len() - 2] == Line::parse("__eb_label_join:"),
+                bypass,
+                "{extra}"
             );
         }
     }

@@ -2915,6 +2915,9 @@ fn clean_once(
     // and the common arithmetic suffix on the two paths are both hidden.
     if options.ordinary_loads {
         selected = reloads::apply(&selected, &slots, options);
+        if options.branch_fusion && !options.calls.is_empty() {
+            selected = select::apply(&selected, options, select::Phase::AfterReloads);
+        }
     }
     for _ in 0..2 {
         let next = compact::apply(&selected, &slots, options);
@@ -3103,7 +3106,7 @@ fn clean_core(
                 next = fold_pair_steps(&next);
             }
             if options.branch_fusion {
-                next = select::apply(&fold_control_flow(&next), options);
+                next = select::apply(&fold_control_flow(&next), options, select::Phase::Layout);
             }
             if options.memory_updates {
                 next = update::apply(

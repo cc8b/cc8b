@@ -34,7 +34,13 @@ fn overwrite(line: &Line) -> Option<&str> {
         .then(|| args[0].as_str())
 }
 
-pub(super) fn apply(lines: &[Line], options: &MachineOptions) -> Vec<Line> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Layout,
+    AfterReloads,
+}
+
+pub(super) fn apply(lines: &[Line], options: &MachineOptions, phase: Phase) -> Vec<Line> {
     // Every explicitly addressed label (including a switch destination)
     // must keep its own path, even when it has no ordinary branch to it.
     let incoming = block_references(lines);
@@ -51,6 +57,9 @@ pub(super) fn apply(lines: &[Line], options: &MachineOptions) -> Vec<Line> {
         let Some(Line::Op(operation, params)) = lines.get(first) else {
             continue;
         };
+        if phase == Phase::AfterReloads && operation != "call" {
+            continue;
+        }
         if !unreferenced(&lines[at + 1..first], &incoming) {
             continue;
         }
@@ -65,10 +74,25 @@ pub(super) fn apply(lines: &[Line], options: &MachineOptions) -> Vec<Line> {
             && options.calls.contains_key(&params[0])
             && has_label(first, jump, &args[1])
         {
+            // CALL cc hides the edge that preserves the original register
+            // and memory. Let available-load analysis try to put a following
+            // reload on the call path first. If it cannot, fuse as usual.
+            if phase == Phase::Layout
+                && operation == "call"
+                && options.instruction_combine
+                && options.ordinary_loads
+                && matches!(lines.get(jump), Some(Line::Op(op, args))
+                    if op == "ld" && args.len() == 2 && memory(&args[1]).is_some())
+            {
+                continue;
+            }
             // Direct compiled calls and tail jumps use the same ABI on the
             // taken path. The skipped path preserves every register and flag.
             output[at] = Line::Op(operation.clone(), vec![inverse.into(), params[0].clone()]);
             output[first] = Line::Other(String::new());
+            continue;
+        }
+        if phase == Phase::AfterReloads {
             continue;
         }
         let Some(Line::Op(branch, target)) = lines.get(jump) else {

@@ -89,6 +89,63 @@ fn equal(left: &Cpu, right: &Cpu) {
 }
 
 #[test]
+fn only_the_edge_that_calls_must_reload_an_ordinary_global() {
+    let fixture = Fixture::new();
+    let body = "ld a,(__eb_obj_mode)\ncp 7\njr nz,__eb_label_join\ncall change\n\
+                __eb_label_join:\nld a,(__eb_obj_mode)\npush af\npop hl\nld (OUTPUT),hl\nret\n";
+    let header = "__eb_obj_mode EQU 0x9000\n";
+    let change = "change:\nld a,42\nld (__eb_obj_mode),a\nxor a\nret\n";
+    let mut opts = machine::MachineOptions {
+        address_retention: true,
+        branch_fusion: true,
+        calls: BTreeMap::from([("change".into(), machine::CallAbi::default())]),
+        global_sizes: BTreeMap::from([("__eb_obj_mode".into(), 1)]).into(),
+        ..options(true)
+    };
+    let slots = Slots::new();
+    let lower = |opts: &machine::MachineOptions| {
+        machine::clean_with_options(body, &slots, &BTreeSet::new(), opts)
+    };
+    let guarded = lower(&opts);
+    assert!(guarded.contains("call z,change"), "{guarded}");
+    assert_eq!(guarded.matches("ld a,(__eb_obj_mode)").count(), 2);
+    opts.ordinary_loads = true;
+    let code = lower(&opts);
+    assert!(
+        code.contains("call change\n    ld a,(__eb_obj_mode)\n__eb_label_join:"),
+        "{code}"
+    );
+    let (mut old, _) = fixture.assemble("reload-raw", &format!("{header}{body}{change}"), &slots);
+    let (mut fused, _) =
+        fixture.assemble("reload-cond", &format!("{header}{guarded}{change}"), &slots);
+    let (mut new, _) = fixture.assemble("reload-join", &format!("{header}{code}{change}"), &slots);
+    for mode in 0..=255 {
+        run(&mut old, 0x4000, &[mode]);
+        run(&mut fused, 0x4000, &[mode]);
+        run(&mut new, 0x4000, &[mode]);
+        equal(&old, &fused);
+        if mode != 7 {
+            assert_eq!(old.cycles - new.cycles, 13);
+            assert_eq!(fused.cycles - new.cycles, 11);
+            assert_eq!(
+                old.accesses.remove(1),
+                z80_support::Access::Read {
+                    address: 0x9000,
+                    value: mode
+                }
+            );
+        }
+        equal(&old, &new);
+    }
+    // An unrelated register value cannot supply the reload. The delayed
+    // conditional-call fold must still run when there was no opportunity.
+    let changed = body.replacen("cp 7", "and 7", 1);
+    let fallback = machine::clean_with_options(&changed, &slots, &BTreeSet::new(), &opts);
+    assert!(fallback.contains("call z,change"), "{fallback}");
+    assert_eq!(fallback.matches("ld a,(__eb_obj_mode)").count(), 2);
+}
+
+#[test]
 fn immediate_compare_matches_every_byte_pair_and_all_eight_flags() {
     let fixture = Fixture::new();
     let slots = Slots::new();
