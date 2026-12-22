@@ -866,6 +866,37 @@ fn scaled_access_preserves_field_order_across_both_pages() {
     }
 }
 
+#[path = "support/argument_loads.rs"]
+mod argument_loads;
+
+#[test]
+fn bounded_argument_loads_preserve_nested_call_order() {
+    let p = c99::compile(argument_loads::SOURCE, &[], &["entry".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = argument_loads::exercise(|tag, data, reads, result| {
+            check_indirect_call(&mut image, "entry", "rows", tag, data, reads, result)
+        });
+        println!(
+            "NMOS argument loads, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (124, 35_000) } else { (164, 43_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+        let arena: usize = image
+            .assembly
+            .lines()
+            .find_map(|s| s.strip_prefix("__eb_frames: .res "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            arena <= 28,
+            "redundant argument storage in {arena}-byte arena"
+        );
+    }
+}
+
 #[path = "support/parameter_copy.rs"]
 mod parameter_copy;
 

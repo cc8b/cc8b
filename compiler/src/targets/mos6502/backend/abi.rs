@@ -105,6 +105,109 @@ pub(super) fn register_argument(
     })
 }
 
+struct ArgumentSlot {
+    function: usize,
+    local: LocalId,
+}
+
+/// Keep the read at its original position and replace its private destination.
+/// The static call graph places the callee beyond the active frame, but a
+/// raw pointer could still observe an early write. Stop at the first read
+/// outside a proved object, effect, transfer, or competing call frame.
+fn outgoing_slots(
+    program: &Program,
+    frames: &[Frame],
+    id: usize,
+) -> BTreeMap<ValueId, ArgumentSlot> {
+    let (f, frame) = (&program.functions[id], &frames[id]);
+    let mut slots = BTreeMap::new();
+    if frame.bounded_accesses.is_empty() || !storage::deferred_reads_in_bounds(f, program, frame) {
+        return slots;
+    }
+    let single = crate::c99::verify::single_use_values(f);
+    for (at, inst) in f.instructions.iter().enumerate() {
+        let Inst::Call { function, args, .. } = inst else {
+            continue;
+        };
+        let Some(child) = program.functions.iter().position(|g| &g.name == function) else {
+            continue;
+        };
+        let callee = &program.functions[child];
+        let target = &frames[child];
+        if args.len() != callee.params.len()
+            || !program.is_private(callee)
+            || target.base < frame.base + frame.size
+            || callee.params.iter().any(|&p| callee.locals[p].volatile)
+        {
+            continue;
+        }
+        let count = register_argument(program, callee).map_or(args.len(), |a| a.first_parameter);
+        if count == 0 {
+            continue;
+        }
+        for inst in f.instructions[..at].iter().rev() {
+            if destination(inst).is_some_and(|v| frame.known[v].is_some()) {
+                continue;
+            }
+            let Inst::Load {
+                dst,
+                address,
+                volatile: false,
+            } = *inst
+            else {
+                break;
+            };
+            if !frame.bounded_accesses.contains(&address) {
+                break;
+            }
+            let Some(i) = args[..count].iter().position(|&arg| arg == dst) else {
+                continue;
+            };
+            let local = callee.params[i];
+            let size = callee.locals[local].size;
+            if single[dst] && size == f.values[dst].size && (1..=4).contains(&size) {
+                slots.insert(
+                    dst,
+                    ArgumentSlot {
+                        function: child,
+                        local,
+                    },
+                );
+            }
+        }
+    }
+    slots
+}
+
+/// Captured values have no storage in the caller. Recolor affected frames
+/// before resolving the callee locations, since any ancestor can shrink.
+pub(super) fn place_arguments(
+    program: &Program,
+    frames: &mut [Frame],
+    graph: &CallGraph,
+) -> Result<(), String> {
+    let plans: Vec<_> = (0..frames.len())
+        .map(|id| outgoing_slots(program, frames, id))
+        .collect();
+    if plans.iter().all(BTreeMap::is_empty) {
+        return Ok(());
+    }
+    for (id, plan) in plans.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+        allocate_storage(&program.functions[id], &mut frames[id], |v| {
+            plan.contains_key(&v)
+        })?;
+    }
+    layout_frames(graph, frames)?;
+    for (id, plan) in plans.into_iter().enumerate() {
+        for (v, slot) in plan {
+            let target = &frames[slot.function];
+            let offset = target.base + target.locals[slot.local];
+            frames[id].outgoing.insert(v, offset);
+        }
+    }
+    Ok(())
+}
+
 impl Emitter<'_> {
     pub(super) fn receive_register_argument(&mut self) {
         if let Some(argument) = register_argument(self.program, self.function) {
@@ -154,5 +257,98 @@ impl Emitter<'_> {
             self.line("stx", self.slot(value, 1));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = include_str!("../../../../tests/fixtures/argument_loads.c");
+
+    fn captures(source: &str, roots: &[&str], change: impl FnOnce(&mut Function)) -> usize {
+        let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+        let mut program = crate::c99::compile(source, &[], &names, true).unwrap();
+        let id = program
+            .functions
+            .iter()
+            .position(|f| f.name == "sample")
+            .unwrap();
+        change(&mut program.functions[id]);
+        let mut frames = super::super::frames(&program).unwrap();
+        let bounds = global_writes::bounded_accesses(
+            &program,
+            &frames,
+            &global_writes::BankBounds {
+                parameters: &ProofCache::default().parameter_windows(&program),
+                advances: &Default::default(),
+            },
+        );
+        frames[id].bounded_accesses.clone_from(&bounds[id]);
+        let graph = call_graph(&program).unwrap();
+        place_arguments(&program, &mut frames, &graph).unwrap();
+        let caller = &frames[id];
+        for (&value, &address) in &caller.outgoing {
+            assert!(caller.values[value].is_none());
+            assert!(address >= caller.base + caller.size);
+        }
+        caller.outgoing.len()
+    }
+
+    #[test]
+    fn early_argument_stores_require_bounded_reads_and_private_parameters() {
+        let ordinary = |source: &str| captures(source, &["entry"], |_| {});
+        assert_eq!(ordinary(SOURCE), 4);
+        for root in ["sample", "blend"] {
+            assert_eq!(captures(SOURCE, &["entry", root], |_| {}), 0);
+        }
+        // The raw load can remain deferred until the call, even if the
+        // other four reads all have proved global bounds.
+        for raw in ["*(const uint8_t *)0x4000u", "rows[513]"] {
+            let source = SOURCE.replace("blend(tag,", &format!("blend({raw},"));
+            assert_eq!(ordinary(&source), 0, "{raw}");
+        }
+        let volatile = SOURCE.replace("p[6]", "*(const volatile uint8_t *)(p + 6)");
+        assert_eq!(ordinary(&volatile), 0);
+    }
+
+    #[test]
+    fn captures_stop_at_calls_and_exclude_register_arguments() {
+        for (before, expected) in [(true, 0), (false, 3)] {
+            let count = captures(SOURCE, &["entry"], |f| {
+                let at = f
+                    .instructions
+                    .iter()
+                    .position(|inst| matches!(inst, Inst::Call { .. }))
+                    .unwrap();
+                // Give the second site independent operands. It selects the
+                // register ABI for the last byte at both sites, and consumes
+                // the same frame if it intervenes between loads and their use.
+                let mut extra = f.instructions[at].clone();
+                let Inst::Call { dst, args, .. } = &mut extra else {
+                    unreachable!()
+                };
+                *dst = None;
+                let tag = args[0];
+                args.fill(tag);
+                f.instructions
+                    .insert(if before { at } else { at + 1 }, extra);
+            });
+            assert_eq!(count, expected, "intervening call = {before}");
+        }
+    }
+
+    #[test]
+    fn shared_arguments_keep_their_caller_storage() {
+        assert_eq!(
+            captures(SOURCE, &["entry"], |f| {
+                for inst in &mut f.instructions {
+                    if let Inst::Call { args, .. } = inst {
+                        args[1] = args[2];
+                    }
+                }
+            }),
+            2
+        );
     }
 }

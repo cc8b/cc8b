@@ -136,6 +136,19 @@ fn region(
     (size != 0 && end <= extent).then_some(Region { object, start, end })
 }
 
+/// An ordinary load can be read as late as the call instruction that uses
+/// it. Check its original address, even when it precedes the first argument
+/// capture. Numeric addresses and out-of-object displacements may overlap
+/// an inactive frame.
+pub(super) fn deferred_reads_in_bounds(f: &Function, program: &Program, frame: &Frame) -> bool {
+    f.instructions.iter().all(|inst| match *inst {
+        Inst::Load { dst, address, .. } if matches!(frame.known[dst], Some(Known::Storage(_))) => {
+            region(f, program, &frame.known, address, f.values[dst].size).is_some()
+        }
+        _ => true,
+    })
+}
+
 /// The caller already requires one unescaped definition of `dst`. Its address
 /// facts likewise represent immutable values. Keep the existing capture for
 /// overlap, unknown writes, volatile operations, calls, and control-flow edges.

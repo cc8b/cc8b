@@ -129,6 +129,8 @@ pub(in crate::targets) enum MosCpu {
 struct Frame {
     cpu: MosCpu,
     bounded_accesses: BTreeSet<ValueId>,
+    /// A single-use load can be captured directly in the next callee's frame.
+    outgoing: BTreeMap<ValueId, usize>,
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
     known: Vec<Option<Known>>,
@@ -514,6 +516,17 @@ fn frame_with_accesses(
         operand_maxima,
         ..Frame::default()
     };
+    allocate_storage(f, &mut frame, |_| false)?;
+    Ok(frame)
+}
+
+fn allocate_storage(
+    f: &Function,
+    frame: &mut Frame,
+    captured: impl Fn(ValueId) -> bool,
+) -> Result<(), String> {
+    frame.size = 0;
+    frame.locals.clear();
     for local in &f.locals {
         let alignment = usize::from(local.alignment.max(1));
         if !alignment.is_power_of_two() {
@@ -624,7 +637,7 @@ fn frame_with_accesses(
         }
     }
     let mut order: Vec<_> = (0..f.values.len())
-        .filter(|&v| frame.known[v].is_none())
+        .filter(|&v| frame.known[v].is_none() && !captured(v))
         .collect();
     order.sort_by_key(|&v| {
         (
@@ -659,7 +672,7 @@ fn frame_with_accesses(
     for offset in frame.values.iter_mut().flatten() {
         *offset += temp_base;
     }
-    Ok(frame)
+    Ok(())
 }
 struct CallGraph {
     edges: Vec<BTreeSet<usize>>,
@@ -721,11 +734,10 @@ fn refine_frames(
         .iter()
         .zip(original)
         .zip(accesses)
-        .map(|((function, mut frame), plan)| {
+        .map(|((function, frame), plan)| {
             if !plan.indexed.is_empty() || plan.stores.iter().any(|&known_global| known_global) {
                 frame_with_accesses(function, program, plan, frame.operand_maxima)
             } else {
-                frame.base = 0;
                 Ok(frame)
             }
         })
@@ -774,6 +786,9 @@ fn call_graph(program: &Program) -> Result<CallGraph, String> {
 }
 
 fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> {
+    for frame in frames.iter_mut() {
+        frame.base = 0;
+    }
     for &i in &graph.order {
         let base = align(frames[i].base + frames[i].size, 4);
         for &next in &graph.edges[i] {
@@ -862,33 +877,37 @@ pub(in crate::targets) fn emit_layout(
     cpu: MosCpu,
 ) -> Result<Layout, String> {
     let mut proofs = ProofCache::default();
-    // The two 65816 trials below preserve the call graph and all argument
-    // values. Merging bodies does not and is confined to the NMOS backend.
-    let windows = if options.register_allocation && cpu == MosCpu::W65C816 {
+    // Forwarding and stride selection preserve the call graph and all
+    // argument values. Merging bodies needs fresh parameter windows.
+    let windows = if options.register_allocation {
         proofs.parameter_windows(program)
     } else {
         ParameterWindows::default()
     };
-    let select = |candidate: &Program, advances: &stride::Advances| {
-        let bounds = global_writes::BankBounds {
-            parameters: &windows,
-            advances,
+    let select =
+        |candidate: &Program, advances: &stride::Advances, parameters: &ParameterWindows| {
+            let bounds = global_writes::BankBounds {
+                parameters,
+                advances,
+            };
+            select_layout(candidate, options, profile, flat, cpu, &bounds)
         };
-        select_layout(candidate, options, profile, flat, cpu, &bounds)
-    };
     let empty = stride::Advances::new();
-    let mut best = select(program, &empty)?;
+    let mut best = select(program, &empty, &windows)?;
     if !options.register_allocation {
         return Ok(best);
     }
     let forwarded = crate::c99::opt::forwarded_locals(program);
     let mut costs = best.body_bytes.clone();
-    if let Some(trial) = forwarded.as_ref().and_then(|p| select(p, &empty).ok()) {
+    if let Some(trial) = forwarded
+        .as_ref()
+        .and_then(|p| select(p, &empty, &windows).ok())
+    {
         costs.clone_from(&trial.body_bytes);
         best.consider(trial);
     }
     if let Some(mut walks) = stride::candidate(program, &mut proofs) {
-        if let Ok(trial) = select(&walks.program, &walks.advances) {
+        if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
             // Forwarding can remove a pointer slot that is cheaper than
             // multiplying, or remove many more snapshots than a walk saves.
             // Compare equivalent bodies before charging the final layout.
@@ -900,7 +919,7 @@ pub(in crate::targets) fn emit_layout(
             );
             best.consider(trial);
             if mixed {
-                if let Ok(trial) = select(&walks.program, &walks.advances) {
+                if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
                     best.consider(trial);
                 }
             }
@@ -908,7 +927,7 @@ pub(in crate::targets) fn emit_layout(
     }
     if cpu == MosCpu::Nmos6502 && options.outline {
         if let Some(shared) = crate::c99::merge::candidate(program, profile) {
-            if let Ok(trial) = select(&shared, &empty) {
+            if let Ok(trial) = select(&shared, &empty, &proofs.parameter_windows(&shared)) {
                 best.consider(trial);
             }
         }
@@ -1010,11 +1029,14 @@ fn emit_selected(
     let conservative_frames = initial_frames(program, &graph)?;
     let proven_accesses = global_writes::plans(program, &conservative_frames);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
-    if cpu == MosCpu::W65C816 {
+    if cpu == MosCpu::W65C816 || options.register_allocation {
         let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
             frame.cpu = cpu;
             frame.bounded_accesses = bounded;
+        }
+        if options.register_allocation {
+            abi::place_arguments(program, &mut frames, &graph)?;
         }
     }
     let mut out = String::from(match cpu {
@@ -1457,7 +1479,7 @@ impl Emitter<'_> {
             if let Some(low) = self.frame_byte(&self.byte(value, 0)) {
                 let clobbered = result.is_some_and(|dst| {
                     let width = usize::from(self.ty(dst).size);
-                    let start = self.frame.base + self.frame.values[dst].expect("load result");
+                    let start = self.slot_offset(dst);
                     width > 1 && start < low + 2 && low < start + width - 1
                 });
                 if !clobbered
@@ -1505,11 +1527,15 @@ impl Emitter<'_> {
     fn ty(&self, v: ValueId) -> ValueType {
         self.function.values[v]
     }
+    fn slot_offset(&self, v: ValueId) -> usize {
+        self.frame
+            .outgoing
+            .get(&v)
+            .copied()
+            .unwrap_or_else(|| self.frame.base + self.frame.values[v].expect("materialized value"))
+    }
     fn slot(&self, v: ValueId, byte: usize) -> String {
-        format!(
-            "__eb_frames+{}",
-            self.frame.base + self.frame.values[v].expect("materialized value") + byte
-        )
+        format!("__eb_frames+{}", self.slot_offset(v) + byte)
     }
     fn byte(&self, v: ValueId, byte: usize) -> String {
         match &self.frame.known[v] {
@@ -2339,7 +2365,10 @@ impl Emitter<'_> {
                     }
                     let register_argument = abi::register_argument(self.program, callee);
                     for (i, arg) in args.iter().enumerate() {
-                        if register_argument.is_some_and(|argument| i >= argument.first_parameter) {
+                        if self.frame.outgoing.contains_key(arg)
+                            || register_argument
+                                .is_some_and(|argument| i >= argument.first_parameter)
+                        {
                             continue;
                         }
                         self.value_to_memory(

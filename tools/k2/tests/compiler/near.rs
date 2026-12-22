@@ -385,6 +385,23 @@ fn scaled_access_preserves_field_order_across_both_pages() {
     }
 }
 
+#[path = "../../../../compiler/tests/support/argument_loads.rs"]
+mod argument_loads;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn bounded_argument_loads_preserve_nested_call_order() {
+    let mut image = Image::compile_source("-O1", &["entry"], argument_loads::SOURCE);
+    let clocks = argument_loads::exercise(|tag, data, reads, result| {
+        check_indirect_call(&mut image, "entry", "rows", tag, data, reads, result)
+    });
+    println!(
+        "W65C816 argument loads, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 124 && clocks <= 35_000);
+}
+
 #[path = "../../../../compiler/tests/support/parameter_copy.rs"]
 mod parameter_copy;
 
