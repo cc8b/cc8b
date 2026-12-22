@@ -271,6 +271,62 @@ const BYTES: &[&str] = &[
     "z_cast8",
 ];
 #[test]
+fn bounded_fills_count_bytes_and_pages_without_destination_reads() {
+    use c99::ir::Inst;
+    let source = r#"
+        #include <stdint.h>
+        uint8_t data[770];
+        void fill(uint16_t n, uint8_t v) {
+            uint8_t *p = data + 1;
+            while (n) { *p++ = v; --n; }
+        }
+    "#;
+    for (ty, limit, byte_loop) in [
+        ("uint8_t", 255u16, true),
+        ("uint16_t", 256, true),
+        ("uint16_t", 257, false),
+        ("uint16_t", 768, false),
+    ] {
+        let source = source.replace("uint16_t n", &format!("{ty} n"));
+        let source = if limit == 255 {
+            source
+        } else {
+            source.replace("while (n)", &format!("if (n > {limit}u) return; while (n)"))
+        };
+        let program = c99::compile(&source, &[], &["fill".into()], true).unwrap();
+        assert!(program.functions[0]
+            .instructions
+            .iter()
+            .any(|op| matches!(op, Inst::Fill { .. })));
+        let assembly = z80::backend::emit(&program).unwrap();
+        assert!(assembly.contains("djnz "), "{assembly}");
+        assert_eq!(
+            !assembly.contains("dec de"),
+            byte_loop,
+            "{limit}: {assembly}"
+        );
+        let mut image = Native::from_program(&program, "bounded-fill");
+        let base = image.symbols["data"];
+        image.cpu.trace(base, 770);
+        for count in 0..=limit + u16::from(ty == "uint16_t") {
+            let value = (count as u8).wrapping_mul(13);
+            image.call("fill", &[count.into(), value.into()]);
+            let expected = if count <= limit { count } else { 0 };
+            assert_eq!(image.cpu.accesses.len(), usize::from(expected), "{count}");
+            for (i, access) in image.cpu.accesses.iter().enumerate() {
+                assert_eq!(
+                    *access,
+                    Access::Write {
+                        address: base + 1 + i as u16,
+                        value
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn loop_entry_does_not_prove_a_constant_trip_count() {
     let source = r#"
         #include <cc8b.h>

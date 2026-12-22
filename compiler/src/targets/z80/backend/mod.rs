@@ -3019,6 +3019,55 @@ impl Emitter<'_> {
             self.line("ld", format!("({}),a", layout::local(self.function, local)));
         }
     }
+    fn fill(
+        &mut self,
+        address: usize,
+        value: usize,
+        count: usize,
+        bounds: Option<crate::c99::range::FillCount>,
+    ) {
+        let single_run = bounds.is_some_and(|n| n.fits_byte_counter());
+        let check_zero = bounds.is_none_or(|n| n.min == 0);
+        let done = self.fresh();
+        let repeat = self.fresh();
+        self.load_a(value, 0);
+        self.line("ld", "c,a");
+        self.load_pair(address, "hl");
+        if single_run {
+            self.load_a(count, 0);
+            self.line("ld", "b,a");
+            if check_zero {
+                self.line("or", "a");
+                self.line("jp", format!("z,{done}"));
+            }
+        } else {
+            self.load_pair(count, "de");
+            if check_zero {
+                self.line("ld", "a,d");
+                self.line("or", "e");
+                self.line("jp", format!("z,{done}"));
+            }
+            // Split n > 0 into 1 + high(n - 1) runs. The first writes
+            // 1 + low(n - 1) bytes. Subsequent runs begin at B=0.
+            self.line("dec", "de");
+            self.line("ld", "b,e");
+            self.line("inc", "b");
+            self.line("inc", "d");
+        }
+        // Never read back the destination, even for a full page.
+        self.label(&repeat);
+        self.line("ld", "(hl),c");
+        self.line("inc", "hl");
+        self.line("djnz", &repeat);
+        if !single_run {
+            self.line("dec", "d");
+            self.line("jp", format!("nz,{repeat}"));
+        }
+        if check_zero {
+            self.label(&done);
+        }
+    }
+
     fn function(
         &mut self,
         coalesce: bool,
@@ -3064,6 +3113,11 @@ impl Emitter<'_> {
             .flat_map(|plan| plan.omitted.iter().copied())
             .collect();
         let mut switch_output = switch::Output::default();
+        let fill_counts = if self.register_arithmetic {
+            crate::c99::range::fill_counts(self.function, self.program)
+        } else {
+            HashMap::new()
+        };
         let mut skip_until = 0;
         let mut skip = None;
         for (at, inst) in self.function.instructions.iter().enumerate() {
@@ -3267,32 +3321,7 @@ impl Emitter<'_> {
                     address,
                     value,
                     count,
-                } => {
-                    self.load_a(*value, 0);
-                    self.line("ld", "c,a");
-                    self.load_pair(*address, "hl");
-                    self.load_pair(*count, "de");
-                    let done = self.fresh();
-                    let repeat = self.fresh();
-                    self.line("ld", "a,d");
-                    self.line("or", "e");
-                    self.line("jp", format!("z,{done}"));
-                    // Split n > 0 into 1 + high(n - 1) runs. The first
-                    // writes 1 + low(n - 1) bytes, then DJNZ starts each
-                    // full run at B=0 (256 trips). D=0 encodes 256 runs.
-                    // Keep the destination write-only, even for long fills.
-                    self.line("dec", "de");
-                    self.line("ld", "b,e");
-                    self.line("inc", "b");
-                    self.line("inc", "d");
-                    self.label(&repeat);
-                    self.line("ld", "(hl),c");
-                    self.line("inc", "hl");
-                    self.line("djnz", &repeat);
-                    self.line("dec", "d");
-                    self.line("jp", format!("nz,{repeat}"));
-                    self.label(&done);
-                }
+                } => self.fill(*address, *value, *count, fill_counts.get(&at).copied()),
                 Inst::Unary { dst, op, src } => match op {
                     Unary::LogicalNot => self.normalize(*dst, *src, true),
                     Unary::Not => {

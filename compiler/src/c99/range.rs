@@ -736,6 +736,7 @@ struct Observation {
     condition: Option<bool>,
     result: Option<Fact>,
     operands: Option<(Fact, Fact)>,
+    fill_count: Option<FillCount>,
 }
 
 impl Context<'_> {
@@ -748,6 +749,13 @@ impl Context<'_> {
             return seen;
         }
         let types = &self.function.values;
+        // Observe the count before the fill invalidates memory facts.
+        if let Inst::Fill { count, .. } = inst {
+            let fact = state.facts[*count];
+            if let (Ok(min), Ok(max)) = (u16::try_from(fact.lo), u16::try_from(fact.hi)) {
+                seen.fill_count = Some(FillCount { min, max });
+            }
+        }
         let mut fact = destination(inst).map(|dst| Fact::full(types[dst]));
         let mut expression = None;
         let mut pointer = None;
@@ -1179,6 +1187,46 @@ fn analyze_with(
     Ok(result)
 }
 
+/// The low byte alone can count a full page in a decrementing loop when
+/// zero cannot also mean an empty transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FillCount {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl FillCount {
+    pub fn fits_byte_counter(self) -> bool {
+        self.max < 256 || (self.max == 256 && self.min != 0)
+    }
+}
+
+/// Key each count to the fill instruction, never to a mutable value ID.
+/// Unsupported control flow retains the ordinary checked word loop.
+pub(crate) fn fill_counts(function: &Function, program: &Program) -> HashMap<usize, FillCount> {
+    if !function
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Inst::Fill { .. }))
+    {
+        return HashMap::new();
+    }
+    analyze(function, &object_sizes(program))
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, seen)| Some((at, seen.fill_count?)))
+        .collect()
+}
+
+fn object_sizes(program: &Program) -> HashMap<String, u16> {
+    program
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.name.clone(), u16::try_from(object.data.len()).ok()?)))
+        .collect()
+}
+
 /// Converged nonnegative operand maxima at each binary instruction. These are
 /// program-point facts, not properties of a mutable ValueId: backend clients
 /// must keep the captured operand unchanged until its delayed use. Unreachable
@@ -1229,11 +1277,7 @@ fn bounds_with(
     indices: Option<&mut IndexFacts>,
     isolated_locals: bool,
 ) -> Result<UnsignedBounds, String> {
-    let objects = program
-        .objects
-        .iter()
-        .filter_map(|object| Some((object.name.clone(), u16::try_from(object.data.len()).ok()?)))
-        .collect();
+    let objects = object_sizes(program);
     let interval = |fact: Fact| Some((u32::try_from(fact.lo).ok()?, u32::try_from(fact.hi).ok()?));
     let mut bounds = UnsignedBounds::default();
     for observation in analyze_with(function, &objects, indices, None, isolated_locals)? {
@@ -1544,6 +1588,25 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_fill_counter_must_distinguish_empty_from_full_page() {
+        for (min, max, fits) in [
+            (0, 0, true),
+            (0, 255, true),
+            (0, 256, false),
+            (1, 256, true),
+            (256, 256, true),
+            (1, 257, false),
+            (257, u16::MAX, false),
+        ] {
+            assert_eq!(
+                FillCount { min, max }.fits_byte_counter(),
+                fits,
+                "{min}..={max}"
+            );
+        }
+    }
 
     fn contains(fact: Fact, value: i64, ty: ValueType) {
         let bits = value as u32 & mask(ty);
