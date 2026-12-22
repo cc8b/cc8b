@@ -60,6 +60,17 @@ pub(super) fn emit(
                 abi::return_live(program, f),
             );
         }
+        if let Some(rotated) = register_loops::optimize(&lines, &live, &private, program, f, frame)
+        {
+            text = rotated;
+            lines = text.lines().map(str::to_owned).collect();
+            live = register_liveness::analyze(
+                &lines,
+                &switches.edges,
+                call_inputs,
+                abi::return_live(program, f),
+            );
+        }
         let pointers = pointer_flow::optimize(&lines, &private, &live, program, f, frame);
         if pointers.stats.stores_removed != 0 {
             let stats = pointers.stats;

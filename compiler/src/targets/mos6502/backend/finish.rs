@@ -42,13 +42,16 @@ struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     fn new(text: &'a str) -> Option<Self> {
+        Self::parse(text, false)
+    }
+
+    fn parse(text: &'a str, mut code: bool) -> Option<Self> {
         let lines: Vec<_> = text.lines().collect();
         let mut ops = Vec::with_capacity(lines.len());
         let mut pc = Vec::with_capacity(lines.len());
         let mut labels = HashMap::new();
         let mut uses = HashMap::new();
         let mut pos = 0;
-        let mut code = false;
         let mut indirect = false;
         let mut tables = false;
         for (at, line) in lines.iter().enumerate() {
@@ -357,6 +360,19 @@ impl<'a> Layout<'a> {
         }
         self.render(patch)
     }
+}
+
+/// Reordering a function can lengthen an existing branch as well as
+/// introduce a new one. Check every displacement before accepting it.
+pub(super) fn branches_fit(body: &str) -> bool {
+    Layout::parse(body, true).is_some_and(|layout| {
+        layout.ops.iter().enumerate().all(|(i, &(op, target))| {
+            inverse(op).is_none()
+                || layout
+                    .target(target)
+                    .is_some_and(|to| layout.fits(i, to, 0))
+        })
+    })
 }
 
 pub(super) fn simplify_jumps(source: &str) -> Option<String> {

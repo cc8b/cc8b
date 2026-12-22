@@ -26,6 +26,7 @@ mod register_distance;
 mod register_flow;
 mod register_globals;
 mod register_liveness;
+mod register_loops;
 mod register_promotion;
 mod register_select;
 mod reroll;
