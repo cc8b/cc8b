@@ -329,27 +329,6 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     (4 * new.saturating_sub(old) <= trips * (17 + 10 + 4)).then_some(out)
 }
 
-/// A former call is no longer a barrier. Reuse the register analysis, but
-/// supply no private memory slots after frame overlay. Branch targets have
-/// explicit predecessors. Public symbols, outlined calls and address-taken
-/// labels also have callers with unknown register contents.
-fn forward_registers(lines: &[Line]) -> Option<Vec<Line>> {
-    let entries: BTreeSet<_> = lines
-        .iter()
-        .filter(
-            |line| !matches!(line, Line::Op(op, _) if matches!(op.as_str(), "jp" | "jr" | "djnz")),
-        )
-        .flat_map(label_operands)
-        .collect();
-    let values = BTreeMap::new();
-    let slots = Slots::new(&values, &BTreeSet::new(), &[]);
-    let forwarded = forward_from_entries(lines, &slots, |name| {
-        !name.starts_with("__eb_label_") || entries.contains(name)
-    });
-    let size = |body: &[Line]| body.iter().map(bytes).sum::<Option<usize>>();
-    (size(&forwarded)? < size(lines)? && relative_ranges_valid(&forwarded)).then_some(forwarded)
-}
-
 pub(super) fn inline(lines: &mut Vec<Line>, private: &BTreeSet<&str>) -> bool {
     let mut changed = false;
     for name in private {
@@ -363,11 +342,6 @@ pub(super) fn inline(lines: &mut Vec<Line>, private: &BTreeSet<&str>) -> bool {
         if let Some(result) = attempt(lines, index, &target) {
             *lines = result;
             changed = true;
-        }
-    }
-    if changed {
-        if let Some(forwarded) = forward_registers(lines) {
-            *lines = forwarded;
         }
     }
     changed

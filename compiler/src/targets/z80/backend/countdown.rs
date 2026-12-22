@@ -3,7 +3,8 @@
 //! The input loop counts up from -n in A and borrows E (the low byte of
 //! the stride) to save the index. After inlining, B can be a short-lived
 //! scratch byte. Recolor it to C and count down from n in B. This removes
-//! the save, restore and stride reload even on the path that uses a record.
+//! the save and restore. Ordinary register forwarding then removes any
+//! redundant stride reload, including one shared with a preceding scan.
 use super::*;
 
 /// The changed region is inside a private byte-returning C function.
@@ -67,7 +68,11 @@ impl Scan {
             return None;
         }
         let head = *labels.get(target.as_str())?;
-        let init = head.checked_sub(2)?;
+        let mut init = head.checked_sub(1)?;
+        if matches!(operands(&lines[init], "ld"), Some([de, n]) if de == "de" && number(n).is_some())
+        {
+            init = init.checked_sub(1)?;
+        }
         let save = head + 3;
         let reload = back.checked_sub(5)?;
         if save >= reload || back + 1 >= lines.len() {
@@ -76,7 +81,7 @@ impl Scan {
         let [a, seed] = operands(&lines[init], "ld")? else {
             return None;
         };
-        let [de, stride] = operands(&lines[init + 1], "ld")? else {
+        let [pair, stride] = operands(&lines[reload + 1], "ld")? else {
             return None;
         };
         let count = u8::try_from(number(seed)?).ok()?.wrapping_neg();
@@ -87,15 +92,14 @@ impl Scan {
             return None;
         };
         if a != "a"
-            || de != "de"
-            || number(stride)? > 255
+            || !matches!(pair.as_str(), "e" | "de")
+            || number(stride).is_none()
             || number(test)? > 7
             || addr != "(hl)"
             || !matches!(skip.as_str(), "z" | "nz")
             || labels.get(to.as_str()) != Some(&(reload + 2))
             || operands(&lines[save], "ld")? != ["e", "a"]
             || operands(&lines[reload], "ld")? != ["a", "e"]
-            || operands(&lines[reload + 1], "ld")? != ["e", stride.as_str()]
             || operands(&lines[back - 2], "add")? != ["hl", "de"]
             || operands(&lines[back - 1], "inc")? != ["a"]
         {
@@ -133,7 +137,7 @@ impl Scan {
                 if to < self.init {
                     (entry..self.init).contains(&at)
                 } else {
-                    at == self.back && to == self.init + 2
+                    at == self.back && to == self.save - 3
                         || at == self.save - 1 && to == self.reload + 2
                         || (self.save + 1..self.reload).contains(&at)
                             && (at + 1..=self.reload).contains(&to)
@@ -214,7 +218,7 @@ impl Scan {
         if written & bc != bc {
             return None;
         }
-        out.extend_from_slice(&lines[self.reload + 2..self.back - 1]);
+        out.extend_from_slice(&lines[self.reload + 1..self.back - 1]);
         out.push(Line::Op(
             "djnz".into(),
             vec![jump(&lines[self.back])?[1].clone()],

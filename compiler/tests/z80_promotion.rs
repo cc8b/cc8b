@@ -691,28 +691,53 @@ fn a_resident_cursor_still_gets_a_fast_skip_path_when_the_callee_preserves_one_b
         .replace("ld (OUTPUT+4),a", "xor a")
         .replace("ld (OUTPUT+1),a", "add a,3\nld (OUTPUT+1),a");
     let helper = "use_item:\ninc hl\nld a,(hl)\ndec hl\nld (OUTPUT),a\nld bc,0\nld d,255\nret\n";
-    let code = machine::finish_transfers(&source, &storage, &BTreeSet::new(), &abi).unwrap();
-    assert!(
-        code.contains("bit 0,(hl)") && code.contains("ld e,a"),
-        "{code}"
-    );
-    assert!(
-        !code.contains("(counter)") && !code.contains("cp 5"),
-        "{code}"
-    );
-    let (mut raw, before) = fixture.assemble("resident", &(source + helper), &storage);
-    let (mut opt, after) = fixture.assemble("split", &(code + helper), &storage);
-    assert!(after < before);
-    for mask in 0..1024 {
-        let mut input = [0u8; 15];
-        for (i, row) in input.chunks_exact_mut(3).enumerate() {
-            row[0] = u8::from(mask & (1 << i) != 0);
-            row[1] = u8::from(mask & (32 << i) != 0);
+    // Loop rotation can place the index stores on both incoming edges.
+    // Their seed can also be shared with an observable initialization.
+    let split = source
+        .replace(
+            "__eb_label_walk:\n    ld (counter),a",
+            "ld (OUTPUT+7),a\n    ld (counter),a\n__eb_label_walk:",
+        )
+        .replace(
+            "ld de,3\n    add hl,de\n    ld a,(counter)\n    inc a",
+            "ld a,(counter)\n    inc a\n    ld (counter),a\n    ld de,3\n    add hl,de",
+        );
+    let select = |s: &str| machine::finish_transfers(s, &storage, &BTreeSet::new(), &abi);
+    for unsafe_form in [
+        split.replacen("ld (counter),a", "ld (OUTPUT+5),a", 1),
+        split.replace("inc a\n    ld (counter),a", "inc a\n    ld (OUTPUT+6),a"),
+        split.replace("ld (OUTPUT+7),a", "ld a,(INPUT+1)"),
+    ] {
+        assert!(
+            !select(&unsafe_form).is_some_and(|s| s.contains("bit 0,(hl)")),
+            "{unsafe_form}"
+        );
+    }
+    for (id, body) in [source, split].into_iter().enumerate() {
+        let code = select(&body).unwrap();
+        assert!(
+            code.contains("bit 0,(hl)") && code.contains("ld e,a"),
+            "{code}"
+        );
+        assert!(
+            !code.contains("(counter)") && !code.contains("cp 5"),
+            "{code}"
+        );
+        let (mut raw, before) =
+            fixture.assemble(&format!("resident-{id}"), &(body + helper), &storage);
+        let (mut opt, after) = fixture.assemble(&format!("split-{id}"), &(code + helper), &storage);
+        assert!(after < before);
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, row) in input.chunks_exact_mut(3).enumerate() {
+                row[0] = u8::from(mask & (1 << i) != 0);
+                row[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert!(opt.cycles < raw.cycles);
         }
-        run(&mut raw, &input);
-        run(&mut opt, &input);
-        equal(&raw, &opt);
-        assert!(opt.cycles < raw.cycles);
     }
 }
 

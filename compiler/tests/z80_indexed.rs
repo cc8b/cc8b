@@ -1004,6 +1004,72 @@ fn record_walks_preserve_every_element_across_early_exits_and_continues() {
 mod field_args;
 
 #[test]
+fn guarded_search_and_count_share_a_register_counter() {
+    let source = include_str!("fixtures/band_scan.c");
+    let p = c99::compile(source, &[], &["find".into(), "count".into()], true).unwrap();
+    let mut image = Native::program(
+        &p,
+        z80::backend::EmitOptions {
+            outline: true,
+            ..Default::default()
+        },
+    );
+    let base = image.labels["bands"];
+    image.cpu.trace(base, 60);
+    let mut cycles = [0u64; 2];
+    for mask in 0..4096u16 {
+        let value = mask as u8;
+        let level = value.rotate_left(3);
+        let tolerance = value.rotate_right(1);
+        let mut bands = [0u8; 60];
+        for (i, row) in bands.chunks_exact_mut(5).enumerate() {
+            row.copy_from_slice(&[
+                if mask & (1 << i) != 0 { 0x84 } else { 0x80 },
+                (i as u8).wrapping_mul(29),
+                (i as u8).wrapping_mul(51),
+                (i as u8).wrapping_mul(47),
+                17 + 19 * i as u8,
+            ]);
+        }
+        image.region("bands", 60).copy_from_slice(&bands);
+        image.region("level", 1)[0] = level;
+        image.region("tolerance", 1)[0] = tolerance;
+        for (mode, name) in ["find", "count"].into_iter().enumerate() {
+            let mut reads = Vec::new();
+            let mut expected = 0;
+            for (i, row) in bands.chunks_exact(5).enumerate() {
+                let mut read = |field: usize| {
+                    reads.push(Access::Read {
+                        address: base + (5 * i + field) as u16,
+                        value: row[field],
+                    });
+                    row[field]
+                };
+                if read(0) & 4 == 0
+                    || level.abs_diff(read(3)) >= read(4)
+                    || value.abs_diff(read(1)) >= tolerance.wrapping_add(read(2))
+                {
+                    continue;
+                }
+                if name == "find" {
+                    expected = i as u32 + 17;
+                    break;
+                }
+                expected += 1;
+            }
+            assert_eq!(image.call(name, &[value.into()]), expected);
+            assert_eq!(image.cpu.accesses, reads, "{name}, enabled {mask:#05x}");
+            cycles[mode] += image.cpu.cycles;
+        }
+    }
+    println!("band selection {} bytes {cycles:?}", image.code);
+    // With the counter in RAM, first-hit and full-list walks took
+    // 4,303,746 and 10,341,312 clocks respectively in the same harness.
+    assert!(image.code < 123);
+    assert!(cycles[0] < 4_303_746 && cycles[1] < 10_341_312);
+}
+
+#[test]
 fn short_circuit_arguments_read_each_required_field_once() {
     let p = c99::compile(field_args::SOURCE, &[], &["read_packet".into()], true).unwrap();
     let mut image = Native::program(&p, Default::default());

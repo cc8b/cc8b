@@ -813,6 +813,9 @@ fn countdown_preserves_indices_and_ordered_reads_across_page_boundaries() {
 fn countdown_requires_dead_scratch_bytes_and_private_loop_edges() {
     let private = BTreeSet::from(["find"]);
     assert!(machine::private_bytes(RECORD_SCAN, &BTreeSet::from(["report"])).is_none());
+    let changed = RECORD_SCAN.replace("ld e,2", "ld e,3");
+    let kept = machine::private_bytes(&changed, &private).unwrap();
+    assert!(kept.contains("ld e,3"), "{kept}");
     for (old, new) in [
         ("ld a,255", "ld a,b"),
         ("ld a,255", "ld a,c"),
@@ -826,7 +829,6 @@ fn countdown_requires_dead_scratch_bytes_and_private_loop_edges() {
         ("push hl", "ld d,a\npush hl"),
         ("ld a,(INPUT)", "ld a,e"),
         ("ld a,(INPUT)", "call unknown\nld a,(INPUT)"),
-        ("ld e,2", "ld e,3"),
         ("add a,8", "add a,8\nret c"),
         ("ld a,255", "jr z,__eb_label_miss\nld a,255"),
         ("ld hl,0x91f9", "ld hl,__eb_label_miss"),

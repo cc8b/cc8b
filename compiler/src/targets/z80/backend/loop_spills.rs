@@ -314,11 +314,23 @@ impl Scan<'_> {
     }
 
     fn post_increment(&self, head: usize) -> Option<(std::ops::Range<usize>, Vec<Line>)> {
-        let [Line::Label(header), save_index, compare, exit, load, test, skip] =
-            self.lines.get(head..head + 7)?
-        else {
+        // A store at the join and identical stores on both incoming
+        // edges establish the same index. In the latter form, the latch
+        // increments A *before* advancing HL. CP kills the changed flags.
+        let [Line::Label(header), next, ..] = &self.lines[head..] else {
             return None;
         };
+        let split = operands(next, "cp").is_some();
+        let save_index = if split {
+            &self.lines[head.checked_sub(1)?]
+        } else {
+            next
+        };
+        let compare_at = head + 1 + usize::from(!split);
+        let [compare, exit, load, test, skip, body @ ..] = &self.lines[compare_at..] else {
+            return None;
+        };
+        let first = self.lines.len() - body.len();
         // There must be exactly one backedge, and no address use or other
         // direct or indirect entry that could supply a different HL.
         if self.references.get(header.as_str()) != Some(&1)
@@ -334,18 +346,26 @@ impl Scan<'_> {
             return None;
         };
         let done = *self.labels.get(done.as_str())?;
-        let latch = self.latch(restore, head + 6)?;
+        let latch = self.latch(restore, first - 1)?;
         // A preceding pass may already carry the cursor through the body
         // in HL. In that case only the index needs a shorter live range.
         let restore_label = &self.lines[latch];
-        let (cursor, stride, advance, tail) = match &self.lines[latch + 1..] {
-            [stride, advance, tail @ ..] if stride_pair(stride, advance).is_some() => {
-                (None, stride, advance, tail)
-            }
-            [load, stride, advance, save, tail @ ..] => (Some((load, save)), stride, advance, tail),
-            _ => return None,
-        };
-        let [reload_index, count, back, rest @ ..] = tail else {
+        let (cursor, stride, advance, reload_index, count, tail) =
+            match (split, &self.lines[latch + 1..]) {
+                (true, [reload, count, save, stride, advance, tail @ ..]) if save == save_index => {
+                    (None, stride, advance, reload, count, tail)
+                }
+                (false, [stride, advance, reload, count, tail @ ..])
+                    if stride_pair(stride, advance).is_some() =>
+                {
+                    (None, stride, advance, reload, count, tail)
+                }
+                (false, [load, stride, advance, save, reload, count, tail @ ..]) => {
+                    (Some((load, save)), stride, advance, reload, count, tail)
+                }
+                _ => return None,
+            };
+        let [back, rest @ ..] = tail else {
             return None;
         };
         let end = self.lines.len() - rest.len();
@@ -359,7 +379,7 @@ impl Scan<'_> {
         // Move the reload of A before the stride calculation. Neither the
         // constant load nor ADD HL,rr consumes A or a prior flag.
         let pair = stride_pair(stride, advance)?;
-        let (test, when) = guard(test, condition, &self.live[head + 6], pair)?;
+        let (test, when) = guard(test, condition, &self.live[first - 1], pair)?;
         let index = self.spill(save_index, reload_index, "a", &[done])?;
         let start = head.checked_sub(1 + usize::from(cursor.is_some()))?;
         if let Some((reload, save)) = cursor {
@@ -370,7 +390,15 @@ impl Scan<'_> {
                 return None;
             }
         }
-        let seed = &self.lines[head - 1];
+        // Shared initialization can issue several stores of the same
+        // accumulator. Keep those stores and their original producer.
+        let seed = if split {
+            self.lines[..start].iter().rev().find(|line| {
+                !matches!(operands(line, "ld"), Some([dst, src]) if memory(dst).is_some() && src == "a")
+            })?
+        } else {
+            &self.lines[head - 1]
+        };
         if !(matches!(operands(seed, "xor"), Some([a]) if a == "a")
             || matches!(operands(seed, "ld"), Some([a,n]) if a == "a" && number(n).is_some()))
         {
@@ -388,7 +416,7 @@ impl Scan<'_> {
             && exit_condition == "nc"
             && self.live[head].registers & register_mask(pair) == 0
         {
-            self.rotate(seed, compare, back, head + 7..latch, save_index, Some(done))
+            self.rotate(seed, compare, back, first..latch, save_index, Some(done))
         } else {
             None
         };
@@ -413,7 +441,7 @@ impl Scan<'_> {
         out.extend_from_slice(
             repeat
                 .as_ref()
-                .map_or(&self.lines[head + 7..latch], |r| &r.body),
+                .map_or(&self.lines[first..latch], |r| &r.body),
         );
         out.push(restore_label.clone());
         if let Some((reload, _)) = cursor {

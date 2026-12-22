@@ -1388,6 +1388,27 @@ fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// A former call is no longer a barrier. Reuse the register analysis, but
+/// supply no private memory slots after frame overlay. Branch targets have
+/// explicit predecessors. Public symbols, outlined calls and address-taken
+/// labels also have callers with unknown register contents.
+fn forward_registers(lines: &[Line]) -> Option<Vec<Line>> {
+    let entries: BTreeSet<_> = lines
+        .iter()
+        .filter(
+            |line| !matches!(line, Line::Op(op, _) if matches!(op.as_str(), "jp" | "jr" | "djnz")),
+        )
+        .flat_map(label_operands)
+        .collect();
+    let values = BTreeMap::new();
+    let slots = Slots::new(&values, &BTreeSet::new(), &[]);
+    let forwarded = forward_from_entries(lines, &slots, |name| {
+        !name.starts_with("__eb_label_") || entries.contains(name)
+    });
+    let size = |body: &[Line]| body.iter().map(bytes).sum::<Option<usize>>();
+    (size(&forwarded)? < size(lines)? && relative_ranges_valid(&forwarded)).then_some(forwarded)
+}
+
 /// Link-time passes on private byte-returning functions. Inlining a
 /// predicate can expose a scratch register for a surrounding counted loop.
 pub(super) fn private_bytes(code: &str, private: &BTreeSet<&str>) -> Option<String> {
@@ -1404,6 +1425,7 @@ pub(super) fn private_bytes(code: &str, private: &BTreeSet<&str>) -> Option<Stri
     } else if !inlined {
         return None;
     }
+    let lines = forward_registers(&lines).unwrap_or(lines);
     Some(lines.iter().map(|line| line.text() + "\n").collect())
 }
 
