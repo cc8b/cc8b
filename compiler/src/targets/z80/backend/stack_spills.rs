@@ -151,18 +151,134 @@ fn reaches_self_while_active(start: usize, edges: &[Vec<usize>], active: &[bool]
     false
 }
 
+/// Find one straight-line interval where a register pair temporarily
+/// holds another value. A save is safe only if the pair is dead at the
+/// restore, and neither an entry nor an exit can split the interval.
+fn save_interval(
+    lines: &[Line],
+    pair: &str,
+    web: &word_promote::Web,
+    after: &[CombineLive],
+    effects: &[InstructionEffects],
+    options: &MachineOptions,
+) -> Option<std::ops::Range<usize>> {
+    enum Save {
+        Existing,
+        Insert(usize),
+    }
+    let mask = register_mask(pair);
+    let mut interval = None;
+    let mut pending = None;
+    for (at, line) in lines.iter().enumerate() {
+        if !web.live[at] || web.sites.contains(&at) {
+            if pending.is_some() {
+                return None;
+            }
+            continue;
+        }
+        if pending.is_none() && matches!(line, Line::Label(name) if name.starts_with("__eb_label_"))
+        {
+            continue;
+        }
+        let Line::Op(op, args) = line else {
+            return None;
+        };
+        // An unknown instruction may have no modeled writes. Check the
+        // instruction and stack contract before trusting a clear write mask.
+        bytes(line)?;
+        if args.iter().any(|s| matches!(s.as_str(), "sp" | "(sp)"))
+            || matches!(op.as_str(), "halt" | "db" | "dw")
+            || (op == "ex" && args != &["de", "hl"])
+            || (op == "call" && !args.last().is_some_and(|s| options.calls.contains_key(s)))
+        {
+            return None;
+        }
+        if pending.is_none() {
+            if op == "push" && args == &[pair] {
+                pending = Some(Save::Existing);
+                continue;
+            }
+            if effects[at].write.registers & mask == 0 {
+                continue;
+            }
+            pending = Some(Save::Insert(at));
+        }
+        // A matching pre-existing save already protects the cursor.
+        if matches!(pending, Some(Save::Existing)) && op == "pop" && args == &[pair] {
+            pending = None;
+            continue;
+        }
+        if matches!(op.as_str(), "jp" | "jr" | "djnz" | "ret" | "push" | "pop") {
+            return None;
+        }
+        if let Some(Save::Insert(start)) = pending {
+            if after[at].registers & mask == 0 {
+                if interval.replace(start..at + 1).is_some() {
+                    return None;
+                }
+                pending = None;
+            }
+        }
+    }
+    if pending.is_some() {
+        return None;
+    }
+    interval
+}
+
+/// If every path to a loop reload already carries the word in its
+/// destination pair, only a clobbering path needs a stack save. One
+/// PUSH/POP costs 21 T versus at least 32 for a store and a reload.
+fn carry_pair(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Option<Vec<Line>> {
+    if !slots.retain_private
+        || !options.spill_webs
+        || !lines
+            .iter()
+            .any(|l| slot_access(l, slots).is_some_and(|a| !a.write && a.width == 2))
+    {
+        return None;
+    }
+    let edges = successors(lines);
+    let mut facts = None;
+    for (pair, web) in word_promote::carried_pairs(lines, slots, &edges)? {
+        let (after, effects) =
+            facts.get_or_insert_with(|| instruction_liveness(lines, slots, options));
+        let Some(save) = save_interval(lines, pair, &web, after, effects, options) else {
+            continue;
+        };
+        // An inner loop must not repeat a stack save for a single spill.
+        if reaches_self_while_active(save.start, &edges, &web.live) {
+            continue;
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for (at, line) in lines.iter().enumerate() {
+            if at == save.start {
+                out.push(Line::Op("push".into(), vec![pair.into()]));
+            }
+            if !web.sites.contains(&at) {
+                out.push(line.clone());
+            }
+            if at + 1 == save.end {
+                out.push(Line::Op("pop".into(), vec![pair.into()]));
+            }
+        }
+        if relative_ranges_valid(&out) {
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn compatible_webs(u: &StackWeb, w: &StackWeb) -> bool {
     if u.group.iter().any(|at| w.group.contains(at)) {
         return false;
     }
     let n = u.active.len();
-    let disjoint =
-        (0..n).all(|at| !(u.active[at] && w.active[at]) && !(u.post[at] && w.post[at]));
+    let disjoint = (0..n).all(|at| !(u.active[at] && w.active[at]) && !(u.post[at] && w.post[at]));
     if disjoint {
         return true;
     }
-    let w_in_u = (0..n)
-        .all(|at| (!w.active[at] || u.active[at]) && (!w.post[at] || u.post[at]))
+    let w_in_u = (0..n).all(|at| (!w.active[at] || u.active[at]) && (!w.post[at] || u.post[at]))
         && u.group.iter().all(|&at| !w.active[at] && !w.post[at]);
     if w_in_u {
         return true;
@@ -264,8 +380,7 @@ pub(in super::super) fn apply(
                 }
                 match &lines[at] {
                     Line::Label(name) => {
-                        if edges[at].len() != 1
-                            || (active[at] && !name.starts_with("__eb_label_"))
+                        if edges[at].len() != 1 || (active[at] && !name.starts_with("__eb_label_"))
                         {
                             valid = false;
                             break;
@@ -279,12 +394,8 @@ pub(in super::super) fn apply(
                     }
                     Line::Op(op, args) => {
                         if args.iter().any(|s| matches!(s.as_str(), "sp" | "(sp)"))
-                            || matches!(
-                                op.as_str(),
-                                "ret" | "halt" | "push" | "pop" | "db" | "dw"
-                            )
-                            || (matches!(op.as_str(), "jr" | "jp")
-                                && edges[at].len() != args.len())
+                            || matches!(op.as_str(), "ret" | "halt" | "push" | "pop" | "db" | "dw")
+                            || (matches!(op.as_str(), "jr" | "jp") && edges[at].len() != args.len())
                             || (op == "djnz" && edges[at].len() != 2)
                         {
                             valid = false;
@@ -438,6 +549,12 @@ pub(in super::super) fn apply(
                 output = patch;
                 high_water += 2;
             }
+        }
+    }
+    if high_water + 2 <= budget {
+        if let Some(patch) = carry_pair(&output, &slots, options) {
+            output = patch;
+            high_water += 2;
         }
     }
     if high_water == 0 || !relative_ranges_valid(&output) {

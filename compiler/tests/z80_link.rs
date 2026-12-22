@@ -489,6 +489,37 @@ fn restart_instruction_respects_the_stack_limit_hot_paths_and_live_flags() {
 }
 
 #[test]
+fn equal_restart_savings_favor_a_direct_leaf_over_a_jump() {
+    use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
+
+    // The extra entry keeps the leaf in the module. Both candidates therefore
+    // save two bytes per site, and the function sorts first by symbol name.
+    let plan = |calls| {
+        let output = NativeOutput {
+            assembly: format!(
+                "__cc8b_code_start:\n__eb_fn_main:\n    xor a\n{}{}    ret\n\
+                 __eb_fn_step:\n    inc a\n    ret\n\
+                 __eb_fn_alternate:\n    jp __eb_z80_outline_0\n\
+                 __eb_z80_outline_0:\n    inc a\n    ret\n__cc8b_code_end:\n",
+                "    call __eb_fn_step\n".repeat(calls),
+                "    call __eb_z80_outline_0\n".repeat(6),
+            ),
+            frames: BTreeMap::new(),
+            ram_bytes: 0,
+        };
+        place_restart_calls(&output, &[8], &Default::default()).unwrap()
+    };
+    let tied = plan(6);
+    assert_eq!(tied.vectors[&8], "    inc a\n    ret\n");
+    let cpu = execute_restarts(&tied);
+    assert_eq!(cpu.a, 12);
+    assert_eq!(cpu.cycles, 4 + 6 * (17 + 4 + 10) + 6 * (11 + 4 + 10) + 10);
+    let larger = plan(7);
+    assert_eq!(larger.vectors[&8], "    jp __eb_fn_step\n");
+    assert_eq!(execute_restarts(&larger).a, 13);
+}
+
+#[test]
 fn restart_leaf_expands_only_bounded_position_independent_callees() {
     use eightbit_c::z80::backend::{place_restart_calls, NativeOutput};
 

@@ -629,6 +629,56 @@ fn memory_inc_dec(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Li
     Some((3, vec![op(op_name, mem1)]))
 }
 
+/// Let the ALU read through the pointer itself, freeing the temporary
+/// for a value live around a loop. The only memory read we can move
+/// ahead of the operand is an isolated, unpinned private byte.
+fn indirect_alu(
+    lines: &[Line],
+    live: &[CombineLive],
+    slots: &Slots<'_>,
+) -> Option<(usize, Vec<Line>)> {
+    let (tmp @ ("b" | "c" | "d" | "e"), src) = ld(lines.first()?)? else {
+        return None;
+    };
+    if src != "(hl)" && indexed_address(src).is_none() {
+        return None;
+    }
+    let mut at = 1;
+    if let Some(("a", input)) = ld(lines.get(at)?) {
+        let private = slots.retain_private
+            && slot_access(&lines[at], slots).is_some_and(|a| !slots.pinned(a.at, a.width));
+        if !(private || (reg8(input).is_some() && input != tmp) || number(input).is_some()) {
+            return None;
+        }
+        at += 1;
+        // The left operand may also be saved for a second comparison.
+        // Never overwrite the source address or the pending operand.
+        if let Some((dst @ ("b" | "c" | "d" | "e"), "a")) = ld(lines.get(at)?) {
+            if dst == tmp {
+                return None;
+            }
+            at += 1;
+        }
+    }
+    let Line::Op(alu, args) = lines.get(at)? else {
+        return None;
+    };
+    if !matches!(
+        alu.as_str(),
+        "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cp"
+    ) || !(args.len() == 1 || (args.len() == 2 && args[0] == "a"))
+        || args.last()? != tmp
+        || live[at].registers & register_mask(tmp) != 0
+    {
+        return None;
+    }
+    let mut patch = lines[1..at].to_vec();
+    let mut args = args.clone();
+    *args.last_mut()? = src.into();
+    patch.push(Line::Op(alu.clone(), args));
+    Some((at + 1, patch))
+}
+
 /// Commutative ALU (`add`, `adc`, `and`, `or`, `xor`) and Z-only `cp` shuffles:
 /// `LD r,A / LD A,X / OP r` -> `OP X` when `r` is dead (or `LD r,A / OP X` when `r` is live).
 fn commutative_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
@@ -1200,6 +1250,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
             .or_else(|| indirect_pair(rest, state))
             .or_else(|| memory_inc_dec(rest, state))
             .or_else(|| post_inc_test(rest, state))
+            .or_else(|| indirect_alu(rest, state, slots))
             .or_else(|| commutative_alu(rest, state))
             .or_else(|| constant_diamond(rest, state))
         {

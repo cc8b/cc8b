@@ -601,9 +601,6 @@ fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
             format!("{source}ld (OUTPUT),{operand}\npush af\npop hl\nld (OUTPUT+2),hl\nret\n");
         assert!(!optimized(&live, &slots, true).contains("cp (hl)"));
     }
-    let address = "ld l,a\nld a,(hl)\nld c,a\nld a,l\ncp c\npush af\npop hl\nld (OUTPUT),hl\nret\n";
-    assert!(!optimized(address, &slots, true).contains("cp (hl)"));
-
     let mut opts = options(true);
     opts.branch_fusion = true;
     opts.calls.insert("child".into(), Default::default());
@@ -617,6 +614,103 @@ fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
     ] {
         assert!(select(body).contains("call"), "{body}");
     }
+}
+
+#[test]
+fn indirect_compare_keeps_the_address_byte_supplied_in_a() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let setup = "ld hl,INPUT+15\nld a,(INPUT)\n";
+    let body = "ld l,a\nld a,(hl)\nld c,a\nld a,l\ncp c\npush af\npop hl\nld (OUTPUT),hl\nret\n";
+    let code = optimized(body, &slots, true);
+    // The comparison can use (HL) directly only after L takes the input.
+    let (before, _) = code.split_once("cp (hl)").expect(&code);
+    assert!(before.contains("ld l,a\n"), "{code}");
+    let (mut raw, _) = fixture.assemble("address-raw", &format!("{setup}{body}"), &slots);
+    let (mut folded, _) = fixture.assemble("address-folded", &format!("{setup}{code}"), &slots);
+    for offset in 1u8..15 {
+        let mut input = [0; 16];
+        input[0] = offset;
+        for value in 0..=255u8 {
+            input[usize::from(offset)] = value;
+            for cpu in [&mut raw, &mut folded] {
+                run(cpu, 0x4000, &input);
+            }
+            equal(&raw, &folded);
+            assert_eq!(folded.memory[0x9011], offset);
+            assert_eq!(folded.memory[0x9010] & 0x28, value & 0x28);
+        }
+    }
+}
+
+#[test]
+fn indirect_alu_preserves_operands_flags_and_ordered_reads() {
+    let fixture = Fixture::new();
+    let slots = Slots::from([("saved".into(), (0x1000, 1))]);
+    let opts = machine::MachineOptions {
+        address_retention: true,
+        isolated_frame: true,
+        ..options(true)
+    };
+    // Supply both forms of the pointer and vary the incoming carry via RLCA.
+    let setup = "ld hl,INPUT+1\nld ix,INPUT+4\nld a,(INPUT)\nld (saved),a\nld d,a\nrlca\n";
+    for (operand, load, op) in [
+        ("(hl)", "", "add a,"),
+        ("(ix-3)", "ld a,d\n", "adc a,"),
+        ("(hl)", "ld a,(saved)\n", "sbc a,"),
+        ("(ix-3)", "ld a,128\n", "sub "),
+        ("(hl)", "ld a,d\n", "and "),
+        ("(ix-3)", "", "or "),
+        ("(hl)", "", "xor "),
+        ("(ix-3)", "ld a,(saved)\nld e,a\n", "cp "),
+    ] {
+        let source = format!(
+            "ld c,{operand}\n{load}{op}c\npush af\npop hl\nld (OUTPUT),hl\nld (OUTPUT+2),de\nret\n"
+        );
+        let code = machine::clean_with_options(&source, &slots, &BTreeSet::new(), &opts);
+        assert!(code.contains(&format!("{op}{operand}\n")), "{code}");
+        let (mut raw, before) = fixture.assemble("alu-raw", &format!("{setup}{source}"), &slots);
+        let (mut folded, after) = fixture.assemble("alu-folded", &format!("{setup}{code}"), &slots);
+        assert_eq!(before - after, 1, "{code}");
+        for left in [0, 1, 0x7f, 0x80, 0xfe, 0xff] {
+            for right in 0..=255u8 {
+                for cpu in [&mut raw, &mut folded] {
+                    run(cpu, 0x4000, &[left, right]);
+                }
+                equal(&raw, &folded);
+                assert_eq!(raw.cycles - folded.cycles, 4, "{code}");
+            }
+        }
+    }
+}
+
+#[test]
+fn indirect_alu_rejects_exposed_loads_and_register_interference() {
+    let slots = Slots::from([("saved".into(), (0x1000, 1))]);
+    let opts = machine::MachineOptions {
+        address_retention: true,
+        isolated_frame: true,
+        global_sizes: BTreeMap::from([("__eb_obj_byte".into(), 1)]).into(),
+        ..options(true)
+    };
+    let check = |body: &str, opts: &machine::MachineOptions, pinned: BTreeSet<String>| {
+        let source = format!("ld c,(hl)\n{body}\npush af\npop hl\nld (OUTPUT),hl\nret\n");
+        let code = machine::clean_with_options(&source, &slots, &pinned, opts);
+        assert!(!code.contains("cp (hl)"), "{source}\n{code}");
+    };
+    for body in [
+        "ld a,(INPUT)\ncp c",
+        "ld a,(__eb_obj_byte)\ncp c",
+        "ld a,c\ncp c",
+        "ld a,d\nld c,a\ncp c",
+        "ld a,d\nld h,a\ncp c\nld (OUTPUT+2),hl",
+        "cp c\nld (OUTPUT+2),bc",
+    ] {
+        check(body, &opts, BTreeSet::new());
+    }
+    let reload = "ld a,(saved)\ncp c";
+    check(reload, &opts, BTreeSet::from(["saved".into()]));
+    check(reload, &options(true), BTreeSet::new());
 }
 
 #[test]

@@ -255,7 +255,12 @@ code. No claim of optimal code generation follows from enabling `-O`.
   the group must also save at least the sum of those tests' encoded sizes
   at the affected sites. [Restart placement](../../compiler/src/targets/z80/backend/rom.rs)
   avoids introducing a 21 T-state RST/RET pair for a single such test or
-  the load of A that feeds it.
+  the load of A that feeds it. On equal placement scores, a helper that
+  fits directly in the vector takes priority over a jump to an existing
+  function, then a newly extracted instruction. Replacing CALL with a
+  direct RST saves at least six T-states. A jump through the vector adds
+  four. The [link tests](../../compiler/tests/z80_link.rs) check both the
+  tied case and a higher-scoring jump.
 - [Short field reads](../../compiler/src/targets/z80/backend/walk.rs)
   can use the pointer already in HL when PUSH HL and POP IX would only
   set up consecutive indexed loads. Both pairs must be dead afterwards.
@@ -329,6 +334,11 @@ code. No claim of optimal code generation follows from enabling `-O`.
 - Constant ALU operands and addresses combine into native immediate/direct
   operations with flag-liveness and byte-cost checks. Branch ranges are checked
   after transformations, including the DJNZ boundary.
+- [Indirect ALU operands](../../compiler/src/targets/z80/backend/compact.rs)
+  let a byte operation read through HL or IX directly when its temporary
+  dies there. For example, `LD C,(HL)`, `LD A,B`, `CP C` becomes `LD A,B`,
+  `CP (HL)`. This frees C for a loop value and preserves all comparison
+  flags. Only an isolated, unpinned private load may cross the operand read.
 - Contiguous byte copies use LDIR when address progression is proven. Forward
   copies preserve the original read/write order even under address wrap and
   overlap; aggregate snapshots require proven object bounds and disjointness.
@@ -341,6 +351,10 @@ code. No claim of optimal code generation follows from enabling `-O`.
   second calculation with small increments or decrements. It requires dead
   arithmetic flags, no intervening observation of the removed writes, fewer
   bytes and fewer T-states. User loads and stores keep their original order.
+  After a field test, the fallthrough path can reuse HL by combining a
+  private pointer reload and subsequent steps into a single displacement.
+  Moving a spill into a loop can expose this case, so the backend checks
+  again when the scan pass changes the loop.
   Labels and calls end the proof. Disable it with `--no-address-retention`.
 - Exact load/update/store sequences select native memory INC/DEC with full
   flag liveness and unchanged bus order. Rotate/store fusion retains outgoing
@@ -369,6 +383,12 @@ code. No claim of optimal code generation follows from enabling `-O`.
   remain protected; general spilling and edge-copy allocation are still future work.
 - Independent definition/use lifetimes split remaining byte spills; atomic private
   words can use spare BC/DE/HL pairs with full alias and hardware interference checks.
+- [Loop saves](../../compiler/src/targets/z80/backend/stack_spills.rs) use
+  the same private word lifetimes. If all stores and reloads use the same
+  pair, one straight-line sequence that overwrites it can be bracketed by
+  PUSH and POP. The pair must be dead at the restore. A path that skips
+  the sequence pays nothing. A nested loop must never repeat the save
+  during one lifetime. The stack budget includes the extra two bytes.
 - Repeated byte-field addresses can use IX within proven call-free blocks.
   Known register constants cross CFG joins. Pointer identities remain local.
   Saving a register pair to a private slot gives the selector a base for

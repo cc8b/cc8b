@@ -68,11 +68,39 @@ fn accesses(lines: &[Line], slots: &Slots<'_>) -> Vec<Option<Access>> {
     result
 }
 
+/// Connected definitions and uses of one private word. Keep the same
+/// physical-slot lifetime for register allocation and selective stack saves.
+pub(super) struct Web {
+    pub(super) sites: BTreeSet<usize>,
+    pub(super) live: Vec<bool>,
+}
+
+impl Web {
+    fn new(sites: BTreeSet<usize>, accesses: &[Option<Access>], edges: &[Vec<usize>]) -> Self {
+        let mut live = vec![false; edges.len()];
+        loop {
+            let mut changed = false;
+            for at in (0..edges.len()).rev() {
+                let before = if sites.contains(&at) {
+                    !accesses[at].unwrap().write
+                } else {
+                    edges[at].iter().any(|&to| live[to])
+                };
+                changed |= live[at] != before;
+                live[at] = before;
+            }
+            if !changed {
+                return Self { sites, live };
+            }
+        }
+    }
+}
+
 fn web_candidates(
     lines: &[Line],
     slots: &Slots<'_>,
     edges: &[Vec<usize>],
-) -> Option<(Vec<Option<Access>>, Vec<BTreeSet<usize>>)> {
+) -> Option<(Vec<Option<Access>>, Vec<Web>)> {
     let raw: Vec<_> = lines.iter().map(|line| slot_access(line, slots)).collect();
     let slot_live = slot_liveness(&raw, edges, slots)?;
     let byte_live = |at: usize, byte: usize| {
@@ -123,23 +151,8 @@ fn web_candidates(
             {
                 continue;
             }
-            let mut live = vec![false; lines.len()];
-            loop {
-                let mut changed = false;
-                for at in (0..lines.len()).rev() {
-                    let after = edges[at].iter().any(|&to| live[to]);
-                    let before = if group.contains(&at) {
-                        !word_accesses[at].unwrap().write
-                    } else {
-                        after
-                    };
-                    changed |= live[at] != before;
-                    live[at] = before;
-                }
-                if !changed {
-                    break;
-                }
-            }
+            let web = Web::new(group, &word_accesses, edges);
+            let Web { sites: group, live } = &web;
             if live.first().copied().unwrap_or(false) {
                 continue;
             }
@@ -157,11 +170,39 @@ fn web_candidates(
                 true
             });
             if isolated {
-                groups.push(group);
+                groups.push(web);
             }
         }
     }
     Some((word_accesses, groups))
+}
+
+/// Select loop-carried words already stored and reloaded through one
+/// pair. Every use must be reached by a definition in the same web.
+pub(super) fn carried_pairs(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    edges: &[Vec<usize>],
+) -> Option<Vec<(&'static str, Web)>> {
+    let (accesses, webs) = web_candidates(lines, slots, edges)?;
+    Some(
+        webs.into_iter()
+            .filter_map(|web| {
+                let reg = accesses[*web.sites.first()?]?.register;
+                if web
+                    .sites
+                    .iter()
+                    .any(|&i| accesses[i].unwrap().register != reg)
+                {
+                    return None;
+                }
+                let backedge = edges.iter().enumerate().any(|(from, next)| {
+                    web.live[from] && next.iter().any(|&to| to <= from && web.live[to])
+                });
+                backedge.then_some((reg, web))
+            })
+            .collect(),
+    )
 }
 
 fn promote_one(
@@ -185,6 +226,7 @@ fn promote_one(
                     .filter_map(|(at, access)| access.is_some_and(|a| a.cell == cell).then_some(at))
                     .collect()
             })
+            .map(|sites| Web::new(sites, &accesses, &edges))
             .collect();
         (accesses, groups)
     };
@@ -202,28 +244,7 @@ fn promote_one(
     let register_after = combine_liveness(lines, slots, options);
     let barriers: Vec<_> = lines.iter().map(|line| slots.web_barrier(line)).collect();
     let mut best: Option<(usize, BTreeSet<usize>, &'static str)> = None;
-    for group in candidate_groups {
-        let Some(&first_at) = group.first() else {
-            continue;
-        };
-        let cell = accesses[first_at]?.cell;
-        let mut live = vec![false; lines.len()];
-        loop {
-            let mut changed = false;
-            for at in (0..lines.len()).rev() {
-                let after = edges[at].iter().any(|&to| live[to]);
-                let before = match accesses[at].filter(|a| a.cell == cell) {
-                    Some(access) if group.contains(&at) => !access.write,
-                    Some(access) if !split && access.write => false,
-                    _ => after,
-                };
-                changed |= live[at] != before;
-                live[at] = before;
-            }
-            if !changed {
-                break;
-            }
-        }
+    for Web { sites: group, live } in candidate_groups {
         if live.first().copied().unwrap_or(false)
             || live
                 .iter()

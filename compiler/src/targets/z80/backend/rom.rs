@@ -138,12 +138,22 @@ fn vector_leaf(lines: &[&str], target: &str, expand: bool) -> Option<VectorLeaf>
     None
 }
 
+/// In order of preference on equal placement scores, worst first.
+/// A new RST and RET cost 21 T, replacing CALL with RST and JP
+/// costs 4 T, and a direct RST saves at least 6 T per execution.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RestartKind {
+    Extract,
+    Trampoline,
+    Direct,
+}
+
 struct RestartCandidate {
     sites: Vec<usize>,
     fragment: String,
     remove: Range<usize>,
     benefit: usize,
-    extra_stack: bool,
+    kind: RestartKind,
 }
 
 fn restart_candidates(
@@ -199,7 +209,7 @@ fn restart_candidates(
             continue;
         }
         let mut remove = 0..0;
-        let fragment = if let Some(mut leaf) = vector_leaf(lines, target, true) {
+        let (fragment, kind) = if let Some(mut leaf) = vector_leaf(lines, target, true) {
             // A helper may also be a shared tail, a fallthrough target or
             // referenced by a hot caller. In those cases keep its old entry.
             let refs = assembly
@@ -213,9 +223,9 @@ fn restart_candidates(
                 remove = leaf.span;
             }
             leaf.body.push_str("    ret\n");
-            leaf.body
+            (leaf.body, RestartKind::Direct)
         } else {
-            format!("    jp {target}\n")
+            (format!("    jp {target}\n"), RestartKind::Trampoline)
         };
         let reclaimed = lines[remove.clone()]
             .iter()
@@ -226,7 +236,7 @@ fn restart_candidates(
             fragment,
             remove,
             benefit: 3 * (saved + reclaimed),
-            extra_stack: false,
+            kind,
         });
     }
     for ((line, width), sites) in leaves {
@@ -237,11 +247,11 @@ fn restart_candidates(
                 fragment: format!("{line}\n    ret\n"),
                 remove: 0..0,
                 benefit: 2 * saved,
-                extra_stack: true,
+                kind: RestartKind::Extract,
             });
         }
     }
-    ranked.sort_by_key(|c| Reverse(c.benefit));
+    ranked.sort_by_key(|c| Reverse((c.benefit, c.kind)));
     ranked
 }
 
@@ -276,7 +286,7 @@ pub fn place_restart_calls(
     let mut removed = BTreeSet::new();
     let mut extra_stack = false;
     for (address, candidate) in free.into_iter().zip(ranked) {
-        extra_stack |= candidate.extra_stack;
+        extra_stack |= candidate.kind == RestartKind::Extract;
         removed.extend(candidate.remove);
         vectors.insert(address, candidate.fragment);
         replacements.extend(candidate.sites.into_iter().map(|index| (index, address)));

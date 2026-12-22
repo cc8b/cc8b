@@ -196,6 +196,92 @@ fn equal(left: &Cpu, right: &Cpu) {
     assert_eq!(left.accesses, right.accesses, "ordered public bus accesses");
 }
 
+const CURSOR: &str = "ld hl,INPUT-1
+    ld (word),hl
+    ld b,8
+__eb_label_scan:
+    ld hl,(word)
+    inc hl
+    ld (word),hl
+    ld a,(hl)
+    or a
+    jr z,__eb_label_next
+    call helper
+    ld (PORT),hl
+__eb_label_next:
+    djnz __eb_label_scan
+    ret
+";
+
+#[test]
+fn loop_cursor_is_saved_only_on_paths_that_call_the_clobbering_helper() {
+    let helper = "helper:\nld hl,0x1234\nadd a,l\nld l,a\nret\n";
+    let options = options(helper, true);
+    let slots = BTreeMap::from([("word".into(), (0x1010, 2))]);
+    let (code, extra) =
+        machine::stack_spills::apply(CURSOR, &slots, &BTreeSet::new(), 2, &options).unwrap();
+    assert_eq!(extra, 2);
+    assert!(!code.contains("(word)"), "{code}");
+    let fixture = Assembly::new();
+    let (mut raw, before) = fixture.build("cursor-raw", CURSOR, helper);
+    let (mut selected, after) = fixture.build("cursor-held", &code, helper);
+    assert_eq!(before - after, 7);
+    for mask in 0..=u8::MAX {
+        for cpu in [&mut raw, &mut selected] {
+            cpu.memory[0x9000..0x9040].fill(0);
+            for i in 0..8 {
+                cpu.memory[0x9000 + i] = mask & (1 << i);
+            }
+            cpu.call(0x4000).unwrap();
+        }
+        equal(&raw, &selected);
+        assert_eq!(raw.f, selected.f);
+        assert_eq!(
+            raw.cycles - selected.cycles,
+            16 + 8 * 32 - 21 * u64::from(mask.count_ones())
+        );
+    }
+}
+
+#[test]
+fn loop_cursor_requires_an_isolated_word_and_one_balanced_save() {
+    let opts = options("helper:\nld hl,0x1234\nret\n", true);
+    let slots = BTreeMap::from([("word".into(), (0x1010, 2)), ("high".into(), (0x1011, 1))]);
+    let held =
+        |source: &str, pinned: BTreeSet<String>, budget, config: &machine::MachineOptions| {
+            machine::stack_spills::apply(source, &slots, &pinned, budget, config)
+                .is_some_and(|(code, _)| !code.contains("(word)"))
+        };
+    assert!(held(CURSOR, BTreeSet::new(), 2, &opts));
+    let balanced = CURSOR.replace("call helper", "push hl\ninc hl\npop hl\ncall helper");
+    assert!(held(&balanced, BTreeSet::new(), 2, &opts));
+    assert!(!held(CURSOR, registers(&["high"]), 2, &opts));
+    assert!(!held(CURSOR, BTreeSet::new(), 1, &opts));
+    let mut escaped = opts.clone();
+    escaped.isolated_frame = false;
+    assert!(!held(CURSOR, BTreeSet::new(), 2, &escaped));
+    for body in [
+        CURSOR.replace("call helper", "call unknown"),
+        CURSOR.replace("call helper", "push af\nex (sp),hl\npop de\ncall helper"),
+        CURSOR.replace("call helper", "push hl\ninc hl\npop de\ncall helper"),
+        CURSOR.replace("call helper", "inc hl\nld a,(hl)\ncall helper"),
+        CURSOR.replace("call helper", "call helper\njr z,__eb_label_next"),
+        CURSOR.replace("call helper", "ld a,(high)\ncall helper"),
+        CURSOR.replace("call helper", "ld (high),a\ncall helper"),
+        CURSOR.replace("call helper", "call helper\nret z"),
+        CURSOR.replace("call helper", "call helper\nld (OUTPUT),sp"),
+        CURSOR.replace("call helper", "call helper\n__eb_label_inside:"),
+        CURSOR.replace(
+            "call helper",
+            "__eb_label_retry:\ncall helper\nld (PORT),hl\njr c,__eb_label_retry",
+        ),
+        CURSOR.replace("    ret", "    ld (OUTPUT),hl\n    ret"),
+        format!("jr z,__eb_label_scan\n{CURSOR}"),
+    ] {
+        assert!(!held(&body, BTreeSet::new(), 2, &opts), "{body}");
+    }
+}
+
 #[test]
 fn byte_snapshots_cross_calls_using_a_preserved_half_but_words_need_both_halves() {
     let fixture = Assembly::new();

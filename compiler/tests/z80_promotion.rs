@@ -98,6 +98,49 @@ fn options(enabled: bool) -> machine::MachineOptions {
 }
 
 #[test]
+fn search_retains_the_key_across_misses_and_matched_records() {
+    use eightbit_c::c99;
+    use support::Native;
+    let source = r#"
+        #include <stdint.h>
+        typedef uint8_t u8;
+        struct { u8 key[21], x[21], y[21]; } data;
+        static u8 find(u8 key, u8 value) {
+            for (u8 i = 0; i < 21; ++i) {
+                if (data.key[i] != key) continue;
+                if (data.x[i] == value || data.y[i] == value) return i;
+            }
+            return 21;
+        }
+        u8 result;
+        void run(u8 key, u8 value) { result = find(key, value); }
+    "#;
+    let program = c99::compile(source, &[], &["run".into()], true).unwrap();
+    let mut image = Native::program(&program, Default::default());
+    let data = image.region("data", 63);
+    for i in 0..21 {
+        data[i] = i as u8 % 13;
+        data[21 + i] = i as u8 * 7;
+        data[42 + i] = 255 - i as u8 * 7;
+    }
+    // Duplicate keys exercise both the first and a later matching record.
+    let mut peak = 0;
+    for key in (0u8..=13).chain([255]) {
+        for value in 0u8..=255 {
+            let expected = (0u8..21)
+                .find(|&i| i % 13 == key && (i * 7 == value || 255 - i * 7 == value))
+                .unwrap_or(21);
+            image.call("run", &[key.into(), value.into()]);
+            assert_eq!(image.data("result", 1)[0], expected, "{key}, {value}");
+            peak = peak.max(image.cpu.cycles);
+        }
+    }
+    // A temporary for the indirect comparison used to force a key reload.
+    assert!(image.code <= 62, "{} bytes", image.code);
+    assert!(peak <= 1800, "{peak} cycles");
+}
+
+#[test]
 fn task_selection_preserves_record_reads_and_early_returns() {
     use eightbit_c::{c99, z80::backend::EmitOptions};
     use support::Native;

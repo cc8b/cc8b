@@ -2715,7 +2715,13 @@ pub(super) fn finish_transfers(
     // Slot liveness needs the original access widths. A paired load may
     // span two independent byte slots and name only the lower one.
     let scan = loop_spills::apply(lines, values, pinned, options);
-    let lines = scan.as_deref().unwrap_or(lines);
+    // Moving a cursor store into the loop can expose a private reload
+    // on the same fallthrough path as the saved pointer.
+    let recomputed = scan.as_deref().and_then(|body| {
+        let slots = Slots::with_options(values, pinned, body, options);
+        recompute::apply(body, &slots, options).filter(|patch| relative_ranges_valid(patch))
+    });
+    let lines = recomputed.as_deref().or(scan.as_deref()).unwrap_or(lines);
     let indexed = recompute::carry_index(lines, values, pinned, options);
     let lines = indexed.as_deref().unwrap_or(lines);
     let walked = walk::apply(lines, values, pinned, options);
@@ -2730,6 +2736,7 @@ pub(super) fn finish_transfers(
         .or(paired)
         .or(walked)
         .or(indexed)
+        .or(recomputed)
         .or(scan)
         .or(distances)
         .or(joined)?;

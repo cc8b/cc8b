@@ -12,6 +12,11 @@ fn adds_to_hl(line: &Line) -> bool {
     matches!(line, Line::Op(op, args) if op == "add" && args.first().is_some_and(|r| r == "hl"))
 }
 
+fn reloads_hl(line: &Line) -> bool {
+    matches!(line, Line::Op(op, args) if op == "ld"
+        && matches!(args.as_slice(), [dst, src] if dst == "hl" && memory(src).is_some()))
+}
+
 #[derive(Default)]
 struct Sums {
     values: BTreeMap<(Word, Word), Word>,
@@ -70,7 +75,14 @@ struct Window {
 
 impl Window {
     fn replacement(&self, lines: &[Line], state: &Registers) -> Option<Vec<Line>> {
-        if !self.writes.iter().any(|&at| adds_to_hl(&lines[at])) {
+        // A cursor saved before a field test may still be in HL with a
+        // small displacement on fallthrough. The private reload and any
+        // following steps can then be priced as a single net adjustment.
+        if !self
+            .writes
+            .iter()
+            .any(|&at| adds_to_hl(&lines[at]) || reloads_hl(&lines[at]))
+        {
             return None;
         }
         let result = state.pair_values("hl");
@@ -120,13 +132,15 @@ pub(super) fn apply(
     slots: &Slots<'_>,
     options: &MachineOptions,
 ) -> Option<Vec<Line>> {
-    // Skip liveness analysis when there is no repeated word arithmetic.
-    if lines
+    // A private reload can reuse a saved pair even without an ADD.
+    // As for all other writes, disposable() requires a removable access.
+    let repeated_add = lines
         .iter()
         .filter(|line| adds_to_hl(line))
         .nth(1)
-        .is_none()
-    {
+        .is_some();
+    let private_reload = |line: &Line| reloads_hl(line) && slot_access(line, slots).is_some();
+    if !repeated_add && !lines.iter().any(private_reload) {
         return None;
     }
     let (live, effects) = instruction_liveness(lines, slots, options);
@@ -264,4 +278,61 @@ fn single_entry(lines: &[Line], head: usize, back: usize, label: &str) -> bool {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reuse(source: &str) -> Option<Vec<Line>> {
+        let lines: Vec<_> = source.lines().map(Line::parse).collect();
+        let values = BTreeMap::from([
+            ("cursor".to_owned(), (0x200, 2)),
+            ("alias".to_owned(), (0x201, 1)),
+        ]);
+        let options = MachineOptions {
+            address_retention: true,
+            ..Default::default()
+        };
+        let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+        apply(&lines, &slots, &options)
+    }
+
+    #[test]
+    fn private_cursor_steps_from_the_tested_field_on_fallthrough() {
+        let prefix = "ld (cursor),hl\ninc hl\nld a,(hl)\nor a\njr nz,done\n";
+        let suffix = "ld b,(hl)\ndone:\nret\n";
+        for (adjustment, expected) in [
+            ("inc hl\ninc hl\n", "inc hl\n"),
+            ("inc hl\n", ""),
+            ("", "dec hl\n"),
+        ] {
+            let source = format!("{prefix}ld hl,(cursor)\n{adjustment}{suffix}");
+            let result = format!("{prefix}{expected}{suffix}");
+            assert_eq!(
+                reuse(&source).unwrap(),
+                result.lines().map(Line::parse).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_reuse_rejects_aliases_new_entries_clobbers_and_costly_steps() {
+        for barrier in [
+            "ld (cursor),a",
+            "ld (alias),a",
+            "ld (513),a",
+            "ld (de),a",
+            "ld (ix+1),b",
+            "ld h,(hl)",
+            "call other",
+            "another_entry:",
+            "inc hl\ninc hl\nld c,(hl)",
+        ] {
+            let source = format!(
+                "ld (cursor),hl\ninc hl\nld a,(hl)\n{barrier}\nld hl,(cursor)\nld b,(hl)\nret"
+            );
+            assert!(reuse(&source).is_none(), "{source}");
+        }
+    }
 }

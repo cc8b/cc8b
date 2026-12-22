@@ -37,7 +37,9 @@ image for each CPU before marking an item complete.
   descending offsets, repeated fields and the cost of preserving live Y,
   N and Z. Reject extra device reads and wraparound at an 8-bit offset
   boundary. On the 65816, verify the index width and data bank after
-  instruction selection.
+  instruction selection. After a field test, price the change from the
+  offset already in Y on fallthrough. Recheck when moving a private spill
+  exposes a redundant pointer reload. Stop at unknown writes or joins.
 - [ ] **Advance the offset in counted record loops.** A 32-row sum of
   `p->a + p->b` with `p = &rows[i]` still computes `7*i` on each iteration.
   Adapt Z80 `stride.rs` to compare a running byte offset with recomputation
@@ -51,6 +53,14 @@ image for each CPU before marking an item complete.
   Move only private spills past the test. Check the first and last records,
   early returns, aliases, live flags and the final index. Compare ordered
   reads and cycles for all 65,536 activity masks of a 16-record scan.
+- [ ] **Save an index only on paths that overwrite it.** Use the same
+  private lifetime proof for register promotion and call preservation as
+  the [Z80 stack pass](../../compiler/src/targets/z80/backend/stack_spills.rs).
+  Compare a zero-page save with transfers through A on NMOS 6502. On 65816,
+  price PHX/PLX or PHY/PLY using the actual index width. Check N and Z on
+  restore, caller arguments, stack depth and every exit. Reject a save
+  repeated inside a nested loop. Exercise all 256 masks from the
+  [call preservation tests](../../compiler/tests/z80_call_preservation.rs).
 - [ ] **Reduce address arithmetic in searches over parallel byte arrays.**
   Try one running X or Y index with a fixed base per array in `addressing.rs`.
   Prove the bounds of every array separately. Keep short-circuit reads in
@@ -60,6 +70,12 @@ image for each CPU before marking an item complete.
   [Z80 loop pass](../../compiler/src/targets/z80/backend/recompute.rs)
   keeps a zero-extended index through each backedge. Verify that an 8-bit
   step on the 65816 still wraps at 256 after width selection.
+- [ ] **Fold a temporary into an indexed ALU operand.** Check for a dead
+  byte temporary where CMP or another byte operation can read the source
+  directly. Preserve the operand order, carry input and all live flags.
+  Price page crossings and reject extra device reads. On 65816 verify
+  both the accumulator width and the addressing bank. Measure whether a
+  freed register removes a spill over the entire loop.
 - [ ] **Use the operand already in the accumulator for equality.** For a
   [Z80 comparison](../../compiler/src/targets/z80/backend/compact.rs)
   with only Z live, reversing the comparison can eliminate two transfers.
@@ -83,7 +99,11 @@ image for each CPU before marking an item complete.
   priced at its callers. Test a shared address calculation that ends in
   an extra load, with a shorter returning helper available as a donor.
   Measure backedges, tail jumps, zero-page access and page crossings on
-  actual links before choosing a threshold.
+  actual links before choosing a threshold. For equal placement scores,
+  prefer the alternative with fewer transfers, as in the
+  [Z80 restart allocator](../../compiler/src/targets/z80/backend/rom.rs).
+  The portable part is the tie-break. Price the 6502 or 65816 call form
+  and any bank transition using the actual linked instructions.
 - [ ] **Keep inexpensive comparisons close to their branches.** Measure
   CMP, CPX, CPY and BIT followed by a conditional branch before extracting
   a helper. Apply the same check to suffix sharing. Compare the saved
@@ -175,6 +195,25 @@ and after each addition. Try retaining the indexed reads through native
 width selection. On both CPUs the four arguments still pass through
 private slots before copying to the callee. Check aliasing, ordered reads
 and every exit from the scan before forwarding them directly.
+
+## Parallel array search baseline
+
+Use [the three-array search](../../compiler/tests/z80_promotion.rs)
+(`search_retains_the_key_across_misses_and_matched_records`) with the
+same link options and origins as the guarded scan. Sweep all 65,536
+key and value pairs. Each image returned the first match or 21.
+
+| CPU | Linked bytes | Mean clocks | Peak clocks |
+| --- | ---: | ---: | ---: |
+| Z80 | 62 | 1,619.96 | 1,795 |
+| 6502 | 65 | 659.68 | 704 |
+| 65816 | 61 | 657.68 | 702 |
+
+The Z80 keeps the key in B and compares directly against `(HL)`. This
+reduced mean clocks from 1,888.20 and improved every input. Both other
+targets already use indexed loads. They reload Y before each coordinate
+and increment a memory slot on a miss. Try keeping Y live through the
+backedge, testing the bound with CPY and returning the index with TYA.
 
 ## Two-coordinate bounds test
 
