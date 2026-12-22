@@ -6,9 +6,8 @@
 //! for the pair, down from 7 bytes and 36 T-states via a frame slot.
 use super::*;
 
-/// The body must enter through the comparison and reach the reload
-/// before it can leave. In particular a conditional RET, an external
-/// branch, or a second entry must never skip one half of PUSH/POP.
+/// Every path through this region must reach the reload before it can
+/// leave. Callers check for additional entries into their own region.
 fn closed_body(lines: &[Line], edges: &[Vec<usize>], first: usize, reload: usize) -> bool {
     for (at, line) in lines.iter().enumerate().take(reload).skip(first) {
         let successors = match line {
@@ -32,6 +31,20 @@ fn closed_body(lines: &[Line], edges: &[Vec<usize>], first: usize, reload: usize
         }
     }
     true
+}
+
+/// A save can span a local branch if control enters only through the
+/// push and cannot escape before the pop. Labels are the only possible
+/// jump targets, so a straight-line interval needs no predecessor scan.
+pub(super) fn closed_save(lines: &[Line], edges: &[Vec<usize>], push: usize, pop: usize) -> bool {
+    let first = push + 1;
+    closed_body(lines, edges, first, pop)
+        && (!lines[first..pop]
+            .iter()
+            .any(|l| matches!(l, Line::Label(_)))
+            || edges.iter().enumerate().all(|(from, next)| {
+                (push..pop).contains(&from) || next.iter().all(|to| !(first..=pop).contains(to))
+            }))
 }
 
 /// A private byte counter already in A at the loop test need only be

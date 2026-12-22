@@ -119,7 +119,11 @@ fn constant_step(line: &Line, input: Constants, writes: u8) -> Constants {
     output
 }
 
-fn constant_inputs(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Constants> {
+pub(super) fn constant_inputs(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    options: &MachineOptions,
+) -> Vec<Constants> {
     let edges = successors(lines);
     let mut predecessors = vec![Vec::new(); lines.len()];
     for (from, next) in edges.iter().enumerate() {

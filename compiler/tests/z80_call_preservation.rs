@@ -411,6 +411,60 @@ fn hot_pointer_survives_nested_saves_and_callee_recapture() {
 }
 
 #[test]
+fn a_closed_branch_can_return_through_the_original_index_base() {
+    let source = "ld hl,INPUT
+    ld (word),hl
+    ld ix,(word)
+    ld d,0
+    ld e,16
+    add hl,de
+    push hl
+    ld hl,INPUT
+    call helper
+    jr nz,save
+    ld a,99
+save:
+    pop ix
+    ld (ix+1),a
+    ret";
+    let selected = retain(source, &[]).unwrap();
+    assert!(selected.contains("ld (ix+17),a"), "{selected}");
+    assert!(!selected.contains("add hl,de") && !selected.contains("push hl"));
+    let assembler = Assembly::new();
+    let (mut original, bytes) = assembler.build("branch", source, ADJUST);
+    let (mut optimized, smaller) = assembler.build("branch-short", &selected, ADJUST);
+    assert_eq!(bytes - smaller, 4);
+    for input in 0..=255 {
+        run(&mut original, input);
+        run(&mut optimized, input);
+        equal(&original, &optimized);
+        assert_eq!(original.f, optimized.f);
+        assert_eq!(original.cycles - optimized.cycles, 36);
+    }
+    // Both bytes of the displacement must agree on every path and the
+    // old carry, derived HL and displaced IX must all be dead.
+    for changed in [
+        source.replace("ld d,0", "ld d,a"),
+        source.replace("ld e,16", "ld e,127"),
+        source.replace("ld e,16", "ld e,16\njr nc,join\ninc d\njoin:"),
+        source.replace("push hl", "jr c,save\npush hl"),
+        source.replace(
+            "ld hl,INPUT\n    call",
+            "ld hl,INPUT\n    jr c,save\n    call",
+        ),
+        source.replace("ld hl,INPUT\n    call", "call"),
+        source.replace("jr nz,save", "jr nz,external"),
+        source.replace("ld a,99", "ld ix,OUTPUT"),
+        source
+            .replace("ld a,99", "jr z,exit")
+            .replace("ret", "exit:\nret"),
+        source.replace("ret", "ld a,(ix+2)\nret"),
+    ] {
+        assert!(retain(&changed, &[]).is_none(), "{changed}");
+    }
+}
+
+#[test]
 fn capture_is_an_entry_postcondition_not_ix_preservation() {
     let opts = options(ADJUST, true);
     let capture = |s: &str| machine::hot_words::captures_hl(s, &opts);
@@ -440,7 +494,7 @@ fn hot_pointer_requires_uninterrupted_register_and_memory_facts() {
         source.replace("inc hl", "jr c,join\nld h,a\njoin:\ninc hl"),
         source.replace("ld hl,INPUT", "ld h,a"),
         source.replace("ld hl,INPUT", "add hl,sp"),
-        source.replace("ld hl,INPUT", "jr c,skip\nskip:\nld hl,INPUT"),
+        source.replace("ld hl,INPUT", "jr c,outside\nld hl,INPUT"),
         source.replace("call helper", "call visit"),
         source.replace("call helper", "call unknown"),
         source.replace("ix+0", "ix+127"),

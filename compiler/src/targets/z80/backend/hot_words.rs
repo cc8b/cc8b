@@ -196,8 +196,8 @@ fn inputs(
     slots: &Slots<'_>,
     effects: &[InstructionEffects],
     captures: &BTreeSet<String>,
+    edges: &[Vec<usize>],
 ) -> Vec<Option<Resident>> {
-    let edges = successors(lines);
     let mut before = vec![None; lines.len()];
     before[0] = Some(Resident {
         hl: Some(Word::Incoming),
@@ -222,9 +222,9 @@ fn inputs(
     before
 }
 
-/// A straight-line PUSH/POP interval can use a preserved register instead.
-/// For a derived pointer, fold its flag-neutral pair steps into the signed
-/// displacement. Neither the old derived HL nor the shifted IX may be live.
+/// Replace a saved address by the same base in IX. A constant pair
+/// addition may change flags, unlike INC HL or DEC HL. Require those
+/// flags to be dead as well as the derived address itself.
 fn save(
     lines: &mut Vec<Line>,
     before: &[Option<Resident>],
@@ -232,6 +232,7 @@ fn save(
     effects: &[InstructionEffects],
     push: usize,
     pop: usize,
+    constant: impl FnOnce(&[Line], usize, &str) -> Option<i16>,
 ) -> bool {
     let untouched = |reg| {
         effects[push + 1..pop]
@@ -253,6 +254,18 @@ fn save(
             delta += 1;
         } else if op(&lines[first - 1], "dec", "hl") {
             delta -= 1;
+        } else if let Line::Op(code, args) = &lines[first - 1] {
+            if code == "add" && args.len() == 2 && args[0] == "hl" {
+                let Some(offset) = constant(lines, first - 1, &args[1]) else {
+                    return false;
+                };
+                first -= 1;
+                if live[first].flags & effects[first].write.flags != 0 {
+                    return false;
+                }
+                delta += i32::from(offset);
+            }
+            break;
         } else {
             break;
         }
@@ -339,7 +352,7 @@ pub(in super::super) fn returns_argument(
     }
     let slots = Slots::with_options(values, pinned, &lines, options);
     let effects = instruction_effects(&lines, &slots, options);
-    let before = inputs(&lines, &slots, &effects, captures);
+    let before = inputs(&lines, &slots, &effects, captures, &successors(&lines));
     let local: BTreeSet<_> = lines
         .iter()
         .filter_map(|line| match line {
@@ -425,7 +438,7 @@ impl EntryCopies {
             Slots::new(&empty, pinned, &lines)
         };
         let effects = instruction_effects(&lines, &slots, options);
-        let before = inputs(&lines, &slots, &effects, captures);
+        let before = inputs(&lines, &slots, &effects, captures, &successors(&lines));
         for (line, state) in lines.iter().zip(before) {
             let Line::Op(code, args) = line else { continue };
             let Some(target) = args.last() else { continue };
@@ -466,7 +479,7 @@ pub(in super::super) fn apply(
         || !options.address_retention
         || !options.indexed_addressing
         || !(source.contains("ld ix,(") || source.contains("pop ix"))
-        || !source.contains("call ")
+        || !(source.contains("call ") || source.contains("push hl"))
     {
         return None;
     }
@@ -479,9 +492,12 @@ pub(in super::super) fn apply(
     // Removing a capture changes the value of IX after its last use.
     // Recompute before giving that live range to another candidate.
     let states = 'retry: loop {
-        let (live, effects) = instruction_liveness(&lines, &slots, options);
-        let before = inputs(&lines, &slots, &effects, captures);
+        let edges = successors(&lines);
+        let effects = instruction_effects(&lines, &slots, options);
+        let live = solve_liveness(&edges, &effects);
+        let before = inputs(&lines, &slots, &effects, captures, &edges);
         let mut start = None;
+        let mut constants = None;
         for at in 0..lines.len() {
             match &lines[at] {
                 Line::Op(code, _) if code == "push" => {
@@ -489,12 +505,22 @@ pub(in super::super) fn apply(
                 }
                 Line::Op(code, _) if code == "pop" => {
                     if let Some(push) = start.take() {
-                        if save(&mut lines, &before, &live, &effects, push, at) {
+                        let constant = |lines: &[Line], at: usize, reg: &str| {
+                            let [lo, hi] = pair(reg)?;
+                            let state = constants.get_or_insert_with(|| {
+                                indexed::constant_inputs(lines, &slots, options)
+                            })[at];
+                            Some(i16::from_le_bytes([state[lo]?, state[hi]?]))
+                        };
+                        if stack_spills::closed_save(&lines, &edges, push, at)
+                            && save(&mut lines, &before, &live, &effects, push, at, constant)
+                        {
                             continue 'retry;
                         }
                     }
                 }
-                Line::Op(code, _) if !matches!(code.as_str(), "jr" | "jp" | "djnz" | "ret") => {}
+                Line::Op(code, _) if code != "ret" => {}
+                Line::Label(_) => {}
                 _ => start = None,
             }
         }
