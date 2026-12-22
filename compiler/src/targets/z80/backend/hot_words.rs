@@ -44,13 +44,22 @@ pub(in super::super) fn captures_hl(source: &str, options: &MachineOptions) -> b
         .is_some_and(|copy| !clobbered_registers(&source[copy.end..], options).contains("ix"))
 }
 
-/// Each fact names an equality with the *current* contents of a private
-/// physical word. Only straight-line stack saves are tracked. A label drops
-/// the stack facts, so there is no depth inference at joins or loop headers.
+/// An immutable entry value or the current contents of a physical frame
+/// word. A write to either byte invalidates the latter, even in a save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Incoming,
+    Slot(usize),
+}
+
+/// At a join keep stack facts only if all paths agree on the entire
+/// tracked suffix. No inference about the caller's stack is required.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Resident {
-    hl: Option<usize>,
-    ix: Option<usize>,
+    hl: Option<Word>,
+    ix: Option<Word>,
+    /// One nonescaping, unmodified copy of the incoming HL.
+    home: Option<usize>,
     equal: bool,
     stack: Vec<Saved>,
 }
@@ -59,12 +68,20 @@ struct Resident {
 /// names the pointer. Invalidate each comparison on a register write.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Saved {
-    word: Option<usize>,
+    word: Option<Word>,
     matches_hl: bool,
     matches_ix: bool,
 }
 
 impl Resident {
+    fn slot(&self, at: usize) -> Word {
+        if self.home == Some(at) {
+            Word::Incoming
+        } else {
+            Word::Slot(at)
+        }
+    }
+
     fn same_pointer(&self) -> bool {
         self.equal || (self.hl.is_some() && self.hl == self.ix)
     }
@@ -77,6 +94,9 @@ impl Resident {
         if self.ix != other.ix {
             self.ix = None;
         }
+        if self.home != other.home {
+            self.home = None;
+        }
         if self.stack != other.stack {
             self.stack.clear();
         }
@@ -84,7 +104,6 @@ impl Resident {
 
     fn step(&mut self, line: &Line, slots: &Slots<'_>, writes: u8, captures: &BTreeSet<String>) {
         let Line::Op(code, args) = line else {
-            self.stack.clear();
             return;
         };
         let input = self.hl;
@@ -105,11 +124,15 @@ impl Resident {
         if let Some(a) = slot_access(line, slots) {
             // Even a pinned transfer can overwrite half of an unpinned word.
             if a.write {
+                let overlaps = |base| a.at < base + 2 && base < a.at + a.width;
+                if self.home.is_some_and(overlaps) {
+                    self.home = None;
+                }
                 for value in [&mut self.hl, &mut self.ix]
                     .into_iter()
                     .chain(self.stack.iter_mut().map(|saved| &mut saved.word))
                 {
-                    if value.is_some_and(|base| a.at < base + 2 && base < a.at + a.width) {
+                    if matches!(*value, Some(Word::Slot(base)) if overlaps(base)) {
                         *value = None;
                     }
                 }
@@ -117,9 +140,17 @@ impl Resident {
             if slots.pinned(a.at, a.width) {
                 return;
             }
+            if a.write
+                && matches!(
+                    (a.register, self.hl, self.ix),
+                    ("hl", Some(Word::Incoming), _) | ("ix", _, Some(Word::Incoming))
+                )
+            {
+                self.home = Some(a.at);
+            }
             match a.register {
-                "hl" => self.hl = Some(a.at),
-                "ix" => self.ix = Some(a.at),
+                "hl" => self.hl = Some(self.slot(a.at)),
+                "ix" => self.ix = Some(self.slot(a.at)),
                 _ => {}
             }
         }
@@ -147,7 +178,11 @@ impl Resident {
                     _ => {}
                 }
             }
-            ("call", [target]) if captures.contains(target) => {
+            // A conditional call can also establish this on both paths
+            // when the skipped edge already has IX equal to HL.
+            ("call", [target] | [_, target])
+                if captures.contains(target) && (args.len() == 1 || equal) =>
+            {
                 self.ix = input;
                 self.equal = writes & register_mask("hl") == 0;
             }
@@ -164,7 +199,10 @@ fn inputs(
 ) -> Vec<Option<Resident>> {
     let edges = successors(lines);
     let mut before = vec![None; lines.len()];
-    before[0] = Some(Resident::default());
+    before[0] = Some(Resident {
+        hl: Some(Word::Incoming),
+        ..Resident::default()
+    });
     let mut queue = VecDeque::from([0]);
     while let Some(at) = queue.pop_front() {
         let mut out = before[at].clone().unwrap();
@@ -253,7 +291,6 @@ fn save(
 }
 
 /// Model only operations whose register writes and stack effects are known.
-/// Conditional calls conservatively kill all register facts on fallthrough.
 fn modelled(lines: &[Line], options: &MachineOptions) -> bool {
     complete_dispatches(lines)
         && !lines.iter().any(|line| match line {
@@ -270,6 +307,74 @@ fn modelled(lines: &[Line], options: &MachineOptions) -> bool {
             Line::Other(text) => !text.trim().is_empty(),
             _ => false,
         })
+}
+
+/// Some callees reload the argument from a private slot, or restore it
+/// from a stack save on several paths. Require the postcondition at each
+/// return, including conditional returns and tail transfers. Never infer it
+/// just from the final instruction or the last syntactic use of IX.
+pub(in super::super) fn returns_argument(
+    source: &str,
+    values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+    captures: &BTreeSet<String>,
+) -> bool {
+    if captures_hl(source, options) {
+        return true;
+    }
+    if !options.isolated_frame
+        || !options.indexed_addressing
+        || !options.address_retention
+        || !(source.contains("pop ix") || source.contains("ld ix,("))
+    {
+        return false;
+    }
+    let lines: Vec<_> = source.lines().map(Line::parse).collect();
+    if !modelled(&lines, options)
+        || !matches!(lines.last(), Some(Line::Op(op, args))
+            if op == "ret" && args.is_empty() || matches!(op.as_str(), "jp" | "jr") && args.len() == 1)
+    {
+        return false;
+    }
+    let slots = Slots::with_options(values, pinned, &lines, options);
+    let effects = instruction_effects(&lines, &slots, options);
+    let before = inputs(&lines, &slots, &effects, captures);
+    let local: BTreeSet<_> = lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Label(label) => Some(label),
+            _ => None,
+        })
+        .collect();
+    let mut returned = false;
+    for (line, state) in lines.iter().zip(before) {
+        let (Line::Op(op, args), Some(r)) = (line, state) else {
+            continue;
+        };
+        if op == "ret" {
+            if r.ix != Some(Word::Incoming) {
+                return false;
+            }
+        } else if matches!(op.as_str(), "jp" | "jr") {
+            let Some(target) = args.last() else {
+                return false;
+            };
+            if local.contains(target) {
+                continue;
+            }
+            let preserved = r.ix == Some(Word::Incoming)
+                && call_writes(target, options) & register_mask("ix") == 0;
+            let captured = r.hl == Some(Word::Incoming) && captures.contains(target);
+            if !preserved && !captured {
+                return false;
+            }
+        } else {
+            continue;
+        }
+        returned = true;
+    }
+    returned
 }
 
 /// Callees are selected before their callers. Keep a private entry copy
@@ -403,8 +508,8 @@ pub(in super::super) fn apply(
                 if !a.write
                     && !slots.pinned(a.at, a.width)
                     && match a.register {
-                        "hl" => r.hl == Some(a.at),
-                        "ix" => r.ix == Some(a.at),
+                        "hl" => r.hl == Some(r.slot(a.at)),
+                        "ix" => r.ix == Some(r.slot(a.at)),
                         _ => false,
                     }
                 {
@@ -421,6 +526,52 @@ pub(in super::super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returned_argument_requires_the_original_word_on_every_exit() {
+        let slots = BTreeMap::from([("slot".into(), (600, 2)), ("high".into(), (601, 1))]);
+        let options = MachineOptions {
+            isolated_frame: true,
+            address_retention: true,
+            indexed_addressing: true,
+            calls: BTreeMap::from([("read".into(), CallAbi::default())]),
+            ..Default::default()
+        };
+        let captures = BTreeSet::from(["read".into()]);
+        let proved =
+            |body: &str| returns_argument(body, &slots, &BTreeSet::new(), &options, &captures);
+        let stored = "f:\nld (slot),hl\ninc hl\nld ix,(slot)\nret";
+        let stack = "f:\npush hl\ninc hl\njr z,join\ninc b\njoin:\npop ix\nret";
+        assert!(proved(stored));
+        assert!(proved(stack));
+        assert!(proved(&stored.replace("ret", "ld (high),a\nret")));
+        assert!(proved(
+            &stored.replace("ret", "ld hl,(slot)\ncall z,read\nret")
+        ));
+        assert!(proved(&stored.replace("ret", "ld hl,(slot)\njp read")));
+        for changed in [
+            stored.replace("inc hl", "ld (high),a"),
+            stored.replace("inc hl", "ret z"),
+            stored.replace("inc hl", "jr c,no\nld (high),a\nno:"),
+            stored.replace("ret", "call z,read\nret"),
+            stored.replace("ret", "jp read"),
+            stored.replace("ret", "ret z\nld ix,0\nret"),
+            stored.replace("ret", "jp nz,unknown\nret"),
+            stored.replace("ret", "jp (hl)"),
+            stack.replace("inc b", "pop hl\npush bc"),
+            stack.replace("inc b", "ex (sp),hl"),
+            stack.replace("push hl", "inc l\npush hl"),
+        ] {
+            assert!(!proved(&changed), "{changed}");
+        }
+        assert!(!returns_argument(
+            stored,
+            &slots,
+            &BTreeSet::from(["slot".into()]),
+            &options,
+            &captures
+        ));
+    }
 
     #[test]
     fn every_incoming_edge_must_supply_the_pointer_in_both_registers() {

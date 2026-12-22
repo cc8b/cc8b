@@ -200,6 +200,56 @@ const CAPTURE: &str = "visit:\nld b,a\npush hl\npop ix\nld a,(ix+1)\nret\n";
 const ADJUST: &str = "helper:\nld a,(hl)\nadd a,1\nret\n";
 
 #[test]
+fn saved_argument_returned_in_ix_avoids_a_caller_reload_on_both_paths() {
+    let caller = "ld hl,INPUT\nld (word),hl\nld a,(hl)\ncall visit\n\
+                  ld ix,(word)\nld a,(ix+1)\nld (OUTPUT),a\nret\n";
+    let assembler = Assembly::new();
+    let local = BTreeMap::from([("temp".into(), (0x1000, 2))]);
+    let frame = BTreeMap::from([("word".into(), (0x1010, 2))]);
+    for helper in [
+        "visit:\nld (temp),hl\ninc hl\nbit 0,a\nld ix,(temp)\nret z\nld h,a\nret\n",
+        "visit:\npush hl\ninc hl\nbit 0,a\njr z,done\nld h,a\ndone:\npop ix\nret\n",
+    ] {
+        let mut opts = options(ADJUST, true);
+        opts.indexed_addressing = true;
+        assert!(machine::hot_words::returns_argument(
+            helper,
+            &local,
+            &BTreeSet::new(),
+            &opts,
+            &BTreeSet::new()
+        ));
+        opts.calls.insert(
+            "visit".into(),
+            machine::CallAbi {
+                argument_registers: registers(&["hl", "a"]),
+            },
+        );
+        opts.call_preserved
+            .insert("visit".into(), preserved(helper, &opts));
+        let code = machine::hot_words::apply(
+            caller,
+            &frame,
+            &BTreeSet::new(),
+            &opts,
+            &registers(&["visit"]),
+        )
+        .unwrap();
+        let (mut old, old_bytes) = assembler.build("stored-arg", caller, helper);
+        let (mut new, new_bytes) = assembler.build("returned-arg", &code, helper);
+        assert_eq!(old_bytes - new_bytes, 4);
+        for n in 0..=255u8 {
+            let value = u16::from_le_bytes([n, !n]);
+            run(&mut old, value);
+            run(&mut new, value);
+            equal(&old, &new);
+            assert_eq!(old.f, new.f);
+            assert_eq!(old.cycles - new.cycles, 20);
+        }
+    }
+}
+
+#[test]
 fn shared_index_entry_survives_nested_saves_and_a_preserving_call() {
     let caller = "ld hl,INPUT
     push hl

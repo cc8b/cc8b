@@ -1420,7 +1420,13 @@ fn emit_placed(
             }
             if arguments.contains("h")
                 && arguments.contains("l")
-                && machine::hot_words::captures_hl(&selected.0, &machine_options)
+                && machine::hot_words::returns_argument(
+                    &selected.0,
+                    &private_values,
+                    &pinned,
+                    &machine_options,
+                    &captures_hl,
+                )
             {
                 captures_hl.insert(format!("__eb_fn_{}", f.name));
             }
