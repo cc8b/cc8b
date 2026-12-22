@@ -225,6 +225,33 @@ code. No claim of optimal code generation follows from enabling `-O`.
 
 ## Z80
 
+- When two private byte allocations save the same number of bytes, the
+  [allocator](../../compiler/src/targets/z80/backend/promote.rs) prefers
+  the one with more accesses on control-flow cycles. Reachability proves
+  an access can repeat. Actual frequency still requires a replay. A copy
+  from A can wait until argument setup has finished if A stays unchanged,
+  the spill remains private and the chosen register is free at the call
+  and throughout the remaining lifetime. Check both argument reads and
+  clobbers, including both halves of each pair.
+- A counted record loop may need HL for the cursor, a pair for the
+  stride and A for the index. When call summaries are available, try
+  splitting the spill before allocating a register to the index. A
+  [guarded scan](../../compiler/src/targets/z80/backend/loop_spills.rs)
+  can then keep all three values live on a skip and shorten the spill
+  to the path that processes a record. If a later pass exposes that
+  shorter lifetime, retry byte allocation there. The
+  [scan test](../../compiler/tests/z80_promotion.rs) compares cycles and
+  ordered memory accesses for all 1,024 combinations of tags and hits.
+- A private pointer can remain in HL and IX across direct calls. A callee
+  that copies its incoming HL into IX on entry and leaves IX untouched
+  thereafter establishes a new equality on return. The
+  [pointer pass](../../compiler/src/targets/z80/backend/hot_words.rs)
+  tracks that separately from register preservation. If IX holds the
+  base and survives argument setup and the call, a derived address can
+  use an indexed displacement. The signed offset must fit and both
+  displaced register values must be dead. A
+  [nested-save test](../../compiler/tests/z80_call_preservation.rs)
+  saves 14 bytes and 94 T-states with identical public bus accesses.
 - Short private spills can keep each byte of a word in a different available
   register. The pass checks physical aliases and interference before removing
   stores. Adjacent pair copies can use a direct load when the original pair

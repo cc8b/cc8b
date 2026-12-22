@@ -196,6 +196,117 @@ fn equal(left: &Cpu, right: &Cpu) {
     assert_eq!(left.accesses, right.accesses, "ordered public bus accesses");
 }
 
+const CAPTURE: &str = "visit:\nld b,a\npush hl\npop ix\nld a,(ix+1)\nret\n";
+const ADJUST: &str = "helper:\nld a,(hl)\nadd a,1\nret\n";
+
+fn retain(source: &str, pinned: &[&str]) -> Option<String> {
+    let mut opts = options(ADJUST, true);
+    opts.indexed_addressing = true;
+    opts.calls.get_mut("helper").unwrap().argument_registers = registers(&["hl"]);
+    opts.calls
+        .insert("visit".into(), opts.calls["helper"].clone());
+    opts.call_preserved
+        .insert("visit".into(), preserved(CAPTURE, &opts));
+    let values = BTreeMap::from([
+        ("word".into(), (0x1010, 2)),
+        ("shifted".into(), (0x1011, 2)),
+        ("next".into(), (0x1012, 1)),
+    ]);
+    machine::hot_words::apply(
+        source,
+        &values,
+        &registers(pinned),
+        &opts,
+        &registers(&["visit"]),
+    )
+}
+
+#[test]
+fn hot_pointer_survives_nested_saves_and_callee_recapture() {
+    let source = "ld hl,INPUT
+    ld (word),hl
+    ld ix,(word)
+    push hl
+    inc hl
+    inc hl
+    push hl
+    ld hl,INPUT
+    call helper
+    pop ix
+    ld (ix+0),a
+    pop hl
+    push hl
+    call visit
+    pop hl
+    ld ix,(word)
+    ld hl,(word)
+    ld a,(ix+2)
+    add a,(hl)
+    ld (OUTPUT),a
+    ret";
+    let output = retain(source, &[]).unwrap();
+    assert_eq!(output.matches("push hl").count(), 1);
+    assert!(output.contains("ld (ix+2),a"), "{output}");
+    assert_eq!(output.matches("ld ix,(word)").count(), 1);
+    assert!(!output.contains("ld hl,(word)"));
+    let assembler = Assembly::new();
+    let helpers = format!("{ADJUST}{CAPTURE}");
+    let (mut raw, original_bytes) = assembler.build("saved", source, &helpers);
+    let (mut selected, optimized_bytes) = assembler.build("resident", &output, &helpers);
+    assert_eq!(original_bytes - optimized_bytes, 14);
+    for n in 0..=u8::MAX {
+        let input = u16::from_le_bytes([n, !n]);
+        run(&mut raw, input);
+        run(&mut selected, input);
+        equal(&raw, &selected);
+        assert_eq!(raw.f, selected.f);
+        assert_eq!(raw.cycles - selected.cycles, 94);
+    }
+}
+
+#[test]
+fn capture_is_an_entry_postcondition_not_ix_preservation() {
+    let opts = options(ADJUST, true);
+    let capture = |s: &str| machine::hot_words::captures_hl(s, &opts);
+    assert!(capture(CAPTURE));
+    assert!(!preserved(CAPTURE, &opts).contains("ix"));
+    assert!(capture(&CAPTURE.replace("ret", "jp helper")));
+    for changed in [
+        CAPTURE.replace("ld b,a", "ld l,a"),
+        CAPTURE.replace("ld b,a", "ret z"),
+        CAPTURE.replace("pop ix", "pop hl"),
+        CAPTURE.replace("ret", "ret z\nld ix,123\nret"),
+        CAPTURE.replace("ret", "call unknown\nret"),
+        CAPTURE.replace("ret", "jp nz,unknown\nret"),
+        CAPTURE.replace("ret", "jp (hl)"),
+    ] {
+        assert!(!capture(&changed), "{changed}");
+    }
+}
+
+#[test]
+fn hot_pointer_requires_uninterrupted_register_and_memory_facts() {
+    let source = "ld hl,(word)\nld ix,(word)\ninc hl\npush hl\nld hl,INPUT\ncall helper\npop ix\nld a,(ix+0)\nret";
+    assert!(retain(source, &[]).is_some());
+    assert!(retain(source, &["word"]).is_none());
+    for changed in [
+        source.replace("inc hl", "ld (word+1),a\ninc hl"),
+        source.replace("inc hl", "jr c,join\nld h,a\njoin:\ninc hl"),
+        source.replace("ld hl,INPUT", "ld h,a"),
+        source.replace("ld hl,INPUT", "add hl,sp"),
+        source.replace("ld hl,INPUT", "jr c,skip\nskip:\nld hl,INPUT"),
+        source.replace("call helper", "call visit"),
+        source.replace("call helper", "call unknown"),
+        source.replace("ix+0", "ix+127"),
+        source.replace("ret", "ld b,(ix+1)\nret"),
+    ] {
+        assert!(retain(&changed, &[]).is_none(), "{changed}");
+    }
+    // The high byte of shifted is pinned, the low byte overlaps word.
+    let overlap = "ld hl,(word)\nld ix,(word)\npush hl\nld (shifted),de\nld hl,INPUT\ncall helper\npop hl\nld hl,(word)\nld ix,(word)\nret";
+    assert!(retain(overlap, &["next"]).is_none());
+}
+
 const CURSOR: &str = "ld hl,INPUT-1
     ld (word),hl
     ld b,8

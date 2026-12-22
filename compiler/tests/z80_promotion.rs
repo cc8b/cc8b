@@ -551,6 +551,41 @@ fn guarded_walk_keeps_cursor_and_count_live_only_on_the_skip_edge() {
 }
 
 #[test]
+fn a_preserved_byte_does_not_displace_the_cursor_on_skipped_records() {
+    let fixture = Fixture::new();
+    let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);
+    let mut abi = walk_options();
+    abi.spill_webs = true;
+    abi.branch_fusion = true;
+    abi.call_preserved
+        .insert("use_item".into(), BTreeSet::from(["c".into()]));
+    // Start with the canonical loop header. Promotion must keep the
+    // cursor live even if a single byte survives the call.
+    let source = WALK
+        .replace("ld (OUTPUT+4),a", "xor a")
+        .replace("ld (OUTPUT+1),a", "add a,3\nld (OUTPUT+1),a");
+    let body = machine::clean_with_options(&source, &storage, &BTreeSet::new(), &abi);
+    let code = machine::finish_transfers(&body, &storage, &BTreeSet::new(), &abi).unwrap_or(body);
+    assert!(code.contains("bit 0,(hl)"), "{code}");
+    assert!(!code.contains("cp 5"), "{code}");
+    assert!(code.contains("ld c,a"), "{code}");
+    assert!(!code.contains("(counter)"), "{code}");
+    let (mut raw, _) = fixture.assemble("saved", &(source + HELPER), &storage);
+    let (mut opt, _) = fixture.assemble("held", &(code + HELPER), &storage);
+    for mask in 0..1024 {
+        let mut input = [0u8; 15];
+        for (i, row) in input.chunks_exact_mut(3).enumerate() {
+            row[0] = u8::from(mask & (1 << i) != 0);
+            row[1] = u8::from(mask & (32 << i) != 0);
+        }
+        run(&mut raw, &input);
+        run(&mut opt, &input);
+        equal(&raw, &opt);
+        assert!(opt.cycles < raw.cycles);
+    }
+}
+
+#[test]
 fn guarded_walk_keeps_header_test_when_rotation_is_unsafe() {
     let fixture = Fixture::new();
     let storage = slots(&[("cursor", 0x1000, 2), ("counter", 0x1002, 1)]);

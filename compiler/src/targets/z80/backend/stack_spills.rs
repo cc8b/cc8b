@@ -128,29 +128,6 @@ fn stack_access(a: SlotAccess<'_>) -> bool {
     a.register == "a" || pair(a.register).is_some() || (!a.write && a.register == "ix")
 }
 
-fn reaches_self_while_active(start: usize, edges: &[Vec<usize>], active: &[bool]) -> bool {
-    let mut seen = vec![false; active.len()];
-    let mut pending = Vec::new();
-    for &next in &edges[start] {
-        if active[next] && !seen[next] {
-            seen[next] = true;
-            pending.push(next);
-        }
-    }
-    while let Some(at) = pending.pop() {
-        if at == start {
-            return true;
-        }
-        for &next in &edges[at] {
-            if active[next] && !seen[next] {
-                seen[next] = true;
-                pending.push(next);
-            }
-        }
-    }
-    false
-}
-
 /// Find one straight-line interval where a register pair temporarily
 /// holds another value. A save is safe only if the pair is dead at the
 /// restore, and neither an entry nor an exit can split the interval.

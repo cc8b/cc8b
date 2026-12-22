@@ -89,6 +89,22 @@ image for each CPU before marking an item complete.
   prove the index width at every increment and check bank boundaries.
   Include first-record hits where setup costs dominate, wraparound
   offsets, early exits and the last value visible to a caller.
+- [ ] **Give a hot byte another chance after splitting a loop.** In
+  `register_promotion.rs`, use repeated accesses to break size ties. Try
+  allocating X or Y again after the record guard shortens a counter's
+  lifetime. If argument setup uses the register temporarily, delay the
+  transfer from A until the last conflicting use. Check N and Z, argument
+  reads and callee writes. Measure both skipped and active records against
+  the [Z80 scan test](../../compiler/tests/z80_promotion.rs).
+- [ ] **Track the value a callee leaves in a register.** Extend
+  `call_preservation.rs` to distinguish an untouched register from a known
+  copy of an input on every return. For example, if a callee copies A into
+  Y, prove that every exit retains that byte before reusing it as an
+  offset. Check aliases, nested calls, tail exits and 65816 width changes.
+  See the [Z80 pointer proof](../../compiler/src/targets/z80/backend/hot_words.rs).
+  Measure changes in a helper together with its callers. In a Z80
+  experiment, freeing C in an unsigned comparison made the caller choose
+  a smaller loop that reloaded its cursor even on skipped records.
 - [ ] **Save an index only on paths that overwrite it.** Use the same
   private lifetime proof for register promotion and call preservation as
   the [Z80 stack pass](../../compiler/src/targets/z80/backend/stack_spills.rs).

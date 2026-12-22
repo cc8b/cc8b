@@ -191,6 +191,50 @@ fn web_candidates(
     Some((byte_accesses, groups))
 }
 
+/// A temporary used to assemble call arguments can be free by the call.
+/// Delay the copy from A only within one straight-line sequence. The original
+/// spill must be private, untouched by the sequence, and A must still hold
+/// its value. The call itself stays in the normal interference check.
+fn argument_setup(
+    lines: &[Line],
+    slots: &Slots<'_>,
+    effects: &[(u8, u8, bool)],
+    store: usize,
+) -> Option<std::ops::Range<usize>> {
+    if !slots.retain_private {
+        return None;
+    }
+    let access = slot_access(&lines[store], slots)?;
+    if !access.write || access.register != "a" {
+        return None;
+    }
+    for at in store + 1..lines.len() {
+        let Line::Op(op, args) = &lines[at] else {
+            return None;
+        };
+        if op == "call" && args.len() == 1 {
+            return (at > store + 1).then_some(store..at);
+        }
+        if !matches!(op.as_str(), "ld" | "inc" | "dec" | "ex")
+            || (op == "ex" && args != &["de", "hl"])
+            || effects[at].1 & register_mask("a") != 0
+            || slot_access(&lines[at], slots).is_some()
+            || bytes(&lines[at]).is_none()
+        {
+            return None;
+        }
+    }
+    None
+}
+
+struct Promotion {
+    saving: usize,
+    repeated: usize,
+    register: usize,
+    group: BTreeSet<usize>,
+    delay: Option<std::ops::Range<usize>>,
+}
+
 fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Option<Vec<Line>> {
     let edges = successors(lines);
     let (accesses, candidate_groups) = if options.spill_webs {
@@ -223,7 +267,8 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
         .collect();
     let register_after = combine_liveness(lines, slots, options);
     let barriers: Vec<_> = lines.iter().map(|line| slots.web_barrier(line)).collect();
-    let mut best: Option<(usize, usize, BTreeSet<usize>)> = None;
+    let all = vec![true; lines.len()];
+    let mut best: Option<Promotion> = None;
     for group in candidate_groups {
         let Some(&first_at) = group.first() else {
             continue;
@@ -255,67 +300,105 @@ fn promote_one(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> O
         {
             continue;
         }
-        let mut available = REGISTERS & !register_mask("a");
-        let mut count = 0;
+        // Only a live value has the call's inputs and clobbers accounted for
+        // below. Never move a dead definition into a call argument.
+        let setup = argument_setup(lines, slots, &effects, first_at).filter(|span| live[span.end]);
+        let mut setup_conflicts = 0;
+        let mut available = NORMAL_REGISTERS & !register_mask("a");
         for at in 0..lines.len() {
             let after = edges[at].iter().any(|&to| live[to]);
             let (read, write, _) = effects[at];
             let register_before = read | (register_after[at].registers & !write);
+            let mut conflicts = 0;
             if live[at] {
-                available &= !(register_before | write);
+                conflicts |= register_before | write;
             }
             if after {
-                available &= !(register_after[at].registers | write);
+                conflicts |= register_after[at].registers | write;
             }
             if group.contains(&at) && accesses[at].is_some_and(|access| access.write) {
                 // Even a dead memory store would become a register write.
                 // It must not clobber an unrelated live hardware value.
-                available &= !register_after[at].registers;
+                conflicts |= register_after[at].registers;
             }
-            count += usize::from(group.contains(&at));
+            if setup.as_ref().is_some_and(|span| span.contains(&at)) {
+                setup_conflicts |= conflicts;
+            } else {
+                available &= !conflicts;
+            }
         }
+        // Prefer the original definition point whenever possible.
+        if available & !setup_conflicts != 0 {
+            available &= !setup_conflicts;
+        }
+        if available == 0 {
+            continue;
+        }
+        // For equal byte savings reserve the register for accesses that
+        // can actually repeat, including non-contiguous loop bodies.
+        let repeated = group
+            .iter()
+            .filter(|&&at| reaches_self_while_active(at, &edges, &all))
+            .count();
         for register in 1..7 {
             if available & (1 << register) == 0 {
                 continue;
             }
-            let self_moves = accesses
+            let self_moves = group
                 .iter()
-                .enumerate()
-                .filter(|(at, a)| {
-                    group.contains(at) && a.is_some_and(|a| a.register == register)
-                })
+                .filter(|&&at| accesses[at].is_some_and(|a| a.register == register))
                 .count();
-            let saving = count * 2 + self_moves;
-            if best.as_ref().is_none_or(|(old, _, _)| saving > *old) {
-                best = Some((saving, register, group.clone()));
+            let saving = group.len() * 2 + self_moves;
+            if best
+                .as_ref()
+                .is_none_or(|old| (saving, repeated) > (old.saving, old.repeated))
+            {
+                best = Some(Promotion {
+                    saving,
+                    repeated,
+                    register,
+                    group: group.clone(),
+                    delay: setup
+                        .clone()
+                        .filter(|_| setup_conflicts & (1 << register) != 0),
+                });
             }
         }
     }
-    let (_, register, group) = best?;
-    Some(
-        lines
-            .iter()
-            .zip(accesses)
-            .enumerate()
-            .filter_map(|(at, (line, access))| {
-                let Some(access) = access.filter(|_| group.contains(&at)) else {
-                    return Some(line.clone());
-                };
-                if access.register == register {
-                    return None;
-                }
-                let (dst, src) = if access.write {
-                    (register, access.register)
-                } else {
-                    (access.register, register)
-                };
-                Some(Line::Op(
-                    "ld".into(),
-                    vec![reg_name(dst).into(), reg_name(src).into()],
-                ))
-            })
-            .collect(),
-    )
+    let Promotion {
+        register,
+        group,
+        delay,
+        ..
+    } = best?;
+    let mut result: Vec<_> = lines
+        .iter()
+        .zip(accesses)
+        .enumerate()
+        .filter_map(|(at, (line, access))| {
+            let Some(access) = access.filter(|_| group.contains(&at)) else {
+                return Some(line.clone());
+            };
+            if access.register == register {
+                return None;
+            }
+            let (dst, src) = if access.write {
+                (register, access.register)
+            } else {
+                (access.register, register)
+            };
+            Some(Line::Op(
+                "ld".into(),
+                vec![reg_name(dst).into(), reg_name(src).into()],
+            ))
+        })
+        .collect();
+    if let Some(span) = delay {
+        // The first group access copies A to a non-A register. No self-copy
+        // can have been removed before it or in the setup, so indices match.
+        result[span].rotate_left(1);
+    }
+    Some(result)
 }
 
 pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions) -> Vec<Line> {
@@ -338,4 +421,85 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
         result = next;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODY: &str = "ld (saved),a\ninc hl\nld c,(hl)\ninc hl\nld h,(hl)\nld l,c\ncall visit\nor a\njr z,miss\nld a,(saved)\ninc a\nret\nmiss:\nld a,(saved)\nret";
+
+    fn trial(source: &str, preserved: &[&str], arguments: &[&str]) -> Option<Vec<Line>> {
+        let values = BTreeMap::from([("saved".to_owned(), (0x200, 1))]);
+        let names = |regs: &[&str]| regs.iter().map(|s| (*s).to_owned()).collect();
+        let options = MachineOptions {
+            address_retention: true,
+            isolated_frame: true,
+            spill_webs: true,
+            return_registers: names(&["a"]),
+            calls: BTreeMap::from([(
+                "visit".into(),
+                CallAbi {
+                    argument_registers: names(arguments),
+                },
+            )]),
+            call_preserved: BTreeMap::from([("visit".into(), names(preserved))]),
+            ..Default::default()
+        };
+        let lines: Vec<_> = source.lines().map(Line::parse).collect();
+        let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+        promote_one(&lines, &slots, &options)
+    }
+
+    #[test]
+    fn captures_after_argument_setup_and_keeps_both_successors() {
+        let expected = BODY
+            .replace("ld (saved),a\n", "")
+            .replace("call visit", "ld c,a\ncall visit")
+            .replace("ld a,(saved)", "ld a,c");
+        assert_eq!(
+            trial(BODY, &["c"], &["hl"]).unwrap(),
+            expected.lines().map(Line::parse).collect::<Vec<_>>()
+        );
+        let ordinary = trial(BODY, &["b", "c"], &["hl"]).unwrap();
+        assert_eq!(ordinary[0], Line::parse("ld b,a"));
+    }
+
+    #[test]
+    fn requires_an_unchanged_source_and_a_free_preserved_register() {
+        assert!(trial(BODY, &[], &["hl"]).is_none());
+        assert!(trial(BODY, &["c"], &["hl", "bc"]).is_none());
+        for changed in [
+            BODY.replace("ld c,(hl)", "ex af,af'\nld c,(hl)"),
+            BODY.replace("ld c,(hl)", "inc a\nld c,(hl)"),
+            BODY.replace("ld c,(hl)", "entry:\nld c,(hl)"),
+            BODY.replace("ld c,(hl)", "jr z,miss\nld c,(hl)"),
+            BODY.replace("ld c,(hl)", "ld a,(saved)\nld c,(hl)"),
+            BODY.replace("miss:\n", "miss:\nld c,0\n"),
+        ] {
+            assert!(trial(&changed, &["c"], &["hl"]).is_none(), "{changed}");
+        }
+    }
+
+    #[test]
+    fn equally_profitable_snapshots_favor_the_loop() {
+        let source = "ld (cold),a\ninc a\nld (hot),a\nloop:\ncall visit\nld a,(hot)\ndjnz loop\nld a,(cold)\nret";
+        let lines: Vec<_> = source.lines().map(Line::parse).collect();
+        let options = MachineOptions {
+            address_retention: true,
+            isolated_frame: true,
+            calls: BTreeMap::from([("visit".into(), CallAbi::default())]),
+            call_preserved: BTreeMap::from([(
+                "visit".into(),
+                BTreeSet::from(["b".into(), "c".into()]),
+            )]),
+            ..Default::default()
+        };
+        let values = BTreeMap::from([("cold".into(), (512, 1)), ("hot".into(), (513, 1))]);
+        let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+        let result = promote_one(&lines, &slots, &options).unwrap();
+        assert_eq!(result[0], Line::parse("ld (cold),a"));
+        assert_eq!(result[2], Line::parse("ld c,a"));
+        assert_eq!(result[5], Line::parse("ld a,c"));
+    }
 }

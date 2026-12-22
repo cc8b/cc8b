@@ -1126,6 +1126,7 @@ fn emit_placed(
     // Emit in dependency order but keep the original binary layout below.
     let (graph, order) = layout::call_order(program)?;
     let mut spill_depth = vec![0; program.functions.len()];
+    let mut captures_hl = BTreeSet::new();
     let mut preserved = vec![BTreeSet::new(); program.functions.len()];
     let mut bodies = vec![(String::new(), String::new()); program.functions.len()];
     for id in order {
@@ -1372,6 +1373,17 @@ fn emit_placed(
                 spill_depth[id] += extra;
             }
         }
+        if options.call_preservation && options.cfg_registers {
+            if let Some(body) = machine::hot_words::apply(
+                &selected.0,
+                &private_values,
+                &pinned,
+                &machine_options,
+                &captures_hl,
+            ) {
+                selected.0 = body;
+            }
+        }
         if options.instruction_combine && options.cfg_registers {
             if let Some(body) =
                 machine::finish_transfers(&selected.0, &private_values, &pinned, &machine_options)
@@ -1388,6 +1400,13 @@ fn emit_placed(
             }
         }
         if options.call_preservation && options.cfg_registers {
+            let arguments = abis[id].argument_registers();
+            if arguments.contains("h")
+                && arguments.contains("l")
+                && machine::hot_words::captures_hl(&selected.0, &machine_options)
+            {
+                captures_hl.insert(format!("__eb_fn_{}", f.name));
+            }
             let writes = machine::clobbered_registers(&selected.0, &machine_options);
             preserved[id] = machine::PHYSICAL
                 .into_iter()

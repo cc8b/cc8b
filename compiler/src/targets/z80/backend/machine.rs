@@ -12,6 +12,8 @@ pub(super) mod block_search;
 mod compact;
 #[path = "flags.rs"]
 mod flags;
+#[path = "hot_words.rs"]
+pub(super) mod hot_words;
 #[path = "immediates.rs"]
 mod immediates;
 #[path = "indexed.rs"]
@@ -1344,6 +1346,29 @@ fn successors(lines: &[Line]) -> Vec<Vec<usize>> {
             next
         })
         .collect()
+}
+
+fn reaches_self_while_active(start: usize, edges: &[Vec<usize>], active: &[bool]) -> bool {
+    let mut seen = vec![false; active.len()];
+    let mut pending = Vec::new();
+    for &next in &edges[start] {
+        if active[next] && !seen[next] {
+            seen[next] = true;
+            pending.push(next);
+        }
+    }
+    while let Some(at) = pending.pop() {
+        if at == start {
+            return true;
+        }
+        for &next in &edges[at] {
+            if active[next] && !seen[next] {
+                seen[next] = true;
+                pending.push(next);
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn complete_dispatches(lines: &[Line]) -> bool {
@@ -2745,6 +2770,17 @@ pub(super) fn finish_transfers(
     // Slot liveness needs the original access widths. A paired load may
     // span two independent byte slots and name only the lower one.
     let scan = loop_spills::apply(lines, values, pinned, options);
+    // Splitting the loop shortens the counter's lifetime to the taken
+    // path. A callee-preserved byte can now be free for the whole interval.
+    let scan = scan.map(|body| {
+        let slots = Slots::with_options(values, pinned, &body, options);
+        let promoted = promote::apply(&body, &slots, options);
+        if relative_ranges_valid(&promoted) {
+            promoted
+        } else {
+            body
+        }
+    });
     // Moving a cursor store into the loop can expose a private reload
     // on the same fallthrough path as the saved pointer.
     let recomputed = scan.as_deref().and_then(|body| {
@@ -2994,8 +3030,20 @@ fn clean_core(
             clean_core(source, private_values, pinned, &baseline_options)
         };
         let lines: Vec<_> = baseline.lines().map(Line::parse).collect();
-        let slots = Slots::with_options(private_values, pinned, &lines, options);
-        let promoted = promote::apply(&lines, &slots, options);
+        // Try splitting the loop before a register becomes committed to
+        // a counter for every trip. The guard can keep HL, the stride
+        // pair and A live through the skip. Allocate the shorter interval.
+        let rotated = if options.instruction_combine
+            && options.cfg_registers
+            && !options.call_preserved.is_empty()
+        {
+            loop_spills::apply(&lines, private_values, pinned, options)
+        } else {
+            None
+        };
+        let input = rotated.as_deref().unwrap_or(&lines);
+        let slots = Slots::with_options(private_values, pinned, input, options);
+        let promoted = promote::apply(input, &slots, options);
         if promoted == lines {
             return baseline;
         }
