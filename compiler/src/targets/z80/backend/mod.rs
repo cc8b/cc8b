@@ -3352,14 +3352,20 @@ impl Emitter<'_> {
                 }
             }
             if let Inst::Binary { dst, op, lhs, rhs } = inst {
-                if self.register_arithmetic
-                    && *op == Binary::Shr
-                    && uses[*dst] == 1
-                    && !escaped.contains(dst)
-                    && self.shifted_byte(at, *dst, *lhs, *rhs)
-                {
-                    skip = Some(at + 1);
-                    continue;
+                if self.register_arithmetic && *op == Binary::Shr {
+                    let window = crate::c99::extract::shifted_byte(
+                        self.function,
+                        at,
+                        |v| uses[v] == 1 && !escaped.contains(&v),
+                        |v| match self.frame.known[v] {
+                            Some(Known::Constant(count)) => Some(count),
+                            _ => None,
+                        },
+                    );
+                    if window.is_some_and(|w| self.shifted_byte(w)) {
+                        skip = Some(at + 1);
+                        continue;
+                    }
                 }
                 if uses[*dst] == 1
                     && !escaped.contains(dst)

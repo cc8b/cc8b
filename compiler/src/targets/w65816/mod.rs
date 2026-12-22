@@ -95,6 +95,7 @@ pub fn image_stats_65816(assembly: &str) -> Option<(usize, usize, usize)> {
                 Some(0)
             }
             "rep" | "sep" | "bra" => Some(2),
+            "xba" if arg.is_empty() => Some(1),
             "inc" | "dec" if arg == "a" => Some(1),
             "stz" => backend::instruction_bytes(&format!("sta {arg}")),
             "lda" | "adc" | "sbc" | "eor" | "and" | "ora" if wide && arg.starts_with('#') => {
@@ -552,6 +553,35 @@ mod tests {
         ] {
             assert_eq!(rewrite(other, S::D, true), other);
         }
+    }
+
+    #[test]
+    fn shifted_byte_requires_a_private_word_and_dead_flags_and_scratch() {
+        let input =
+            "lda left+1\nlsr a\nsta __eb_tmp\nlda left\nror a\nlsr __eb_tmp\nror a\nsta out\nrts\n";
+        let wide = rewrite(input, S::A, true);
+        assert!(
+            wide.contains(".a16\n    lda left\n    lsr a\n    lsr a\n    sep #$20\n.a8\nsta out")
+        );
+        assert_eq!(rewrite(input, S::A, false), input);
+        for flag in [S::N, S::Z, S::C] {
+            assert_eq!(rewrite(input, S::A | flag, true), input);
+        }
+        for rejected in [
+            input.replace("left+1", "left+2"),
+            input.replace("left", "device"),
+            input.replace("ror a\nsta", "rol a\nsta"),
+            input.replace("sta out", "lda __eb_tmp\nsta out"),
+            input.replace("rts", "jsr consume\nrts"),
+            input.replace("ror a\nlsr", "ror a\njoin:\nlsr"),
+        ] {
+            assert_eq!(rewrite(&rejected, S::A, true), rejected);
+        }
+        let left = "lda left\nasl a\nsta __eb_tmp\nlda left+1\nrol a\nasl __eb_tmp\nrol a\nrts\n";
+        let wide = rewrite(left, S::A, true);
+        assert!(wide.contains("    asl a\n    asl a\n    xba\n    sep #$20\n.a8\nrts"));
+        let code = format!(".segment \"CODE\"\n{wide}");
+        assert_eq!(image_stats_65816(&code), Some((11, 11, 7)));
     }
 
     #[test]

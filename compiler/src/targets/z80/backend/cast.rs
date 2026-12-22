@@ -1,39 +1,19 @@
 //! Construct conversions in registers before publishing the result.
-use super::{Emitter, Inst, Known};
+use super::{Emitter, Known};
+use crate::c99::extract::ShiftedByte;
 
 impl Emitter<'_> {
-    /// Fuse a single-use right shift with its adjacent truncation. All eight
-    /// result bits must come from the source, so sign extension is immaterial.
-    /// Read the already evaluated value, never a second copy of its producer.
-    pub(super) fn shifted_byte(
-        &mut self,
-        at: usize,
-        result: usize,
-        lhs: usize,
-        rhs: usize,
-    ) -> bool {
-        let Some(&Inst::Cast {
-            dst,
+    pub(super) fn shifted_byte(&mut self, window: ShiftedByte) -> bool {
+        let ShiftedByte {
             src,
-            boolean: false,
-        }) = self.function.instructions.get(at + 1)
-        else {
-            return false;
-        };
-        let Some(Known::Constant(count)) = self.frame.known[rhs] else {
-            return false;
-        };
-        let byte = count as usize / 8;
-        let bits = count % 8;
-        if src != result
-            || self.size(dst) != 1
-            || bits == 0
-            || byte + 1 >= self.size(lhs)
-            || (byte != 0 && matches!(self.frame.known[lhs], Some(Known::Address(..))))
-        {
+            dst,
+            byte,
+            bits,
+        } = window;
+        if bits == 0 || (byte != 0 && matches!(self.frame.known[src], Some(Known::Address(..)))) {
             return false;
         }
-        self.load_pair_at(lhs, "hl", byte);
+        self.load_pair_at(src, "hl", byte);
         match bits {
             1 => {
                 self.line("ld", "a,h");

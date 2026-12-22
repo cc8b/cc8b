@@ -871,3 +871,71 @@ fn constant_byte_shifts_four_through_six_match_hosts_and_handwritten_costs() {
         assert_eq!(execute(&mut Command::new(executable)), expected);
     }
 }
+
+#[path = "support/byte_extract.rs"]
+mod byte_extract;
+
+#[test]
+fn shifted_byte_windows_match_every_pair_of_input_bytes() {
+    let (source, cases) = byte_extract::fixture();
+    let roots = cases.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let mut native = Native::new(&source, &roots, true, "");
+    let mut clocks = 0;
+    for case in cases {
+        let name = &case.name;
+        clocks += case.exercise(|x| {
+            let result = native.call(name, name, &[x]);
+            (result, native.cpu.last_cycles())
+        });
+    }
+    println!("6502 byte windows {} bytes, {clocks} clocks", native.code);
+    // The full-width sequences used 978 bytes and 185,335,808 clocks.
+    assert!(native.code <= 544 && clocks <= 32 * 32 * 65_536);
+}
+
+#[test]
+fn shifted_bytes_preserve_all_volatile_reads_full_results_and_sign_bits() {
+    let source = include_str!("fixtures/byte_extract_guards.c");
+    let roots = ["sample", "observed", "sign_fill"].map(str::to_owned);
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &roots, optimized, "");
+        native.cpu.trace_user_memory(true);
+        let word = 0x9483_7615u32;
+        native.cpu.memory[BASE..BASE + 4].copy_from_slice(&word.to_le_bytes());
+        let value = native.call("sample", "sample", &[BASE as u32, 0xa5]);
+        assert_eq!(value, (word >> 11) as u8 as u32 ^ 0xa5);
+        let trace: Vec<_> = native
+            .cpu
+            .memory_accesses()
+            .iter()
+            .copied()
+            .filter(|op| {
+                let (MemoryAccess::Read { address, .. } | MemoryAccess::Write { address, .. }) = op;
+                usize::from(*address) >= BASE
+            })
+            .collect();
+        let expected: Vec<_> = word
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| MemoryAccess::Read {
+                address: (BASE + i) as u16,
+                value,
+            })
+            .collect();
+        assert_eq!(trace, expected);
+        native.cpu.trace_user_memory(false);
+        for x in [0, 1, 15, 16, 0x1000, 0x7fff, 0x8000, 0xffff] {
+            let y = x ^ 0x1000;
+            let full = x >> 4;
+            assert_eq!(
+                native.call("observed", "observed", &[x, y]),
+                full + (full & 255) + u32::from(y >= 16)
+            );
+            assert_eq!(
+                native.call("sign_fill", "sign_fill", &[x, y]),
+                u32::from(((x as i16 >> 11) as u8) ^ y as u8)
+            );
+        }
+    }
+}

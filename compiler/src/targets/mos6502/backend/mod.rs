@@ -2088,6 +2088,10 @@ impl Emitter<'_> {
                 skip_until = end;
                 continue;
             }
+            if self.shifted_byte(position, &uses) {
+                skip = Some(position + 1);
+                continue;
+            }
             if self.result_placement(position, &uses) {
                 skip = Some(position + 1);
                 continue;

@@ -774,6 +774,60 @@ impl Emitter<'_> {
         self.label(&done);
     }
 
+    /// Only the two adjacent source bytes can contribute. For a shift
+    /// above four, move the same bits left into the upper byte instead.
+    /// The temporary holds a private copy, never a user memory operand.
+    pub(super) fn shifted_byte(&mut self, at: usize, uses: &[usize]) -> bool {
+        let Some(window) = crate::c99::extract::shifted_byte(
+            self.function,
+            at,
+            |v| uses[v] == 1,
+            |v| self.scalar_constant(v),
+        ) else {
+            return false;
+        };
+        if self.frame.known[window.dst].is_some() {
+            return false;
+        }
+        let low = self.byte(window.src, window.byte);
+        let bits = window.bits;
+        if bits == 0 {
+            self.line("lda", low);
+        } else if bits == 4 {
+            // Shifting two nibbles in A avoids three memory shifts.
+            self.line("lda", self.byte(window.src, window.byte + 1));
+            for _ in 0..4 {
+                self.line("asl", "a");
+            }
+            self.line("sta", "__eb_tmp");
+            self.line("lda", low);
+            for _ in 0..4 {
+                self.line("lsr", "a");
+            }
+            self.line("ora", "__eb_tmp");
+        } else {
+            let high = self.byte(window.src, window.byte + 1);
+            let (first, second, shift, rotate, count) = if bits < 4 {
+                (high, low, "lsr", "ror", bits)
+            } else {
+                (low, high, "asl", "rol", 8 - bits)
+            };
+            self.line("lda", first);
+            self.line(shift, "a");
+            if count > 1 {
+                self.line("sta", "__eb_tmp");
+            }
+            self.line("lda", second);
+            self.line(rotate, "a");
+            for _ in 1..count {
+                self.line(shift, "__eb_tmp");
+                self.line(rotate, "a");
+            }
+        }
+        self.line("sta", self.slot(window.dst, 0));
+        true
+    }
+
     fn constant_shift(
         &mut self,
         dst: ValueId,

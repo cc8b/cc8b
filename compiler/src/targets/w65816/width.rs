@@ -92,6 +92,66 @@ fn register_chain(ops: &[Op<'_>], live: &[S], offsets: &Offsets<'_>) -> Option<(
     Some((body, n))
 }
 
+/// A scratch write can disappear if it is overwritten, or the function
+/// returns without a reader. Do not infer scratch liveness across calls,
+/// control transfers, indirect loads or a shared suffix.
+fn scratch_dead(ops: &[Op<'_>]) -> bool {
+    for &(op, arg) in ops {
+        match (op, arg) {
+            ("rts", "") | ("sta" | "stx" | "sty", "__eb_tmp") => return true,
+            ("sta" | "stx" | "sty", dst) if !dst.starts_with('(') => {}
+            ("tax" | "tay" | "txa" | "tya" | "clc" | "sec", "") => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The shared byte selector moves bits across a byte boundary via carry
+/// or combines two nibbles. A native word shift reads the same two private
+/// bytes. XBA selects the high byte after a left shift. A single rotate
+/// already costs less than switching widths, so only match longer chains.
+fn extract(ops: &[Op<'_>], live: &[S], offsets: &Offsets<'_>) -> Option<(String, usize)> {
+    let (lo, hi, shift, count, n) = match ops {
+        [("lda", hi), rest @ ..] if rest.starts_with(&[("asl", "a"); 4]) => {
+            let [("sta", "__eb_tmp"), ("lda", lo), right @ ..] = &rest[4..] else {
+                return None;
+            };
+            let after = right
+                .strip_prefix(&[("lsr", "a"); 4])?
+                .strip_prefix(&[("ora", "__eb_tmp")])?;
+            (*lo, *hi, "lsr", 4, ops.len() - after.len())
+        }
+        [("lda", first), (shift, "a"), ("sta", "__eb_tmp"), ("lda", second), (rotate, "a"), rest @ ..] =>
+        {
+            let (lo, hi) = match (*shift, *rotate) {
+                ("lsr", "ror") => (*second, *first),
+                ("asl", "rol") => (*first, *second),
+                _ => return None,
+            };
+            let pair = [(*shift, "__eb_tmp"), (*rotate, "a")];
+            let steps = rest.chunks_exact(2).take_while(|&p| p == pair).count();
+            if !(1..=2).contains(&steps) {
+                return None;
+            }
+            (lo, hi, *shift, 1 + steps, 5 + 2 * steps)
+        }
+        _ => return None,
+    };
+    if live[n - 1].intersects(S::N | S::Z | S::C) || !scratch_dead(&ops[n..]) {
+        return None;
+    }
+    let src = word(lo, hi, None, offsets)?;
+    let mut body = format!("    lda {src}\n");
+    for _ in 0..count {
+        writeln!(body, "    {shift} a").unwrap();
+    }
+    if shift == "asl" {
+        body.push_str("    xba\n");
+    }
+    Some((body, n))
+}
+
 /// Return the number of original lines consumed. Every accepted arithmetic
 /// pair pays for REP/SEP by itself. A frame copy saves four bytes inside a
 /// run, but by itself only breaks even in direct page and costs two clocks.
@@ -103,6 +163,13 @@ pub(super) fn select(out: &mut String, ops: &[Op<'_>], live: &[S], offsets: &Off
     let mut lone_copy = false;
     while used < ops.len() {
         let tail = &ops[used..];
+        if let Some((text, len)) = extract(tail, &live[used..], offsets) {
+            body.push_str(&text);
+            used += len;
+            lone_copy = false;
+            // The next instruction consumes the low byte with M set.
+            break;
+        }
         if let Some((text, len)) = register_chain(tail, &live[used..], offsets) {
             body.push_str(&text);
             used += len;

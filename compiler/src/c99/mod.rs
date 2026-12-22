@@ -7,6 +7,7 @@ pub(crate) mod byte_loop;
 pub(crate) mod copy;
 pub(crate) mod cse;
 pub(crate) mod cursor;
+pub(crate) mod extract;
 pub mod frontend;
 mod initializers;
 pub mod ir;

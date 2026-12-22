@@ -414,3 +414,70 @@ fn indirect_index_updates_bytes_and_words_in_bank_zero() {
         image.code.len()
     );
 }
+
+#[path = "../../../../compiler/tests/support/byte_extract.rs"]
+mod byte_extract;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn shifted_byte_windows_match_every_pair_of_input_bytes() {
+    let (source, cases) = byte_extract::fixture();
+    let roots = cases.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+    let mut image = Image::compile_source("-O1", &roots, &source);
+    let mut clocks = 0;
+    for case in &cases {
+        let entry = image.symbols[&case.name].try_into().unwrap();
+        let arg = image.symbols[&format!("{}__arg0", case.name)];
+        let result = image.symbols[&format!("{}__result", case.name)];
+        clocks += case.exercise(|x| {
+            image.memory[arg..arg + case.width].copy_from_slice(&x.to_le_bytes()[..case.width]);
+            image.execute(entry, (x ^ (x >> 16)) as u8, |cpu, mem| cpu.step(mem));
+            (u32::from(image.memory[result]), image.cost.1)
+        });
+    }
+    println!(
+        "W65C816 byte windows {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    // The byte-only selection takes 416 bytes and 56,885,248 clocks.
+    // Require an improvement after the cost of REP and SEP.
+    assert!(image.code.len() <= 352 && clocks <= 24 * 32 * 65_536);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn shifted_bytes_preserve_all_volatile_reads_full_results_and_sign_bits() {
+    let source = include_str!("../../../../compiler/tests/fixtures/byte_extract_guards.c");
+    for level in ["-O0", "-O1"] {
+        let mut image = Image::compile_source(level, &["sample", "observed", "sign_fill"], source);
+        let sample = image.routine("sample", 2, 1);
+        let observed = image.routine("observed", 2, 2);
+        let sign = image.routine("sign_fill", 2, 1);
+        let address = super::WINDOW.start + 254;
+        let word = 0x9483_7615u32;
+        image.memory[address..address + 4].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(
+            sample.run(&mut image, address as u32, 0xa5),
+            (word >> 11) as u8 as u32 ^ 0xa5
+        );
+        let expected: Vec<_> = word
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| ('R', (address + i) as u32, v))
+            .collect();
+        assert_eq!(image.accesses, expected);
+        for x in [0, 1, 15, 16, 0x1000, 0x7fff, 0x8000, 0xffff] {
+            let y = x ^ 0x1000;
+            let full = x >> 4;
+            assert_eq!(
+                observed.run(&mut image, x, y),
+                full + (full & 255) + u32::from(y >= 16)
+            );
+            assert_eq!(
+                sign.run(&mut image, x, y),
+                u32::from(((x as i16 >> 11) as u8) ^ y as u8)
+            );
+        }
+    }
+}
