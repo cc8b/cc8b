@@ -765,34 +765,40 @@ fn indirect_alu(
     Some((at + 1, patch))
 }
 
-/// On the branch around a zero return, LD A,0 can precede the test
-/// without changing its flags. The continuation must discard A. Leave
-/// the label in place so any other incoming paths bypass the new code.
-fn zero_return_condition<'a>(lines: &'a [Line], live: &[CombineLive]) -> Option<&'a str> {
-    let [Line::Op(jump, args), Line::Op(clear, a), Line::Op(ret, none), Line::Label(label), ..] =
-        lines
-    else {
+/// A register or literal return value can be prepared before the branch
+/// without changing its flags. The continuation must discard A. Exclude
+/// memory sources, which would introduce a read on the continuation.
+fn skipped_return<'a>(lines: &'a [Line], live: &[CombineLive]) -> Option<(&'a str, Line)> {
+    let [Line::Op(jump, args), value, Line::Op(ret, none), Line::Label(label), ..] = lines else {
         return None;
     };
-    if matches!(jump.as_str(), "jr" | "jp")
-        && args.len() == 2
-        && &args[1] == label
-        && clear == "xor"
-        && a == &["a"]
-        && ret == "ret"
-        && none.is_empty()
-        && live[0].registers & register_mask("a") == 0
+    if !matches!(jump.as_str(), "jr" | "jp")
+        || args.len() != 2
+        || &args[1] != label
+        || ret != "ret"
+        || !none.is_empty()
+        || live[0].registers & register_mask("a") != 0
     {
-        Some(&args[0])
-    } else {
-        None
+        return None;
     }
+    let load = match value {
+        Line::Op(clear, a) if clear == "xor" && a == &["a"] => {
+            Line::Op("ld".into(), vec!["a".into(), "0".into()])
+        }
+        _ => {
+            let ("a", src) = ld(value)? else { return None };
+            if reg8(src).is_none() && number(src).is_none_or(|n| n > 255) {
+                return None;
+            }
+            value.clone()
+        }
+    };
+    Some((&args[0], load))
 }
 
-fn zero_return(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
-    let skip = zero_return_condition(lines, live)?;
-    let zero = Line::Op("ld".into(), vec!["a".into(), "0".into()]);
-    Some((3, vec![zero, op("ret", inverse_condition(skip)?)]))
+fn conditional_return(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line>)> {
+    let (skip, value) = skipped_return(lines, live)?;
+    Some((3, vec![value, op("ret", inverse_condition(skip)?)]))
 }
 
 /// Commutative ALU and comparison shuffles:
@@ -821,11 +827,11 @@ fn shuffled_alu(lines: &[Line], live: &[CombineLive]) -> Option<(usize, Vec<Line
     // and RET Z cover the two failure cases, including equality at 255.
     if alu == "cp"
         && live[2].registers & register_mask(r) == 0
-        && zero_return_condition(&lines[3..], &live[3..]) == Some("c")
-        && live[3].flags == 0
+        && live.get(3).is_some_and(|state| state.flags == 0)
     {
-        let zero = Line::Op("ld".into(), vec!["a".into(), "0".into()]);
-        return Some((6, vec![op("cp", x), zero, op("ret", "c"), op("ret", "z")]));
+        if let Some(("c", value)) = skipped_return(&lines[3..], &live[3..]) {
+            return Some((6, vec![op("cp", x), value, op("ret", "c"), op("ret", "z")]));
+        }
     }
     let ok = matches!(alu.as_str(), "add" | "adc" | "and" | "or" | "xor")
         || (alu == "cp" && live[2].registers & register_mask("a") == 0 && live[2].flags & !Z == 0);
@@ -1376,7 +1382,7 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
             .or_else(|| post_inc_test(rest, state))
             .or_else(|| indirect_alu(rest, state, slots))
             .or_else(|| shuffled_alu(rest, state))
-            .or_else(|| zero_return(rest, state))
+            .or_else(|| conditional_return(rest, state))
             .or_else(|| constant_diamond(rest, state))
         {
             out.append(&mut patch);

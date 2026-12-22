@@ -110,6 +110,116 @@ pub(super) fn chain_offsets(
     relative_ranges_valid(&output).then_some(output)
 }
 
+/// A counted store can walk either a pointer or a saved word index.
+/// Move constants to the entry and carry the effective address in HL.
+/// DJNZ executes the body at least once, including when B starts at zero.
+fn store_loop(lines: &[Line], isolated: bool) -> Option<(usize, Vec<Line>)> {
+    let [head @ Line::Label(label), tail @ ..] = lines else {
+        return None;
+    };
+    let mut body = tail;
+    if !label.starts_with("__eb_label_") {
+        return None;
+    }
+    let is = |line: &Line, op: &str, args: &[&str]| matches!(line, Line::Op(name, operands) if name == op && operands == args);
+    let constant = |line: &Line, register: &str| {
+        matches!(line, Line::Op(op, args) if op == "ld" &&
+            matches!(args.as_slice(), [r, n] if r == register && number(n).is_some()))
+    };
+    let displaced = is(body.first()?, "push", &["hl"]);
+    let mut output = Vec::new();
+    if displaced {
+        if !isolated || displacement(&body[1..])?.0 != "de" {
+            return None;
+        }
+        output.extend_from_slice(&body[1..3]);
+        body = &body[3..];
+    }
+    if is(body.first()?, "xor", &["a"]) || constant(&body[0], "a") {
+        output.push(body[0].clone());
+        body = &body[1..];
+    }
+    let (store, tail) = body.split_first()?;
+    // The store must not read the old displacement in DE. B may be
+    // the data byte as well as the counter, so leave the store in place.
+    if !matches!(store, Line::Op(op,args) if op == "ld" &&
+        matches!(args.as_slice(), [dst, src] if dst == "(hl)" &&
+            (matches!(src.as_str(), "a" | "b" | "c") || number(src).is_some())))
+    {
+        return None;
+    }
+    body = tail;
+    if displaced {
+        if !is(body.first()?, "pop", &["hl"]) {
+            return None;
+        }
+        body = &body[1..];
+    }
+    // A is invariant even if its initializer precedes the matched loop.
+    let stride = match body {
+        [pair, ..] if constant(pair, "de") => 1,
+        [lo, hi, ..] if constant(lo, "e") && (constant(hi, "d") || is(hi, "ld", &["d", "a"])) => 2,
+        _ => return None,
+    };
+    let [advance, back, rest @ ..] = &body[stride..] else {
+        return None;
+    };
+    if !is(advance, "add", &["hl", "de"]) || !is(back, "djnz", &[label]) {
+        return None;
+    }
+    output.extend_from_slice(&body[..stride]);
+    output.extend([head.clone(), store.clone(), advance.clone(), back.clone()]);
+    Some((lines.len() - rest.len(), output))
+}
+
+pub(super) fn strided_stores(
+    lines: &[Line],
+    values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    options: &MachineOptions,
+) -> Option<Vec<Line>> {
+    if !options.address_retention
+        || !lines
+            .iter()
+            .any(|line| matches!(line, Line::Op(op, _) if op == "djnz"))
+    {
+        return None;
+    }
+    let mut facts = None;
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for (head, line) in lines.iter().enumerate() {
+        let Line::Label(label) = line else { continue };
+        let Some((length, patch)) = store_loop(&lines[head..], options.isolated_frame) else {
+            continue;
+        };
+        let exit = head + length;
+        if exit == lines.len() || !single_entry(lines, head, exit - 1, label) {
+            continue;
+        }
+        let (live, effects) = facts.get_or_insert_with(|| {
+            let slots = Slots::with_options(values, pinned, lines, options);
+            instruction_liveness(lines, &slots, options)
+        });
+        // The final ADD uses the effective address instead of the index.
+        // Consult the fallthrough edge alone for HL, which is live on the
+        // backedge by construction.
+        let first = &effects[exit];
+        let required = first.read.registers | (live[exit].registers & !first.write.registers);
+        if required & register_mask("hl") != 0 || live[exit - 1].flags != 0 {
+            continue;
+        }
+        out.extend_from_slice(&lines[copied..head]);
+        out.extend(patch);
+        copied = exit;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.extend_from_slice(&lines[copied..]);
+    relative_ranges_valid(&out).then_some(out)
+}
+
 #[derive(Default)]
 struct Sums {
     values: BTreeMap<(Word, Word), Word>,

@@ -2788,6 +2788,8 @@ pub(super) fn finish_transfers(
     let lines = search.as_deref().unwrap_or(lines);
     let indexed = recompute::carry_index(lines, values, pinned, options);
     let lines = indexed.as_deref().unwrap_or(lines);
+    let strided = recompute::strided_stores(lines, values, pinned, options);
+    let lines = strided.as_deref().unwrap_or(lines);
     let walked = walk::apply(lines, values, pinned, options);
     let lines = walked.as_deref().unwrap_or(lines);
     let paired = compact::pair_transfers(lines, values, pinned, options);
@@ -2799,6 +2801,7 @@ pub(super) fn finish_transfers(
     let folded = updated
         .or(paired)
         .or(walked)
+        .or(strided)
         .or(indexed)
         .or(search)
         .or(recomputed)

@@ -1360,30 +1360,15 @@ fn emit_placed(
         // calls. A deep program can always keep its original static slots.
         let child = graph[id].iter().map(|&c| spill_depth[c]).max().unwrap_or(0);
         let budget = 256 - stack - child;
-        spill_depth[id] = child;
-        if options.spill_promotion && options.word_promotion && budget >= 2 {
-            if let Some((body, extra)) = machine::stack_spills::apply(
-                &selected.0,
+        spill_depth[id] = child
+            + machine::stack_spills::allocate(
+                &mut selected.0,
                 &private_values,
                 &pinned,
                 budget,
                 &machine_options,
-            ) {
-                selected.0 = body;
-                spill_depth[id] += extra;
-            }
-        }
-        if options.call_preservation && options.cfg_registers {
-            if let Some(body) = machine::hot_words::apply(
-                &selected.0,
-                &private_values,
-                &pinned,
-                &machine_options,
-                &captures_hl,
-            ) {
-                selected.0 = body;
-            }
-        }
+                (options.call_preservation && options.cfg_registers).then_some(&captures_hl),
+            );
         if options.instruction_combine && options.cfg_registers {
             if let Some(body) =
                 machine::finish_transfers(&selected.0, &private_values, &pinned, &machine_options)

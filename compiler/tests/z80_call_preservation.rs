@@ -222,6 +222,60 @@ fn retain(source: &str, pinned: &[&str]) -> Option<String> {
 }
 
 #[test]
+fn removing_a_preserved_reload_shortens_the_spill_before_an_early_return() {
+    let source = "ld hl,INPUT
+    ld (word),hl
+    ld ix,(word)
+    call helper
+    ret z
+    ld hl,(word)
+    ld a,(ix+1)
+    add a,(hl)
+    ld (OUTPUT),a
+    ret";
+    let mut opts = options(ADJUST, true);
+    opts.indexed_addressing = true;
+    opts.calls.get_mut("helper").unwrap().argument_registers = registers(&["hl"]);
+    let values = BTreeMap::from([("word".into(), (0x1010, 2))]);
+    let trial = |budget| {
+        let mut body = source.to_owned();
+        let cost = machine::stack_spills::allocate(
+            &mut body,
+            &values,
+            &BTreeSet::new(),
+            budget,
+            &opts,
+            Some(&BTreeSet::new()),
+        );
+        (body, cost)
+    };
+    let (small, cost) = trial(1);
+    assert_eq!(cost, 0);
+    assert!(
+        small.contains("ld ix,(word)") && !small.contains("ld hl,(word)"),
+        "{small}"
+    );
+    let (selected, cost) = trial(2);
+    assert_eq!(cost, 2);
+    assert!(
+        selected.contains("push hl\n    pop ix") && !selected.contains("(word)"),
+        "{selected}"
+    );
+    let assembler = Assembly::new();
+    let (mut raw, old) = assembler.build("early-raw", source, ADJUST);
+    let (mut opt, new) = assembler.build("early-opt", &selected, ADJUST);
+    assert!(new < old);
+    for value in 0..=u8::MAX {
+        let input = u16::from_le_bytes([value, !value]);
+        run(&mut raw, input);
+        run(&mut opt, input);
+        equal(&raw, &opt);
+        assert_eq!(raw.f, opt.f);
+        assert!(opt.cycles < raw.cycles);
+    }
+}
+
+#[test]
 fn hot_pointer_survives_nested_saves_and_callee_recapture() {
     let source = "ld hl,INPUT
     ld (word),hl

@@ -661,6 +661,38 @@ fn conditional_zero_return_preserves_continuation_flags_and_live_values() {
 }
 
 #[test]
+fn conditional_returns_preload_only_pure_byte_values() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let mut opts = options(true);
+    opts.return_registers.insert("a".into());
+    let fold = |text: &str| machine::clean_with_options(text, &slots, &BTreeSet::new(), &opts);
+    let template = "ld hl,(INPUT)\nld a,h\ncp 23\njr c,__eb_label_pass\nld a,l\nret\n\
+                    __eb_label_pass:\nld a,(INPUT+2)\nadc a,0\nret\n";
+    for src in ["l", "173"] {
+        let text = template.replace("ld a,l", &format!("ld a,{src}"));
+        let code = fold(&text);
+        assert!(code.contains("ret nc\n"), "{code}");
+        let (mut raw, old) = fixture.assemble("return-source", &text, &slots);
+        let (mut opt, new) = fixture.assemble("return-selected", &code, &slots);
+        assert!(new < old);
+        for byte in 0..=u8::MAX {
+            for cpu in [&mut raw, &mut opt] {
+                run(cpu, 0x4000, &[!byte, byte, 19]);
+            }
+            equal(&raw, &opt);
+            assert_eq!((raw.a, raw.f), (opt.a, opt.f));
+        }
+    }
+    for load in ["ld a,(hl)", "ld a,(ix+1)", "ld a,(INPUT+3)"] {
+        let code = fold(&template.replace("ld a,l", load));
+        assert!(!code.contains("ret nc\n"), "{code}");
+    }
+    let live = fold(&template.replace("ld a,(INPUT+2)\n", ""));
+    assert!(!live.contains("ret nc\n"), "{live}");
+}
+
+#[test]
 fn late_alu_operands_and_tail_calls_require_proven_register_and_call_abis() {
     let slots = Slots::new();
     let source = "ld b,a\nld a,(INPUT)\nld c,a\nld a,b\ncp c\n";
@@ -1240,6 +1272,79 @@ fn carry_byte_index(source: &str) -> Option<String> {
     let mut opts = options(true);
     opts.address_retention = true;
     machine::finish_transfers(source, &Slots::new(), &BTreeSet::new(), &opts)
+}
+
+fn carry_stride(source: &str) -> Option<String> {
+    let mut opts = options(true);
+    opts.address_retention = true;
+    opts.isolated_frame = true;
+    machine::finish_transfers(source, &Slots::new(), &BTreeSet::new(), &opts)
+}
+
+const STRIDED_STORE: &str = "\
+    ld a,(INPUT)
+    ld b,a
+    ld hl,255
+__eb_label_loop:
+    push hl
+    ld de,ARRAY
+    add hl,de
+    xor a
+    ld (hl),a
+    pop hl
+    ld e,4
+    ld d,a
+    add hl,de
+    djnz __eb_label_loop
+    ld (OUTPUT),a
+    ret
+";
+
+#[test]
+fn strided_stores_keep_every_write_in_order_including_a_zero_count() {
+    let fixture = Fixture::new();
+    let slots = Slots::from([("ARRAY".to_owned(), (0x9200, 1536))]);
+    for (stride, start) in [(4, 255), (65532, 1024), (0, 1)] {
+        let mut source = STRIDED_STORE.replace("hl,255", &format!("hl,{start}"));
+        if stride != 4 {
+            source = source.replace("ld e,4\n    ld d,a", &format!("ld de,{stride}"));
+        }
+        let code = carry_stride(&source).unwrap();
+        assert!(
+            code.contains("__eb_label_loop:\n    ld (hl),a\n    add hl,de\n    djnz"),
+            "{code}"
+        );
+        let (mut raw, old) = fixture.assemble("stride-raw", &source, &slots);
+        let (mut opt, new) = fixture.assemble("stride-opt", &code, &slots);
+        assert!(new < old);
+        for cpu in [&mut raw, &mut opt] {
+            cpu.allow_memory(0x9200, 1536);
+            cpu.trace(0x9200, 1536);
+        }
+        for count in 0..=255 {
+            run(&mut raw, 0x4000, &[count]);
+            run(&mut opt, 0x4000, &[count]);
+            equal(&raw, &opt);
+            assert!(opt.cycles < raw.cycles);
+        }
+    }
+}
+
+#[test]
+fn strided_stores_require_a_single_entry_and_dead_exit_effects() {
+    for changed in [
+        STRIDED_STORE.replace("ld b,a", "ld b,a\n    jr z,__eb_label_loop"),
+        STRIDED_STORE.replace("ld (OUTPUT),a", "ld (OUTPUT),hl"),
+        STRIDED_STORE.replace("ld (OUTPUT),a", "ret c"),
+        STRIDED_STORE.replace("ld (hl),a", "ld (hl),d"),
+        STRIDED_STORE.replace("ld d,a", "ld d,h"),
+        STRIDED_STORE.replace("ld e,4", "ld e,b"),
+        STRIDED_STORE.replace("xor a", "inc a"),
+        STRIDED_STORE.replace("pop hl", "pop de"),
+        STRIDED_STORE.replace("push hl", "call handler\n    push hl"),
+    ] {
+        assert!(carry_stride(&changed).is_none(), "{changed}");
+    }
 }
 
 #[test]

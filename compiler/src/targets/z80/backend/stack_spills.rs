@@ -264,6 +264,34 @@ fn compatible_webs(u: &StackWeb, w: &StackWeb) -> bool {
         && w.group.iter().all(|&at| !u.active[at] && !u.post[at])
 }
 
+/// A preserved pointer can make the last reload of a spill redundant.
+/// Retry stack allocation only when the call analysis has shortened a
+/// lifetime, charging both rounds to the same call-path budget.
+pub(in super::super) fn allocate(
+    body: &mut String,
+    values: &BTreeMap<String, (usize, usize)>,
+    pinned: &BTreeSet<String>,
+    budget: usize,
+    options: &MachineOptions,
+    captures: Option<&BTreeSet<String>>,
+) -> usize {
+    let mut used = 0;
+    let mut promote = |body: &mut String| {
+        if options.spill_promotion && options.word_promotion {
+            if let Some((next, cost)) = apply(body, values, pinned, budget - used, options) {
+                *body = next;
+                used += cost;
+            }
+        }
+    };
+    promote(body);
+    if let Some(next) = captures.and_then(|c| hot_words::apply(body, values, pinned, options, c)) {
+        *body = next;
+        promote(body);
+    }
+    used
+}
+
 pub(in super::super) fn apply(
     source: &str,
     values: &BTreeMap<String, (usize, usize)>,
@@ -573,9 +601,13 @@ mod tests {
         let options = MachineOptions {
             isolated_frame: true,
             address_retention: true,
+            spill_promotion: true,
+            word_promotion: true,
             ..Default::default()
         };
-        apply(body, &slots, &BTreeSet::new(), budget, &options)
+        let mut body = body.to_owned();
+        let cost = allocate(&mut body, &slots, &BTreeSet::new(), budget, &options, None);
+        (cost > 0).then_some((body, cost))
     }
 
     #[test]

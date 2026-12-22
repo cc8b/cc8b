@@ -49,24 +49,36 @@ pub(super) fn pointer(lines: &[Line], options: &MachineOptions) -> Option<Vec<Li
     if !options.block_search || options.return_registers.iter().any(|r| r != "a") {
         return None;
     }
-    for (start, window) in lines.windows(17).enumerate() {
-        let [zero, init, base, Line::Label(_), read, Line::Op(test, operand), skip, found, ret, Line::Label(step), advance] =
-            &window[..11]
-        else {
+    for (start, window) in lines.windows(16).enumerate() {
+        let [zero, init, base, Line::Label(_), read, Line::Op(test, operand), ..] = window else {
             continue;
+        };
+        // Register allocation may already have shortened the hit path to
+        // LD A,B / RET Z. Both forms leave the index in A on a match.
+        let step = match &lines[start + 6..] {
+            [skip, found, ret, Line::Label(step), ..]
+                if target(skip, "nz") == Some(step)
+                    && found == &Line::parse("ld a,b")
+                    && ret == &Line::parse("ret") =>
+            {
+                start + 9
+            }
+            [found, ret, Line::Label(_), ..]
+                if found == &Line::parse("ld a,b") && ret == &Line::parse("ret z") =>
+            {
+                start + 8
+            }
+            _ => continue,
         };
         if zero != &Line::parse("xor a")
             || init != &Line::parse("ld b,a")
             || !loads_base(base)
             || read != &Line::parse("ld a,(hl)")
-            || target(skip, "nz") != Some(step)
-            || found != &Line::parse("ld a,b")
-            || ret != &Line::parse("ret")
-            || advance != &Line::parse("inc hl")
+            || lines[step + 1] != Line::parse("inc hl")
         {
             continue;
         }
-        let Some(n) = scan_limit(lines, start + 3, start + 11, "b") else {
+        let Some(n) = scan_limit(lines, start + 3, step + 2, "b") else {
             continue;
         };
         let key = match (test.as_str(), operand.as_slice()) {
@@ -89,9 +101,9 @@ pub(super) fn pointer(lines: &[Line], options: &MachineOptions) -> Option<Vec<Li
             Line::parse("ret nz"),
             Line::parse("dec a"),
             Line::parse("sub c"),
-            ret.clone(),
+            Line::parse("ret"),
         ]);
-        out.extend_from_slice(&lines[start + window.len()..]);
+        out.extend_from_slice(&lines[step + 8..]);
         return relative_ranges_valid(&out).then_some(out);
     }
     None
@@ -294,6 +306,13 @@ __eb_label_step:
         assert_eq!(code[1], Line::parse("ld a,c"));
         assert_eq!(code[2], Line::parse("ld bc,12"));
         assert_eq!(code[3], Line::parse("cpir"));
+        let folded = source.replace(
+            "jr nz,__eb_label_step\n    ld a,b\n    ret",
+            "ld a,b\n    ret z",
+        );
+        assert_eq!(select(&folded, "a").unwrap(), code);
+        assert!(select(&folded.replace("ret z", "ret nz"), "a").is_none());
+        assert!(select(&folded.replace("ret z", "ret z\n    inc b"), "a").is_none());
         assert!(select(source, "hl").is_none());
         for invalid in [
             source.replace("12", "0"),
