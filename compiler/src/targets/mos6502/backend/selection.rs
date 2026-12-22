@@ -1,4 +1,4 @@
-//! Compare fully cleaned switch candidates under one frame and calling convention.
+//! Compare fully cleaned lowering candidates under one frame and calling convention.
 //! The complete dispatch tables are charged to their function, even though the
 //! 6502 linker keeps them in RODATA. Only the selected candidate contributes
 //! machine edges, helper dependencies and optimization statistics.
@@ -13,14 +13,58 @@ pub(super) struct Candidate {
     pub helpers: BTreeSet<String>,
 }
 
-pub(super) fn emit(
+#[derive(Clone, Copy)]
+pub(super) enum Variant<'a> {
+    Linear,
+    Tables,
+    Cursor(&'a crate::c99::cursor::Plan),
+}
+
+pub(super) fn choose(
     program: &Program,
     f: &Function,
     frame: &Frame,
     writes: &[bool],
     call_inputs: &BTreeMap<String, crate::machine::StateSet>,
     options: EmitOptions,
-    switch_tables: bool,
+) -> Result<Candidate, String> {
+    let lower =
+        |layout: &Frame, variant| emit(program, f, layout, writes, call_inputs, options, variant);
+    let variant = if options.switch_tables {
+        Variant::Tables
+    } else {
+        Variant::Linear
+    };
+    let mut best = lower(frame, variant)?;
+    if !best.switches.tables.is_empty() {
+        let linear = lower(frame, Variant::Linear)?;
+        // Equality dispatch introduces no arithmetic helpers. An unfamiliar
+        // difference is not a size proof.
+        if best.helpers != linear.helpers || !best.smaller_than(&linear) {
+            best = linear;
+        }
+    }
+    if !options.register_allocation || !best.switches.tables.is_empty() {
+        return Ok(best);
+    }
+    if let Some((layout, plan)) = cursor::candidate(program, f, frame, writes) {
+        if let Ok(trial) = lower(&layout, Variant::Cursor(&plan)) {
+            if trial.helpers.is_subset(&best.helpers) && trial.smaller_than(&best) {
+                return Ok(trial);
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn emit(
+    program: &Program,
+    f: &Function,
+    frame: &Frame,
+    writes: &[bool],
+    call_inputs: &BTreeMap<String, crate::machine::StateSet>,
+    options: EmitOptions,
+    variant: Variant<'_>,
 ) -> Result<Candidate, String> {
     let mut out = String::new();
     let mut helpers = BTreeSet::new();
@@ -35,7 +79,7 @@ pub(super) fn emit(
         global_writes: writes,
         global_write: false,
     };
-    let switches = e.function(options.aggregate_copy, switch_tables)?;
+    let switches = e.function(options.aggregate_copy, variant)?;
     // Ordinary global accesses need explicit provenance: their symbol
     // alone cannot distinguish an ordinary read from a volatile cast.
     let annotated = register_globals::annotate(&e.text, f);
@@ -221,6 +265,10 @@ pub(super) fn emit(
 }
 
 impl Candidate {
+    fn smaller_than(&self, other: &Self) -> bool {
+        matches!((self.bytes(), other.bytes()), (Some(new), Some(old)) if new < old)
+    }
+
     /// Fail closed if an unfamiliar emitter form cannot be sized. Instruction
     /// sizing follows native address-mode rules; table directives
     /// are counted separately, rather than treated as executable instructions.

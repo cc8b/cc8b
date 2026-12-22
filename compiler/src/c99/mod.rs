@@ -6,6 +6,7 @@ pub(crate) mod aggregate_copy;
 pub(crate) mod byte_loop;
 pub(crate) mod copy;
 pub(crate) mod cse;
+pub(crate) mod cursor;
 pub mod frontend;
 mod initializers;
 pub mod ir;

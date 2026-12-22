@@ -124,6 +124,45 @@ fn cpir_count(image: &support::Native) -> usize {
         .count()
 }
 
+#[path = "support/buffer_cursor.rs"]
+mod buffer_cursor;
+
+#[test]
+fn buffer_cursor_preserves_low_byte_tests_across_pages_and_variable_steps() {
+    use eightbit_c::{c99, z80::backend::EmitOptions};
+    let mut clocks = Vec::new();
+    for (padding, roots) in buffer_cursor::LAYOUTS {
+        let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+        let program = c99::compile(buffer_cursor::SOURCE, &[], &names, true).unwrap();
+        let mut image = support::Native::program(&program, EmitOptions::default());
+        let base = image.labels["buffer"];
+        assert_eq!(base & 255, padding);
+        image.cpu.trace(base, 1024);
+        let cost = buffer_cursor::exercise(|start, value, writes| {
+            image.call(
+                "cursor_run",
+                &[start.into(), buffer_cursor::COUNT.into(), value.into()],
+            );
+            assert_eq!(image.cpu.accesses.len(), writes.len());
+            for (&access, &(offset, value)) in image.cpu.accesses.iter().zip(writes) {
+                assert_eq!(
+                    access,
+                    z80_support::Access::Write {
+                        address: base + offset,
+                        value
+                    }
+                );
+            }
+            image.cpu.cycles
+        });
+        // A fresh address add at each write costs over 6.6M clocks here.
+        assert!(cost < 4_000_000, "cursor at {base:#x}: {cost} clocks");
+        clocks.push(cost);
+        eprintln!("buffer at {base:#x}: {} bytes, {cost} clocks", image.code);
+    }
+    assert!(clocks[0] < clocks[1], "{clocks:?}");
+}
+
 #[test]
 fn search_retains_the_key_across_misses_and_matched_records() {
     let source = include_str!("fixtures/parallel_search.c");

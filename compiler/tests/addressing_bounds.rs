@@ -745,3 +745,45 @@ fn parallel_arrays_retry_duplicate_keys_without_extra_reads() {
         image.code
     );
 }
+
+#[path = "support/buffer_cursor.rs"]
+mod buffer_cursor;
+
+#[test]
+fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
+    for (padding, roots) in buffer_cursor::LAYOUTS {
+        let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+        let p = c99::compile(buffer_cursor::SOURCE, &[], &names, true).unwrap();
+        let assembly =
+            c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+                .unwrap();
+        let mut image = Native::link(&p, assembly, "");
+        let base = image.symbols["buffer"];
+        assert_eq!(base & 255, padding);
+        image.cpu.trace_user_memory(true);
+        let clocks = buffer_cursor::exercise(|start, value, writes| {
+            image.call(
+                "cursor_run",
+                "cursor_run",
+                &[start.into(), buffer_cursor::COUNT.into(), value.into()],
+            );
+            let accesses = image.cpu.memory_accesses();
+            assert_eq!(accesses.len(), writes.len());
+            for (&access, &(offset, value)) in accesses.iter().zip(writes) {
+                assert_eq!(
+                    access,
+                    MemoryAccess::Write {
+                        address: base + offset,
+                        value
+                    }
+                );
+            }
+            image.cpu.last_cycles()
+        });
+        assert!(image.code <= 110 && clocks < 3_500_000);
+        println!(
+            "NMOS buffer at {base:#x}, {} bytes, {clocks} clocks",
+            image.code
+        );
+    }
+}

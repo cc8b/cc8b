@@ -11,6 +11,7 @@ mod aggregate_copy;
 mod arithmetic;
 mod byte_update;
 mod call_preservation;
+mod cursor;
 mod finish;
 mod global_writes;
 mod helpers;
@@ -119,7 +120,7 @@ pub(in crate::targets) enum MosCpu {
     W65C816,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Frame {
     cpu: MosCpu,
     bounded_accesses: BTreeSet<ValueId>,
@@ -1076,26 +1077,7 @@ fn emit_selected(
     let call_inputs = abi::call_inputs(program);
     let mut bodies = Vec::with_capacity(frames.len());
     for ((f, frame), writes) in program.functions.iter().zip(&frames).zip(&global_writes) {
-        let mut selected = selection::emit(
-            program,
-            f,
-            frame,
-            writes,
-            &call_inputs,
-            options,
-            options.switch_tables,
-        )?;
-        if !selected.switches.tables.is_empty() {
-            let linear = selection::emit(program, f, frame, writes, &call_inputs, options, false)?;
-            // Helper sets normally agree because equality dispatch has no
-            // arithmetic helpers. An unfamiliar difference is not a size proof.
-            if selected.helpers != linear.helpers
-                || !matches!((selected.bytes(), linear.bytes()),
-                (Some(table), Some(chain)) if table < chain)
-            {
-                selected = linear;
-            }
-        }
+        let mut selected = selection::choose(program, f, frame, writes, &call_inputs, options)?;
         helpers.append(&mut selected.helpers);
         indirect_edges.extend(selected.switches.edges.clone());
         bodies.push(selected);
@@ -1941,10 +1923,17 @@ impl Emitter<'_> {
     fn function(
         &mut self,
         coalesce_aggregates: bool,
-        switch_tables: bool,
+        variant: selection::Variant<'_>,
     ) -> Result<switch::Output, String> {
         self.label(&format!("__eb_fn_{}", self.function.name));
         self.receive_register_argument();
+        let cursor = if let selection::Variant::Cursor(plan) = variant {
+            self.rebase(plan);
+            Some(plan)
+        } else {
+            None
+        };
+        let coalesce_aggregates = coalesce_aggregates && cursor.is_none();
         let mut uses = vec![0usize; self.function.values.len()];
         for inst in &self.function.instructions {
             for value in operands(inst) {
@@ -1966,7 +1955,7 @@ impl Emitter<'_> {
         } else {
             BTreeMap::new()
         };
-        let switches = if switch_tables {
+        let switches = if matches!(variant, selection::Variant::Tables) {
             switch::plans(self.program, self.function, &self.frame.known, &uses)
         } else {
             BTreeMap::new()
@@ -1981,7 +1970,18 @@ impl Emitter<'_> {
         let mut skip = None;
         for (position, inst) in self.function.instructions.iter().enumerate() {
             self.global_write = self.global_writes.get(position).copied().unwrap_or(false);
-            if position < skip_until || skip == Some(position) || omitted.contains(&position) {
+            let skipped =
+                position < skip_until || skip == Some(position) || omitted.contains(&position);
+            if let Some(plan) = cursor {
+                if let Some(&(dst, src)) = plan.low_bytes.get(&position) {
+                    if skipped {
+                        return Err("cursor byte observation consumed by another selection".into());
+                    }
+                    self.offset_byte(plan, dst, src);
+                    continue;
+                }
+            }
+            if skipped {
                 continue;
             }
             if let Some(plan) = switches.get(&position) {

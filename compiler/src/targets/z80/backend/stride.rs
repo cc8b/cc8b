@@ -2,6 +2,19 @@
 use super::*;
 
 pub(super) enum Action {
+    Rebase {
+        slot: String,
+        base: String,
+    },
+    Address {
+        dst: ValueId,
+        cursor: ValueId,
+    },
+    OffsetByte {
+        dst: ValueId,
+        cursor: ValueId,
+        bias: u8,
+    },
     Seed {
         slot: String,
         initial: String,
@@ -37,6 +50,44 @@ pub(super) fn plans(program: &Program, f: &Function, frame: &Frame) -> Actions {
         );
     }
     actions
+}
+
+/// The caller proves isolated stores. Reads must not observe the biased
+/// slot either. An aligned buffer preserves the low byte without correction.
+pub(super) fn rebased(
+    program: &Program,
+    f: &Function,
+    frame: &Frame,
+    bases: &BTreeMap<String, u16>,
+    loads: &BTreeSet<usize>,
+) -> Option<Actions> {
+    let plan = crate::c99::cursor::plan(program, f, frame, |at| {
+        matches!(f.instructions[at], Inst::Store { .. }) || loads.contains(&at)
+    })?;
+    let bias = *bases.get(&plan.base)? as u8;
+    let mut actions = Actions::new();
+    actions.insert(
+        0,
+        Action::Rebase {
+            slot: layout::local(f, plan.slot),
+            base: plan.base,
+        },
+    );
+    for (at, (dst, cursor)) in plan.addresses {
+        if frame.known[dst].is_some() {
+            return None;
+        }
+        actions.insert(at, Action::Address { dst, cursor });
+    }
+    if bias != 0 {
+        for (at, (dst, cursor)) in plan.low_bytes {
+            if frame.known[dst].is_some() {
+                return None;
+            }
+            actions.insert(at, Action::OffsetByte { dst, cursor, bias });
+        }
+    }
+    Some(actions)
 }
 
 #[cfg(test)]
@@ -76,6 +127,59 @@ mod tests {
             "if (limit) *(volatile uint8_t *)&i=0u;",
         ] {
             assert_eq!(count_walks(body), 0, "{body}");
+        }
+    }
+
+    fn can_rebase(body: &str, private: bool, bounded: bool) -> bool {
+        let source = format!(
+            r#"
+            #include <stdint.h>
+            uint8_t data[1024], other[1024];
+            uint16_t saved;
+            static void paint(uint16_t pos, uint8_t n) {{
+                do {{
+                    data[pos] = n;
+                    ++pos;
+                    {body}
+                    data[pos] = n;
+                    pos += 9u;
+                }} while (--n);
+            }}
+            void run(uint16_t pos, uint8_t n) {{ paint(pos, n); }}
+        "#
+        );
+        let mut program = crate::c99::compile(&source, &[], &["run".into()], true).unwrap();
+        if !private {
+            program.roots.push("paint".into());
+        }
+        let frames = layout::frames(&program).unwrap();
+        let index = program
+            .functions
+            .iter()
+            .position(|f| f.name == "paint")
+            .unwrap();
+        crate::c99::cursor::plan(&program, &program.functions[index], &frames[index], |_| {
+            bounded
+        })
+        .is_some()
+    }
+
+    #[test]
+    fn rebasing_requires_a_private_frame_and_complete_closed_induction() {
+        assert!(can_rebase("if (n & 1u) --pos;", true, true));
+        assert!(!can_rebase("", false, true));
+        assert!(!can_rebase("", true, false));
+        for body in [
+            "saved = pos;",
+            "if (n & 1u) pos = 0u;",
+            "pos = 255u - pos;",
+            "pos += n;",
+            "other[pos] = n;",
+            "((uint8_t *)&pos)[1] = n;",
+            "*(volatile uint8_t *)&pos = n;",
+            "if (pos > 511u) break;",
+        ] {
+            assert!(!can_rebase(body, true, true), "{body}");
         }
     }
 }

@@ -1318,7 +1318,15 @@ fn emit_placed(
             && options.private_locals
             && machine_options.isolated_frame
         {
-            stride::plans(program, f, &frames[id])
+            let walks = stride::plans(program, f, &frames[id]);
+            if walks.is_empty() && private_function && !forward_copies.contains_key(&f.name) {
+                facts
+                    .and_then(|facts| facts.loads.get(&f.name))
+                    .and_then(|loads| stride::rebased(program, f, &frames[id], &fixed_bases, loads))
+                    .unwrap_or_default()
+            } else {
+                walks
+            }
         } else {
             BTreeMap::new()
         };
@@ -1368,7 +1376,10 @@ fn emit_placed(
                 fixed_bases: &fixed_bases,
                 operand_maxima: &page_maxima,
             };
-            let tables = e.function(options.copy_coalescing, strides, inputs)?;
+            // A rebased loop must emit every planned access. A bulk
+            // transfer or reroll may otherwise consume its address adds.
+            let rebase = matches!(strides.get(&0), Some(stride::Action::Rebase { .. }));
+            let tables = e.function(options.copy_coalescing && !rebase, strides, inputs)?;
             let cache_slots = if machine_options.isolated_frame {
                 private_values
                     .iter()
@@ -3198,6 +3209,22 @@ impl Emitter<'_> {
                 continue;
             }
             match strides.get(&at) {
+                Some(stride::Action::Rebase { slot, base }) => {
+                    self.line("ld", format!("hl,({slot})"));
+                    self.line("ld", format!("de,{base}"));
+                    self.line("add", "hl,de");
+                    self.line("ld", format!("({slot}),hl"));
+                }
+                Some(stride::Action::Address { dst, cursor }) => {
+                    self.copy(*dst, *cursor);
+                    continue;
+                }
+                Some(stride::Action::OffsetByte { dst, cursor, bias }) => {
+                    self.load_a(*cursor, 0);
+                    self.line("sub", bias.to_string());
+                    self.store_a(*dst, 0);
+                    continue;
+                }
                 Some(stride::Action::Seed { slot, initial }) => {
                     // Fallthrough only. The back edge targets the label below.
                     self.line("ld", format!("hl,{initial}"));

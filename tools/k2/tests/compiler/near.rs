@@ -297,3 +297,36 @@ fn scaled_index_keeps_the_ninth_bit_without_losing_an_earlier_carry() {
         scaled_index::exercise(case, |i, base| routine.run(&mut image, i, base));
     }
 }
+
+#[path = "../../../../compiler/tests/support/buffer_cursor.rs"]
+mod buffer_cursor;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
+    for (padding, roots) in buffer_cursor::LAYOUTS {
+        let mut image = Image::compile_source("-O1", roots, buffer_cursor::SOURCE);
+        let base = image.symbols["buffer"];
+        assert_eq!(base & 255, usize::from(padding));
+        image.trace = base..base + 1024;
+        let arg = image.symbols["cursor_run__arg0"];
+        let clocks = buffer_cursor::exercise(|start, value, writes| {
+            image.memory[arg..arg + 2].copy_from_slice(&start.to_le_bytes());
+            image.memory[image.symbols["cursor_run__arg1"]] = buffer_cursor::COUNT;
+            image.memory[image.symbols["cursor_run__arg2"]] = value;
+            image.execute(image.symbols["cursor_run"] as u16, value, |cpu, bus| {
+                cpu.step(bus)
+            });
+            assert_eq!(image.accesses.len(), writes.len());
+            for (&access, &(offset, value)) in image.accesses.iter().zip(writes) {
+                assert_eq!(access, ('W', base as u32 + u32::from(offset), value));
+            }
+            image.cost.1
+        });
+        assert!(image.code.len() <= 102 && clocks < 3_350_000);
+        println!(
+            "W65C816 buffer at {base:#x}, {} bytes, {clocks} clocks",
+            image.code.len()
+        );
+    }
+}
