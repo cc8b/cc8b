@@ -115,6 +115,51 @@ pub(super) fn forward(f: &mut Function) -> Result<bool, String> {
     Ok(true)
 }
 
+/// A unit element size is an identity, but the multiply also captures
+/// the subscript. Price forwarding this snapshot with the other private
+/// copies, after inlining and loop recognition. A shared constant is safe
+/// only if every execution assigns the same value and it cannot escape.
+fn forward_unit_scales(f: &mut Function) -> Result<bool, String> {
+    if !f.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Inst::Binary {
+                op: Binary::Mul,
+                ..
+            }
+        )
+    }) {
+        return Ok(false);
+    }
+    let constants = constant_values(f);
+    let mut changed = false;
+    for inst in &mut f.instructions {
+        let Inst::Binary {
+            dst,
+            op: Binary::Mul,
+            lhs,
+            rhs,
+        } = *inst
+        else {
+            continue;
+        };
+        // Keep constant expressions intact for immediate addressing.
+        // Only a dynamic subscript can eliminate a snapshot.
+        let src = match (constants[lhs], constants[rhs]) {
+            (None, Some(1)) => lhs,
+            (Some(1), None) => rhs,
+            _ => continue,
+        };
+        *inst = Inst::Copy { dst, src };
+        changed = true;
+    }
+    if changed {
+        forward_copies(f);
+        prune_values(f)?;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn forwarded_locals(program: &Program) -> Option<Program> {
     if program.roots.is_empty() {
         return None;
@@ -125,6 +170,7 @@ pub(crate) fn forwarded_locals(program: &Program) -> Option<Program> {
         if f.locals.len() > f.params.len() && program.is_private(f) {
             changed |= forward(f).ok()?;
         }
+        changed |= forward_unit_scales(f).ok()?;
     }
     if !changed {
         return None;
@@ -180,6 +226,68 @@ mod tests {
         let mut trial = f.clone();
         assert!(!forward(&mut trial).unwrap());
         assert_eq!(trial, f);
+    }
+
+    fn unit_scale() -> Function {
+        let mut f = example();
+        f.params = vec![0];
+        f.values = vec![
+            ValueType::WORD,
+            ValueType::BYTE,
+            ValueType::BYTE,
+            ValueType::BYTE,
+            ValueType::WORD,
+        ];
+        f.instructions.truncate(1);
+        f.instructions.extend([
+            Inst::Load {
+                dst: 1,
+                address: 0,
+                volatile: true,
+            },
+            Inst::Const { dst: 2, value: 1 },
+            Inst::Binary {
+                dst: 3,
+                op: Binary::Mul,
+                lhs: 2,
+                rhs: 1,
+            },
+            Inst::Return(Some(3)),
+        ]);
+        f
+    }
+
+    #[test]
+    fn forwarding_a_unit_scale_keeps_the_original_read_and_snapshot() {
+        let mut f = unit_scale();
+        assert!(forward_unit_scales(&mut f).unwrap());
+        assert!(matches!(f.instructions.as_slice(), [
+            Inst::Address { .. }, Inst::Load { dst, volatile: true, .. },
+            Inst::Return(Some(value))
+        ] if dst == value));
+
+        let mut f = unit_scale();
+        f.instructions.insert(4, Inst::Const { dst: 1, value: 0 });
+        assert!(forward_unit_scales(&mut f).unwrap());
+        assert!(matches!(f.instructions.as_slice(), [
+            Inst::Address { .. }, Inst::Load { dst, volatile: true, .. },
+            Inst::Copy { src, dst: saved }, Inst::Return(Some(value))
+        ] if src == dst && saved == value));
+    }
+
+    #[test]
+    fn reject_a_mutable_or_exposed_scale_even_when_one_definition_is_one() {
+        for change in [
+            Inst::Const { dst: 2, value: 3 },
+            Inst::Address {
+                dst: 4,
+                address: Address::Value(2),
+            },
+        ] {
+            let mut f = unit_scale();
+            f.instructions.insert(3, change);
+            assert!(!forward_unit_scales(&mut f).unwrap());
+        }
     }
 
     #[test]

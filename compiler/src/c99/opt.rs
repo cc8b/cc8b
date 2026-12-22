@@ -146,6 +146,30 @@ impl Expression {
     }
 }
 
+/// A reused value ID is constant only when every definition agrees. This is
+/// deliberately independent of textual order and loop iteration count.
+fn constant_values(function: &Function) -> Vec<Option<u32>> {
+    let mut definitions = vec![None; function.values.len()];
+    for inst in &function.instructions {
+        if let Some(dst) = destination(inst) {
+            let value = match inst {
+                Inst::Const { value, .. } => Some(*value & mask(function.values[dst])),
+                _ => None,
+            };
+            definitions[dst] = Some(match definitions[dst] {
+                None => value,
+                Some(previous) if previous == value => value,
+                _ => None,
+            });
+        }
+    }
+    // A store through a captured address can change even a single definition.
+    for id in escaped_values(function) {
+        definitions[id] = Some(None);
+    }
+    definitions.into_iter().map(Option::flatten).collect()
+}
+
 /// A single definition can execute repeatedly in a loop. Consumers must
 /// still check that it supplies the particular use they want to rewrite.
 fn unique_values(f: &Function) -> Vec<bool> {

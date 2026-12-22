@@ -89,43 +89,31 @@ fn known(f: &Function, p: &Program) -> Vec<Option<Known>> {
                     }
                     _ => None,
                 },
-                Inst::Binary {
-                    op: Binary::Add | Binary::Sub,
-                    lhs,
-                    rhs,
-                    ..
-                } if f.values[dst].size == 2 => match (&result[*lhs], &result[*rhs]) {
-                    (Some(Known::Constant(a)), Some(Known::Constant(b))) => Some(Known::Constant(
-                        if matches!(
-                            i,
-                            Inst::Binary {
-                                op: Binary::Add,
-                                ..
-                            }
-                        ) {
-                            a.wrapping_add(*b)
-                        } else {
-                            a.wrapping_sub(*b)
-                        } & 65535,
-                    )),
-                    (Some(Known::Address(name, offset)), Some(Known::Constant(b))) => {
-                        Some(Known::Address(
-                            name.clone(),
-                            if matches!(
-                                i,
-                                Inst::Binary {
-                                    op: Binary::Add,
-                                    ..
-                                }
-                            ) {
-                                offset.wrapping_add(*b as i16)
-                            } else {
-                                offset.wrapping_sub(*b as i16)
-                            },
-                        ))
+                // A constant array subscript can include a cast followed by
+                // an element-size multiply. Keep the entire offset immediate
+                // even when the frontend leaves these instructions intact.
+                Inst::Binary { op, lhs, rhs, .. } if f.values[dst].size == 2 => {
+                    match (&result[*lhs], &result[*rhs]) {
+                        (Some(Known::Constant(a)), Some(Known::Constant(b))) => {
+                            let value = match op {
+                                Binary::Add => a.wrapping_add(*b),
+                                Binary::Sub => a.wrapping_sub(*b),
+                                Binary::Mul => a.wrapping_mul(*b),
+                                _ => continue,
+                            };
+                            Some(Known::Constant(value & 0xffff))
+                        }
+                        (Some(Known::Address(name, offset)), Some(Known::Constant(b))) => {
+                            let displacement = match op {
+                                Binary::Add => offset.wrapping_add(*b as i16),
+                                Binary::Sub => offset.wrapping_sub(*b as i16),
+                                _ => continue,
+                            };
+                            Some(Known::Address(name.clone(), displacement))
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             };
             if k.is_some() {
@@ -659,6 +647,43 @@ mod tests {
         let frames = frames(&p).unwrap();
         assert_eq!(arena_alignment(&p), 16);
         assert_eq!((frames[1].base + frames[1].locals[0]) % 16, 0);
+    }
+
+    #[test]
+    fn fixed_element_offsets_wrap_in_a_word_and_require_immutable_operands() {
+        let mut f = function(
+            "offset",
+            vec![
+                Inst::Const {
+                    dst: 0,
+                    value: 0x8001,
+                },
+                Inst::Const { dst: 1, value: 4 },
+                Inst::Binary {
+                    dst: 2,
+                    op: Binary::Mul,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                Inst::Return(Some(2)),
+            ],
+        );
+        f.values = vec![ValueType::WORD; 4];
+        f.return_type = Some(ValueType::WORD);
+        let program = Program::default();
+        assert_eq!(known(&f, &program)[2], Some(Known::Constant(4)));
+        f.instructions.insert(2, Inst::Const { dst: 0, value: 7 });
+        assert_eq!(known(&f, &program)[2], None);
+        f.instructions[2] = Inst::Address {
+            dst: 3,
+            address: Address::Value(1),
+        };
+        assert_eq!(known(&f, &program)[2], None);
+        f.instructions[2] = Inst::Address {
+            dst: 3,
+            address: Address::Value(2),
+        };
+        assert_eq!(known(&f, &program)[2], None);
     }
 
     #[test]

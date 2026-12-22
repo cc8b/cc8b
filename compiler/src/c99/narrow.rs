@@ -4,26 +4,6 @@
 use super::super::ir::*;
 use super::super::verify::destination;
 
-/// A reused value ID is constant only when every definition agrees. This is
-/// deliberately independent of textual order and loop iteration count.
-fn constants(function: &Function) -> Vec<Option<u32>> {
-    let mut definitions = vec![None; function.values.len()];
-    for inst in &function.instructions {
-        if let Some(dst) = destination(inst) {
-            let value = match inst {
-                Inst::Const { value, .. } => Some(*value & super::mask(function.values[dst])),
-                _ => None,
-            };
-            definitions[dst] = Some(match definitions[dst] {
-                None => value,
-                Some(previous) if previous == value => value,
-                _ => None,
-            });
-        }
-    }
-    definitions.into_iter().map(Option::flatten).collect()
-}
-
 fn constant_left_shift(inst: &Inst, types: &[ValueType], constants: &[Option<u32>]) -> Option<u32> {
     let Inst::Binary {
         op: Binary::Shl,
@@ -70,7 +50,7 @@ fn raise(demand: &mut [u16], value: ValueId, bytes: u16) -> bool {
 
 pub(super) fn narrow(function: &mut Function) -> bool {
     let original = function.values.clone();
-    let constants = constants(function);
+    let constants = super::constant_values(function);
     let mut demand = vec![0; original.len()];
     let mut eligible = vec![true; original.len()];
     let mut defined = vec![false; original.len()];
