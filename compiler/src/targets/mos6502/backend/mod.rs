@@ -953,18 +953,16 @@ fn emit_variants(
         costs.clone_from(&trial.body_bytes);
         best.consider(trial);
     }
+    let baseline = forwarded.as_ref().unwrap_or(program);
     let mut stride_trial = stride::candidate(program, proofs);
+    let mut priced_walks = None;
     if let Some(walks) = &mut stride_trial {
         if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
             // Forwarding can remove a pointer slot that is cheaper than
             // multiplying, or remove many more snapshots than a walk saves.
             // Compare equivalent bodies before charging the final layout.
-            let mixed = stride::retain_smaller(
-                walks,
-                forwarded.as_ref().unwrap_or(program),
-                &trial.body_bytes,
-                &costs,
-            );
+            let mixed = stride::retain_smaller(walks, baseline, &trial.body_bytes, &costs);
+            priced_walks = Some(&*walks);
             best.consider(trial);
             if mixed {
                 if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
@@ -973,18 +971,27 @@ fn emit_variants(
             }
         }
     }
+    // Inlining changes the call graph and can lengthen register lifetimes.
+    // Rebuild all access proofs and price the resulting frame overlay.
+    if let Some(mut inlined) = inline::candidate(baseline, profile) {
+        let bounds = global_writes::ProgramBounds::analyze(&inlined, proofs);
+        if let Ok(trial) = select(&inlined, &empty, &bounds) {
+            best.consider(trial);
+        }
+        // Replacing an untouched body with its equivalent walk preserves
+        // this call graph and the parameter bounds. Reprice the full layout
+        // once, irrespective of the number of independent walks.
+        if let Some(advances) = priced_walks.and_then(|w| w.apply_unchanged(baseline, &mut inlined))
+        {
+            if let Ok(trial) = select(&inlined, &advances, &bounds) {
+                best.consider(trial);
+            }
+        }
+    }
     // The relative representation changes the private calling convention.
     // Price all affected callers and callees in the same linked layout.
     if let Some(relative) = stride::relative_arguments(program, proofs, &windows, stride_trial) {
         if let Ok(trial) = select(&relative.program, &relative.advances, &windows) {
-            best.consider(trial);
-        }
-    }
-    // Inlining changes the call graph and can lengthen register lifetimes.
-    // Rebuild all access proofs and price the resulting frame overlay.
-    if let Some(inlined) = inline::candidate(forwarded.as_ref().unwrap_or(program), profile) {
-        let bounds = global_writes::ProgramBounds::analyze(&inlined, proofs);
-        if let Ok(trial) = select(&inlined, &empty, &bounds) {
             best.consider(trial);
         }
     }

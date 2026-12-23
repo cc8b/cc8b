@@ -944,6 +944,34 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "support/row_walk.rs"]
+mod row_walk;
+
+#[test]
+fn nested_row_walk_keeps_each_access_and_early_exit_across_pages() {
+    let p = c99::compile(row_walk::SOURCE, &[], &["transform".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = row_walk::exercise(|stop, data, accesses, expected| {
+            check_indirect_call(
+                &mut image,
+                "transform",
+                "samples",
+                stop,
+                data,
+                accesses,
+                expected,
+            )
+        });
+        println!(
+            "NMOS row walk flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (60, 68_000) } else { (111, 204_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/bit_updates.rs"]
 mod bit_updates;
 

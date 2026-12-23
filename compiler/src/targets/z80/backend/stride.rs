@@ -133,6 +133,65 @@ mod tests {
     }
 
     #[test]
+    fn nested_row_walk_requires_an_exact_single_use_word_scale() {
+        let source = include_str!("../../../../tests/fixtures/row_walk.c");
+        let walks = |p: &Program| {
+            let frame = &layout::frames(p).unwrap()[0];
+            crate::c99::stride::walks(p, &p.functions[0], frame)
+        };
+        let p = crate::c99::compile(source, &[], &["transform".into()], true).unwrap();
+        let found = walks(&p);
+        let [scan] = found.as_slice() else {
+            panic!("expected one nested walk")
+        };
+        assert_eq!((scan.stride, scan.count), (16, 17));
+        let code = &p.functions[0].instructions;
+        let [Inst::Const { dst: scale, .. }, Inst::Binary {
+            dst: product,
+            op: Binary::Shl,
+            ..
+        }, Inst::Const { dst: size, .. }, Inst::Binary {
+            dst: offset,
+            op: Binary::Mul,
+            ..
+        }, Inst::Binary {
+            op: Binary::Add, ..
+        }] = code[scan.address.clone()]
+        else {
+            panic!("expected a word shift followed by a byte-pointer scale")
+        };
+        for src in [scale, product, size, offset] {
+            let mut shared = p.clone();
+            let f = &mut shared.functions[0];
+            let dst = f.values.len();
+            f.values.push(f.values[src]);
+            f.instructions
+                .insert(scan.address.end + 1, Inst::Copy { dst, src });
+            assert!(walks(&shared).is_empty());
+        }
+        for (at, value) in [(scan.address.start, 8), (scan.address.start + 2, 2)] {
+            let mut changed = p.clone();
+            changed.functions[0].instructions[at] = Inst::Const {
+                dst: if at == scan.address.start {
+                    scale
+                } else {
+                    size
+                },
+                value,
+            };
+            assert!(walks(&changed).is_empty());
+        }
+        // An inner back edge must not execute the assignment again.
+        let mut repeat = p.clone();
+        let inner = repeat.functions[0].instructions[scan.address.end + 1..scan.latch]
+            .iter_mut()
+            .find(|i| matches!(i, Inst::Jump(_)))
+            .unwrap();
+        *inner = Inst::Jump(scan.body);
+        assert!(walks(&repeat).is_empty());
+    }
+
+    #[test]
     fn a_narrow_walk_must_not_wrap_or_discard_a_shared_intermediate() {
         let source = concat!(
             "#define ROW_BYTES 16\n",

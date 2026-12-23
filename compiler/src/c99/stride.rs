@@ -52,9 +52,12 @@ impl Loop<'_> {
         u8::try_from(self.frame.constant(v)?).ok()
     }
 
-    // Single entry through the initialization and a single back edge.
-    // In particular no continue can skip the update or repeat the multiply.
-    fn closed(&self) -> bool {
+    // The outer loop must enter through the initialization and return
+    // through the complete counter update. Inner loops can branch freely
+    // *between* the cursor assignment and the update, but can neither
+    // execute the assignment twice nor jump into the middle of the update.
+    fn closed(&self, store: usize) -> bool {
+        let body = store + 1..=self.latch - 4;
         self.edges.iter().enumerate().all(|(from, next)| {
             next.iter().all(|&to| {
                 if !(self.head..=self.latch).contains(&to) {
@@ -63,7 +66,8 @@ impl Loop<'_> {
                 if to == self.head {
                     return from + 1 == self.head || from == self.latch;
                 }
-                from >= self.head && from < to && (to != self.head + 6 || from == self.head + 5)
+                (self.head..self.latch).contains(&from)
+                    && (from + 1 == to || (body.contains(&from) && body.contains(&to)))
             })
         })
     }
@@ -107,7 +111,7 @@ impl Loop<'_> {
     /// Narrowing may have turned the widening multiply into a byte product
     /// followed by zero extension. Advancing a word cursor is equivalent
     /// only if the product cannot wrap on any executed iteration.
-    fn product(&self, at: usize, count: u8) -> Option<(LocalId, u8, ValueId, usize)> {
+    fn byte_product(&self, at: usize, count: u8) -> Option<(LocalId, u8, ValueId, usize)> {
         let (index, stride, product) = self.byte_op(at, Binary::Mul)?;
         if !self.single_use[product] {
             return None;
@@ -133,6 +137,68 @@ impl Loop<'_> {
             return None;
         }
         Some((index, stride, dst, at + 4))
+    }
+
+    /// An explicitly widened byte can scale past the first page. A word
+    /// shift by k and multiplication by 2^k describe the same stride.
+    fn word_product(&self, at: usize) -> Option<(LocalId, u8, ValueId, usize)> {
+        let [Inst::Load {
+            dst: byte,
+            address,
+            volatile: false,
+        }, Inst::Cast {
+            dst: wide,
+            src,
+            boolean: false,
+        }, Inst::Const { dst: literal, .. }, Inst::Binary { dst, op, lhs, rhs }, ..] =
+            self.f.instructions.get(at..)?
+        else {
+            return None;
+        };
+        if src != byte
+            || lhs != wide
+            || rhs != literal
+            || self.f.values[*byte] != ValueType::BYTE
+            || [*wide, *literal, *dst]
+                .iter()
+                .any(|&v| self.f.values[v] != ValueType::WORD || !self.single_use[v])
+        {
+            return None;
+        }
+        let scale = self.constant(*literal)?;
+        let stride = match op {
+            Binary::Mul => scale,
+            Binary::Shl => 1u8.checked_shl(u32::from(scale))?,
+            _ => return None,
+        };
+        Some((self.local(*address, 1)?, stride, *dst, at + 4))
+    }
+
+    fn product(&self, at: usize, count: u8) -> Option<(LocalId, u8, ValueId, usize)> {
+        let (index, stride, product, add) = self
+            .word_product(at)
+            .or_else(|| self.byte_product(at, count))?;
+        // Byte-pointer addition can still carry an explicit scale by the
+        // element size. Discard only an unshared identity operation.
+        let [Inst::Const { dst: size, .. }, Inst::Binary {
+            dst,
+            op: Binary::Mul,
+            lhs,
+            rhs,
+        }, ..] = self.f.instructions.get(add..)?
+        else {
+            return Some((index, stride, product, add));
+        };
+        if *lhs != product
+            || rhs != size
+            || self.constant(*size)? != 1
+            || [*size, *dst]
+                .iter()
+                .any(|&v| self.f.values[v] != ValueType::WORD || !self.single_use[v])
+        {
+            return None;
+        }
+        Some((index, stride, *dst, add + 2))
     }
 
     fn counter(&self) -> Option<(LocalId, Label, u8)> {
@@ -201,6 +267,9 @@ impl Loop<'_> {
             })?;
         let (index, stride, product, add) = self.product(read, count)?;
         let store = add + 1;
+        if store >= latch - 4 {
+            return None;
+        }
         let Inst::Binary {
             dst: result,
             op: Binary::Add,
@@ -225,7 +294,7 @@ impl Loop<'_> {
             || addend != product
             || result != src
             || self.f.values[result] != ValueType::WORD
-            || !self.closed()
+            || !self.closed(store)
         {
             return None;
         }
@@ -266,7 +335,7 @@ pub(crate) fn is_product(inst: &Inst) -> bool {
         inst,
         Inst::WideningMul { .. }
             | Inst::Binary {
-                op: Binary::Mul,
+                op: Binary::Mul | Binary::Shl,
                 ..
             }
     )

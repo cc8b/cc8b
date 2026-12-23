@@ -71,12 +71,21 @@ fn collect(f: &Function) -> Option<Vec<LocalUses>> {
     Some(locals)
 }
 
-pub(super) fn forward(f: &mut Function) -> Result<bool, String> {
+/// Direct, full-width reads dominated by a single assignment. Callers
+/// must separately rule out writes into this frame through other pointers
+/// or calls. Collecting this information does not extend any live range.
+pub(in crate::c99) struct Snapshot {
+    pub store: usize,
+    pub source: ValueId,
+    pub loads: Vec<(usize, ValueId)>,
+}
+
+pub(in crate::c99) fn initialized_locals(f: &Function) -> Result<Vec<Snapshot>, String> {
     let Some(locals) = collect(f) else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let mut edges = successors(f)?;
-    let mut remove = vec![false; edges.len()];
+    let mut snapshots = Vec::new();
     for local in locals {
         let Some((store, src)) = local.store else {
             continue;
@@ -99,10 +108,25 @@ pub(super) fn forward(f: &mut Function) -> Result<bool, String> {
         {
             continue;
         }
-        for (at, dst) in local.loads {
-            f.instructions[at] = Inst::Copy { dst, src };
+        snapshots.push(Snapshot {
+            store,
+            source: src,
+            loads: local.loads,
+        });
+    }
+    Ok(snapshots)
+}
+
+pub(super) fn forward(f: &mut Function) -> Result<bool, String> {
+    let mut remove = vec![false; f.instructions.len()];
+    for snapshot in initialized_locals(f)? {
+        for (at, dst) in snapshot.loads {
+            f.instructions[at] = Inst::Copy {
+                dst,
+                src: snapshot.source,
+            };
         }
-        remove[store] = true;
+        remove[snapshot.store] = true;
     }
     if !remove.contains(&true) {
         return Ok(false);

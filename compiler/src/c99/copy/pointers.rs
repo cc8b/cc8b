@@ -156,6 +156,43 @@ mod tests {
     }
 
     #[test]
+    fn a_dominating_row_pointer_survives_only_bounded_inner_loops() {
+        for (rows, cols, init, extra, expected) in [
+            (32, 16, "p = row;", "", true),
+            (32, 16, "p = row;", "if (flag) continue;", true),
+            (33, 16, "p = row;", "", false),
+            (32, 17, "p = row;", "", false),
+            (32, 16, "if (flag) p = row;", "", false),
+            (32, 16, "p = row;", "if (flag) p = q;", false),
+            (32, 16, "p = row;", "((uint8_t *)&p)[1] = flag;", false),
+            (32, 16, "p = row;", "if (flag) change(q);", false),
+        ] {
+            let source = format!(
+                r#"
+                #include <stdint.h>
+                uint8_t pixels[512], flag;
+                static void change(uint8_t *out) {{ if (*out) *out = flag; }}
+                void paint(uint8_t *q) {{
+                    uint8_t i, j;
+                    uint8_t *p;
+                    for (i = 0; i < {rows}u; ++i) {{
+                        uint8_t *row = pixels + ((uint16_t)i << 4);
+                        {init}
+                        for (j = 0; j < {cols}u; ++j) {{
+                            {extra}
+                            p[j] = i;
+                        }}
+                    }}
+                }}
+                "#
+            );
+            let program = c99::compile(&source, &[], &["paint".into()], true).unwrap();
+            let safe = ProofCache::default().bounded_writes(&program);
+            assert_eq!(safe.contains("paint"), expected, "{source}");
+        }
+    }
+
+    #[test]
     fn guarded_elements_reach_a_callee_only_inside_the_object() {
         assert!(bounded("for(i=0u;i<9u;++i){p=&list[i];if(p->tag)set(p);}"));
         assert!(bounded(

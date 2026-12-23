@@ -388,6 +388,59 @@ pub(super) fn walks(f: &Function, ranges: &[Option<(u32, u32)>], non_recursive: 
     result
 }
 
+/// An address can advance between its initializer and a load, or stay
+/// fixed while another loop indexes through it. Both cases are bounded
+/// by the largest displacement from the value stored at `init`.
+pub(super) struct Span {
+    init: usize,
+    last_offset: u32,
+    loads: Vec<usize>,
+}
+
+pub(super) fn spans(f: &Function, ranges: &[Option<(u32, u32)>], non_recursive: bool) -> Vec<Span> {
+    let mut spans: Vec<_> = walks(f, ranges, non_recursive)
+        .into_iter()
+        .map(|walk| Span {
+            init: walk.cursor.init,
+            last_offset: walk.last_offset,
+            loads: walk.loads,
+        })
+        .collect();
+    if !non_recursive
+        || !f.locals.iter().any(|l| l.size == 2)
+        || !f
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Branch { .. } | Inst::Jump(_)))
+    {
+        return spans;
+    }
+    // A row initializer can run once per outer trip. A load in the
+    // inner loop always sees that trip's row, even on a back edge. The
+    // write proof rejects the whole function if an alias could change it.
+    for snapshot in crate::c99::opt::initialized_locals(f).unwrap_or_default() {
+        if f.values[snapshot.source] != ValueType::WORD {
+            continue;
+        }
+        // The write analysis visits instructions in listing order.
+        // It cannot supply an initializer fact to an earlier load.
+        let loads: Vec<_> = snapshot
+            .loads
+            .into_iter()
+            .map(|(at, _)| at)
+            .filter(|&at| at > snapshot.store)
+            .collect();
+        if !loads.is_empty() {
+            spans.push(Span {
+                init: snapshot.store,
+                last_offset: 0,
+                loads,
+            });
+        }
+    }
+    spans
+}
+
 #[derive(Clone)]
 pub(super) struct CursorFact {
     pub bounds: Option<Bounds>,
@@ -397,27 +450,27 @@ pub(super) struct CursorFact {
 pub(super) fn apply(
     analysis: &mut Analysis<'_>,
     at: usize,
-    walks: &[Walk],
+    spans: &[Span],
     cursors: &mut BTreeMap<usize, CursorFact>,
 ) {
     match analysis.f.instructions[at] {
         Inst::Store { src, .. } => {
-            for walk in walks.iter().filter(|w| w.cursor.init == at) {
+            for span in spans.iter().filter(|s| s.init == at) {
                 let src_fact = &analysis.values[src].fact;
                 let bounds = src_fact.bounds.clone().and_then(|mut bounds| {
                     for (_, hi) in bounds.objects.values_mut() {
-                        *hi = hi.checked_add(walk.last_offset)?;
+                        *hi = hi.checked_add(span.last_offset)?;
                     }
                     Some(bounds)
                 });
                 let range = (src_fact.min <= src_fact.max)
-                    .then(|| src_fact.max.checked_add(walk.last_offset))
+                    .then(|| src_fact.max.checked_add(span.last_offset))
                     .flatten()
                     .filter(|&end| end <= 0xffff)
                     .map(|end| (src_fact.min, end));
                 if bounds.is_some() || range.is_some() {
                     let fact = CursorFact { bounds, range };
-                    for &load in &walk.loads {
+                    for &load in &span.loads {
                         cursors.insert(load, fact.clone());
                     }
                 }

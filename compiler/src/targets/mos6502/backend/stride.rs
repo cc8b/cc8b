@@ -14,6 +14,43 @@ pub(super) struct Trial {
     pub advances: Advances,
 }
 
+impl Trial {
+    /// Inlining can delete functions or rewrite callers. Reuse a priced
+    /// recurrence only if the entire input body is still identical. Its
+    /// instruction-indexed bounds travel with that exact replacement.
+    pub(super) fn apply_unchanged(
+        &self,
+        baseline: &Program,
+        inlined: &mut Program,
+    ) -> Option<Advances> {
+        let replacements: BTreeMap<_, _> = baseline
+            .functions
+            .iter()
+            .zip(&self.program.functions)
+            .filter(|(before, after)| before != after)
+            .map(|(before, after)| {
+                debug_assert_eq!(before.name, after.name);
+                (before.name.as_str(), (before, after))
+            })
+            .collect();
+        let mut advances = None;
+        for f in &mut inlined.functions {
+            let Some(&(before, after)) = replacements.get(f.name.as_str()) else {
+                continue;
+            };
+            if f != before {
+                continue;
+            }
+            let updates = advances.get_or_insert_with(Advances::new);
+            if let Some(bounds) = self.advances.get(&f.name) {
+                updates.insert(f.name.clone(), bounds.clone());
+            }
+            f.clone_from(after);
+        }
+        advances
+    }
+}
+
 /// Intersect the windows of the first and last records. The preheader
 /// seed can be outside the object. Only the *updated* cursor has this
 /// bound, even on the first trip or a path that immediately breaks.
@@ -40,17 +77,27 @@ fn advance_at(f: &Function, label: Label) -> Option<usize> {
         .position(|i| *i == Inst::Label(label))?
         + 1;
     let body = &f.instructions[start..];
-    let first = body.iter().position(|i| {
-        !matches!(
+    // The original counter read can still feed an early exit or the
+    // inner body. Locate the advance from its store, not the first load.
+    let store = body.iter().position(|i| matches!(i, Inst::Store { .. }))?;
+    let first = store.checked_sub(2)?;
+    if !body[..first].iter().all(|i| {
+        matches!(
             i,
             Inst::Address { .. }
                 | Inst::Const { .. }
+                | Inst::Load {
+                    volatile: false,
+                    ..
+                }
                 | Inst::Binary {
                     op: Binary::Add,
                     ..
                 }
         )
-    })?;
+    }) {
+        return None;
+    }
     let [Inst::Load {
         address,
         dst,
@@ -68,7 +115,7 @@ fn advance_at(f: &Function, label: Label) -> Option<usize> {
     else {
         return None;
     };
-    (address == slot && lhs == dst && src == next).then_some(start + first + 2)
+    (address == slot && lhs == dst && src == next).then_some(start + store)
 }
 
 fn layout(program: &Program, f: &Function) -> Frame {
@@ -592,6 +639,29 @@ mod tests {
         assert!(!retain_smaller(&mut trial, &p, &[Some(2)], &[Some(1)]));
         assert!(trial.advances.is_empty());
         assert_eq!(trial.program, p);
+    }
+
+    #[test]
+    fn inlining_keeps_only_unchanged_bodies_and_their_own_cursor_bounds() {
+        let source = include_str!("../../../../tests/fixtures/row_walk.c");
+        let baseline = crate::c99::compile(source, &[], &["transform".into()], true).unwrap();
+        let trial = candidate(&baseline, &mut copy::ProofCache::default()).unwrap();
+        let mut inlined = baseline.clone();
+        let advances = trial.apply_unchanged(&baseline, &mut inlined).unwrap();
+        assert_eq!(inlined, trial.program);
+        assert_eq!(advances, trial.advances);
+        assert_eq!(advances["transform"].values().next().unwrap().after, 16);
+        // A rewritten caller with exactly the same name must not acquire
+        // updates or instruction indices from the original body.
+        let mut changed = baseline.clone();
+        changed.functions[0]
+            .instructions
+            .insert(0, Inst::Label(500));
+        let prior = changed.clone();
+        assert!(trial.apply_unchanged(&baseline, &mut changed).is_none());
+        assert_eq!(changed, prior);
+        changed.functions.clear();
+        assert!(trial.apply_unchanged(&baseline, &mut changed).is_none());
     }
 
     #[test]

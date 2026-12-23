@@ -19,6 +19,7 @@ mod rotate;
 #[path = "snapshots.rs"]
 mod snapshots;
 pub(crate) use snapshots::forwarded_locals;
+pub(super) use snapshots::initialized_locals;
 #[path = "static_calls.rs"]
 pub(crate) mod static_calls;
 

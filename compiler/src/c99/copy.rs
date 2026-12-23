@@ -851,7 +851,7 @@ fn parameter_facts_given_calls(
     program: &Program,
     safe_calls: &BTreeSet<String>,
     bounds: &[crate::c99::range::UnsignedBounds],
-    walks: &[Vec<induction::Walk>],
+    spans: &[Vec<induction::Span>],
     rom_ram: Option<&[std::ops::Range<u16>]>,
 ) -> CallFacts {
     let objects = program
@@ -907,8 +907,8 @@ fn parameter_facts_given_calls(
             }
             invalidate_unbounded(&mut analysis, at, inst, &objects, safe_calls, rom_ram);
             analysis.step_with_calls(at, inst, safe_calls);
-            if safe && !walks[id].is_empty() {
-                induction::apply(&mut analysis, at, &walks[id], &mut cursors);
+            if safe && !spans[id].is_empty() {
+                induction::apply(&mut analysis, at, &spans[id], &mut cursors);
             }
         }
         out
@@ -959,7 +959,7 @@ fn parameter_facts_given_calls(
         if next == facts && next_returns == returns {
             break;
         }
-        // Within this proof the IR, bounds, walks, safe set and memory map
+        // Within this proof the IR, bounds, spans, safe set and memory map
         // are fixed. Only incoming parameters and direct callee returns
         // can affect a caller. Rejoin even the cached contributions above
         // in program order, preserving tuple limits and round semantics.
@@ -1527,11 +1527,11 @@ fn write_proof(
             bounds_for(f, isolated)
         })
         .collect();
-    let walks: Vec<_> = program
+    let spans: Vec<_> = program
         .functions
         .iter()
         .zip(&bounds)
-        .map(|(f, bounds)| induction::walks(f, &bounds.results, is_non_recursive(&f.name)))
+        .map(|(f, bounds)| induction::spans(f, &bounds.results, is_non_recursive(&f.name)))
         .collect();
     let objects = program
         .objects
@@ -1541,7 +1541,7 @@ fn write_proof(
     let check_function = |f: &Function,
                           parameters: &[Fact],
                           bounds: &crate::c99::range::UnsignedBounds,
-                          walks: &[induction::Walk],
+                          spans: &[induction::Span],
                           safe: &BTreeSet<String>,
                           returns: &BTreeMap<String, Fact>|
      -> Option<BTreeSet<usize>> {
@@ -1573,8 +1573,8 @@ fn write_proof(
                 }
             }
             analysis.step_with_calls(at, instruction, safe);
-            if !walks.is_empty() {
-                induction::apply(&mut analysis, at, walks, &mut cursors);
+            if !spans.is_empty() {
+                induction::apply(&mut analysis, at, spans, &mut cursors);
             }
         }
         Some(reads)
@@ -1585,30 +1585,30 @@ fn write_proof(
             parameters: facts,
             call_tuples,
             returns,
-        } = parameter_facts_given_calls(program, &safe, &bounds, &walks, rom_ram);
+        } = parameter_facts_given_calls(program, &safe, &bounds, &spans, rom_ram);
         let mut next = BTreeSet::new();
         let mut loads = BTreeMap::new();
-        for ((((f, parameters), tuples), bounds), walks) in program
+        for ((((f, parameters), tuples), bounds), spans) in program
             .functions
             .iter()
             .zip(&facts)
             .zip(&call_tuples)
             .zip(&bounds)
-            .zip(&walks)
+            .zip(&spans)
         {
             if !safe.contains(&f.name) {
                 continue;
             }
             let verified =
-                check_function(f, parameters, bounds, walks, &safe, &returns).or_else(|| {
+                check_function(f, parameters, bounds, spans, &safe, &returns).or_else(|| {
                     if !program.is_private(f) || tuples.is_empty() || tuples.len() > 32 {
                         return None;
                     }
                     let mut iter = tuples.iter();
                     let mut common =
-                        check_function(f, iter.next()?, bounds, walks, &safe, &returns)?;
+                        check_function(f, iter.next()?, bounds, spans, &safe, &returns)?;
                     for tuple in iter {
-                        let reads = check_function(f, tuple, bounds, walks, &safe, &returns)?;
+                        let reads = check_function(f, tuple, bounds, spans, &safe, &returns)?;
                         common.retain(|at| reads.contains(at));
                     }
                     Some(common)

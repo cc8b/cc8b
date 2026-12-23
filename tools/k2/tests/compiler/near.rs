@@ -446,6 +446,31 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "../../../../compiler/tests/support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "../../../../compiler/tests/support/row_walk.rs"]
+mod row_walk;
+
+#[test]
+#[ignore = "requires a cc8b executable with the 65816 target"]
+fn nested_row_walk_keeps_each_access_and_early_exit_across_pages() {
+    let mut image = Image::compile_source("-O1", &["transform"], row_walk::SOURCE);
+    let clocks = row_walk::exercise(|stop, data, accesses, expected| {
+        check_indirect_call(
+            &mut image,
+            "transform",
+            "samples",
+            stop,
+            data,
+            accesses,
+            expected,
+        )
+    });
+    println!(
+        "W65C816 row walk, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 57 && clocks <= 68_000);
+}
+
 #[path = "../../../../compiler/tests/support/bit_updates.rs"]
 mod bit_updates;
 

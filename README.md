@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–281 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–284 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -615,6 +615,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 279 | [Carry insertion](compiler/src/targets/mos6502/backend/register_pairs.rs) | On 6502 and 65816, rotate a comparison bit straight into a shifted byte when OR or XOR would insert it. Check that the temporary holding the bit is dead on every exit. |
 | 280 | [Single-bit shifts in place](compiler/src/targets/mos6502/backend/byte_update.rs) | Shift ordinary 8, 16 and 32-bit objects in place and propagate carry between bytes. Keep volatile reads and writes separate, and preserve sign extension on signed right shifts. |
 | 281 | [Private memory shifts](compiler/src/targets/mos6502/backend/register_transfers.rs) | After register allocation, fold a load, accumulator shift or rotate, and store into one memory instruction when the byte is private and A is dead. Preserve carry, sign and zero flags. |
+| 282 | [Row bounds inside nested loops](compiler/src/c99/copy/induction.rs) | Keep the bounds of a private pointer across inner loop iterations when a single assignment reaches every read and no other write or call can change it. |
+| 283 | [Word-scaled row addresses](compiler/src/c99/stride.rs) | Replace a repeated multiply or left shift of a widened byte counter with a pointer step. Allow inner loops between the address calculation and the outer update while checking every entry and back edge. |
+| 284 | [Combining walks with inlining](compiler/src/targets/mos6502/backend/stride.rs) | On 6502 and 65816, keep profitable pointer walks in functions that inlining left untouched. Recheck the resulting code size, ROM placement and call frames together. |
 
 </details>
 
