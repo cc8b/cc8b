@@ -257,27 +257,70 @@ impl Countdown {
         Some(at)
     }
 
+    /// With only a fallthrough and one backedge, put the step at the end
+    /// of the body and replace the jump with BPL. The entry load produces
+    /// the same index and N/Z as the first decrement, including count = 1.
+    /// Keep the header test for loops with continue edges. Moving that
+    /// test could add a taken branch on their most frequent path.
+    fn rotate(
+        &self,
+        lines: &[String],
+        jump: usize,
+        invariant: Option<usize>,
+        out: &mut Vec<String>,
+    ) -> Option<usize> {
+        let Guard { head, step, exit } = self.guard;
+        let label = lines[step - 1].trim().strip_suffix(':')?;
+        let body = &lines[step + 1..jump];
+        // Leave room for DEX/DEY and the backward branch itself. Check
+        // all other displacements once the entire function is assembled.
+        if super::selection::body_bytes(body.iter().map(String::as_str))? + 3 > 128 {
+            return None;
+        }
+        out.push(format!("    ld{} #${:02x}", self.reg, self.count - 1));
+        out.push(lines[step - 1].clone());
+        if let Some(at) = invariant {
+            out.extend_from_slice(&lines[step + 1..at]);
+            out.extend_from_slice(&lines[at + 1..jump]);
+        } else {
+            out.extend_from_slice(body);
+        }
+        out.push(lines[head].clone());
+        out.push(lines[step].clone());
+        out.push(format!("    bpl {label}"));
+        if exit < jump {
+            out.extend_from_slice(&lines[exit..step - 1]);
+        }
+        Some(jump + 1)
+    }
+
     /// Append just the changed instructions and return the first untouched line.
     fn emit(
         &self,
         lines: &[String],
         live: &Analysis,
         invariant: Option<usize>,
+        backedge: Option<usize>,
         out: &mut Vec<String>,
     ) -> usize {
         if let Some(at) = invariant {
             out.push(lines[at].clone());
         }
         let reg = self.reg;
-        out.push(format!("    ld{reg} #${:02x}", self.count));
-        out.push(lines[self.guard.head].clone());
-        out.push(lines[self.guard.step].clone());
-        self.guard.emit_branch(lines, live, out);
-        let mut next = self.guard.step + 1;
-        if let Some(at) = invariant {
-            out.extend_from_slice(&lines[next..at]);
-            next = at + 1;
-        }
+        let next = backedge
+            .and_then(|jump| self.rotate(lines, jump, invariant, out))
+            .unwrap_or_else(|| {
+                out.push(format!("    ld{reg} #${:02x}", self.count));
+                out.push(lines[self.guard.head].clone());
+                out.push(lines[self.guard.step].clone());
+                self.guard.emit_branch(lines, live, out);
+                let mut next = self.guard.step + 1;
+                if let Some(at) = invariant {
+                    out.extend_from_slice(&lines[next..at]);
+                    next = at + 1;
+                }
+                next
+            });
         if !self.restore_index && !self.restore_a {
             return next;
         }
@@ -321,7 +364,8 @@ pub(super) fn optimize(
             if plan.seed >= next {
                 out.extend_from_slice(&lines[next..plan.seed]);
                 let invariant = plan.invariant_index(live, jump, private, access);
-                next = plan.emit(lines, live, invariant, &mut out);
+                let backedge = (counts[guard.head] == 2).then_some(jump);
+                next = plan.emit(lines, live, invariant, backedge, &mut out);
             }
         } else if guard.head >= next + 2 {
             if let Some(reg) = guard.frame_index(live, jump, private, access) {
@@ -510,10 +554,52 @@ body:
     }
 
     #[test]
+    fn rotate_one_backedge_and_recreate_the_first_iteration_flags() {
+        use StateSet as S;
+        let once = SEARCH.replace("#128", "#1").replace("    bne top\n", "");
+        let simple = fold(&once, S::ALL, S::EMPTY).unwrap();
+        assert_eq!(
+            simple,
+            "    ldx #$00\nbody:\n    lda table,x\ntop:\n    dex\n    bpl body\ndone:\n    inx\n    txa\n    rts"
+        );
+        let flags = once.replace("    lda table,x", "    beq skip\n    lda table,x\nskip:");
+        assert!(fold(&flags, S::EMPTY, S::EMPTY)
+            .unwrap()
+            .contains("    ldx #$00\nbody:\n    beq skip"));
+        let stable = once
+            .replace("#1", "#2")
+            .replace("lda table,x", "ldy slot\n    lda table,x\n    cmp table,y");
+        let code = fold(&stable, S::C, S::EMPTY).unwrap();
+        assert!(code.starts_with("    ldy slot\n    ldx #$01\nbody:\n    lda table,x"));
+        assert_eq!(code.matches("ldy slot").count(), 1);
+        // A common continue edge must retain the old header test.
+        assert!(fold(SEARCH, S::EMPTY, S::EMPTY)
+            .unwrap()
+            .contains("bmi done"));
+    }
+
+    #[test]
+    fn keep_the_short_guard_if_the_new_backedge_would_be_out_of_range() {
+        use StateSet as S;
+        // LDA abs,Y and JSR each occupy three bytes. The decrement and
+        // branch occupy another three. A -128 displacement is legal.
+        for (padding, rotate) in [(119, true), (120, false)] {
+            let code = LONG.replace(
+                "    jsr leaf",
+                &format!("{}    jsr leaf", "    clc\n".repeat(padding)),
+            );
+            let body = fold(&code, S::EMPTY, S::Y).unwrap();
+            assert_eq!(body.contains("jmp top"), !rotate);
+            assert_eq!(body.starts_with("    ldy #$07"), rotate);
+        }
+    }
+
+    #[test]
     fn long_loop_needs_preserved_index_and_dead_exit_state() {
         use StateSet as S;
         let out = fold(LONG, S::EMPTY, S::Y).unwrap();
-        assert!(out.starts_with("    ldy #$08\ntop:\n    dey\n    bpl body"));
+        assert!(out.starts_with("    ldy #$07\nbody:\n    lda table,y"));
+        assert!(out.ends_with("top:\n    dey\n    bpl body\nexit:\n    rts"));
         assert!(fold(LONG, S::EMPTY, S::X).is_none());
         for result in [S::A, S::N, S::Y, S::Z] {
             assert!(fold(LONG, result, S::Y).is_none());

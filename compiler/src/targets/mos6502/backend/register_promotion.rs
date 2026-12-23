@@ -66,35 +66,6 @@ fn observer(effect: &LineEffects, facts: &Facts) -> Observation {
     }
 }
 
-/// Keep the simple, conservative straight-line flag proof at defining stores.
-/// A join can still be promoted when its store has dead N/Z. The separate CFG
-/// value pass has already removed its redundant loads before this stage runs.
-/// Function lowering obeys the binary-mode ABI; BCD uses a software helper.
-/// Native decimal lowering must add a D-sensitive proof here: NMOS ADC/SBC
-/// decimal N/Z need not describe the adjusted accumulator value.
-fn a_flags(analysis: &Analysis) -> Vec<bool> {
-    let mut known = false;
-    analysis
-        .effects
-        .iter()
-        .map(|effect| {
-            let before = known;
-            if !effect.known
-                || effect.flow != Flow::Next
-                || effect.opcode.is_none() && effect.barrier
-            {
-                known = false;
-            } else if effect.writes.intersects(StateSet::N | StateSet::Z) {
-                known = effect.writes.contains(State::A)
-                    || matches!(effect.opcode, Some(Opcode::Tax | Opcode::Tay));
-            } else if effect.writes.contains(State::A) {
-                known = false;
-            }
-            before
-        })
-        .collect()
-}
-
 #[derive(Clone)]
 struct Candidate {
     references: Vec<usize>,
@@ -254,28 +225,11 @@ fn redirect_indices(
         if live.effects[load].opcode != Some(Opcode::Ldy) {
             continue;
         }
-        let mut at = load;
-        while live.live_out[at].contains(State::Y) {
-            let next = at + 1;
-            let use_site = live.effects.get(next)?;
-            if live.successors[at] != [next]
-                || predecessors[next] != [at]
-                || use_site.flow != Flow::Next
-                || use_site.opcode.is_none()
-                || use_site.writes.intersects(StateSet::X | StateSet::Y)
-                || plan.references.binary_search(&next).is_ok()
-                || reserved[next].contains(State::X)
-            {
-                return None;
-            }
-            let replacement = if use_site.reads.contains(State::Y) {
-                Some(use_site.indexed_by_x()?)
-            } else {
-                None
-            };
-            held.push((next, replacement));
-            at = next;
-        }
+        held.extend(live.index_uses_in_x(load, |next| {
+            predecessors[next] == [next - 1]
+                && plan.references.binary_search(&next).is_err()
+                && !reserved[next].contains(State::X)
+        })?);
     }
     Some(held)
 }
@@ -340,7 +294,7 @@ pub(super) fn optimize(
         .iter()
         .map(|e| observer(e, &facts))
         .collect();
-    let flags = a_flags(analysis);
+    let flags = analysis.accumulator_flags();
     let mut references: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (at, location) in locations.iter().enumerate() {
         if let Some(Location::Frame(byte)) = location {

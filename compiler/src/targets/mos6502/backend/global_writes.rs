@@ -281,12 +281,12 @@ impl Context<'_> {
             Some(Known::Offset(base, offset @ 0..=255)) if offset > 0 || width > 1 => {
                 (base, offset)
             }
+            // A relocated byte access may use the low subscript in Y. Its
+            // whole window has to be valid even for a single-byte store.
+            Some(Known::Relocated(..)) => (address, 0),
             // A word at Y=0 needs a proof for Y=1. Even a single-byte
             // read can otherwise observe the active caller's private frame.
-            // Zero-offset byte stores already have their own per-site proof.
-            None | Some(Known::Storage(_) | Known::Relocated(..))
-                if width > 1 || matches!(inst, Inst::Load { .. }) =>
-            {
+            None | Some(Known::Storage(_)) if width > 1 || matches!(inst, Inst::Load { .. }) => {
                 (address, 0)
             }
             _ => return None,

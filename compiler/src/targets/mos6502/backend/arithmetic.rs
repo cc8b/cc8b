@@ -423,11 +423,7 @@ impl Emitter<'_> {
         for byte in 1..usize::from(self.ty(value).size) {
             self.line("ora", self.byte(value, byte));
         }
-        let zero = self.fresh();
-        self.line("beq", &zero);
-        self.line("jmp", yes);
-        self.label(&zero);
-        self.line("jmp", no);
+        self.branch_flags("beq", yes, no);
     }
     pub(super) fn compare_branch(
         &mut self,
@@ -470,12 +466,66 @@ impl Emitter<'_> {
 
     // Keep distant targets behind absolute jumps until branch cleanup
     // has the final layout.
-    fn branch_flags(&mut self, when_false: &str, yes: &str, no: &str) {
+    pub(super) fn branch_flags(&mut self, when_false: &str, yes: &str, no: &str) {
         let other = self.fresh();
         self.line(when_false, &other);
         self.line("jmp", yes);
         self.label(&other);
         self.line("jmp", no);
+    }
+
+    /// Form a relocated destination before computing the byte to store.
+    /// Otherwise pointer setup clobbers A between the ALU op and STA.
+    /// Only the address calculation moves. Keep both input reads in their
+    /// original order and reject any operand that could name scratch.
+    pub(super) fn indirect_byte_result(&mut self, at: usize, uses: &[usize]) -> Option<()> {
+        let &Inst::Store {
+            address,
+            src,
+            volatile: false,
+        } = self.function.instructions.get(at + 1)?
+        else {
+            return None;
+        };
+        if uses[src] != 1
+            || self.ty(src).size != 1
+            || self.frame.known[src].is_some()
+            || !matches!(self.frame.known[address], Some(Known::Relocated(..)))
+            || !self.frame.bounded_accesses.contains(&address)
+        {
+            return None;
+        }
+        let operand = |value| {
+            let byte = self.byte(value, 0);
+            (self.ty(value).size == 1
+                && (byte.starts_with('#') || self.placement_byte(&byte).is_some()))
+            .then_some(byte)
+        };
+        let (load, op, argument, carry) = match self.function.instructions[at] {
+            Inst::Binary { dst, lhs, op, rhs } if dst == src => {
+                let (instruction, carry) = accumulator_op(op)?;
+                (operand(lhs)?, instruction, operand(rhs)?, carry)
+            }
+            Inst::Unary {
+                dst,
+                op,
+                src: value,
+            } if dst == src => match op {
+                Unary::Not => (operand(value)?, "eor", "#$ff".into(), None),
+                Unary::Neg => ("#0".into(), "sbc", operand(value)?, Some("sec")),
+                Unary::LogicalNot => return None,
+            },
+            _ => return None,
+        };
+        let pointer = self.prepare_indirect(address, 1, "__eb_dst", None);
+        if let Some(set) = carry {
+            self.line(set, "");
+        }
+        self.line("lda", load);
+        self.line(op, argument);
+        self.global_write = self.global_writes.get(at + 1) == Some(&true);
+        self.line("sta", format!("({pointer}),y"));
+        Some(())
     }
 
     /// An adjacent, single-use byte read can be the ALU memory operand.

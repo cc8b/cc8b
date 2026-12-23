@@ -8,7 +8,7 @@
 //! return can omit its original store. Unknown addressing always stops a range.
 use super::register_liveness::{Analysis, LineEffects};
 use super::{global_symbol, local_symbol, scratch_byte, Frame, Function, Program};
-use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
+use crate::machine::{MemoryEffect, Opcode, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_LINES: usize = 65_536;
@@ -191,31 +191,6 @@ pub(super) fn memory_writes(opcode: Option<Opcode>) -> bool {
     )
 }
 
-/// N/Z can be live at a defining STA: TAX/TAY is safe there only if those
-/// flags already describe A. Store instructions themselves never establish it.
-fn accumulator_flags(analysis: &Analysis) -> Vec<bool> {
-    let mut known = false;
-    analysis
-        .effects
-        .iter()
-        .map(|effect| {
-            let before = known;
-            if !effect.known
-                || effect.flow != Flow::Next
-                || effect.opcode.is_none() && effect.barrier
-            {
-                known = false;
-            } else if effect.writes.intersects(StateSet::N | StateSet::Z) {
-                known = effect.writes.contains(State::A)
-                    || matches!(effect.opcode, Some(Opcode::Tax | Opcode::Tay));
-            } else if effect.writes.contains(State::A) {
-                known = false;
-            }
-            before
-        })
-        .collect()
-}
-
 fn candidates(
     lines: &[String],
     private: &BTreeSet<usize>,
@@ -227,7 +202,7 @@ fn candidates(
         .iter()
         .map(|effect| facts.access(effect))
         .collect();
-    let a_flags = accumulator_flags(analysis);
+    let a_flags = analysis.accumulator_flags();
     let mut result = Vec::new();
     for (start, effect) in analysis.effects.iter().enumerate() {
         if !effect.known || effect.opcode != Some(Opcode::Sta) || effect.barrier {

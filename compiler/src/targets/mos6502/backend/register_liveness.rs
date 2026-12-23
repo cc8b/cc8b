@@ -37,6 +37,29 @@ pub(super) struct LineEffects {
 }
 
 impl LineEffects {
+    /// Registers whose result is described by both N and Z. A transfer
+    /// describes the source as well as the destination. On an NMOS part,
+    /// decimal ADC and SBC need not describe the final accumulator.
+    pub(super) fn result_flags(&self, binary: bool) -> StateSet {
+        use Opcode::*;
+        if !self.known
+            || self.flow != Flow::Next
+            || !self.writes.intersects(StateSet::N)
+            || !self.writes.intersects(StateSet::Z)
+        {
+            return StateSet::EMPTY;
+        }
+        match self.opcode {
+            Some(Adc | Sbc) if !binary => StateSet::EMPTY,
+            Some(Tax | Txa) => StateSet::A | StateSet::X,
+            Some(Tay | Tya) => StateSet::A | StateSet::Y,
+            _ if self.writes.intersects(StateSet::A) => StateSet::A,
+            _ if self.writes.intersects(StateSet::X) => StateSet::X,
+            _ if self.writes.intersects(StateSet::Y) => StateSet::Y,
+            _ => StateSet::EMPTY,
+        }
+    }
+
     /// Only use the symmetric X form of an in-object global access. This
     /// excludes indirect pointers and instructions with Y-only operands.
     /// If the assembler selects zero page,X the whole object fits there.
@@ -91,6 +114,65 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
+    /// Whether the flags immediately before each line describe A. Both
+    /// allocators use this to decide when TAX/TAY may replace a store.
+    /// Stores preserve flags, but do not establish them. Stop at every join.
+    pub(super) fn accumulator_flags(&self) -> Vec<bool> {
+        let binary = self.binary_arithmetic();
+        let mut known = false;
+        self.effects
+            .iter()
+            .map(|effect| {
+                let before = known;
+                if !effect.known
+                    || effect.flow != Flow::Next
+                    || effect.opcode.is_none() && effect.barrier
+                {
+                    known = false;
+                } else if effect
+                    .writes
+                    .intersects(StateSet::N | StateSet::Z | StateSet::A)
+                {
+                    known = effect.result_flags(binary).intersects(StateSet::A);
+                }
+                before
+            })
+            .collect()
+    }
+
+    /// Retarget every use of a copied or promoted Y index through its
+    /// last consumer. X and Y must remain unchanged along a single path.
+    /// Callers separately check entry edges and any pending reservations.
+    pub(super) fn index_uses_in_x(
+        &self,
+        start: usize,
+        available: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(usize, Option<String>)>> {
+        let mut uses = Vec::new();
+        let mut at = start;
+        while self.live_out[at].intersects(StateSet::Y) {
+            let next = at + 1;
+            let user = self.effects.get(next)?;
+            if self.successors[at] != [next]
+                || !user.known
+                || user.flow != Flow::Next
+                || user.opcode.is_none()
+                || user.writes.intersects(StateSet::X | StateSet::Y)
+                || !available(next)
+            {
+                return None;
+            }
+            let replacement = if user.reads.intersects(StateSet::Y) {
+                Some(user.indexed_by_x()?)
+            } else {
+                None
+            };
+            uses.push((next, replacement));
+            at = next;
+        }
+        Some(uses)
+    }
+
     /// Only the compiler's BRK trap has opaque effects and a known exit.
     /// It observes all registers and storage, but cannot enter another
     /// block. Analyses that already treat opaque operations as barriers

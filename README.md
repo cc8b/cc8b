@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–297 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–304 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -631,6 +631,13 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 295 | [Register cleanup after calls](compiler/src/targets/mos6502/backend/call_preservation.rs) | Recheck transfers and dead instructions after allocating registers with the selected callees’ actual clobbers. Recompute liveness after each edit and preserve all state observed at a trap. |
 | 296 | [Descending loops with a memory counter](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, use DEC and a sign test when a private counter starts in 1 through 128 and the exit returns immediately. Verify every write and call, and preserve all live flags and register values. |
 | 297 | [Bounded indirect reads across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, keep a caller’s private bytes in registers when a callee reads a global through a scratch pointer. Require proof that every caller supplies enough space for every access. |
+| 298 | [Reuse signs and zero tests across stores](compiler/src/targets/mos6502/backend/register_liveness.rs) | On 6502 and 65816, track the registers described by the negative and zero flags through stores. Reuse the flags for branches when every other observable result is preserved. Require binary mode for addition and subtraction. |
+| 299 | [Shared array indices](compiler/src/targets/mos6502/backend/register_transfers.rs) | Use X directly for consecutive array accesses that would copy X into Y. Require a single path, stable registers and equivalent addressing for every read and write. Preserve their order. |
+| 300 | [Updates copied to both indices](compiler/src/targets/mos6502/backend/register_transfers.rs) | Use one increment or decrement when both index registers receive the updated byte. Preserve the accumulator when needed and check carry, overflow and decimal mode. |
+| 301 | [Move descending tests to the loop end](compiler/src/targets/mos6502/backend/register_countdown.rs) | When a register countdown has a known positive length and a single backedge, load the first index directly. Use DEX or DEY followed by BPL for subsequent trips. Verify branch range and preserve the final index and flags if needed. |
+| 302 | [Split word subscripts across a pointer and Y](compiler/src/targets/mos6502/backend/addressing.rs) | For a proven single-byte access to an ordinary object outside zero page, adjust the pointer’s high byte and let the processor add the low subscript in Y. Keep full pointer arithmetic for volatile, unbounded and multi-byte accesses. |
+| 303 | [In-place updates with a following test](compiler/src/targets/mos6502/backend/byte_update.rs) | Use the zero flag from a byte update for an immediate branch. After a wider update, read just the low byte if a truncating cast is the only other use. Require ordinary local storage for both cases. |
+| 304 | [Compute the address before the stored byte](compiler/src/targets/mos6502/backend/arithmetic.rs) | Prepare a bounded indirect destination before the final byte operation so the accumulator holds the result through the store. Verify that neither operand can alias the scratch pointer. |
 
 </details>
 

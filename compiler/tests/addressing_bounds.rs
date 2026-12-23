@@ -785,7 +785,7 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
             }
             image.cpu.last_cycles()
         });
-        assert!(image.code <= 110 && clocks < 3_500_000);
+        assert!(image.code <= 94 && clocks < 3_110_000);
         println!(
             "NMOS buffer at {base:#x}, {} bytes, {clocks} clocks",
             image.code
@@ -1007,6 +1007,116 @@ fn descending_scan_preserves_calls_skips_and_early_returns() {
         } else {
             (80, 1_360_000)
         };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[path = "support/page_index.rs"]
+mod page_index;
+
+#[test]
+fn page_indices_preserve_carries_and_order_at_every_low_byte() {
+    let p = c99::compile(page_index::SOURCE, &[], &["move_byte".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = page_index::exercise(|key, data, accesses, result| {
+            check_indirect_call(
+                &mut image,
+                "move_byte",
+                "buffer",
+                key,
+                data,
+                accesses,
+                result,
+            )
+        });
+        println!(
+            "6502 page_index flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (54, 22_100) } else { (60, 24_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn relocated_byte_results_keep_page_carries_and_the_original_sample() {
+    let p = c99::compile(page_index::SOURCE, &[], &["transform".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = page_index::arithmetic(|key, data, accesses, result| {
+            check_indirect_call(
+                &mut image,
+                "transform",
+                "buffer",
+                key,
+                data,
+                accesses,
+                result,
+            )
+        });
+        println!(
+            "6502 page arithmetic flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (166, 68_000) } else { (184, 73_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn split_word_indices_only_for_bounded_ordinary_byte_accesses() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t bytes[1024];
+        uint16_t words[512];
+        uint8_t bounded(uint16_t i) {
+            if (i < 1024u) return bytes[i];
+            return 0;
+        }
+        uint8_t unchecked(uint16_t i) { return bytes[i]; }
+        uint8_t read_port(uint16_t i) {
+            if (i < 1024u) return ((volatile uint8_t *)bytes)[i];
+            return 0;
+        }
+        void write_port(uint16_t i) {
+            if (i < 1024u) ((volatile uint8_t *)bytes)[i] = 9u;
+        }
+        uint16_t pair(uint16_t i) {
+            if (i < 512u) return words[i];
+            return 0;
+        }
+    "#;
+    let p = c99::compile(source, &[], &[], true).unwrap();
+    let asm = c99::backend::emit(&p).unwrap();
+    // A crossing with a nonzero Y can cause an extra read on NMOS.
+    // A two-byte access starting at Y=255 would wrap its second index.
+    assert!(body(&asm, "bounded").contains("lda #<__eb_obj_bytes"));
+    for entry in ["unchecked", "read_port", "write_port", "pair"] {
+        let code = body(&asm, entry);
+        assert!(code.contains("adc #<__eb_obj_"), "{code}");
+        assert!(code.contains("ldy #0"), "{code}");
+    }
+}
+
+#[path = "support/planes.rs"]
+mod planes;
+
+#[test]
+fn shared_plane_indices_preserve_order_and_conditional_increments() {
+    let p = c99::compile(planes::SOURCE, &[], &["adjust".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = planes::exercise(|amount, data, accesses, result| {
+            check_indirect_call(
+                &mut image, "adjust", "samples", amount, data, accesses, result,
+            )
+        });
+        println!(
+            "6502 planes flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (38, 688_000) } else { (43, 746_000) };
         assert!(image.code <= bytes && clocks <= cycles);
     }
 }

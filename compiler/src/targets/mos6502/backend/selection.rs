@@ -353,14 +353,7 @@ impl Candidate {
     /// sizing follows native address-mode rules; table directives
     /// are counted separately, rather than treated as executable instructions.
     pub fn bytes(&self) -> Option<usize> {
-        let mut total = 0usize;
-        for line in self.text.lines() {
-            let code = line.split(';').next()?.trim();
-            if code.is_empty() || code.ends_with(':') {
-                continue;
-            }
-            total += instruction_bytes(code)?;
-        }
+        let mut total = body_bytes(self.text.lines())?;
         for line in self.switches.tables.lines() {
             let code = line.trim();
             if code.is_empty() || code.ends_with(':') || code.starts_with(".segment ") {
@@ -370,6 +363,18 @@ impl Candidate {
         }
         Some(total)
     }
+}
+
+/// Encoded length of an instruction sequence without any data directives.
+pub(super) fn body_bytes<'a>(lines: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut total = 0;
+    for line in lines {
+        let code = line.split(';').next()?.trim();
+        if !code.is_empty() && !code.ends_with(':') {
+            total += instruction_bytes(code)?;
+        }
+    }
+    Some(total)
 }
 
 /// Size the native addressing mode, including ca65's zero-page selection.

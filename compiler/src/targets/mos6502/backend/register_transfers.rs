@@ -58,7 +58,7 @@ pub(super) struct Output {
 struct IndexStep {
     replaced: Range<usize>,
     opcode: Opcode,
-    restore: Option<Opcode>,
+    transfers: [Option<Opcode>; 2],
 }
 
 /// A promoted byte step may still take a round trip through A. In binary
@@ -74,7 +74,7 @@ fn index_step(
     let [first, second] = effects.get(at..at + 2)? else {
         return None;
     };
-    let (load, setup, replaced) = match (first.opcode?, second.opcode?) {
+    let (load, setup, mut replaced) = match (first.opcode?, second.opcode?) {
         (setup @ (Sec | Clc), load @ (Txa | Tya)) | (load @ (Txa | Tya), setup @ (Sec | Clc)) => {
             (load, setup, at..at + 4)
         }
@@ -92,63 +92,95 @@ fn index_step(
     let [arithmetic, last] = effects.get(replaced.end - 2..replaced.end)? else {
         return None;
     };
-    let step = match (setup, load, arithmetic.opcode?, last.opcode?) {
-        (Sec, Txa, Sbc, Tax) => Dex,
-        (Sec, Tya, Sbc, Tay) => Dey,
-        (Clc, Txa, Adc, Tax) => Inx,
-        (Clc, Tya, Adc, Tay) => Iny,
+    let (step, target) = match (setup, load, arithmetic.opcode?) {
+        (Sec, Txa, Sbc) => (Dex, Tax),
+        (Sec, Tya, Sbc) => (Dey, Tay),
+        (Clc, Txa, Adc) => (Inx, Tax),
+        (Clc, Tya, Adc) => (Iny, Tay),
+        _ => return None,
+    };
+    // Allocation can copy the updated byte to both indices in either
+    // order. If the other index comes first, consume the pair together.
+    // DEX / TXA / TAY then defines exactly the same A, X, Y, N and Z.
+    let other = match last.opcode? {
+        op if op == target => None,
+        op @ (Tax | Tay) if effects.get(replaced.end)?.opcode == Some(target) => {
+            replaced.end += 1;
+            Some(op)
+        }
         _ => return None,
     };
     let live = analysis.live_out[replaced.end - 1];
     if immediate(&arithmetic.operand) != Some(1) || live.intersects(StateSet::C | StateSet::V) {
         return None;
     }
+    let restore = (other.is_some() || live.intersects(StateSet::A)).then_some(load);
     Some(IndexStep {
         replaced,
         opcode: step,
-        restore: live.intersects(StateSet::A).then_some(load),
+        transfers: [restore, other],
     })
 }
 
-/// A fresh load supplies both A and N/Z. When Y dies here, use the
-/// original X index directly instead of copying it via A.
-fn copied_index(analysis: &Analysis, at: usize) -> Option<String> {
-    use Opcode::*;
-    let [a, b, load] = analysis.effects.get(at..at + 3)? else {
+/// When TXA/TAY only copies an index, keep the whole run in X. Reject
+/// readers of the transferred accumulator or flags, even before the first
+/// indexed instruction. Retain every data access, in order.
+fn copied_index(
+    analysis: &Analysis,
+    at: usize,
+    incoming: &OnceCell<Vec<usize>>,
+) -> Option<Vec<(usize, Option<String>)>> {
+    let [a, b] = analysis.effects.get(at..at + 2)? else {
         return None;
     };
-    if (a.opcode?, b.opcode?, load.opcode?) != (Txa, Tay, Lda)
-        || analysis.live_out[at + 2].intersects(StateSet::Y)
+    if (a.opcode?, b.opcode?) != (Opcode::Txa, Opcode::Tay)
+        || analysis.live_out[at + 1].intersects(StateSet::A | StateSet::N | StateSet::Z)
+        || !analysis.live_out[at + 1].intersects(StateSet::Y)
     {
         return None;
     }
-    load.indexed_by_x()
+    let counts = incoming.get_or_init(|| analysis.incoming_counts());
+    analysis.index_uses_in_x(at + 1, |next| counts[next] == 1)
 }
 
-/// A byte load already tests zero and bit 7. Use the corresponding flag
-/// when no successor observes the discarded comparison's other results.
-/// Keep the load itself, including an indexed or volatile access.
-fn flag_branch(analysis: &Analysis, i: usize) -> Option<String> {
+/// A register result already tests zero and bit 7. Preserve the producer
+/// and any intervening stores verbatim. Keep this a single rewrite so an
+/// earlier edit cannot remove the instruction supplying N and Z.
+fn flag_branch(analysis: &Analysis, i: usize, binary: bool) -> Option<(usize, String)> {
     use Opcode::*;
-    let [load, test, branch] = analysis.effects.get(i..i + 3)? else {
-        return None;
-    };
-    if !branch.known {
+    let effects = &analysis.effects;
+    let flags = effects[i].result_flags(binary);
+    if flags == StateSet::EMPTY {
         return None;
     }
-    let live = analysis.live_out[i + 2];
-    let nz = StateSet::N | StateSet::Z;
-    let op = match (load.opcode?, test.opcode?) {
-        (Lda | Txa | Tya, And)
-            if !live.intersects(nz | StateSet::A) && immediate(&test.operand) == Some(128) =>
-        {
+    let mut at = i + 1;
+    while matches!(effects.get(at)?.opcode, Some(Sta | Stx | Sty)) {
+        at += 1;
+    }
+    let test = effects.get(at)?;
+    let branch = effects.get(at + 1)?;
+    if !test.known || !branch.known {
+        return None;
+    }
+    let register = match test.opcode? {
+        And | Cmp => StateSet::A,
+        Cpx => StateSet::X,
+        Cpy => StateSet::Y,
+        _ => return None,
+    };
+    let live = analysis.live_out[at + 1];
+    if !flags.intersects(register) || live.intersects(StateSet::N | StateSet::Z) {
+        return None;
+    }
+    let op = match test.opcode? {
+        And if !live.intersects(StateSet::A) && immediate(&test.operand) == Some(128) => {
             match branch.opcode? {
                 Beq => Bpl,
                 Bne => Bmi,
                 _ => return None,
             }
         }
-        (Lda | Txa | Tya, Cmp) | (Ldx, Cpx) | (Ldy, Cpy) if !live.intersects(nz | StateSet::C) => {
+        Cmp | Cpx | Cpy if !live.intersects(StateSet::C) => {
             match (immediate(&test.operand)?, branch.opcode?) {
                 (1, Bcc) => Beq,
                 (1, Bcs) => Bne,
@@ -159,7 +191,7 @@ fn flag_branch(analysis: &Analysis, i: usize) -> Option<String> {
         }
         _ => return None,
     };
-    Some(operation(op, branch))
+    Some((at, operation(op, branch)))
 }
 
 // Recover short register shuffles introduced while selecting the A/X word
@@ -277,22 +309,27 @@ pub(super) fn optimize(
         if let Some(step) = index_step(analysis, i, &incoming).filter(|_| binary) {
             out.extend_from_slice(&lines[start..step.replaced.start]);
             out.push(format!("    {}", step.opcode.mnemonic()));
-            if let Some(load) = step.restore {
-                out.push(format!("    {}", load.mnemonic()));
+            let mut saved = step.replaced.len() - 1;
+            for transfer in step.transfers.into_iter().flatten() {
+                out.push(format!("    {}", transfer.mnemonic()));
+                saved -= 1;
             }
-            let saved = step.replaced.len() - usize::from(step.restore.is_some());
-            bytes += saved;
-            cycles += 2 * (saved - 1);
+            // The old immediate operand accounts for one additional byte.
+            bytes += saved + 1;
+            cycles += 2 * saved;
             i = step.replaced.end;
             start = i;
             continue;
         }
-        if let Some(line) = copied_index(analysis, i) {
+        if let Some(uses) = copied_index(analysis, i, &incoming) {
             out.extend_from_slice(&lines[start..i]);
-            out.push(line);
             bytes += 2;
             cycles += 4;
-            i += 3;
+            i += 2 + uses.len();
+            out.extend(
+                uses.into_iter()
+                    .map(|(at, line)| line.unwrap_or_else(|| lines[at].clone())),
+            );
             start = i;
             continue;
         }
@@ -310,12 +347,12 @@ pub(super) fn optimize(
         let mut saved = 1;
         let mut saved_cycles = 2;
         let mut extra = None;
-        if let Some(branch) = flag_branch(analysis, i) {
-            out.extend_from_slice(&lines[start..=i]);
+        if let Some((test, branch)) = flag_branch(analysis, i, binary) {
+            out.extend_from_slice(&lines[start..test]);
             out.push(branch);
             bytes += 2;
             cycles += 2;
-            i += 3;
+            i = test + 2;
             start = i;
             continue;
         }
@@ -489,6 +526,32 @@ mod tests {
     }
 
     #[test]
+    fn double_transfers_preserve_both_indices_and_the_branch_exit() {
+        use StateSet as S;
+        let live = S::A | S::X | S::Y | S::N | S::Z;
+        for (load, step, update, pair, copy) in [
+            ("txa", "sec\nsbc #1", "dex", "tay\ntax", "tay"),
+            ("tya", "clc\nadc #1", "iny", "tax\ntay", "tax"),
+        ] {
+            let body = format!("{load}\nbeq done\nbody:\n{step}\n{pair}\ndone:\nrts");
+            let out = run(&body, live).unwrap();
+            assert_eq!(
+                out.lines.join("\n"),
+                format!(
+                    "{load}\nbeq done\nbody:\n    {update}\n    {load}\n    {copy}\ndone:\nrts"
+                )
+            );
+            assert_eq!((out.bytes, out.cycles), (2, 2));
+            for flag in [S::C, S::V] {
+                assert!(run(&body, live | flag).is_none());
+            }
+            for interrupted in [format!("{copy}\n{copy}"), pair.replace('\n', "\nentry:\n")] {
+                assert!(run(&body.replace(pair, &interrupted), live).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn guarded_index_steps_require_exclusive_fallthrough() {
         use StateSet as S;
         let scan = "txa\nbeq done\nbody:\nsec\nsbc #1\ntax\ndone:\nrts";
@@ -528,6 +591,68 @@ mod tests {
             body.replace("lda", "adc"),
         ] {
             assert!(run(&bad, StateSet::A).is_none());
+        }
+    }
+
+    #[test]
+    fn retarget_every_indexed_use_or_keep_the_original_copy() {
+        let body = "txa\ntay\nlda __eb_obj_a,y ; cc8b:global-load\nclc\nadc __eb_obj_b,y ; cc8b:global-load\nsta __eb_obj_a,y ; cc8b:global-store\nrts";
+        let result = run(body, StateSet::A | StateSet::C).unwrap();
+        assert_eq!(
+            result.lines.join("\n").replace("    ", ""),
+            body.strip_prefix("txa\ntay\n").unwrap().replace(",y", ",x")
+        );
+        for instruction in [
+            "inx",
+            "dey",
+            "cpy #1",
+            "jsr other",
+            "sta (ptr),y",
+            "label:",
+            "beq done",
+        ] {
+            let trial = body
+                .replace("clc", instruction)
+                .replace("rts", "done:\nrts");
+            assert!(run(&trial, StateSet::A).is_none(), "{trial}");
+        }
+        for observer in ["sta value", "bne done", "php"] {
+            let trial = body
+                .replace("tay\n", &format!("tay\n{observer}\n"))
+                .replace("rts", "done:\nrts");
+            assert!(run(&trial, StateSet::A).is_none(), "{trial}");
+        }
+        assert!(run(body, StateSet::Y).is_none());
+        assert!(run(&body.replace(" ; cc8b:global-store", ""), StateSet::A).is_none());
+    }
+
+    #[test]
+    fn sign_and_zero_tests_keep_stores_and_require_the_right_flag_source() {
+        for (source, test, replacement) in [
+            ("lda value\nsta port", "and #128\nbne", "bmi"),
+            ("tax\nsta port\nstx mirror", "cpx #1\nbcc", "beq"),
+            ("iny\nsty port", "cpy #128\nbcs", "bmi"),
+            ("eor mask\nsta port", "cmp #1\nbcs", "bne"),
+            ("adc #1\nsta port", "and #128\nbeq", "bpl"),
+        ] {
+            let body = format!("{source}\n{test} done\nnop\ndone:\nrts");
+            let result = run(&body, StateSet::EMPTY).unwrap();
+            assert_eq!(
+                result.lines.join("\n"),
+                body.replace(test, &format!("    {replacement}"))
+            );
+        }
+        for producer in [
+            "sta value",
+            "sed\nadc #1",
+            "plp\nsbc #1",
+            "lda value\nbit port",
+            "lda value\nlabel:",
+            "lda value\nldx index",
+            "lda value\njsr other",
+        ] {
+            let body = format!("{producer}\nsta port\nand #128\nbne done\nnop\ndone:\nrts");
+            assert!(run(&body, StateSet::EMPTY).is_none(), "{body}");
         }
     }
 

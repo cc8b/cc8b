@@ -664,6 +664,28 @@ pub(super) fn relocate_words(
 }
 
 impl Emitter<'_> {
+    /// Split a relocated word into a page adjustment and a Y subscript.
+    /// Only use this for a byte. Advancing Y would wrap at 255. Require
+    /// ordinary, bounded memory because a page crossing can add a dummy
+    /// read on NMOS and a carry into the next bank on native 65816.
+    pub(super) fn page_index(&self, address: ValueId, width: u16) -> Option<(String, ValueId)> {
+        let Known::Relocated(name, bias, index) = self.frame.known[address].as_ref()? else {
+            return None;
+        };
+        if width != 1 || !self.frame.bounded_accesses.contains(&address) {
+            return None;
+        }
+        // A bank carry from adding a byte would land at $00xx. A proven
+        // access to an object outside zero page excludes this case, even
+        // when a negative bias has been folded into the relocation.
+        let object = name.strip_prefix("__eb_obj_")?;
+        self.program
+            .objects
+            .iter()
+            .find(|item| item.name == object && item.placement != ObjectPlacement::ZeroPage)?;
+        Some((expression(name, *bias), *index))
+    }
+
     pub(super) fn absolute_index(&self, address: ValueId) -> Option<(String, ValueId)> {
         let mut value = address;
         let mut delta = 0u16;

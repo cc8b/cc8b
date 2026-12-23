@@ -325,7 +325,7 @@ fn buffer_cursor_recovers_each_offset_byte_after_relocation() {
             }
             image.cost.1
         });
-        assert!(image.code.len() <= 102 && clocks < 3_350_000);
+        assert!(image.code.len() <= 90 && clocks < 3_110_000);
         println!(
             "W65C816 buffer at {base:#x}, {} bytes, {clocks} clocks",
             image.code.len()
@@ -494,6 +494,72 @@ fn descending_scan_preserves_calls_skips_and_early_returns() {
     });
     println!("W65C816 tally, {} bytes, {clocks} clocks", image.code.len());
     assert!(image.code.len() <= 69 && clocks <= 1_260_000);
+}
+
+#[path = "../../../../compiler/tests/support/page_index.rs"]
+mod page_index;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn page_indices_preserve_carries_and_order_at_every_low_byte() {
+    let mut image = Image::compile_source("-O1", &["move_byte"], page_index::SOURCE);
+    let clocks = page_index::exercise(|key, data, accesses, result| {
+        check_indirect_call(
+            &mut image,
+            "move_byte",
+            "buffer",
+            key,
+            data,
+            accesses,
+            result,
+        )
+    });
+    println!(
+        "W65C816 page_index, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 54 && clocks <= 22_100);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn relocated_byte_results_keep_page_carries_and_the_original_sample() {
+    let mut image = Image::compile_source("-O1", &["transform"], page_index::SOURCE);
+    let clocks = page_index::arithmetic(|key, data, accesses, result| {
+        check_indirect_call(
+            &mut image,
+            "transform",
+            "buffer",
+            key,
+            data,
+            accesses,
+            result,
+        )
+    });
+    println!(
+        "W65C816 page arithmetic, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 166 && clocks <= 68_000);
+}
+
+#[path = "../../../../compiler/tests/support/planes.rs"]
+mod planes;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn shared_plane_indices_preserve_order_and_conditional_increments() {
+    let mut image = Image::compile_source("-O1", &["adjust"], planes::SOURCE);
+    let clocks = planes::exercise(|amount, data, accesses, result| {
+        check_indirect_call(
+            &mut image, "adjust", "samples", amount, data, accesses, result,
+        )
+    });
+    println!(
+        "W65C816 planes, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 37 && clocks <= 688_000);
 }
 
 #[path = "../../../../compiler/tests/support/quantize.rs"]

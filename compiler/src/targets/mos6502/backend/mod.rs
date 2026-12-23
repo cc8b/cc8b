@@ -1944,6 +1944,18 @@ impl Emitter<'_> {
         scratch: &'static str,
         result: Option<ValueId>,
     ) -> String {
+        if let Some((base, index)) = self.page_index(address, size) {
+            // Keep the base low byte intact. The indirect access will
+            // add Y, including the carry that adjusts the page.
+            self.line("ldy", self.byte(index, 0));
+            self.line("lda", format!("#<{base}"));
+            self.line("sta", scratch);
+            self.line("clc", "");
+            self.line("lda", self.byte(index, 1));
+            self.line("adc", format!("#>{base}"));
+            self.line("sta", format!("{scratch}+1"));
+            return scratch.to_owned();
+        }
         // The 65816 adds Y to the full banked address. C pointer arithmetic
         // and peekw/pokew require the offset to wrap in 16 bits instead.
         // Materialize the word addition before accessing an unbounded base.
@@ -2186,8 +2198,8 @@ impl Emitter<'_> {
             if self.carry_rotate(position, &carry_plan) {
                 continue;
             }
-            if self.byte_update(position, &uses) {
-                skip = Some(position + 1);
+            if let Some(end) = self.byte_update(position, &uses) {
+                skip_until = end;
                 continue;
             }
             if self.snapshot_store(position, &uses) {
@@ -2217,7 +2229,9 @@ impl Emitter<'_> {
                 skip = Some(position + 1);
                 continue;
             }
-            if self.result_placement(position, &uses) {
+            if self.indirect_byte_result(position, &uses).is_some()
+                || self.result_placement(position, &uses)
+            {
                 skip = Some(position + 1);
                 continue;
             }
@@ -2396,15 +2410,7 @@ impl Emitter<'_> {
                 Inst::Label(l) => self.label(&self.block(*l)),
                 Inst::Jump(l) => self.line("jmp", self.block(*l)),
                 Inst::Branch { condition, yes, no } => {
-                    self.line("lda", self.byte(*condition, 0));
-                    for b in 1..usize::from(self.ty(*condition).size) {
-                        self.line("ora", self.byte(*condition, b));
-                    }
-                    let zero = self.fresh();
-                    self.line("beq", &zero);
-                    self.line("jmp", self.block(*yes));
-                    self.label(&zero);
-                    self.line("jmp", self.block(*no));
+                    self.branch_value(*condition, &self.block(*yes), &self.block(*no));
                 }
                 Inst::Guard { condition, site } => {
                     // Test every original condition byte before any facts
