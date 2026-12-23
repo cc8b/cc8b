@@ -66,10 +66,12 @@ efficiently in a small runtime library. Link only the helpers the program
 uses, once each. An integer-only program should pay no ROM or RAM cost for
 floating point.
 
-cc8b does not bundle a large standard library. Applications supply their
-own higher-level routines, tailored to the machine's memory map, data
-formats and timing budget. Share those routines through application or
-platform libraries.
+cc8b does not bundle a large standard library. Put the routines an
+application needs directly in its C file, usually as `static` functions.
+This makes the code and data you choose to include easy to review and
+lets cc8b optimize each routine together with its callers. Use
+`--whole-program --link --stats` with the application's entry points to
+check how much code and read-only data actually occupy ROM.
 
 ### Floating point
 
@@ -100,6 +102,10 @@ following features are outside the scope of the native compiler.
 - **General variadic calls and runtime format parsing.** The 6502 kernel
   compiler can still [expand literal formats](RUNTIME.md#literal-printf-subset)
   at compile time.
+- **A bundled string library.** Write just the text operations the application
+  uses. For a four-character label, a local comparison can check exactly
+  four bytes. String literals and byte arrays still work, and the compiler
+  can optimize byte-copy loops without `<string.h>`.
 - **Nonlocal jumps with `setjmp` and `longjmp`.** These bypass the normal
   return paths used to allocate frames.
 - **Inline assembly in shared C.** Use [intrinsics](#intrinsics) for CPU
