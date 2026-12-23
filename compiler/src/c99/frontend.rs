@@ -4,6 +4,7 @@
 use super::ir;
 use std::collections::HashMap;
 
+mod initializer;
 mod lower;
 mod syntax;
 
@@ -35,7 +36,7 @@ struct Type {
     constant: bool,
     volatile: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Field {
     name: String,
     ty: Ty,
@@ -202,6 +203,7 @@ enum Designator {
     Field(String),
     Index(u16),
 }
+
 #[derive(Clone, Debug)]
 enum Initializer {
     Expr(Box<Expr>),

@@ -572,6 +572,175 @@ uint16_t other(uint16_t increment) {
 }
 
 #[test]
+fn designated_fields_of_one_record_count_as_one_array_element() {
+    let source = r#"
+#include <stdint.h>
+typedef struct { uint8_t x, y; } Pair;
+static const Pair records[] = { [0].x = 17, [0].y = 23 };
+uint16_t count(void) { return sizeof records / sizeof records[0]; }
+uint8_t sum(void) { return records[0].x + records[0].y; }
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["count", "sum"], optimized);
+        assert_eq!(native.call("count", &[]), 1);
+        assert_eq!(native.call("sum", &[]), 40);
+    }
+}
+
+#[test]
+fn inferred_bounds_follow_the_largest_index_and_resume_after_each_designator() {
+    let source = r#"
+#include <stdint.h>
+static const uint8_t values[] = { [4] = 13, 17, [1] = 5, 7 };
+uint16_t length(void) { return sizeof values; }
+uint8_t read_at(uint8_t index) { return values[index]; }
+uint8_t local(uint8_t x) {
+    uint8_t buffer[] = { [2] = x, x + 1 };
+    return sizeof buffer + buffer[0] + buffer[2] + buffer[3];
+}
+uint16_t literal(void) { return sizeof ((uint16_t[]){ [7] = 5 }); }
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(
+            source,
+            &["length", "read_at", "local", "literal"],
+            optimized,
+        );
+        assert_eq!(native.call("length", &[]), 6);
+        for (index, value) in [0, 5, 7, 0, 13, 17].into_iter().enumerate() {
+            assert_eq!(native.call("read_at", &[index as u32]), value);
+        }
+        for x in 0..=255 {
+            assert_eq!(native.call("local", &[x]), (5 + 2 * x) & 255);
+        }
+        assert_eq!(native.call("literal", &[]), 16);
+    }
+}
+
+#[test]
+fn positional_initializers_resume_inside_the_designated_record() {
+    let source = r#"
+#include <stdint.h>
+typedef struct { uint8_t cell[2], tag; } Row;
+static const Row rows[] = {
+    [2].cell[0] = 3, 5, 7, {{11, 13}, 17},
+    [1].cell[1] = 19, 23
+};
+uint16_t length(void) { return sizeof rows; }
+uint8_t read_at(uint8_t i) {
+    return i % 3 == 2 ? rows[i / 3].tag : rows[i / 3].cell[i % 3];
+}
+uint16_t local(uint8_t x) {
+    uint8_t grid[][2] = { [3][0] = x, x + 1 };
+    return 256u * sizeof grid + grid[3][1];
+}
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["length", "read_at", "local"], optimized);
+        let bytes = [0, 0, 0, 0, 19, 23, 3, 5, 7, 11, 13, 17];
+        assert_eq!(native.call("length", &[]), bytes.len() as u32);
+        for (index, value) in bytes.into_iter().enumerate() {
+            assert_eq!(native.call("read_at", &[index as u32]), value);
+        }
+        for x in [0, 127, 254, 255] {
+            assert_eq!(native.call("local", &[x]), 8 * 256 + ((x + 1) & 255));
+        }
+    }
+}
+
+#[test]
+fn continuation_crosses_aggregate_boundaries_and_skips_unnamed_bitfields() {
+    let source = r#"
+#include <stdint.h>
+typedef struct { uint8_t x : 3, : 2, y : 3; } Flags;
+typedef struct { uint8_t x, y; } Pair;
+static const Flags bits[] = { [2].x = 1, 7 };
+static const uint8_t grid[][2] = { [3][1] = 11, 22, 33 };
+static const Pair records[] = { [3].y = 11, 22, 33 };
+static const char names[][3] = { [1] = "AB", "CD" };
+uint16_t bounds(void) {
+    return 1000u * sizeof bits + 100u * sizeof grid + 10u * sizeof records + sizeof names;
+}
+uint16_t values(void) {
+    return bits[2].x + 10u * bits[2].y + grid[4][1] + records[4].y + names[2][1];
+}
+uint16_t automatic(uint8_t x) {
+    Pair p = { x, x + 1 };
+    Pair a[] = { [1].y = 11, x, x + 2, p };
+    return sizeof a * 256u + a[2].x + a[2].y + a[3].x + a[3].y;
+}
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["bounds", "values", "automatic"], optimized);
+        assert_eq!(native.call("bounds", &[]), 4109);
+        assert_eq!(native.call("values", &[]), 205);
+        for x in [0, 1, 127, 254, 255] {
+            assert_eq!(
+                native.call("automatic", &[x]),
+                8 * 256 + 2 * x + ((x + 1) & 255) + ((x + 2) & 255)
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_records_and_strings_consume_one_element_each() {
+    let source = r#"
+#include <stdint.h>
+typedef struct { uint8_t x, y; } Pair;
+static const Pair first = { 1, 2 };
+static const Pair more[] = { {3, 4}, {5, 6} };
+static const uint16_t width = sizeof ((Pair[]){ first, more[0], more[1] });
+static const char label[] = { "OK" };
+uint16_t length(void) { return width * 256u + sizeof label; }
+uint16_t local(uint8_t i) {
+    char rows[][4] = { [1] = "A", {"BC"} };
+    return sizeof rows * 256u + rows[i / 4][i % 4];
+}
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["length", "local"], optimized);
+        assert_eq!(native.call("length", &[]), 6 * 256 + 3);
+        for (i, &c) in b"\0\0\0\0A\0\0\0BC\0\0".iter().enumerate() {
+            assert_eq!(native.call("local", &[i as u32]), 12 * 256 + u32::from(c));
+        }
+    }
+}
+
+#[test]
+fn array_initializers_reject_overflow_and_respect_explicit_bounds() {
+    for (declaration, message) in [
+        ("uint8_t a[] = { [65535u] = 1 }", "array too large"),
+        ("uint16_t a[] = { [32767u] = 1 }", "object exceeds"),
+        ("uint8_t a[2] = { [1] = 1, 2 }", "excess array initializer"),
+        ("uint8_t a[] = { .x = 1 }", "field designator"),
+        ("uint8_t a = { [1] = 2 }", "designator in scalar"),
+        (
+            "struct S { struct S child[2]; } a[] = { 1 }",
+            "incomplete struct member",
+        ),
+        (
+            "uint8_t a[][2] = { [1][2] = 3 }",
+            "excess array initializer",
+        ),
+        (
+            "struct S { uint8_t x; } a[] = { [0][0] = 1 }",
+            "index designator",
+        ),
+        (
+            "struct S { uint8_t n, bytes[]; } a = { .bytes = { 1 } }",
+            "excess array initializer",
+        ),
+    ] {
+        let source = format!(
+            "#include <stdint.h>\n{declaration};\nuint16_t entry(void) {{ return sizeof a; }}"
+        );
+        let err = c99::compile(&source, &[], &["entry".into()], false).unwrap_err();
+        assert!(err.contains(message), "{declaration}: {err}");
+    }
+}
+
+#[test]
 fn string_pointer_conditionals_indexing_and_pointer_postincrement_follow_c_scaling() {
     let source = r#"
 #include <stdint.h>

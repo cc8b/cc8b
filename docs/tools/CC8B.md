@@ -614,6 +614,19 @@ filesystem includes and [floating point](#floating-point) are not yet
 implemented. Runtime 64-bit integers, indirect calls, recursion, unions and
 variable-length arrays are also unsupported.
 
+When you omit an array bound, the highest element initialized determines
+the length. In the following table, the positional value `17` goes into
+element 5. Moving back to element 1 leaves the length at six bytes.
+
+```c
+static const uint8_t samples[] = { [4] = 13, 17, [1] = 5 };
+```
+
+For arrays of structs, setting two fields of one record counts that
+record once. After a nested designator, positional values continue through
+the remaining fields before moving to the next record. Braces make each
+row explicit in a multidimensional table.
+
 Public roots and address-taken functions use static argument/result slots with
 exported `__argN`/`__result` symbols. Eligible private calls use A/AX results and
 profitable A/AX or A/X/Y argument transport. Frames remain allocated and are

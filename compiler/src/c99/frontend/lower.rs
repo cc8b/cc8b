@@ -276,20 +276,15 @@ impl Environment {
         bits: Option<(u8, u8)>,
         init: &Initializer,
     ) -> Result<(), String> {
+        let init = init.for_object(&self.types, ty)?;
         if let Initializer::List(items) = init {
-            if self.types.scalar(ty) {
-                if items.len() > 1 {
-                    return Err("excess scalar initializers".into());
-                }
-                if let Some((_, value)) = items.first() {
-                    return self.object_init(obj, offset, ty, bits, value);
-                }
-                return Ok(());
-            }
-            let mut next = 0;
+            let mut cursor = initializer::Cursor::new(&self.types, ty);
             for (path, value) in items {
-                let (child, index) = initializer_child(&self.types, ty, next, path)?;
-                next = index + 1;
+                let child = cursor.select(
+                    &mut initializer::Static::new(&self.types, &self.declarations),
+                    path,
+                    value,
+                )?;
                 self.object_init(obj, offset + child.offset, child.ty, child.bits, value)?;
             }
             return Ok(());
@@ -358,60 +353,6 @@ fn constant_convert(types: &Types, v: u32, from: Ty, to: Ty) -> u32 {
         _ => v,
     }
 }
-fn initializer_child(
-    types: &Types,
-    ty: Ty,
-    next: usize,
-    path: &[Designator],
-) -> Result<(Field, usize), String> {
-    let (mut field, index) = match &types.0[ty].kind {
-        Kind::Array { element, count } => {
-            let index = if let Some(Designator::Index(n)) = path.first() {
-                usize::from(*n)
-            } else {
-                next
-            };
-            if index >= usize::from(*count) {
-                return Err("excess array initializer".into());
-            }
-            (
-                Field {
-                    name: String::new(),
-                    ty: *element,
-                    offset: (index as u16) * types.0[*element].size,
-                    bits: None,
-                },
-                index,
-            )
-        }
-        Kind::Struct(fields) => {
-            let index = if let Some(Designator::Field(name)) = path.first() {
-                fields
-                    .iter()
-                    .position(|f| f.name == *name)
-                    .ok_or_else(|| format!("unknown designated member '{name}'"))?
-            } else {
-                next
-            };
-            (
-                fields
-                    .get(index)
-                    .cloned()
-                    .ok_or("excess struct initializer")?,
-                index,
-            )
-        }
-        _ => return Err("initializer list for nonaggregate".into()),
-    };
-    for designator in path.iter().skip(1) {
-        let (child, _) = initializer_child(types, field.ty, 0, std::slice::from_ref(designator))?;
-        field.offset += child.offset;
-        field.ty = child.ty;
-        field.bits = child.bits;
-    }
-    Ok((field, index))
-}
-
 struct FunctionLower<'a> {
     env: &'a mut Environment,
     function: ir::Function,
@@ -422,6 +363,17 @@ struct FunctionLower<'a> {
     continues: Vec<usize>,
     switches: Vec<Vec<(Option<u32>, usize)>>,
 }
+
+impl initializer::Context for FunctionLower<'_> {
+    fn types(&self) -> &Types {
+        &self.env.types
+    }
+
+    fn expression_type(&mut self, expr: &Expr) -> Result<Option<Ty>, String> {
+        self.typeof_expr(expr).map(Some)
+    }
+}
+
 impl<'a> FunctionLower<'a> {
     fn new(env: &'a mut Environment, source: &Function) -> Result<Self, String> {
         env.supported(source.result)?;
@@ -860,9 +812,16 @@ impl<'a> FunctionLower<'a> {
             _ => Err("expression is not an addressable object".into()),
         }
     }
+    fn initialized_type(&mut self, ty: Ty, init: &Initializer) -> Result<Ty, String> {
+        match initializer::inferred_array(self, ty, init)? {
+            Some((element, count)) => self.env.types.array(element, count),
+            None => Ok(ty),
+        }
+    }
     fn typeof_expr(&mut self, e: &Expr) -> Result<Ty, String> {
         Ok(match e {
-            Expr::Number(_, t) | Expr::Cast(t, _) | Expr::Init(t, _) => *t,
+            Expr::Number(_, t) | Expr::Cast(t, _) => *t,
+            Expr::Init(t, init) => self.initialized_type(*t, init)?,
             Expr::Name(n) => {
                 if let Some((_, t)) = self.env.constants.get(n) {
                     *t
@@ -1108,12 +1067,13 @@ impl<'a> FunctionLower<'a> {
                 self.cast(value, *ty)
             }
             Expr::Init(ty, init) => {
-                let out = self.number(0, *ty);
+                let ty = self.initialized_type(*ty, init)?;
+                let out = self.number(0, ty);
                 let address = self.address(Address::Value(out.id));
                 self.initialize(
                     Place {
                         address,
-                        ty: *ty,
+                        ty,
                         bits: None,
                     },
                     init,
@@ -1318,6 +1278,7 @@ impl<'a> FunctionLower<'a> {
         Ok(if prefix { value } else { old })
     }
     fn initialize(&mut self, place: Place, init: &Initializer) -> Result<(), String> {
+        let init = init.for_object(&self.env.types, place.ty)?;
         if let Initializer::Expr(e) = init {
             if let (Kind::Array { element, .. }, Expr::String(bytes)) =
                 (&self.env.types.0[place.ty].kind, &**e)
@@ -1325,9 +1286,15 @@ impl<'a> FunctionLower<'a> {
                 if self.env.types.0[*element].size != 1 {
                     return Err("string initializer requires byte array".into());
                 }
-                let symbol = self.env.string(bytes);
+                // The aggregate was zero-filled. Copy at most the literal's
+                // own length so a wider row cannot read into another object.
+                let width = bytes
+                    .len()
+                    .min(usize::from(self.env.types.0[place.ty].size));
+                let ty = self.env.types.array(*element, width as u16)?;
+                let symbol = self.env.string(&bytes[..width]);
                 let address = self.address(Address::Global(symbol));
-                let v = self.temp(place.ty);
+                let v = self.temp(ty);
                 self.emit(Inst::Load {
                     dst: v.id,
                     address,
@@ -1347,19 +1314,9 @@ impl<'a> FunctionLower<'a> {
         let Initializer::List(items) = init else {
             unreachable!()
         };
-        if self.env.types.scalar(place.ty) {
-            if items.len() > 1 {
-                return Err("excess scalar initializer".into());
-            }
-            if let Some((_, value)) = items.first() {
-                self.initialize(place, value)?;
-            }
-            return Ok(());
-        }
-        let mut next = 0;
+        let mut cursor = initializer::Cursor::new(&self.env.types, place.ty);
         for (path, value) in items {
-            let (field, index) = initializer_child(&self.env.types, place.ty, next, path)?;
-            next = index + 1;
+            let field = cursor.select(self, path, value)?;
             let address = self.offset(place.address, field.offset);
             self.initialize(
                 Place {
@@ -1386,11 +1343,15 @@ impl<'a> FunctionLower<'a> {
             );
             return Ok(());
         }
-        let id = self.local(d.name.clone(), d.ty)?;
+        let ty = match &d.init {
+            Some(init) => self.initialized_type(d.ty, init)?,
+            None => d.ty,
+        };
+        let id = self.local(d.name.clone(), ty)?;
         if let Some(init) = &d.init {
             let address = self.address(Address::Local(id));
-            if !self.env.types.scalar(d.ty) {
-                let zero = self.number(0, d.ty);
+            if !self.env.types.scalar(ty) {
+                let zero = self.number(0, ty);
                 self.emit(Inst::Store {
                     address,
                     src: zero.id,
@@ -1400,7 +1361,7 @@ impl<'a> FunctionLower<'a> {
             self.initialize(
                 Place {
                     address,
-                    ty: d.ty,
+                    ty,
                     bits: None,
                 },
                 init,

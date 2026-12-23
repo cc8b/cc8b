@@ -466,6 +466,15 @@ impl Parser {
                     if name.is_empty() {
                         return Err(self.err("anonymous members are unsupported"));
                     }
+                    // An incomplete record cannot contain itself by value.
+                    // Pointer members stop here, including self-referential links.
+                    let mut member = ty;
+                    while let Kind::Array { element, .. } = self.types.0[member].kind {
+                        member = element;
+                    }
+                    if member == id {
+                        return Err(self.err("incomplete struct member"));
+                    }
                     fields.push(Field {
                         name,
                         ty,
@@ -598,20 +607,15 @@ impl Parser {
         }
         Ok(ty)
     }
-    fn complete(&mut self, ty: Ty, init: &Option<Initializer>) -> Result<Ty, String> {
-        if let Kind::Array { element, count: 0 } = self.types.0[ty].kind {
-            let count = match init {
-                Some(Initializer::Expr(e)) => match &**e {
-                    Expr::String(bytes) => bytes.len(),
-                    _ => return Err(self.err("cannot infer array extent")),
-                },
-                Some(Initializer::List(items)) => items.len(),
-                _ => return Ok(ty),
-            };
-            return self.types.array(
-                element,
-                u16::try_from(count).map_err(|_| "array too large")?,
-            );
+    fn complete(&mut self, ty: Ty, init: Option<&Initializer>) -> Result<Ty, String> {
+        if let Some(init) = init {
+            if let Some((element, count)) = initializer::inferred_array(
+                &mut initializer::Static::new(&self.types, &self.globals),
+                ty,
+                init,
+            )? {
+                return self.types.array(element, count);
+            }
         }
         Ok(ty)
     }
@@ -691,7 +695,7 @@ impl Parser {
             } else {
                 None
             };
-            ty = self.complete(ty, &init)?;
+            ty = self.complete(ty, init.as_ref())?;
             if typedef {
                 if init.is_some() {
                     return Err(self.err("typedef initializer"));
@@ -752,7 +756,11 @@ impl Parser {
             } else {
                 None
             };
-            ty = self.complete(ty, &init)?;
+            // Automatic initializers may contain record-valued expressions.
+            // Resolve them with the local bindings available during lowering.
+            if static_ {
+                ty = self.complete(ty, init.as_ref())?;
+            }
             if typedef {
                 self.aliases.insert(name, ty);
             } else {
@@ -1120,7 +1128,21 @@ pub(super) fn constant(
                     .find(|g| g.name == *n)
                     .map(|g| g.ty)
                     .ok_or_else(|| format!("unknown sizeof object '{n}'"))?,
-                Expr::Cast(t, _) | Expr::Init(t, _) => *t,
+                Expr::Cast(t, _) => *t,
+                Expr::Init(t, init) => {
+                    if let Some((element, count)) = initializer::inferred_array(
+                        &mut initializer::Static::new(types, globals),
+                        *t,
+                        init,
+                    )? {
+                        let size = types.0[element]
+                            .size
+                            .checked_mul(count)
+                            .ok_or("object exceeds the 16-bit address space")?;
+                        return Ok((u32::from(size), U16));
+                    }
+                    *t
+                }
                 _ => return Err("sizeof expression is not a constant here".into()),
             };
             (u32::from(types.0[ty].size), U16)
