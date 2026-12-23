@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–273 · Predicate values, array bounds and indexed operations</strong></summary>
+<summary><strong>266–274 · Predicate values, array bounds and native calls</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -607,6 +607,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 271 | [Competing array indices](compiler/src/targets/mos6502/backend/register_promotion.rs) | Keep a loop index in X when Y is busy. Rewrite each eligible indexed access and reserve X through its last use. Keep the original register when a pointer, branch or live result requires it. |
 | 272 | [Index increments and decrements](compiler/src/targets/mos6502/backend/register_transfers.rs) | On 6502 and 65816, replace a trip through the accumulator with INX, DEX, INY or DEY when carry and overflow are dead. Restore the byte in A if a later instruction needs it. |
 | 273 | [Index bounds across input reads](compiler/src/c99/range.rs) | On 6502 and 65816, keep bounds on private local indices while polling a declared volatile input. Preserve every read, discard global memory facts and fall back to a full barrier for unknown addresses. |
+| 274 | [Private byte helper inlining](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, try expanding single-use helpers with branches and early returns. Recheck memory bounds, register allocation and frame placement. Keep the trial only if code and ROM both shrink without introducing a frame spill. |
 
 </details>
 

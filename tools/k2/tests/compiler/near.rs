@@ -424,6 +424,25 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
     assert!(image.code.len() <= 204 && cycles[0] <= 415_000 && cycles[1] <= 174_000);
 }
 
+#[path = "../../../../compiler/tests/support/branch_calls.rs"]
+mod branch_calls;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn branch_calls_preserve_nested_argument_snapshots() {
+    let mut image = Image::compile_source("-O1", &["process"], branch_calls::SOURCE);
+    let clocks = branch_calls::exercise(|i, data, accesses, expected| {
+        check_indirect_call(
+            &mut image, "process", "samples", i, data, accesses, expected,
+        )
+    });
+    println!(
+        "W65C816 nested helpers, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 52 && clocks <= 17_000);
+}
+
 #[path = "../../../../compiler/tests/support/scaled_access.rs"]
 mod scaled_access;
 

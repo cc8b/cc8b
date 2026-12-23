@@ -918,6 +918,29 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
     }
 }
 
+#[path = "support/branch_calls.rs"]
+mod branch_calls;
+
+#[test]
+fn branch_calls_preserve_nested_argument_snapshots() {
+    let p = c99::compile(branch_calls::SOURCE, &[], &["process".into()], true).unwrap();
+    assert_eq!(p.functions.len(), 3);
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = branch_calls::exercise(|i, data, accesses, expected| {
+            check_indirect_call(
+                &mut image, "process", "samples", i, data, accesses, expected,
+            )
+        });
+        println!(
+            "6502 nested helpers flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (54, 17_000) } else { (64, 19_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/scaled_access.rs"]
 mod scaled_access;
 

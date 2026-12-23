@@ -13,6 +13,7 @@ mod initializers;
 pub mod ir;
 pub(crate) mod layout;
 pub(crate) mod merge;
+pub(crate) mod native_inline;
 pub mod opt;
 pub(crate) mod ordering;
 pub mod preprocess;

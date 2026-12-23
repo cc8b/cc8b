@@ -39,6 +39,9 @@ static uint8_t byte_callee(uint8_t a) {
     if ((a & 1u) != 0u) return (uint8_t)(a ^ 0xa5u);
     return (uint8_t)(a + 3u);
 }
+uint8_t byte_probe(uint8_t a) {
+    return byte_callee(a);
+}
 static uint16_t word_callee(uint16_t a, uint8_t b) {
     if ((b & 0x80u) != 0u) return (uint16_t)(a + 0x80ffu);
     return (uint16_t)(a - b);
@@ -727,7 +730,13 @@ fn carry_index_registers_and_native_page_crossings() {
 
 #[test]
 fn private_call_abis_and_control_flow_keep_values_live() {
-    let program = program();
+    // With one call site, the native inliner can eliminate the byte call.
+    // Keep a second live caller to exercise the private ABI in both modes.
+    let mut inlined = Native::new(&program(), true, "");
+    assert!(!inlined.assembly.contains("jsr __eb_fn_byte_callee"));
+    let mut roots: Vec<_> = ROOTS.iter().map(|s| (*s).to_owned()).collect();
+    roots.push("byte_probe".into());
+    let program = c99::compile(KERNELS, &[], &roots, true).unwrap();
     let mut expected_bytes = Vec::new();
     let mut natives = [
         Native::new(&program, false, ""),
@@ -755,7 +764,9 @@ fn private_call_abis_and_control_flow_keep_values_live() {
             let escaped = (if b != 0 { a as u8 ^ 0x81 ^ b as u8 } else { 0 }).wrapping_add(a as u8);
             expected_bytes.extend(call.to_le_bytes());
             expected_bytes.push(escaped);
+            assert_eq!(inlined.call("call_probe", &[a, b]), u32::from(call));
             for n in &mut natives {
+                assert_eq!(n.call("byte_probe", &[a]), u32::from(x));
                 assert_eq!(n.call("call_probe", &[a, b]), u32::from(call));
                 assert_eq!(n.call("escaped", &[a, b]), u32::from(escaped));
             }

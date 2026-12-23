@@ -16,6 +16,7 @@ mod finish;
 mod frame_slots;
 mod global_writes;
 mod helpers;
+mod inline;
 mod outline;
 mod peephole;
 mod pointer_flow;
@@ -970,6 +971,14 @@ fn emit_variants(
     // Price all affected callers and callees in the same linked layout.
     if let Some(relative) = stride::relative_arguments(program, proofs, &windows, stride_trial) {
         if let Ok(trial) = select(&relative.program, &relative.advances, &windows) {
+            best.consider(trial);
+        }
+    }
+    // Inlining changes the call graph and can lengthen register lifetimes.
+    // Rebuild all access proofs and price the resulting frame overlay.
+    if let Some(inlined) = inline::candidate(forwarded.as_ref().unwrap_or(program), profile) {
+        let bounds = global_writes::ProgramBounds::analyze(&inlined, proofs);
+        if let Ok(trial) = select(&inlined, &empty, &bounds) {
             best.consider(trial);
         }
     }
