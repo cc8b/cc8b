@@ -1320,6 +1320,90 @@ fn forward_copy_preserves_overlap_in_zero_page_and_main_ram_frames() {
     }
 }
 
+#[test]
+fn short_copy_indexes_only_when_both_ranges_fit_their_pages() {
+    let source = r#"
+typedef struct { unsigned char bytes[16]; } block_t;
+void assign(block_t *out, const block_t *in) { *out = *in; }
+"#;
+    let program = c99::compile(source, &[], &["assign".into()], true).unwrap();
+    // Force the helper through C lowering and vary its actual count and
+    // pointer inputs separately. The probe uses the normal scratch ABI.
+    let mut native = Native::new(
+        &program,
+        r#"
+.export copy_probe, __eb_copy_small_indexed, __eb_copy_small_loop
+copy_probe:
+    lda $20
+    sta __eb_src
+    lda $21
+    sta __eb_src+1
+    lda $22
+    sta __eb_dst
+    lda $23
+    sta __eb_dst+1
+    ldx $24
+    jmp __eb_copy_small
+"#,
+    );
+    native.cpu.allow_user_memory(0xfff8, 8).unwrap();
+    native.cpu.allow_user_memory(0, 8).unwrap();
+    native.cpu.enable_profile(true);
+    native.cpu.trace_user_memory(true);
+    let entry = native.symbols["copy_probe"];
+    let indexed = usize::from(native.symbols["__eb_copy_small_indexed"]);
+    let direct = usize::from(native.symbols["__eb_copy_small_loop"]);
+    let mut cases = vec![(0xfff8, 0x9200, 16), (0x9000, 0xfff8, 16)];
+    for count in [9u8, 16, 128, 255] {
+        let boundary = 0x100u16 - u16::from(count);
+        for from in [0, boundary, boundary + 1, 0xff] {
+            for to in [0, boundary, boundary + 1, 0xff] {
+                cases.push((0x9000 + from, 0x9200 + to, count));
+            }
+        }
+    }
+    cases.extend([
+        (0x9001, 0x9000, 16),
+        (0x9000, 0x9001, 16),
+        (0x90f0, 0x90f1, 16),
+    ]);
+    for (from, to, count) in cases {
+        for address in (0x9000..0x9400).chain(0xfff8..65536).chain(0..8) {
+            native.cpu.memory[address] = (address as u8).wrapping_mul(89).wrapping_add(3);
+        }
+        let mut expected = native.cpu.memory.clone();
+        let mut accesses = Vec::new();
+        for offset in 0..u16::from(count) {
+            let from = from.wrapping_add(offset);
+            let to = to.wrapping_add(offset);
+            let value = expected[usize::from(from)];
+            expected[usize::from(to)] = value;
+            accesses.push(MemoryAccess::Read {
+                address: from,
+                value,
+            });
+            accesses.push(MemoryAccess::Write { address: to, value });
+        }
+        let [lo1, hi1] = from.to_le_bytes();
+        let [lo2, hi2] = to.to_le_bytes();
+        let before = native.cpu.profile_hits.as_ref().unwrap();
+        let hits = (before[indexed], before[direct]);
+        native
+            .cpu
+            .call(entry, &[lo1, hi1, lo2, hi2, count])
+            .unwrap();
+        let after = native.cpu.profile_hits.as_ref().unwrap();
+        let last = u16::from(count) - 1;
+        let fits = (from & 255) + last < 256 && (to & 255) + last < 256;
+        assert_eq!(after[indexed] - hits.0, u64::from(count) * u64::from(fits));
+        assert_eq!(after[direct] - hits.1, u64::from(count) * u64::from(!fits));
+        assert_eq!(native.cpu.memory_accesses(), accesses);
+        for range in [0x9000..0x9400, 0xfff8..65536, 0..8] {
+            assert_eq!(native.cpu.memory[range.clone()], expected[range]);
+        }
+    }
+}
+
 #[path = "support/indirect_index.rs"]
 mod indirect_index;
 
