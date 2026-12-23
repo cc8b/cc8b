@@ -149,13 +149,6 @@ mod tests {
         // determines whether a local can safely receive the snapshot.
         for local in 4..=12 {
             let frame = Frame {
-                cpu: MosCpu::Nmos6502,
-                bounded_accesses: BTreeSet::new(),
-                isolated: false,
-                outgoing: BTreeMap::new(),
-                indirect_bytes: BTreeSet::new(),
-                scaled: BTreeMap::new(),
-                operand_maxima: vec![],
                 base: 16,
                 size: 32,
                 locals: vec![local],
@@ -166,6 +159,7 @@ mod tests {
                     None,
                     Some(Known::Address("snapshot_alias__local0".into(), 0)),
                 ],
+                ..Frame::default()
             };
             let mut helpers = BTreeSet::new();
             let mut emitter = Emitter {

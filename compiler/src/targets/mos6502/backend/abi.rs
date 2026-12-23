@@ -211,21 +211,26 @@ pub(super) fn place_arguments(
     let plans: Vec<_> = (0..frames.len())
         .map(|id| outgoing_slots(program, frames, id))
         .collect();
-    if plans.iter().all(BTreeMap::is_empty) {
-        return Ok(());
+    if plans.iter().any(|p| !p.is_empty()) {
+        for (id, plan) in plans.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            allocate_storage(&program.functions[id], &mut frames[id], |v| {
+                plan.contains_key(&v)
+            })?;
+        }
+        layout_frames(graph, frames)?;
     }
-    for (id, plan) in plans.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-        allocate_storage(&program.functions[id], &mut frames[id], |v| {
-            plan.contains_key(&v)
-        })?;
-    }
-    layout_frames(graph, frames)?;
     for (id, plan) in plans.into_iter().enumerate() {
         for (v, slot) in plan {
             let target = &frames[slot.function];
             let offset = target.base + target.locals[slot.local];
             frames[id].outgoing.insert(v, offset);
         }
+        // A late argument copy still names the callee's slot. Bind these
+        // even when no expression could be captured early.
+        frames[id].callee_slots = graph.edges[id]
+            .iter()
+            .flat_map(|&child| symbols::named_slots(&program.functions[child], &frames[child]))
+            .collect();
     }
     Ok(())
 }
@@ -287,6 +292,44 @@ mod tests {
     use super::*;
 
     const SOURCE: &str = include_str!("../../../../tests/fixtures/argument_loads.c");
+
+    #[test]
+    fn sibling_arguments_keep_their_own_extents_without_early_capture() {
+        use super::super::register_alloc::{Facts, Location};
+
+        let source = r#"
+            #include <stdint.h>
+            uint8_t narrow(uint8_t x) { return x + 1; }
+            uint16_t wide(uint16_t x) { return x + 1; }
+            uint16_t entry(uint8_t x) { return narrow(x) + wide(x); }
+        "#;
+        let roots = [
+            "entry".to_string(),
+            "narrow".to_string(),
+            "wide".to_string(),
+        ];
+        let p = crate::c99::compile(source, &[], &roots, false).unwrap();
+        let mut frames = super::super::frames(&p).unwrap();
+        place_arguments(&p, &mut frames, &call_graph(&p).unwrap()).unwrap();
+        let id = p.functions.iter().position(|f| f.name == "entry").unwrap();
+        let frame = &frames[id];
+        assert!(frame.outgoing.is_empty());
+        let facts = Facts::new(&p, &p.functions[id], frame);
+        let base = frame.callee_slots["narrow__arg0"].0;
+        assert!(base >= frame.base + frame.size);
+        assert_eq!(
+            facts.location("narrow__arg0", true),
+            Some(Location::Frame(base))
+        );
+        assert_eq!(
+            facts.location("wide__arg0+1", true),
+            Some(Location::Frame(base + 1))
+        );
+        assert_eq!(facts.location("narrow__arg0+1", true), None);
+        assert_eq!(facts.location("wide__arg0+2", true), None);
+        assert_eq!(facts.location("narrow__result+1", false), None);
+        assert_eq!(facts.location("other__arg0", false), None);
+    }
 
     fn captures(source: &str, roots: &[&str], change: impl FnOnce(&mut Function)) -> usize {
         let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();

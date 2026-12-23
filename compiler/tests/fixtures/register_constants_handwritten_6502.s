@@ -103,3 +103,21 @@ changing_again:
     bne changing_again
     tya
 finish "changing"
+
+entry "edges"
+    lda data
+    beq edges_zero
+    cmp #165
+    bne edges_join
+    sta data+4
+    jmp edges_join
+edges_zero:
+    sta data+5
+edges_join:
+    ldx data+1
+    cpx #254
+    bne edges_done
+    stx data+6
+edges_done:
+    eor data+1
+finish "edges"

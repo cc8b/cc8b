@@ -20,13 +20,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
         instructions: vec![],
     };
     let frame = Frame {
-        cpu: MosCpu::Nmos6502,
-        bounded_accesses: BTreeSet::new(),
-        isolated: false,
-        outgoing: BTreeMap::new(),
         indirect_bytes,
-        scaled: BTreeMap::new(),
-        operand_maxima: vec![],
         base: 16,
         size: 16,
         locals: vec![0],
@@ -38,6 +32,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
             Some(Known::Storage("pointers__local0".into())),
             Some(Known::Offset(0, 256)),
         ],
+        ..Frame::default()
     };
     let mut helpers = BTreeSet::new();
     let mut emitter = Emitter {

@@ -39,6 +39,9 @@ pub(super) enum Location {
 /// accidentally acquire the disjointness of its base symbol.
 pub(super) struct Facts {
     frame_extent: usize,
+    /// Bytes captured directly in the callee's frame by `abi::place_arguments`.
+    /// They are disjoint from this frame, but never private to the caller.
+    outgoing: BTreeSet<usize>,
     isolated_base: Option<usize>,
     aliases: BTreeMap<String, (usize, usize)>,
     globals: BTreeMap<String, (usize, bool)>,
@@ -46,7 +49,7 @@ pub(super) struct Facts {
 
 impl Facts {
     pub(super) fn new(program: &Program, function: &Function, frame: &Frame) -> Self {
-        let mut aliases = BTreeMap::new();
+        let mut aliases = frame.callee_slots.clone();
         for (id, &offset) in frame.locals.iter().enumerate() {
             aliases.insert(
                 local_symbol(function, id),
@@ -61,24 +64,14 @@ impl Facts {
                 );
             }
         }
-        for (id, &local) in function.params.iter().enumerate() {
-            aliases.insert(
-                format!("{}__arg{id}", function.name),
-                (
-                    frame.base + frame.locals[local],
-                    usize::from(function.locals[local].size),
-                ),
-            );
-        }
-        aliases.insert(
-            format!("{}__result", function.name),
-            (
-                frame.base + frame.result,
-                function.return_type.map_or(0, |ty| usize::from(ty.size)),
-            ),
-        );
+        aliases.extend(super::symbols::named_slots(function, frame));
         Self {
             frame_extent: frame.base + frame.size,
+            outgoing: frame
+                .outgoing
+                .iter()
+                .flat_map(|(&v, &start)| start..start + usize::from(function.values[v].size))
+                .collect(),
             isolated_base: frame.isolated.then_some(frame.base),
             aliases,
             globals: program
@@ -153,7 +146,8 @@ impl Facts {
         }
         let offset = usize::try_from(offset).ok()?;
         if name == "__eb_frames" {
-            return (offset < self.frame_extent).then_some(Location::Frame(offset));
+            return (offset < self.frame_extent || self.outgoing.contains(&offset))
+                .then_some(Location::Frame(offset));
         }
         if let Some(&(base, extent)) = self.aliases.get(name) {
             return (offset < extent)
@@ -441,6 +435,7 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let facts = Facts {
             frame_extent: 32,
+            outgoing: BTreeSet::new(),
             isolated_base,
             aliases: BTreeMap::from([
                 ("test__value0".into(), (8, 1)),

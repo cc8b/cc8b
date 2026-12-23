@@ -143,13 +143,8 @@ impl Facts {
                     aliases.insert(format!("{}__value{id}", f.name), frame.base + offset);
                 }
             }
-            for (id, &local) in f.params.iter().enumerate() {
-                aliases.insert(
-                    format!("{}__arg{id}", f.name),
-                    frame.base + frame.locals[local],
-                );
-            }
-            aliases.insert(format!("{}__result", f.name), frame.base + frame.result);
+            aliases
+                .extend(symbols::named_slots(f, frame).map(|(name, (address, _))| (name, address)));
         }
         Self {
             aliases,

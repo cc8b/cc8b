@@ -749,16 +749,39 @@ mod tests {
     fn run_with_isolation(text: &str, isolated: bool) -> Output {
         let (program, mut frame) = fixture();
         frame.isolated = isolated;
+        run_with_frame(text, &program, &frame)
+    }
+
+    fn run_with_frame(text: &str, program: &Program, frame: &Frame) -> Output {
         let lines: Vec<_> = text.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
         optimize(
             &lines,
             &BTreeSet::from([0, 1, 8, 9, 10]),
             &analysis,
-            &program,
+            program,
             &program.functions[0],
-            &frame,
+            frame,
         )
+    }
+
+    #[test]
+    fn outgoing_arguments_keep_private_indices_only_across_known_slot_bytes() {
+        let (mut program, mut frame) = fixture();
+        program.functions[0].values[0] = ValueType::WORD;
+        frame.values[0] = None;
+        frame.outgoing.insert(0, 20);
+        for offset in 19..=22 {
+            let store = format!("sta __eb_frames+{offset}");
+            let source = format!("ldy test__arg0\nlda #9\n{store}\nldy test__arg0\ntya\nrts");
+            let result = run_with_frame(&source, &program, &frame);
+            let expected = if (20..22).contains(&offset) {
+                source.replace("ldy test__arg0\ntya", "tya")
+            } else {
+                source
+            };
+            assert_eq!(result.lines.join("\n"), expected);
+        }
     }
 
     #[test]

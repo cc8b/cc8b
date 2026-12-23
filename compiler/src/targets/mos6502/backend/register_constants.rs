@@ -82,6 +82,38 @@ fn transfer(input: Values, effect: &LineEffects) -> Values {
     result
 }
 
+/// Only the equal edge supplies a value. Branch targets are separate label
+/// lines, so an instruction immediately before the branch is its sole
+/// predecessor. Do not infer an edge when both outcomes reach the same line.
+fn on_edge(mut values: Values, analysis: &Analysis, at: usize, next: usize) -> Values {
+    use Opcode::*;
+    let equal = match analysis.effects[at].opcode {
+        Some(Beq) => next != at + 1,
+        Some(Bne) => next == at + 1,
+        _ => return values,
+    };
+    if !equal || at == 0 || analysis.successors[at].len() != 2 {
+        return values;
+    }
+    let test = &analysis.effects[at - 1];
+    let (registers, value) = match test.opcode {
+        Some(Cmp | Cpx | Cpy) => (test.reads, immediate(&test.operand)),
+        Some(Tax | Txa | Tay | Tya) => (test.reads | test.writes, Some(0)),
+        // Decimal ADC/SBC on NMOS need not set Z from the adjusted result.
+        Some(Adc | Sbc | Jsr) => return values,
+        _ if test.writes.contains(State::Z) => (test.writes, Some(0)),
+        _ => return values,
+    };
+    if let Some(byte) = value {
+        for (i, &register) in REGISTERS.iter().enumerate() {
+            if registers.contains(register) {
+                values[i] = Some(byte);
+            }
+        }
+    }
+    values
+}
+
 fn constants(analysis: &Analysis) -> Option<Vec<Option<Values>>> {
     let n = analysis.effects.len();
     let mut incoming = vec![None; n];
@@ -98,6 +130,7 @@ fn constants(analysis: &Analysis) -> Option<Vec<Option<Values>>> {
         queued[at] = false;
         let output = transfer(incoming[at]?, &analysis.effects[at]);
         for &next in &analysis.successors[at] {
+            let output = on_edge(output, analysis, at, next);
             let merged = incoming[next].map_or(output, |previous| {
                 std::array::from_fn(|register| {
                     previous[register].filter(|value| output[register] == Some(*value))
@@ -182,6 +215,58 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
         optimize(&lines, &analysis)
+    }
+
+    #[test]
+    fn equal_edges_refine_loads_transfers_and_immediate_comparisons() {
+        for (test, reload) in [
+            ("lda data", "lda #0"),
+            ("and #7", "lda #0"),
+            ("lsr a", "lda #0"),
+            ("tax", "lda #0"),
+            ("tya", "ldy #0"),
+            ("dex", "ldx #0"),
+            ("cmp #$ff", "lda #255"),
+            ("cpx #3", "ldx #3"),
+            ("cpy #7", "ldy #7"),
+        ] {
+            for branch in ["beq same\nrts\nsame:", "bne other"] {
+                let source = format!("{test}\n{branch}\n{reload}\nother:\nrts");
+                let out = run(&source, StateSet::A | StateSet::X | StateSet::Y);
+                assert_eq!(
+                    out.lines.join("\n"),
+                    source.replace(&format!("{reload}\n"), "")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_requires_the_right_producer_edge_and_all_predecessors() {
+        for test in [
+            "bit data",
+            "inc data",
+            "asl data",
+            "plp",
+            "jsr leaf",
+            "cmp data",
+            "adc #0",
+            "sbc #0",
+            "lda data\nentry:",
+        ] {
+            let source = format!("{test}\nbeq same\nrts\nsame:\nlda #0\nrts");
+            assert_eq!(run(&source, StateSet::A).lines.join("\n"), source);
+        }
+        for source in [
+            "lda data\nbne same\nrts\nsame:\nlda #0\nrts",
+            "lda data\nbne same\nsame:\nlda #0\nrts",
+            "lda data\nbeq same\nsame:\nlda #0\nrts",
+            "bcs same\nlda data\nbeq same\nrts\nsame:\nlda #0\nrts",
+            "lda data\nbeq same\nrts\nsame:\nlda #0\niny\ntya\nbne same\nrts",
+            "cmp #7\nbeq same\nrts\nsame:\nlda #7\nphp\nrts",
+        ] {
+            assert_eq!(run(source, StateSet::A).lines.join("\n"), source);
+        }
     }
 
     #[test]

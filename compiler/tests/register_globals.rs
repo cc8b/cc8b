@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 pub use eightbit_c::c99::ir::{Function, Inst, Program};
 pub use eightbit_c::machine;
+#[path = "support/mos_frame.rs"]
+mod mos_frame;
 #[path = "../src/targets/mos6502/backend/register_alloc.rs"]
 mod register_alloc;
 #[path = "../src/targets/mos6502/backend/register_globals.rs"]
@@ -10,6 +12,10 @@ mod register_globals;
 #[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
+#[path = "../src/targets/mos6502/backend/symbols.rs"]
+mod symbols;
+use mos_frame::Frame;
+use symbols::{global_symbol, local_symbol, scratch_byte};
 
 use eightbit_c::c99::{
     self,
@@ -24,38 +30,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::{Cpu, MemoryAccess};
 
-// The included production Facts adapter reads only these layout fields.
-#[derive(Default)]
-struct Frame {
-    locals: Vec<usize>,
-    isolated: bool,
-    values: Vec<Option<usize>>,
-    result: usize,
-    size: usize,
-    base: usize,
-}
-fn global_symbol(program: &Program, name: &str) -> String {
-    if program.functions.iter().any(|f| f.name == name) {
-        format!("__eb_fn_{name}")
-    } else {
-        format!("__eb_obj_{name}")
-    }
-}
-fn local_symbol(f: &Function, id: usize) -> String {
-    format!("{}__local{id}", f.name)
-}
-fn scratch_byte(operand: &str) -> Option<(&str, usize)> {
-    let mut parts = operand.split('+');
-    let name = parts.next()?;
-    let size = match name {
-        "__eb_a" | "__eb_b" | "__eb_r" => 4,
-        "__eb_src" | "__eb_dst" | "__eb_len" | "__eb_sign" => 2,
-        "__eb_tmp" => 1,
-        _ => return None,
-    };
-    let byte = parts.try_fold(0usize, |n, p| n.checked_add(p.parse().ok()?))?;
-    (byte < size).then_some((name, byte))
-}
 const PREFIX: &str = "lda $9102\npha\nplp\n";
 const SUFFIX: &str = "\nphp\nsta $9110\npla\nsta $9111\ncld\nrts";
 const HAND: &str = include_str!("fixtures/register_globals_handwritten_6502.s");

@@ -39,10 +39,12 @@ mod storage;
 mod stride;
 mod suffix;
 mod switch;
+mod symbols;
 mod video;
 
 pub use crate::targets::w65816::{emit_65816_with_profile, image_stats_65816};
 pub use selection::image_stats;
+use symbols::{global_symbol, local_symbol, scratch_byte};
 
 // The 65816 selector runs on the same byte-width stream. Only expose
 // the shared ABI, expression parser, size model and live-out facts.
@@ -133,6 +135,8 @@ struct Frame {
     isolated: bool,
     /// A single-use value can be captured directly in the next callee's frame.
     outgoing: BTreeMap<ValueId, usize>,
+    /// Exact argument and result symbols used for direct calls after final layout.
+    callee_slots: BTreeMap<String, (usize, usize)>,
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
     known: Vec<Option<Known>>,
@@ -180,25 +184,11 @@ fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
         })
         .collect()
 }
-fn local_symbol(f: &Function, id: usize) -> String {
-    format!("{}__local{id}", f.name)
-}
 fn expression(name: &str, addend: i32) -> String {
     if addend == 0 {
         name.into()
     } else {
         format!("({name}{addend:+})")
-    }
-}
-fn global_symbol(program: &Program, name: &str) -> String {
-    if program
-        .functions
-        .iter()
-        .any(|function| function.name == name)
-    {
-        format!("__eb_fn_{name}")
-    } else {
-        format!("__eb_obj_{name}")
     }
 }
 #[cfg(test)]
@@ -1367,21 +1357,6 @@ struct Emitter<'a> {
 enum PointerByte {
     Frame(usize),
     Immediate(String),
-}
-
-fn scratch_byte(operand: &str) -> Option<(&str, usize)> {
-    let mut parts = operand.split('+');
-    let name = parts.next()?;
-    let size = match name {
-        "__eb_a" | "__eb_b" | "__eb_r" => 4,
-        "__eb_src" | "__eb_dst" | "__eb_len" | "__eb_sign" => 2,
-        "__eb_tmp" => 1,
-        _ => return None,
-    };
-    let byte = parts.try_fold(0usize, |sum, part| sum.checked_add(part.parse().ok()?))?;
-    // Out-of-object offsets can alias another scratch object. Do not retain
-    // facts for an expression whose complete physical destination is unknown.
-    (byte < size).then_some((name, byte))
 }
 
 impl Emitter<'_> {

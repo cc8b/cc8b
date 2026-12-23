@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 use eightbit_c::c99::ir::{Function, Inst, Local, Object, Program, ValueType};
 pub use eightbit_c::machine;
+#[path = "support/mos_frame.rs"]
+mod mos_frame;
 #[path = "../src/targets/mos6502/backend/pointer_flow.rs"]
 mod pointer_flow;
 #[path = "../src/targets/mos6502/backend/register_alloc.rs"]
@@ -11,45 +13,16 @@ mod register_alloc;
 #[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
+#[path = "../src/targets/mos6502/backend/symbols.rs"]
+mod symbols;
 use machine::StateSet;
+use mos_frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use symbols::{global_symbol, local_symbol, scratch_byte};
 
-struct Frame {
-    base: usize,
-    isolated: bool,
-    size: usize,
-    locals: Vec<usize>,
-    values: Vec<Option<usize>>,
-    result: usize,
-}
-fn local_symbol(function: &Function, id: usize) -> String {
-    format!("{}__local{id}", function.name)
-}
-fn global_symbol(program: &Program, name: &str) -> String {
-    format!(
-        "__eb_{}_{name}",
-        if program.functions.iter().any(|f| f.name == name) {
-            "fn"
-        } else {
-            "obj"
-        }
-    )
-}
-fn scratch_byte(operand: &str) -> Option<(&str, usize)> {
-    let mut parts = operand.split('+');
-    let name = parts.next()?;
-    let size = match name {
-        "__eb_a" | "__eb_b" | "__eb_r" => 4,
-        "__eb_src" | "__eb_dst" | "__eb_len" | "__eb_sign" => 2,
-        "__eb_tmp" => 1,
-        _ => return None,
-    };
-    let byte = parts.try_fold(0usize, |sum, part| sum.checked_add(part.parse().ok()?))?;
-    (byte < size).then_some((name, byte))
-}
 fn fixture() -> (Program, Frame, BTreeSet<usize>) {
     let function = Function {
         name: "fixture".into(),
@@ -87,12 +60,11 @@ fn fixture() -> (Program, Frame, BTreeSet<usize>) {
     (
         program,
         Frame {
-            base: 0,
-            isolated: false,
             size: 16,
             locals: vec![0, 2],
             values: vec![Some(0)],
             result: 8,
+            ..Frame::default()
         },
         BTreeSet::from([0, 1, 2]),
     )

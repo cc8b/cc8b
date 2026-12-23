@@ -28,6 +28,7 @@ const CASES: &[(&str, &str)] = &[
     ("transfers", "lda data\nbeq @left\nldy #7\njmp @join\n@left:\nldy #7\n@join:\nlda #7\nphp\nsta data+4\npla\nsta data+5\nlda #3\nldx #3\nphp\npla\nsta data+6\ntxa"),
     ("flags", "ldx #0\nlda data\nldx #0\nldy #0\nphp\npla\nsta data+4\ntxa"),
     ("changing", "lda data\nand #15\nora #1\ntax\nldy #7\n@loop:\nldy #7\nlda data+1\nsta data+4\niny\ndex\nbne @loop\ntya"),
+    ("edges", "lda data\nbeq @zero\ncmp #165\nbne @join\nlda #165\nsta data+4\njmp @join\n@zero:\nlda #0\nsta data+5\n@join:\nldx data+1\ncpx #254\nbne @done\nldx #254\nstx data+6\n@done:\neor data+1"),
 ];
 
 fn command(program: &str, args: &[&Path]) {
