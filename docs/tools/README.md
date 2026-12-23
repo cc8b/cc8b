@@ -31,6 +31,7 @@ and compare function costs. Stop the server with Ctrl+C.
 | Guide | What it covers |
 | --- | --- |
 | [cc8b](CC8B.md) | C subset, 6502 code generation, whole programs and linking |
+| [Deliberate exclusions](CC8B.md#deliberate-exclusions) | Language and runtime features outside cc8b's scope |
 | [65816](CC8B.md#native-65816-target) | Native mode, near pointers and banked memory |
 | [Z80](Z80.md) | Z80 options, Pasmo, calling convention and memory layout |
 | [Compiler explorer](EXPLORER.md) | Examples, optimization controls and local HTTP API |

@@ -58,6 +58,31 @@ option use `#if defined(COMMANDER_X16) && COMMANDER_X16`. A definition of
 because a CPU target alone cannot identify it. All native targets define
 `__EIGHTBIT__` in whole-program mode.
 
+## Deliberate exclusions
+
+cc8b uses a portable subset of C for 8-bit machines. Keep the call graph,
+memory layout and cost of each operation visible to the programmer. The
+following features are outside the scope of the native compiler.
+
+- **Runtime floating-point, complex and wider-than-32-bit integer arithmetic.**
+  Use fixed-point values or explicit multi-byte routines for wider operations.
+- **Recursion and reentrant call frames.** Direct and mutual recursion would
+  allow two live calls to overwrite the same static frame.
+- **Indirect calls with unknown targets.** Frame sharing and register reuse
+  require a complete set of possible callees.
+- **Variable-length arrays and `alloca`.** Keep temporary storage bounded
+  at compile time.
+- **General variadic calls and runtime format parsing.** The 6502 kernel
+  compiler can still [expand literal formats](RUNTIME.md#literal-printf-subset)
+  at compile time.
+- **Nonlocal jumps with `setjmp` and `longjmp`.** These bypass the normal
+  return paths used to allocate frames.
+- **Inline assembly in shared C.** Use [intrinsics](#intrinsics) for CPU
+  operations and platform adapters for hardware-specific code.
+- **An implicit heap, threading runtime or hosted C library.** Keep memory
+  management and operating system services explicit in the application or
+  its platform adapter.
+
 ## Intrinsics
 
 cc8b does not support inline assembly. To take advantage of a special CPU
