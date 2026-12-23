@@ -19,6 +19,29 @@ uint8_t wrapping(uint8_t i) {
     return rows[(uint8_t)(i + 64u)];
 }
 
+uint8_t mix(uint8_t i) {
+    uint8_t a = rows[i];
+    a -= rows[i ^ 1u];
+    a ^= rows[i ^ 2u];
+    a += rows[i ^ 4u];
+    a |= rows[i ^ 8u];
+    a &= rows[i ^ 16u];
+    if (a == rows[i ^ 32u]) return 3;
+    if (a < rows[i ^ 64u]) return 5;
+    return a;
+}
+
+uint8_t last_match(uint8_t sample) {
+    uint8_t key = sample & 31u;
+    uint8_t n = 32;
+    while (n) {
+        --n;
+        if (rows[n] != rows[key]) continue;
+        if (rows[64u + n]) return n + 1u;
+    }
+    return 0;
+}
+
 uint8_t replace(uint8_t i) {
     uint8_t *p = &rows[(uint16_t)(i & 127u) * 4u];
     uint8_t old = p[0];

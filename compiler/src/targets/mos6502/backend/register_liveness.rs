@@ -37,6 +37,24 @@ pub(super) struct LineEffects {
 }
 
 impl LineEffects {
+    /// Only use the symmetric X form of an in-object global access. This
+    /// excludes indirect pointers and instructions with Y-only operands.
+    /// If the assembler selects zero page,X the whole object fits there.
+    pub(super) fn indexed_by_x(&self) -> Option<String> {
+        use Opcode::*;
+        let opcode = self.opcode?;
+        let base = self.operand.strip_suffix(",y")?;
+        if !self.global_access || !base.starts_with("__eb_obj_") {
+            return None;
+        }
+        let marker = match opcode {
+            Sta => "cc8b:global-store",
+            Lda | Adc | Sbc | And | Ora | Eor | Cmp => "cc8b:global-load",
+            _ => return None,
+        };
+        Some(format!("    {} {base},x ; {marker}", opcode.mnemonic()))
+    }
+
     fn empty(barrier: bool) -> Self {
         Self {
             opcode: None,
@@ -70,6 +88,16 @@ pub(super) struct Analysis {
     pub successors: Vec<Vec<usize>>,
     pub live_in: Vec<StateSet>,
     pub live_out: Vec<StateSet>,
+}
+
+impl Analysis {
+    /// Native calls enter and return in binary mode. Do not infer that ADC
+    /// and SBC have binary results if an instruction can change that mode.
+    pub(super) fn binary_arithmetic(&self) -> bool {
+        self.effects
+            .iter()
+            .all(|e| e.known && !matches!(e.opcode, Some(Opcode::Sed | Opcode::Plp)))
+    }
 }
 
 fn code(line: &str) -> &str {
@@ -281,9 +309,16 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
     let marker = line.split_once(';').map(|(_, comment)| comment.trim());
     let global_access = match (opcode, marker) {
         (Opcode::Sta, Some("cc8b:global-store")) => global_access_operand(&argument),
-        (Opcode::Lda, Some("cc8b:global-load")) => {
-            argument.starts_with("__eb_obj_") && global_access_operand(&argument)
-        }
+        (
+            Opcode::Lda
+            | Opcode::Cmp
+            | Opcode::Adc
+            | Opcode::Sbc
+            | Opcode::And
+            | Opcode::Ora
+            | Opcode::Eor,
+            Some("cc8b:global-load"),
+        ) => argument.starts_with("__eb_obj_") && global_access_operand(&argument),
         _ => false,
     };
     let reads = if opcode == Opcode::Jsr {
@@ -503,12 +538,13 @@ mod tests {
 
     #[test]
     fn only_exact_compiler_global_access_markers_preserve_private_memory() {
-        let read = run(
-            "lda __eb_obj_data+21+0,y ; cc8b:global-load",
-            StateSet::EMPTY,
-        );
-        assert!(read.effects[0].global_access);
-        assert!(read.effects[0].reads.contains(State::Y));
+        for op in ["lda", "adc", "sbc", "and", "eor", "ora", "cmp"] {
+            let text = format!("{op} __eb_obj_data+21+0,y ; cc8b:global-load");
+            let read = run(&text, StateSet::EMPTY);
+            assert!(read.effects[0].global_access && !read.effects[0].barrier);
+            assert!(read.effects[0].reads.contains(State::Y));
+            assert_eq!(read.effects[0].reads.contains(State::A), op != "lda");
+        }
         for target in [
             "(__eb_src),y",
             "(__eb_dst),y",
@@ -539,6 +575,8 @@ mod tests {
             "ldx __eb_obj_data,y ; cc8b:global-load",
             "sta __eb_obj_data,y ; cc8b:global-load",
             "lda __eb_frames+1,y ; cc8b:global-load",
+            "cmp __eb_frames+1,y ; cc8b:global-load",
+            "adc (__eb_src),y ; cc8b:global-load",
             "lda __eb_obj_data+,y ; cc8b:global-load",
             "sta (__eb_dst),y ; prefix cc8b:global-store",
             "sta (__eb_dst),y ; cc8b:global-store extra",

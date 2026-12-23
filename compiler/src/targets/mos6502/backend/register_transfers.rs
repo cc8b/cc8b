@@ -33,6 +33,47 @@ pub(super) struct Output {
     pub cycles: usize,
 }
 
+/// A promoted byte step may still take a round trip through A. In binary
+/// mode the index instruction has the same wrapping result and N/Z. The
+/// carry and overflow outputs of ADC/SBC must be unobservable.
+fn index_step(analysis: &Analysis, at: usize) -> Option<(Opcode, Option<Opcode>)> {
+    use Opcode::*;
+    let [first, second, arithmetic, last] = analysis.effects.get(at..at + 4)? else {
+        return None;
+    };
+    let (setup, load) = match (first.opcode?, second.opcode?) {
+        (op @ (Sec | Clc), load) | (load, op @ (Sec | Clc)) => (op, load),
+        _ => return None,
+    };
+    let step = match (setup, load, arithmetic.opcode?, last.opcode?) {
+        (Sec, Txa, Sbc, Tax) => Dex,
+        (Sec, Tya, Sbc, Tay) => Dey,
+        (Clc, Txa, Adc, Tax) => Inx,
+        (Clc, Tya, Adc, Tay) => Iny,
+        _ => return None,
+    };
+    let live = analysis.live_out[at + 3];
+    if immediate(&arithmetic.operand) != Some(1) || live.intersects(StateSet::C | StateSet::V) {
+        return None;
+    }
+    Some((step, live.intersects(StateSet::A).then_some(load)))
+}
+
+/// A fresh load supplies both A and N/Z. When Y dies here, use the
+/// original X index directly instead of copying it via A.
+fn copied_index(analysis: &Analysis, at: usize) -> Option<String> {
+    use Opcode::*;
+    let [a, b, load] = analysis.effects.get(at..at + 3)? else {
+        return None;
+    };
+    if (a.opcode?, b.opcode?, load.opcode?) != (Txa, Tay, Lda)
+        || analysis.live_out[at + 2].intersects(StateSet::Y)
+    {
+        return None;
+    }
+    load.indexed_by_x()
+}
+
 /// A byte load already tests zero and bit 7. Use the corresponding flag
 /// when no successor observes the discarded comparison's other results.
 /// Keep the load itself, including an indexed or volatile access.
@@ -165,12 +206,34 @@ pub(super) fn optimize(
     let mut cycles = 0;
     let mut start = 0;
     let mut i = 0;
+    let binary = analysis.binary_arithmetic();
     while i + 1 < lines.len() {
         let a = &effects[i];
         let b = &effects[i + 1];
         let live = analysis.live_out[i + 1];
         if !a.known || !b.known {
             i += 1;
+            continue;
+        }
+        if let Some((step, restore)) = index_step(analysis, i).filter(|_| binary) {
+            out.extend_from_slice(&lines[start..i]);
+            out.push(format!("    {}", step.mnemonic()));
+            if let Some(load) = restore {
+                out.push(format!("    {}", load.mnemonic()));
+            }
+            bytes += 4 - usize::from(restore.is_some());
+            cycles += 6 - 2 * usize::from(restore.is_some());
+            i += 4;
+            start = i;
+            continue;
+        }
+        if let Some(line) = copied_index(analysis, i) {
+            out.extend_from_slice(&lines[start..i]);
+            out.push(line);
+            bytes += 2;
+            cycles += 4;
+            i += 3;
+            start = i;
             continue;
         }
         if let Some((length, replacement, saved)) = reload(lines, analysis, private, i) {
@@ -308,6 +371,51 @@ mod tests {
         let lines: Vec<String> = input.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), live);
         optimize(&lines, &analysis, private)
+    }
+
+    #[test]
+    fn index_steps_preserve_live_results_and_require_binary_mode_and_dead_carry_and_overflow() {
+        use StateSet as S;
+        for (input, step, restore) in [
+            ("sec\ntxa\nsbc #$01\ntax", "dex", "txa"),
+            ("tya\nsec\nsbc #1\ntay", "dey", "tya"),
+            ("txa\nclc\nadc #1\ntax", "inx", "txa"),
+            ("clc\ntya\nadc #$01\ntay", "iny", "tya"),
+        ] {
+            let live = S::N | S::Z | S::X | S::Y;
+            let body = format!("{input}\nrts");
+            let folded = run(&body, live).unwrap();
+            assert_eq!(folded.lines.join("\n"), format!("    {step}\nrts"));
+            let kept = run(&body, live | S::A).unwrap();
+            assert_eq!(
+                kept.lines.join("\n"),
+                format!("    {step}\n    {restore}\nrts")
+            );
+            for flag in [S::C, S::V] {
+                assert!(run(&body, live | flag).is_none());
+            }
+            for prefix in ["sed", "plp", "unknown"] {
+                assert!(run(&format!("{prefix}\n{body}"), live).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn copied_index_requires_a_bounded_load_and_dead_y() {
+        let body = "txa\ntay\nlda __eb_obj_data+3,y ; cc8b:global-load\nrts";
+        let folded = run(body, StateSet::A).unwrap();
+        assert_eq!(
+            folded.lines[0],
+            "    lda __eb_obj_data+3,x ; cc8b:global-load"
+        );
+        assert!(run(body, StateSet::A | StateSet::Y).is_none());
+        for bad in [
+            body.replace(" ; cc8b:global-load", ""),
+            body.replace("lda __eb_obj_data+3,y", "lda (__eb_src),y"),
+            body.replace("lda", "adc"),
+        ] {
+            assert!(run(&bad, StateSet::A).is_none());
+        }
     }
 
     #[test]

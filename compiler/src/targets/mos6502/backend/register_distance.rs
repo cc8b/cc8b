@@ -121,10 +121,7 @@ pub(super) fn optimize(
     frame: &Frame,
 ) -> Option<Vec<String>> {
     if !live.effects.iter().any(|e| e.opcode == Some(Opcode::Sbc))
-        || live
-            .effects
-            .iter()
-            .any(|e| !e.known || matches!(e.opcode, Some(Opcode::Sed | Opcode::Plp)))
+        || !live.binary_arithmetic()
         || !register_globals::ordinary_loads(f)
     {
         return None;

@@ -922,6 +922,44 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
 mod scaled_access;
 
 #[test]
+fn competing_indices_preserve_every_iteration_and_exit() {
+    let roots = ["last_match".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::last_match(|i, data, reads, expected| {
+            check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
+        });
+        println!(
+            "6502 competing indices flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (46, 106_000) } else { (52, 112_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn indexed_operands_preserve_read_order_and_short_circuit_exits() {
+    let roots = ["mix".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::mix(|i, data, reads, expected| {
+            check_indirect_call(&mut image, "mix", "rows", i, data, reads, expected)
+        });
+        println!(
+            "6502 indexed operands flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (104, 35_000) } else { (118, 38_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn constant_index_offsets_preserve_byte_wrap_and_page_carries() {
     let roots = scaled_access::BIASED
         .iter()

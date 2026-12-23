@@ -1824,17 +1824,22 @@ impl Emitter<'_> {
         far::operand(address, |op, arg| self.line(op, arg))
     }
 
+    /// An indexed local can alias other frame bytes. Only an allocated
+    /// global with a proven in-object index is disjoint from the frame.
+    fn indexed_global(&self, base: &str) -> bool {
+        base.split_once('+')
+            .and_then(|(name, _)| name.strip_prefix("__eb_obj_"))
+            .is_some_and(|name| self.program.objects.iter().any(|o| o.name == name))
+    }
+
     fn load(&mut self, dst: ValueId, address: ValueId) {
         let size = self.ty(dst).size;
         if let Some((base, index)) = self.absolute_index(address) {
-            // Known::Indexed proved the full access lies inside this object.
-            // A named local can also use this addressing mode but can alias
-            // frame storage, so only annotate allocated global objects.
-            let global = base
-                .split_once('+')
-                .and_then(|(name, _)| name.strip_prefix("__eb_obj_"))
-                .is_some_and(|name| self.program.objects.iter().any(|o| o.name == name));
-            let marker = if global { " ; cc8b:global-load" } else { "" };
+            let marker = if self.indexed_global(&base) {
+                " ; cc8b:global-load"
+            } else {
+                ""
+            };
             self.line("ldy", self.byte(index, 0));
             for byte in 0..usize::from(size) {
                 self.line("lda", format!("{base}+{byte},y{marker}"));
@@ -2172,6 +2177,15 @@ impl Emitter<'_> {
             if self.snapshot_store(position, &uses) {
                 skip = Some(position + 1);
                 continue;
+            }
+            if matches!(inst, Inst::Load { .. })
+                && !switches.contains_key(&(position + 1))
+                && !omitted.contains(&(position + 1))
+            {
+                if let Some(end) = self.indexed_operand(position, &uses) {
+                    skip_until = end;
+                    continue;
+                }
             }
             if let Some(plan) = self.frame.scaled.get(&position) {
                 if self.scaled_access(plan) {

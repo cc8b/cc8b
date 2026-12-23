@@ -1,5 +1,17 @@
 use super::*;
 
+/// Byte operations with a memory operand and an optional carry input.
+fn accumulator_op(op: Binary) -> Option<(&'static str, Option<&'static str>)> {
+    match op {
+        Binary::Add => Some(("adc", Some("clc"))),
+        Binary::Sub => Some(("sbc", Some("sec"))),
+        Binary::And => Some(("and", None)),
+        Binary::Or => Some(("ora", None)),
+        Binary::Xor => Some(("eor", None)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ByteMultiplyStep {
     Shift,
@@ -453,13 +465,81 @@ impl Emitter<'_> {
             return;
         }
         let less = self.order_carry(op, lhs, rhs);
+        self.branch_flags(if less { "bcs" } else { "bcc" }, yes, no);
+    }
+
+    // Keep distant targets behind absolute jumps until branch cleanup
+    // has the final layout.
+    fn branch_flags(&mut self, when_false: &str, yes: &str, no: &str) {
         let other = self.fresh();
-        // C already answers >=. Keep distant targets behind absolute jumps
-        // until branch cleanup has the final layout.
-        self.line(if less { "bcs" } else { "bcc" }, &other);
+        self.line(when_false, &other);
         self.line("jmp", yes);
         self.label(&other);
         self.line("jmp", no);
+    }
+
+    /// An adjacent, single-use byte read can be the ALU memory operand.
+    /// Keep the same absolute,Y read (including page carries) and issue it
+    /// once. The other operand is an already evaluated scalar snapshot.
+    pub(super) fn indexed_operand(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+        let code = &self.function.instructions;
+        let Inst::Load {
+            dst: value,
+            address,
+            volatile: false,
+        } = code[at]
+        else {
+            return None;
+        };
+        let Inst::Binary { dst, op, lhs, rhs } = *code.get(at + 1)? else {
+            return None;
+        };
+        if rhs != value
+            || uses[value] != 1
+            || self.ty(rhs).size != 1
+            || self.ty(lhs).size != 1
+            || self.frame.known[value].is_some()
+            || self.frame.known[dst].is_some()
+            || self.scalar_constant(lhs).is_some()
+        {
+            return None;
+        }
+        let (base, index) = self.absolute_index(address)?;
+        if !self.indexed_global(&base) {
+            return None;
+        }
+        let operand = format!("{base}+0,y ; cc8b:global-load");
+        if let Some((opcode, carry)) = accumulator_op(op) {
+            if self.ty(dst).size != 1 {
+                return None;
+            }
+            self.line("ldy", self.byte(index, 0));
+            if let Some(set) = carry {
+                self.line(set, "");
+            }
+            self.line("lda", self.byte(lhs, 0));
+            self.line(opcode, operand);
+            self.line("sta", self.slot(dst, 0));
+            return Some(at + 2);
+        }
+        let Inst::Branch { condition, yes, no } = *code.get(at + 2)? else {
+            return None;
+        };
+        if uses[dst] != 1 || dst != condition {
+            return None;
+        }
+        let when_false = match op {
+            Binary::Eq => "bne",
+            Binary::Ne => "beq",
+            Binary::Lt if !self.ty(lhs).signed => "bcs",
+            Binary::Ge if !self.ty(lhs).signed => "bcc",
+            _ => return None,
+        };
+        self.line("ldy", self.byte(index, 0));
+        self.line("lda", self.byte(lhs, 0));
+        self.line("cmp", operand);
+        self.branch_flags(when_false, &self.block(yes), &self.block(no));
+        Some(at + 3)
     }
 
     /// Compare most-significant bytes first. The first unequal CMP (or the
@@ -1194,18 +1274,9 @@ impl Emitter<'_> {
                 }
             }
             _ => {
-                let opcode = match op {
-                    Binary::Add => "adc",
-                    Binary::Sub => "sbc",
-                    Binary::And => "and",
-                    Binary::Or => "ora",
-                    Binary::Xor => "eor",
-                    _ => unreachable!(),
-                };
-                if op == Binary::Add {
-                    self.line("clc", "");
-                } else if op == Binary::Sub {
-                    self.line("sec", "");
+                let (opcode, carry) = accumulator_op(op).expect("unhandled binary operation");
+                if let Some(set) = carry {
+                    self.line(set, "");
                 }
                 // An immediately preceding shift may already have the
                 // nonconstant operand in A. Keep it on the load side so

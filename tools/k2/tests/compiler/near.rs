@@ -429,6 +429,36 @@ mod scaled_access;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn competing_indices_preserve_every_iteration_and_exit() {
+    let mut image = Image::compile_source("-O1", &["last_match", "keep"], scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::last_match(|i, data, reads, expected| {
+        check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
+    });
+    println!(
+        "W65C816 competing indices, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 46 && clocks <= 106_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn indexed_operands_preserve_read_order_and_short_circuit_exits() {
+    let mut image = Image::compile_source("-O1", &["mix", "keep"], scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::mix(|i, data, reads, expected| {
+        check_indirect_call(&mut image, "mix", "rows", i, data, reads, expected)
+    });
+    println!(
+        "W65C816 indexed operands, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 104 && clocks <= 35_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn constant_index_offsets_preserve_byte_wrap_and_page_carries() {
     let mut image = Image::compile_source("-O1", scaled_access::BIASED, scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);

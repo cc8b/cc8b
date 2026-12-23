@@ -134,8 +134,8 @@ fn candidate(
             Some(Opcode::Lda | Opcode::Inc | Opcode::Dec) => {}
             Some(Opcode::Sta) if flags[at] || !flags_live => {}
             Some(op @ (Opcode::Ldx | Opcode::Ldy)) if !flags_live => {
-                // Elide the reload only if the value can reside in that
-                // exact register. Its original N/Z result will be lost.
+                // Prefer the original index register. Removing the reload
+                // loses its N/Z result regardless of the chosen register.
                 let register = if op == Opcode::Ldx {
                     State::X
                 } else {
@@ -238,6 +238,48 @@ fn candidate(
     })
 }
 
+/// A competing index can occupy Y across a loop. If X is free, keep this
+/// counter there and retarget all consumers of its LDY instructions. Extend
+/// the reservation through the last consumer, even on the counter's last use.
+/// Each interval must be straight-line with no alternate entry or new
+/// definition. Only proven global absolute,Y operands have a matching X form.
+fn redirect_indices(
+    plan: &Candidate,
+    live: &Analysis,
+    predecessors: &[Vec<usize>],
+    reserved: &[StateSet],
+) -> Option<Vec<(usize, Option<String>)>> {
+    let mut held = Vec::new();
+    for &load in &plan.references {
+        if live.effects[load].opcode != Some(Opcode::Ldy) {
+            continue;
+        }
+        let mut at = load;
+        while live.live_out[at].contains(State::Y) {
+            let next = at + 1;
+            let use_site = live.effects.get(next)?;
+            if live.successors[at] != [next]
+                || predecessors[next] != [at]
+                || use_site.flow != Flow::Next
+                || use_site.opcode.is_none()
+                || use_site.writes.intersects(StateSet::X | StateSet::Y)
+                || plan.references.binary_search(&next).is_ok()
+                || reserved[next].contains(State::X)
+            {
+                return None;
+            }
+            let replacement = if use_site.reads.contains(State::Y) {
+                Some(use_site.indexed_by_x()?)
+            } else {
+                None
+            };
+            held.push((next, replacement));
+            at = next;
+        }
+    }
+    Some(held)
+}
+
 /// Consider indexed uses before local forwarding can turn the first reload
 /// into TAX/TAY. Other bytes still benefit from the usual later pass.
 pub(super) fn index_bytes(
@@ -335,10 +377,8 @@ pub(super) fn optimize(
         let reference_set: BTreeSet<_> = plan.references.iter().copied().collect();
         let active =
             |at: usize| plan.live_in[at] || plan.live_out[at] || reference_set.contains(&at);
-        let Some(register) = [State::X, State::Y].into_iter().find(|&register| {
-            if plan.index.is_some_and(|required| required != register)
-                || plan.live_in[0] && analysis.live_in[0].contains(register)
-            {
+        let available = |register| {
+            if plan.live_in[0] && analysis.live_in[0].contains(register) {
                 return false;
             }
             (0..n).all(|at| {
@@ -364,7 +404,24 @@ pub(super) fn optimize(
                 // can invalidate the promoted value before its next use.
                 !effect.writes.contains(register)
             })
-        }) else {
+        };
+        let preferred = [State::X, State::Y].into_iter().find(|&register| {
+            plan.index.is_none_or(|required| required == register) && available(register)
+        });
+        let register = if let Some(register) = preferred {
+            register
+        } else if plan.index == Some(State::Y) && available(State::X) {
+            let Some(held) = redirect_indices(&plan, analysis, &predecessors, &reserved) else {
+                continue;
+            };
+            for (at, replacement) in held {
+                reserved[at] |= StateSet::X;
+                if let Some(line) = replacement {
+                    output.lines[at] = line;
+                }
+            }
+            State::X
+        } else {
             continue;
         };
         for (at, occupied) in reserved.iter_mut().enumerate() {
@@ -538,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn promote_only_into_the_index_used_by_every_reload() {
+    fn prefer_the_index_used_by_every_reload() {
         let body = "lda #7\nsta test__local1\nloop:\nldy test__local1\n\
                     lda __eb_obj_data+1,y ; cc8b:global-load\nsta test__result\n\
                     dec test__local1\nbne loop\nlda test__local1\nrts";
@@ -555,9 +612,26 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("test__local1")));
         }
+        // Entry Y is still needed by STY. X can take the whole indexed
+        // range without changing that use or the read of the array.
+        let competing = body.replace("loop:", "sty test__result\nloop:");
+        let moved = run(&competing, StateSet::A);
+        assert_eq!(moved.stats.bytes_promoted, 1);
+        let text = moved.lines.join("\n");
+        assert!(text.contains("sty test__result"));
+        assert!(text.contains("lda __eb_obj_data+1,x ; cc8b:global-load"));
+        assert!(text.contains("dex"));
         for bad in [
             body.replace(" ; cc8b:global-load", ""),
-            body.replace("loop:", "sty test__result\nloop:"),
+            competing.replace(" ; cc8b:global-load", ""),
+            competing.replace("loop:", "stx test__result\nloop:"),
+            competing.replace("lda __eb_obj", "ldx #1\nlda __eb_obj"),
+            competing.replace("lda __eb_obj", "tya\nlda __eb_obj"),
+            competing.replace("lda __eb_obj", "other:\nlda __eb_obj"),
+            competing.replace(
+                "lda __eb_obj_data+1,y ; cc8b:global-load",
+                "sta (__eb_dst),y ; cc8b:global-store",
+            ),
             body.replace("loop:", "loop:\niny"),
             body.replace("loop:", "loop:\nldx test__local1"),
             body.replace("lda __eb_obj", "beq loop\nlda __eb_obj"),
@@ -566,6 +640,22 @@ mod tests {
         ] {
             assert_eq!(run(&bad, StateSet::A).stats.bytes_promoted, 0, "{bad}");
         }
+    }
+
+    #[test]
+    fn redirect_every_consumer_through_the_last_indexed_write() {
+        let body = "lda #7\nsta test__local1\nloop:\nldy #2\nlda __eb_obj_data,y\n\
+                    ldy test__local1\nsec\nsbc __eb_obj_data,y ; cc8b:global-load\n\
+                    sta __eb_obj_data+2,y ; cc8b:global-store\n\
+                    dec test__local1\nbne loop\nrts";
+        let output = run(body, StateSet::A);
+        assert_eq!(output.stats.bytes_promoted, 1);
+        let text = output.lines.join("\n");
+        assert!(text.contains("lda __eb_obj_data,y"));
+        assert!(text.contains("sbc __eb_obj_data,x ; cc8b:global-load"));
+        assert!(text.contains("sta __eb_obj_data+2,x ; cc8b:global-store"));
+        let clobbered = body.replace("sta __eb_obj", "tax\nsta __eb_obj");
+        assert_eq!(run(&clobbered, StateSet::A).stats.bytes_promoted, 0);
     }
 
     #[test]

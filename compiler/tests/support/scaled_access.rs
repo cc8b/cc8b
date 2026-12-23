@@ -7,6 +7,59 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
 
 pub const BIASED: &[&str] = &["channels", "wrapping", "keep"];
 
+pub fn last_match(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for sample in 0..=u8::MAX {
+        let key = usize::from(sample & 31);
+        let mut data = [0; 96];
+        for n in 0..32 {
+            data[n] = (n % 13) as u8;
+            data[64 + n] = sample >> (n % 8) & 1;
+        }
+        let mut reads = Vec::new();
+        let mut result = 0;
+        for n in (0..32).rev() {
+            reads.push(('R', n as u16, data[n]));
+            reads.push(('R', key as u16, data[key]));
+            if data[n] == data[key] {
+                reads.push(('R', (64 + n) as u16, data[64 + n]));
+                if data[64 + n] != 0 {
+                    result = n as u8 + 1;
+                    break;
+                }
+            }
+        }
+        clocks += run(sample, &data, &reads, result);
+    }
+    clocks
+}
+
+pub fn mix(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for i in 0..=u8::MAX {
+        let mut data: [u8; 256] = std::array::from_fn(|n| (n as u8).wrapping_mul(29));
+        let [a, b, c, d, e, f] = [0, 1, 2, 4, 8, 16].map(|mask| data[usize::from(i ^ mask)]);
+        let value = ((a.wrapping_sub(b) ^ c).wrapping_add(d) | e) & f;
+        // Exercise both short-circuit exits and both sides of the page.
+        let equal = i % 3 == 0;
+        data[usize::from(i ^ 32)] = if equal { value } else { !value };
+        let limit = data[usize::from(i ^ 64)];
+        let expected = if equal {
+            3
+        } else if value < limit {
+            5
+        } else {
+            value
+        };
+        let reads = [0, 1, 2, 4, 8, 16, 32, 64].map(|mask| {
+            let index = i ^ mask;
+            ('R', u16::from(index), data[usize::from(index)])
+        });
+        clocks += run(i, &data, &reads[..if equal { 7 } else { 8 }], expected);
+    }
+    clocks
+}
+
 pub fn biased(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for sample in 0..=u8::MAX {

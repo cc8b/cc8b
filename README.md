@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–269 · Predicate values and array bounds</strong></summary>
+<summary><strong>266–272 · Predicate values, array bounds and indexed operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -603,6 +603,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 267 | [Bounded indexed writes](compiler/src/c99/range.rs) | Keep facts about unrelated memory when every possible destination lies inside one object. Invalidate the full range of bytes the store could change. |
 | 268 | [Index bounds across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, retain bounds on unescaped local indices across each call whose transitive writes stay inside their objects. A call with unknown effects still invalidates the bounds on every path through it. |
 | 269 | [Constant array offsets](compiler/src/targets/mos6502/backend/addressing/scaled.rs) | On 6502 and 65816, fold the fixed part of a subscript into the address of each field. Keep the original arithmetic when a sum or conversion could wrap or another use needs the sum. |
+| 270 | [Indexed arithmetic and comparisons](compiler/src/targets/mos6502/backend/arithmetic.rs) | On 6502 and 65816, use a bounded array element directly as an arithmetic, bitwise or comparison operand when its only use immediately follows the read. |
+| 271 | [Competing array indices](compiler/src/targets/mos6502/backend/register_promotion.rs) | Keep a loop index in X when Y is busy. Rewrite each eligible indexed access and reserve X through its last use. Keep the original register when a pointer, branch or live result requires it. |
+| 272 | [Index increments and decrements](compiler/src/targets/mos6502/backend/register_transfers.rs) | On 6502 and 65816, replace a trip through the accumulator with INX, DEX, INY or DEY when carry and overflow are dead. Restore the byte in A if a later instruction needs it. |
 
 </details>
 
