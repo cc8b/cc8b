@@ -121,8 +121,8 @@ enum Known {
         base: ValueId,
         index: ValueId,
     },
-    /// A zero-extension used only by a proven address calculation.
-    ByteIndex(ValueId),
+    /// A zero-extension whose sole consumer can read the original byte.
+    WidenedByte(ValueId),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::targets) enum MosCpu {
@@ -188,7 +188,7 @@ fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
                     *index
                 }
                 Some(Known::Indexed(_, _, index) | Known::Relocated(_, _, index)) => *index,
-                Some(Known::ByteIndex(source)) => *source,
+                Some(Known::WidenedByte(source)) => *source,
                 _ => break,
             };
         }
@@ -418,7 +418,7 @@ fn address_plan(
             addressing::relocate_words(f, &mut known, count, address_taken, uses);
             let facts = inputs.facts(&known);
             let scaled = facts.scaled_accesses();
-            for (id, fact) in facts.byte_indices() {
+            for (id, fact) in facts.byte_extensions() {
                 known[id] = Some(fact);
             }
             return AddressPlan { known, scaled };
@@ -1616,7 +1616,7 @@ impl Emitter<'_> {
                 _ => "#0".into(),
             },
             Some(Known::Storage(name)) => format!("{name}+{byte}"),
-            Some(Known::ByteIndex(source)) => {
+            Some(Known::WidenedByte(source)) => {
                 if byte == 0 {
                     self.byte(*source, 0)
                 } else {
@@ -1651,7 +1651,7 @@ impl Emitter<'_> {
                 | Known::Indexed(..)
                 | Known::IndirectIndex { .. }
                 | Known::Relocated(..)
-                | Known::ByteIndex(_),
+                | Known::WidenedByte(_),
             ) => None,
         }
     }

@@ -144,9 +144,9 @@ impl AddressFacts<'_> {
     /// Keep the original byte live instead of storing a zero-extended word.
     /// Inspect the converged plan: an indexed access already proves that
     /// its index survives from the add to the last read or write. A full
-    /// pointer (e.g. a call argument) consumes the byte at the add itself.
-    /// In either case prove the earlier interval from the cast to the add.
-    pub(super) fn byte_indices(&self) -> BTreeMap<ValueId, Known> {
+    /// pointer or a bitwise operation consumes the byte at the binary op
+    /// itself. In all cases prove the interval from the cast to that op.
+    pub(super) fn byte_extensions(&self) -> BTreeMap<ValueId, Known> {
         let mut changes = BTreeMap::new();
         let f = self.function;
         for (at, inst) in f.instructions.iter().enumerate() {
@@ -171,27 +171,23 @@ impl AddressFacts<'_> {
             {
                 continue;
             }
-            let Inst::Binary {
-                dst,
-                op: Binary::Add,
-                lhs,
-                rhs,
-            } = f.instructions[used]
-            else {
+            let Inst::Binary { dst, op, lhs, rhs } = f.instructions[used] else {
                 continue;
             };
             let base = if lhs == index { rhs } else { lhs };
-            let valid = match &self.known[dst] {
-                Some(Known::Indexed(_, _, v) | Known::IndirectIndex { index: v, .. }) => {
-                    *v == index
-                }
-                None => {
+            let valid = match (op, &self.known[dst]) {
+                (
+                    Binary::Add,
+                    Some(Known::Indexed(_, _, v) | Known::IndirectIndex { index: v, .. }),
+                ) => *v == index,
+                (Binary::Add, None) => {
                     f.values[dst].size == 2 && matches!(self.known[base], Some(Known::Address(..)))
                 }
+                (Binary::And | Binary::Or | Binary::Xor, None) => f.values[dst].size == 2,
                 _ => false,
             };
             if valid && !f.instructions[at + 1..used].iter().any(barrier) {
-                changes.insert(index, Known::ByteIndex(src));
+                changes.insert(index, Known::WidenedByte(src));
             }
         }
         changes
@@ -1314,7 +1310,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
         let deferred = |p: &Program| {
             matches!(
                 known_values(&p.functions[0], p)[3],
-                Some(Known::ByteIndex(2))
+                Some(Known::WidenedByte(2))
             )
         };
         assert!(deferred(&p));
