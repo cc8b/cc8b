@@ -55,7 +55,7 @@ Options:
   --whole-program   Compile aggregates, globals and calls with the static native ABI
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
-  --no-zp-frames    Keep call frames in ordinary RAM (6502 --link only)
+  --no-zp-frames    Keep call frames in ordinary RAM (6502/65816 --link)
   -o, --output PATH  Write assembly to PATH ('-' writes to stdout)
   -h, --help        Show this help
   --version         Show compiler version
@@ -347,8 +347,8 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if link && !whole_program {
         return Err("--link requires --whole-program".into());
     }
-    if !zp_frames && (!link || target != Target::Mos6502) {
-        return Err("--no-zp-frames requires --target 6502 and --link".into());
+    if !zp_frames && (!link || target == Target::Z80) {
+        return Err("--no-zp-frames requires --target 6502 or 65816 and --link".into());
     }
     if whole_program && (checked_c || search_objective.is_some()) {
         return Err(
@@ -473,23 +473,32 @@ fn run(options: Options) -> Result<(), String> {
                     aggregate_copy: options.optimize && options.aggregate_copy,
                     switch_tables: options.optimize && options.z80_passes.switch_tables,
                 };
-                if options.target == Target::W65C816 {
-                    w65816::emit_65816_with_profile(
-                        &program,
-                        passes,
-                        &profile,
-                        options.link,
-                        options.optimize,
-                    )?
-                } else if options.link && options.zp_frames {
-                    let flat = backend::emit_flat_with_diagnostics(&program, passes, &profile)?;
+                if options.link && options.zp_frames {
+                    let flat = if options.target == Target::W65C816 {
+                        w65816::emit_flat_with_diagnostics(
+                            &program,
+                            passes,
+                            &profile,
+                            options.optimize,
+                        )?
+                    } else {
+                        backend::emit_flat_with_diagnostics(&program, passes, &profile)?
+                    };
                     if let Some(spill) = flat.frame_spill {
                         eprintln!(
-                            "cc8b: warning: 6502 ZERO PAGE OVERFLOW\n  Call frames need {} bytes. Only {} bytes remain after scratch, globals and alignment.\n  All call frames moved to ordinary RAM. Code size and execution time may increase.",
+                            "cc8b: warning: {cpu} ZERO PAGE OVERFLOW\n  Call frames need {} bytes. Only {} bytes remain after scratch, globals and alignment.\n  All call frames moved to ordinary RAM. Code size and execution time may increase.",
                             spill.required, spill.available
                         );
                     }
                     flat.assembly
+                } else if options.target == Target::W65C816 {
+                    w65816::emit_65816_with_profile(
+                        &program,
+                        passes,
+                        &profile,
+                        false,
+                        options.optimize,
+                    )?
                 } else {
                     backend::emit_with_profile(&program, passes, &profile)?
                 }
@@ -959,7 +968,7 @@ mod tests {
         assert!(!disabled.register_allocation);
     }
     #[test]
-    fn explicit_bss_frames_require_a_flat_6502_image() {
+    fn explicit_bss_frames_require_a_flat_6502_or_65816_image() {
         assert!(options(&["--whole-program", "--no-zp-frames", "core.c", "core.asm"]).is_err());
         for cpu in ["6502", "65816", "z80"] {
             let result = options(&[
@@ -971,7 +980,7 @@ mod tests {
                 "core.c",
                 "core.bin",
             ]);
-            assert_eq!(result.is_ok(), cpu == "6502");
+            assert_eq!(result.is_ok(), cpu != "z80");
         }
     }
     #[test]

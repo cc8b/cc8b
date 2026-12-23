@@ -87,7 +87,7 @@ pub(in crate::targets) struct Layout {
     pub text: String,
     pub calls: CallEffects,
     body_bytes: Vec<Option<usize>>,
-    frame_spill: Option<FrameSpill>,
+    pub frame_spill: Option<FrameSpill>,
 }
 
 /// The complete call-frame overlay must fit after scratch, globals and

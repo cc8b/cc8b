@@ -587,19 +587,21 @@ cc8b rejects nonzero data, relocations and read-only objects here. The
 prefixes expand away under GCC and Clang, where static storage already
 starts at zero. Z80 places both groups in ordinary BSS.
 
-The flat 6502 linker owns `$40..$ef`. The first 21 bytes hold compiler
+Flat 6502 and 65816 builds use `$40..$ef` for zero page. The 65816 ABI
+requires a direct page base of zero. The first 21 bytes hold compiler
 scratch. `CC8B_HOT` requests space for each whole object in declaration order,
 including alignment. A request that does not fit falls back to BSS.
 `CC8B_BSS` keeps bulk state out of zero page. After the globals the flat
 build places the entire aligned call-frame overlay in the available space
 if it fits. This keeps public argument symbols and array offsets intact.
-When the overlay does not fit, the flat 6502 CLI prints a zero-page overflow
+When the overlay does not fit, the compiler prints a zero-page overflow
 warning with the required and available byte counts, even without `--stats`.
 The link still succeeds with all frames in ordinary RAM. This can increase
 both code size and execution time.
 
 For a platform that reserves zero page for other uses, pass `--no-zp-frames`
-with `--target 6502 --whole-program --link`. The compiler then selects
+with `--whole-program --link` and either `--target 6502` or
+`--target 65816`. The compiler then selects
 instructions for frames in ordinary RAM and omits the overflow warning.
 The 21 scratch bytes and any eligible `CC8B_HOT` globals still use zero page.
 

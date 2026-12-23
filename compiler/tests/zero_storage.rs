@@ -131,33 +131,43 @@ fn flat_link_reports_only_actual_frame_overflow_without_stats() {
         fs::write(
             &input,
             format!(
-            "#include <cc8b.h>\nCC8B_HOT uint8_t buffer[{len}];\nvoid tick(void) {{ ++buffer[0]; }}"
-        ),
+                "#include <cc8b.h>\nCC8B_HOT uint8_t buffer[{len}];\n\
+                 void tick(uint8_t n) {{ buffer[0] += n; }}"
+            ),
         )
         .unwrap();
-        let image = dir.join(format!("test{len}.bin"));
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"))
-            .args([
-                "--target",
-                "6502",
-                "--whole-program",
-                "--entry",
-                "tick",
-                "--link",
-            ])
-            .arg(&input)
-            .arg(&image)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(result.stderr).unwrap();
-        assert!(result.status.success() && image.is_file(), "{stderr}");
-        assert_eq!(
-            stderr.matches("ZERO PAGE OVERFLOW").count(),
-            usize::from(spills)
-        );
-        if spills {
-            assert!(stderr.contains("Only 0 bytes remain"));
-            assert!(stderr.contains("All call frames moved to ordinary RAM"));
+        for target in ["6502", "65816"] {
+            for automatic in [true, false] {
+                let image = dir.join(format!("{target}-{len}-{automatic}.bin"));
+                let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"));
+                cmd.args([
+                    "--target",
+                    target,
+                    "--whole-program",
+                    "--entry",
+                    "tick",
+                    "--link",
+                ]);
+                if !automatic {
+                    cmd.arg("--no-zp-frames");
+                }
+                let result = cmd.arg(&input).arg(&image).output().unwrap();
+                let stderr = String::from_utf8(result.stderr).unwrap();
+                assert!(result.status.success() && image.is_file(), "{stderr}");
+                let labels = linked_symbols(&image);
+                assert_eq!(labels["buffer"], 0x55);
+                assert_eq!(labels["tick__arg0"] < 256, automatic && !spills);
+                assert_eq!(
+                    stderr.matches("ZERO PAGE OVERFLOW").count(),
+                    usize::from(automatic && spills),
+                    "{stderr}"
+                );
+                if automatic && spills {
+                    assert!(stderr.contains(&format!("{target} ZERO PAGE OVERFLOW")));
+                    assert!(stderr.contains("Only 0 bytes remain"));
+                    assert!(stderr.contains("All call frames moved to ordinary RAM"));
+                }
+            }
         }
     }
     fs::remove_dir_all(dir).unwrap();

@@ -22,11 +22,31 @@ pub fn emit_65816_with_profile(
     flat: bool,
     optimize: bool,
 ) -> Result<String, String> {
+    let layout = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
+    Ok(select_image(program, layout, optimize))
+}
+
+/// Report direct-page pressure from the selected layout only. Native width
+/// selection changes the instructions, but leaves the frame overlay intact.
+pub fn emit_flat_with_diagnostics(
+    program: &Program,
+    options: EmitOptions,
+    profile: &Profile,
+    optimize: bool,
+) -> Result<backend::FlatOutput, String> {
+    let layout = backend::emit_layout(program, options, profile, true, MosCpu::W65C816)?;
+    Ok(backend::FlatOutput {
+        frame_spill: layout.frame_spill,
+        assembly: select_image(program, layout, optimize),
+    })
+}
+
+fn select_image(program: &Program, layout: backend::Layout, optimize: bool) -> String {
     let backend::Layout {
         text: image, calls, ..
-    } = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
+    } = layout;
     if !optimize {
-        return Ok(image);
+        return image;
     }
     let mut out = String::with_capacity(image.len());
     let offsets = frame_offsets(&image);
@@ -82,7 +102,7 @@ pub fn emit_65816_with_profile(
         private_storage,
         &references,
     );
-    Ok(out)
+    out
 }
 
 pub fn image_stats_65816(assembly: &str) -> Option<(usize, usize, usize)> {
