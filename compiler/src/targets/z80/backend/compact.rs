@@ -1080,75 +1080,56 @@ fn sequential_global_stores(lines: &[Line], live: &[CombineLive]) -> Option<(usi
     None
 }
 
-/// Block-local dead-temporary copy coalescing: `LD tmp,X / ... / LD dst,tmp` -> `LD dst,X`.
+/// Retarget a byte load to the register that takes its only use. The
+/// source is read at its original position, so its address and value may
+/// change before the copy. Both registers must be untouched in between.
 fn coalesce_copy(
     lines: &[Line],
     live: &[CombineLive],
     slots: &Slots<'_>,
     options: &MachineOptions,
 ) -> Option<(usize, Vec<Line>)> {
-    let [first, second, ..] = lines else {
-        return None;
-    };
-    let (tmp, x) = ld(first)?;
-    if reg8(tmp).is_none() || tmp == "a" {
-        return None;
-    }
-    let valid_single_src = reg8(x).is_some()
-        || number(x).is_some_and(|n| n <= 255)
-        || x == "(hl)"
-        || indexed_address(x).is_some();
-    if !valid_single_src {
+    let (tmp, src) = ld(lines.first()?)?;
+    reg8(tmp)?;
+    // Only these operands are legal for every byte destination.
+    if !(reg8(src).is_some()
+        || number(src).is_some_and(|n| n <= 255)
+        || src == "(hl)"
+        || indexed_address(src).is_some())
+    {
         return None;
     }
-    if let Some((dst, src2)) = ld(second) {
-        if src2 == tmp
-            && reg8(dst).is_some()
-            && dst != tmp
-            && live[1].registers & register_mask(tmp) == 0
-        {
-            return Some((2, vec![Line::Op("ld".into(), vec![dst.into(), x.into()])]));
-        }
-    }
-    // Look ahead up to 12 straight-line instructions in the same basic block
-    // when `X` is a register or immediate byte.
-    if reg8(x).is_some() || number(x).is_some_and(|n| n <= 255) {
-        let empty_labels = BTreeSet::new();
-        let tmp_mask = register_mask(tmp);
-        let x_mask = operand_reads(x);
-        for k in 2..lines.len().min(14) {
-            // Check that `lines[k - 1]` did not branch/call or touch `tmp` or clobber `x`.
-            let Line::Op(m_op, _) = &lines[k - 1] else {
-                break;
-            };
-            if matches!(
-                m_op.as_str(),
-                "jr" | "jp" | "djnz" | "call" | "ret" | "halt" | "ldir" | "lddr" | "ldi" | "ldd"
-            ) || bytes(&lines[k - 1]).is_none()
-            {
-                break;
-            }
-            let (m_read, m_write, _) =
-                register_effects(&lines[k - 1], slots, options, &empty_labels);
-            if (m_read | m_write) & tmp_mask != 0 || m_write & x_mask != 0 {
-                break;
-            }
-            if let Some((dst, src_k)) = ld(&lines[k]) {
-                if src_k == tmp && reg8(dst).is_some() && dst != tmp {
-                    let dst_mask = register_mask(dst);
-                    let dst_clear = (1..k).all(|m| {
-                        let (r, w, _) = register_effects(&lines[m], slots, options, &empty_labels);
-                        (r | w) & dst_mask == 0
-                    });
-                    if dst_clear && live[k].registers & tmp_mask == 0 {
-                        let mut patch = Vec::with_capacity(k);
-                        patch.push(Line::Op("ld".into(), vec![dst.into(), x.into()]));
-                        patch.extend_from_slice(&lines[1..k]);
-                        return Some((k + 1, patch));
-                    }
-                    break;
+    let empty_labels = BTreeSet::new();
+    let tmp_mask = register_mask(tmp);
+    let mut touched = 0;
+    // Bound the scan to the next copy and at most twelve intervening ops.
+    for (at, line) in lines.iter().enumerate().take(14).skip(1) {
+        if let Some((dst, from)) = ld(line) {
+            if from == tmp && reg8(dst).is_some() {
+                if dst == tmp
+                    || touched & register_mask(dst) != 0
+                    || live[at].registers & tmp_mask != 0
+                {
+                    return None;
                 }
+                let mut patch = Vec::with_capacity(at);
+                patch.push(Line::Op("ld".into(), vec![dst.into(), src.into()]));
+                patch.extend_from_slice(&lines[1..at]);
+                return Some((at + 1, patch));
             }
+        }
+        let Line::Op(op, _) = line else { break };
+        if matches!(
+            op.as_str(),
+            "jr" | "jp" | "djnz" | "call" | "ret" | "halt" | "ldir" | "lddr" | "ldi" | "ldd"
+        ) || bytes(line).is_none()
+        {
+            break;
+        }
+        let (read, write, _) = register_effects(line, slots, options, &empty_labels);
+        touched |= read | write;
+        if touched & tmp_mask != 0 {
+            break;
         }
     }
     None

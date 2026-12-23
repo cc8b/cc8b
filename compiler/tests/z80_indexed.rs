@@ -503,10 +503,16 @@ fn capture(n: &Native, result: u32) -> Vec<u8> {
 #[test]
 fn generated_indexed_records_aliases_calls_loops_and_words_match_both_host_compilers() {
     let mut expected = vec![];
-    for frontend in [false, true] {
+    // Also isolate indexing from ordinary-load reuse. With reuse disabled
+    // every individual read and write must match, even for ordinary RAM.
+    for (frontend, reuse) in [(false, false), (false, true), (true, false), (true, true)] {
         let program = c99::compile(SOURCE, &[], &ROOTS.map(str::to_owned), frontend).unwrap();
-        let mut old = Native::program(&program, options(false));
-        let mut new = Native::program(&program, options(true));
+        let build = |indexed| z80::backend::EmitOptions {
+            global_reuse: reuse,
+            ..options(indexed)
+        };
+        let mut old = Native::program(&program, build(false));
+        let mut new = Native::program(&program, build(true));
         let assembly = fs::read_to_string(new.dir.join("program.asm")).unwrap();
         assert!(new.code <= old.code);
         assert!(new.bss <= old.bss);
@@ -518,7 +524,7 @@ fn generated_indexed_records_aliases_calls_loops_and_words_match_both_host_compi
             );
         }
         eprintln!(
-            "indexed C corpus frontend{frontend}: CODE {}->{}, BSS {}->{}",
+            "indexed C corpus frontend={frontend} reuse={reuse}: CODE {}->{}, BSS {}->{}",
             old.code, new.code, old.bss, new.bss
         );
         for n in [&mut old, &mut new] {
@@ -547,9 +553,28 @@ fn generated_indexed_records_aliases_calls_loops_and_words_match_both_host_compi
                         capture(&new, b),
                         "{name}{args:?} seed{seed} frontend{frontend}"
                     );
+                    // In the unoptimized IR, IX keeps p stable and A still
+                    // holds the byte written to p[1]. Check the precise read
+                    // forwarded by the ordinary-load pass, including its
+                    // value, and require the entire remaining trace in order.
+                    let mut bus = old.cpu.accesses.as_slice();
+                    if reuse && !frontend && name == "aliases" {
+                        let address = old.labels["records"] + if args[0] == 2 { 17 } else { 1 };
+                        let value = old.cpu.memory[usize::from(address)];
+                        let (last, prefix) = bus.split_last().unwrap();
+                        assert_eq!(*last, Access::Read { address, value });
+                        assert_eq!(
+                            prefix
+                                .iter()
+                                .rev()
+                                .find(|op| matches!(op, Access::Write { .. })),
+                            Some(&Access::Write { address, value })
+                        );
+                        bus = prefix;
+                    }
                     assert_eq!(
-                        old.cpu.accesses, new.cpu.accesses,
-                        "bus order {name}{args:?}"
+                        bus, new.cpu.accesses,
+                        "bus order {name}{args:?} reuse={reuse}"
                     );
                     stream.extend(capture(&new, b));
                 }

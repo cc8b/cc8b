@@ -88,6 +88,67 @@ fn equal(left: &Cpu, right: &Cpu) {
 }
 
 #[test]
+fn byte_loads_retarget_in_place_even_if_the_source_changes() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (n, (before, between, from)) in [
+        ("ld hl,INPUT", "inc hl\nld c,(hl)", "(hl)"),
+        ("ld ix,INPUT+1", "ld c,(ix+0)", "(ix-1)"),
+        ("ld hl,(INPUT)", "inc l\nld c,h", "l"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = |reg: &str, copy: &str| {
+            format!("{before}\nld {reg},{from}\n{between}\n{copy}ld (OUTPUT),bc\nret\n")
+        };
+        let source = body("a", "ld b,a\n");
+        let code = optimized(&source, &slots, true);
+        let (mut raw, old_size) = fixture.assemble(&format!("before-{n}"), &source, &slots);
+        let (mut actual, size) = fixture.assemble(&format!("after-{n}"), &code, &slots);
+        let (mut hand, best) = fixture.assemble(&format!("hand-{n}"), &body("b", ""), &slots);
+        assert!(size < old_size && size <= best, "{code}");
+        for value in 0..=255u8 {
+            for cpu in [&mut raw, &mut actual, &mut hand] {
+                run(cpu, 0x4000, &[value, !value]);
+            }
+            equal(&raw, &actual);
+            equal(&hand, &actual);
+            assert!(actual.cycles <= hand.cycles);
+        }
+    }
+}
+
+#[test]
+fn byte_retargeting_respects_implicit_uses_pairs_and_live_results() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    for (n, (between, after)) in [
+        ("push af\npop hl\nld (OUTPUT+2),hl", ""),
+        ("ld (OUTPUT+2),bc", ""),
+        ("inc a", ""),
+        ("inc bc\nld (OUTPUT+2),bc", ""),
+        ("ld c,(ix+1)", "ld (OUTPUT+2),a\n"),
+        ("cp 128\njr c,skip\ninc a\nskip:", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "ld ix,INPUT\nld bc,517\nld a,(ix+0)\n{between}\nld b,a\n{after}ld (OUTPUT),bc\nret\n"
+        );
+        let code = optimized(&source, &slots, true);
+        let (mut raw, _) = fixture.assemble(&format!("before-{n}"), &source, &slots);
+        let (mut actual, _) = fixture.assemble(&format!("after-{n}"), &code, &slots);
+        for value in 0..=255u8 {
+            run(&mut raw, 0x4000, &[value, !value]);
+            run(&mut actual, 0x4000, &[value, !value]);
+            equal(&raw, &actual);
+        }
+    }
+}
+
+#[test]
 fn only_the_edge_that_calls_must_reload_an_ordinary_global() {
     let fixture = Fixture::new();
     let body = "ld a,(__eb_obj_mode)\ncp 7\njr nz,__eb_label_join\ncall change\n\
