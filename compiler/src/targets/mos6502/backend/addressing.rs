@@ -36,57 +36,60 @@ pub(super) struct AddressFacts<'a> {
 }
 
 impl AddressFacts<'_> {
-    /// Elide only the widening whose sole consumer is this deferred address.
-    /// Keep the actual byte snapshot live instead, extending a memory-backed
-    /// snapshot only across an explicitly unchanged straight-line interval.
-    pub(super) fn byte_snapshot(
-        &self,
-        position: usize,
-        dst: ValueId,
-        indexed: &Known,
-    ) -> Option<(ValueId, ValueId)> {
-        let (Known::Indexed(_, _, index) | Known::IndirectIndex { index, .. }) = indexed else {
-            return None;
-        };
-        if self.known[*index].is_some() || self.uses[*index] != [position] {
-            return None;
+    /// Keep the original byte live instead of storing a zero-extended word.
+    /// Inspect the converged plan: an indexed access already proves that
+    /// its index survives from the add to the last read or write. A full
+    /// pointer (e.g. a call argument) consumes the byte at the add itself.
+    /// In either case prove the earlier interval from the cast to the add.
+    pub(super) fn byte_indices(&self) -> Vec<(ValueId, ValueId)> {
+        let f = self.function;
+        let mut indices = Vec::new();
+        for (at, inst) in f.instructions.iter().enumerate() {
+            let Inst::Cast {
+                dst: index,
+                src,
+                boolean: false,
+            } = *inst
+            else {
+                continue;
+            };
+            let &[used] = self.uses[index].as_slice() else {
+                continue;
+            };
+            if at >= used
+                || self.known[index].is_some()
+                || f.values[src] != ValueType::BYTE
+                || f.values[index].size != 2
+                || [src, index]
+                    .iter()
+                    .any(|&v| self.count[v] != 1 || self.address_taken[v])
+            {
+                continue;
+            }
+            let Inst::Binary {
+                dst,
+                op: Binary::Add,
+                lhs,
+                rhs,
+            } = f.instructions[used]
+            else {
+                continue;
+            };
+            let base = if lhs == index { rhs } else { lhs };
+            let valid = match &self.known[dst] {
+                Some(Known::Indexed(_, _, v) | Known::IndirectIndex { index: v, .. }) => {
+                    *v == index
+                }
+                None => {
+                    f.values[dst].size == 2 && matches!(self.known[base], Some(Known::Address(..)))
+                }
+                _ => false,
+            };
+            if valid && !f.instructions[at + 1..used].iter().any(barrier) {
+                indices.push((index, src));
+            }
         }
-        let (defined, source) =
-            self.function
-                .instructions
-                .iter()
-                .enumerate()
-                .find_map(|(at, inst)| {
-                    if let Inst::Cast {
-                        dst,
-                        src,
-                        boolean: false,
-                    } = inst
-                    {
-                        (*dst == *index).then_some((at, *src))
-                    } else {
-                        None
-                    }
-                })?;
-        if defined >= position
-            || self.function.values[source] != ValueType::BYTE
-            || self.count[source] != 1
-            || self.address_taken[source]
-        {
-            return None;
-        }
-        let last = self
-            .accesses(position, dst, 0)?
-            .iter()
-            .map(|a| a.at)
-            .max()?;
-        if self.function.instructions[defined + 1..last]
-            .iter()
-            .any(barrier)
-        {
-            return None;
-        }
-        Some((*index, source))
+        indices
     }
 
     /// Constants may follow the parent address in the instruction stream. Read
@@ -913,6 +916,49 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
             }],
             roots: vec!["entry".into()],
         }
+    }
+
+    #[test]
+    fn materialized_addresses_extend_only_a_stable_unsigned_byte() {
+        let mut p = affine_ir();
+        let f = &mut p.functions[0];
+        f.return_type = Some(ValueType::WORD);
+        // Return the full data + (uint16_t)index address.
+        f.instructions.truncate(4);
+        f.instructions.push(Inst::Binary {
+            dst: 6,
+            op: Binary::Add,
+            lhs: 0,
+            rhs: 3,
+        });
+        f.instructions.push(Inst::Return(Some(6)));
+        let deferred = |p: &Program| {
+            matches!(
+                known_values(&p.functions[0], p)[3],
+                Some(Known::ByteIndex(2))
+            )
+        };
+        assert!(deferred(&p));
+        for barrier in [
+            Inst::Store {
+                address: 1,
+                src: 2,
+                volatile: false,
+            },
+            Inst::Label(1),
+            Inst::Copy { dst: 4, src: 3 },
+            Inst::Address {
+                dst: 4,
+                address: Address::Value(2),
+            },
+            Inst::Const { dst: 2, value: 0 },
+        ] {
+            let mut changed = p.clone();
+            changed.functions[0].instructions.insert(4, barrier.clone());
+            assert!(!deferred(&changed), "{barrier:?}");
+        }
+        p.functions[0].values[2].signed = true;
+        assert!(!deferred(&p));
     }
 
     #[test]

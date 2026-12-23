@@ -150,6 +150,9 @@ uint16_t dense(uint8_t selector,uint16_t seed){
  case 5:result=(uint16_t)(saved>>3);break;
  case 6:case 7:result=(uint16_t)(saved|selector);break;
  case 8:result=(uint16_t)(saved&0x55aau);break;
+ case 9:result=(uint16_t)(saved^0x3300u);break;
+ case 10:result=(uint16_t)(saved-9u);break;
+ case 11:result=(uint16_t)(saved+selector);break;
  default:result=seed;break;
  }
  return result;
@@ -197,6 +200,9 @@ fn expected_dense(selector: u8, seed: u16) -> u16 {
         5 => saved >> 3,
         6 | 7 => saved | u16::from(selector),
         8 => saved & 0x55aa,
+        9 => saved ^ 0x3300,
+        10 => saved.wrapping_sub(9),
+        11 => saved.wrapping_add(u16::from(selector)),
         _ => seed,
     }
 }
@@ -221,6 +227,11 @@ fn expected_repeated(selector: u8, seed: u16) -> u16 {
 fn all_byte_selectors_keep_live_values_fallthrough_loops_and_one_volatile_capture() {
     for optimized in [false, true] {
         let (_, mut n) = switch_pair(SOURCE, optimized);
+        // The twelve-way switch stays profitable even when register
+        // allocation eliminates the selector reloads in the linear chain.
+        let (_, dense) = n.assembly.split_once("__eb_fn_dense:\n").unwrap();
+        let (dense, _) = dense.split_once("__eb_fn_effect:\n").unwrap();
+        assert_eq!(dense.matches("jmp (__eb_dst)").count(), 1);
         assert!((1..=3).contains(&n.assembly.matches("jmp (__eb_dst)").count()));
         let port = usize::from(n.symbols["port"]);
         let calls = usize::from(n.symbols["calls"]);

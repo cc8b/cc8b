@@ -115,7 +115,7 @@ enum Known {
         base: ValueId,
         index: ValueId,
     },
-    /// A zero-extension used only by a proven deferred indexed address.
+    /// A zero-extension used only by a proven address calculation.
     ByteIndex(ValueId),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -131,7 +131,7 @@ struct Frame {
     bounded_accesses: BTreeSet<ValueId>,
     /// All user accesses in this function and its callees stay within declared objects.
     isolated: bool,
-    /// A single-use load can be captured directly in the next callee's frame.
+    /// A single-use value can be captured directly in the next callee's frame.
     outgoing: BTreeMap<ValueId, usize>,
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
@@ -335,11 +335,7 @@ fn address_plan(
                             facts.indirect(position, dst, accesses.indexed.get(&position)?)
                         });
                         if let Some(indexed) = indexed {
-                            let byte_snapshot = facts.byte_snapshot(position, dst, &indexed);
                             known[dst] = Some(indexed);
-                            if let Some((cast, source)) = byte_snapshot {
-                                known[cast] = Some(Known::ByteIndex(source));
-                            }
                             changed = true;
                             continue;
                         }
@@ -440,7 +436,7 @@ fn address_plan(
         }
         if !changed {
             addressing::relocate_words(f, &mut known, &count, &address_taken, &uses);
-            let scaled = addressing::AddressFacts {
+            let facts = addressing::AddressFacts {
                 operand_maxima,
                 function: f,
                 program,
@@ -448,8 +444,11 @@ fn address_plan(
                 count: &count,
                 address_taken: &address_taken,
                 uses: &uses,
+            };
+            let scaled = facts.scaled_accesses();
+            for (cast, source) in facts.byte_indices() {
+                known[cast] = Some(Known::ByteIndex(source));
             }
-            .scaled_accesses();
             return AddressPlan { known, scaled };
         }
     }

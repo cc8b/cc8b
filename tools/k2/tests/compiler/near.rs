@@ -443,6 +443,23 @@ fn bounded_argument_loads_preserve_nested_call_order() {
     assert!(image.code.len() <= 124 && clocks <= 35_000);
 }
 
+#[path = "../../../../compiler/tests/support/argument_expressions.rs"]
+mod argument_expressions;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn computed_arguments_retain_both_bytes_across_page_boundaries() {
+    let mut image = Image::compile_source("-O1", &["sample"], argument_expressions::SOURCE);
+    let clocks = argument_expressions::exercise(|tag, data, reads, result| {
+        check_indirect_call(&mut image, "sample", "rows", tag, data, reads, result)
+    });
+    println!(
+        "W65C816 argument expressions, {} bytes {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 100 && clocks <= 35_000);
+}
+
 #[path = "../../../../compiler/tests/support/parameter_copy.rs"]
 mod parameter_copy;
 

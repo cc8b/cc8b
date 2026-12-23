@@ -1210,7 +1210,11 @@ impl Emitter<'_> {
                 // An immediately preceding shift may already have the
                 // nonconstant operand in A. Keep it on the load side so
                 // elimination can retain it and use an immediate ALU op.
-                let (load, argument) = if op != Binary::Sub && self.scalar_constant(lhs).is_some() {
+                let (load, argument) = if op != Binary::Sub
+                    && matches!(
+                        self.frame.known[lhs],
+                        Some(Known::Constant(_) | Known::Address(..))
+                    ) {
                     (rhs, lhs)
                 } else {
                     (lhs, rhs)

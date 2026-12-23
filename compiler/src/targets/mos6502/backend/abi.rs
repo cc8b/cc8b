@@ -110,7 +110,8 @@ struct ArgumentSlot {
     local: LocalId,
 }
 
-/// Keep the read at its original position and replace its private destination.
+/// Keep each argument evaluation at its original position and replace
+/// only its private destination.
 /// The static call graph places the callee beyond the active frame, but a
 /// raw pointer could still observe an early write. Stop at the first read
 /// outside a proved object, effect, transfer, or competing call frame.
@@ -121,7 +122,9 @@ fn outgoing_slots(
 ) -> BTreeMap<ValueId, ArgumentSlot> {
     let (f, frame) = (&program.functions[id], &frames[id]);
     let mut slots = BTreeMap::new();
-    if frame.bounded_accesses.is_empty() || !storage::deferred_reads_in_bounds(f, program, frame) {
+    if (!frame.isolated && frame.bounded_accesses.is_empty())
+        || !storage::deferred_reads_in_bounds(f, program, frame)
+    {
         return slots;
     }
     let single = crate::c99::verify::single_use_values(f);
@@ -149,17 +152,27 @@ fn outgoing_slots(
             if destination(inst).is_some_and(|v| frame.known[v].is_some()) {
                 continue;
             }
-            let Inst::Load {
-                dst,
-                address,
-                volatile: false,
-            } = *inst
-            else {
-                break;
+            let dst = match *inst {
+                Inst::Load {
+                    dst,
+                    address,
+                    volatile: false,
+                } if frame.bounded_accesses.contains(&address) => dst,
+                // These operations use only captured operands and emit no
+                // helper calls. Any deferred reads must also be disjoint
+                // from the callee's frame while we assemble its arguments.
+                Inst::Binary {
+                    dst,
+                    op: Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor,
+                    ..
+                }
+                | Inst::Cast {
+                    dst,
+                    boolean: false,
+                    ..
+                } if frame.isolated => dst,
+                _ => break,
             };
-            if !frame.bounded_accesses.contains(&address) {
-                break;
-            }
             let Some(i) = args[..count].iter().position(|&arg| arg == dst) else {
                 continue;
             };
@@ -276,19 +289,18 @@ mod tests {
             .unwrap();
         change(&mut program.functions[id]);
         let mut frames = super::super::frames(&program).unwrap();
+        let graph = call_graph(&program).unwrap();
+        let windows = global_writes::ProgramBounds::analyze(&program, &mut ProofCache::default());
+        windows.mark_frames(&program, &graph, &mut frames);
         let bounds = global_writes::bounded_accesses(
             &program,
             &frames,
             &global_writes::AccessBounds {
-                program: &global_writes::ProgramBounds::analyze(
-                    &program,
-                    &mut ProofCache::default(),
-                ),
+                program: &windows,
                 advances: &Default::default(),
             },
         );
         frames[id].bounded_accesses.clone_from(&bounds[id]);
-        let graph = call_graph(&program).unwrap();
         place_arguments(&program, &mut frames, &graph).unwrap();
         let caller = &frames[id];
         for (&value, &address) in &caller.outgoing {
@@ -296,6 +308,18 @@ mod tests {
             assert!(address >= caller.base + caller.size);
         }
         caller.outgoing.len()
+    }
+
+    #[test]
+    fn computed_arguments_require_disjoint_storage() {
+        let source = include_str!("../../../../tests/fixtures/argument_expressions.c");
+        let placed = |s: &str| captures(s, &["sample"], |_| {});
+        assert_eq!(placed(source), 4);
+        assert_eq!(captures(source, &["sample", "blend"], |_| {}), 0);
+        // A read in the callee can observe a frame slot through an
+        // unbounded pointer, even if none of its stores are indirect.
+        let raw = source.replace("p[4]", "*(const uint8_t *)0x4000u");
+        assert_eq!(placed(&raw), 0);
     }
 
     #[test]

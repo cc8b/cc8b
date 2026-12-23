@@ -956,6 +956,26 @@ fn bounded_argument_loads_preserve_nested_call_order() {
     }
 }
 
+#[path = "support/argument_expressions.rs"]
+mod argument_expressions;
+
+#[test]
+fn computed_arguments_retain_both_bytes_across_page_boundaries() {
+    let p = c99::compile(argument_expressions::SOURCE, &[], &["sample".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = argument_expressions::exercise(|tag, data, reads, result| {
+            check_indirect_call(&mut image, "sample", "rows", tag, data, reads, result)
+        });
+        println!(
+            "NMOS argument expressions flat {flat}, {} bytes {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (104, 36_000) } else { (144, 45_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/parameter_copy.rs"]
 mod parameter_copy;
 
