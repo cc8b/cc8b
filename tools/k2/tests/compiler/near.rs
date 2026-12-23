@@ -446,6 +446,29 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "../../../../compiler/tests/support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "../../../../compiler/tests/support/bit_updates.rs"]
+mod bit_updates;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn bit_updates_preserve_sample_order_and_carry_across_bytes() {
+    let mut image = Image::compile_source("-O1", &bit_updates::ROOTS, bit_updates::SOURCE);
+    let clocks = bit_updates::compare_bits(|name, i, data, accesses, expected| {
+        check_indirect_call(&mut image, name, "samples", i, data, accesses, expected)
+    });
+    let addresses = bit_updates::VARIABLES.map(|name| image.symbols[name]);
+    bit_updates::shifts(|name, x| {
+        bit_updates::seed(&mut image.memory, addresses, x);
+        image.execute(image.symbols[name] as u16, 0, |cpu, bus| cpu.step(bus));
+        bit_updates::result(&image.memory, addresses)
+    });
+    println!(
+        "W65C816 bit updates, {} bytes, {clocks} pack clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 113 && clocks <= 475_000);
+}
+
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn guarded_bytes_keep_every_input_and_test_read() {

@@ -1,11 +1,9 @@
-//! Select direct 6502 index-register operations after register allocation.
+//! Select direct 6502 register and memory operations after register allocation.
 //! Each replacement covers adjacent instructions, consumes only the original
 //! inputs and preserves the order and number of observable memory accesses.
-use super::super::peephole;
 use super::super::register_constants::immediate;
 use super::super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, StateSet};
-use std::collections::BTreeSet;
 
 fn direct(effect: &LineEffects) -> bool {
     // LDX/Y and STX/Y cannot use the same indexed or indirect modes as A.
@@ -25,6 +23,28 @@ fn round_trip(first: &LineEffects, last: &LineEffects) -> bool {
 
 fn operation(op: Opcode, arg: &LineEffects) -> String {
     format!("    {} {}", op.mnemonic(), arg.operand)
+}
+
+/// LDA and STA preserve carry. A memory shift uses the same carry input
+/// and produces the same C/N/Z as the accumulator form. Its extra NMOS
+/// write is unobservable only for a private, ordinary byte.
+fn memory_shift(analysis: &Analysis, private: &impl Fn(&str) -> bool, at: usize) -> Option<String> {
+    use Opcode::*;
+    let [load, shift, store] = analysis.effects.get(at..at + 3)? else {
+        return None;
+    };
+    if load.opcode != Some(Lda)
+        || !matches!(shift.opcode, Some(Asl | Lsr | Rol | Ror))
+        || !matches!(shift.operand.as_str(), "" | "a")
+        || !store.known
+        || store.opcode != Some(Sta)
+        || load.operand != store.operand
+        || analysis.live_out[at + 2].intersects(StateSet::A)
+        || !private(&load.operand)
+    {
+        return None;
+    }
+    Some(operation(shift.opcode?, load))
 }
 
 pub(super) struct Output {
@@ -117,16 +137,13 @@ fn flag_branch(analysis: &Analysis, i: usize) -> Option<String> {
 fn reload(
     lines: &[String],
     analysis: &Analysis,
-    private: &BTreeSet<usize>,
+    private: &impl Fn(&str) -> bool,
     i: usize,
 ) -> Option<(usize, Vec<String>, usize)> {
     use Opcode::*;
     let e = &analysis.effects;
     let nz = StateSet::N | StateSet::Z;
-    let stored = |a: usize, b: usize| {
-        e[a].operand == e[b].operand
-            && peephole::offset(&e[a].operand).is_some_and(|p| private.contains(&p))
-    };
+    let stored = |a: usize, b: usize| e[a].operand == e[b].operand && private(&e[a].operand);
     // Low byte parked in X, high byte calculated in A. Park the low byte
     // in Y instead so TAX can deliver the high byte directly to the caller.
     if e[i].opcode == Some(Tax) {
@@ -194,7 +211,7 @@ fn reload(
 pub(super) fn optimize(
     lines: &[String],
     analysis: &Analysis,
-    private: &BTreeSet<usize>,
+    private: &impl Fn(&str) -> bool,
 ) -> Option<Output> {
     use Opcode::*;
     let effects = &analysis.effects;
@@ -213,6 +230,16 @@ pub(super) fn optimize(
         let live = analysis.live_out[i + 1];
         if !a.known || !b.known {
             i += 1;
+            continue;
+        }
+        if let Some(line) = memory_shift(analysis, private, i) {
+            out.extend_from_slice(&lines[start..i]);
+            out.push(line);
+            // Charge the smaller zero-page savings before frame placement.
+            bytes += 3;
+            cycles += 3;
+            i += 3;
+            start = i;
             continue;
         }
         if let Some((step, restore)) = index_step(analysis, i).filter(|_| binary) {
@@ -359,9 +386,10 @@ pub(super) fn optimize(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::peephole;
     use super::super::super::register_liveness::analyze;
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn run(input: &str, live: StateSet) -> Option<Output> {
         run_with(input, live, &BTreeSet::new())
@@ -370,7 +398,34 @@ mod tests {
     fn run_with(input: &str, live: StateSet, private: &BTreeSet<usize>) -> Option<Output> {
         let lines: Vec<String> = input.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), live);
-        optimize(&lines, &analysis, private)
+        optimize(&lines, &analysis, &|arg| {
+            peephole::offset(arg).is_some_and(|p| private.contains(&p))
+        })
+    }
+
+    #[test]
+    fn memory_shifts_keep_flags_and_require_a_private_byte_and_dead_accumulator() {
+        let private = BTreeSet::from([1]);
+        let flags = StateSet::C | StateSet::V | StateSet::N | StateSet::Z;
+        for op in ["asl", "lsr", "rol", "ror"] {
+            let input = format!("lda __eb_frames+1\n{op} a\nsta __eb_frames+1\nrts");
+            let result = run_with(&input, flags, &private).unwrap();
+            assert_eq!(
+                result.lines.join("\n"),
+                format!("    {op} __eb_frames+1\nrts")
+            );
+            assert!(run(&input, flags).is_none());
+            assert!(run_with(&input, flags | StateSet::A, &private).is_none());
+            for invalid in [
+                input.replace("sta __eb_frames+1", "sta __eb_frames+0"),
+                input.replace("__eb_frames+1", "device"),
+                input.replace(" a\n", " __eb_frames+1\n"),
+                input.replace("sta ", "entry:\nsta "),
+                input.replace("rts", "bcs exit\ntax\nexit:\nrts"),
+            ] {
+                assert!(run_with(&invalid, flags, &private).is_none(), "{invalid}");
+            }
+        }
     }
 
     #[test]

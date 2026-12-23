@@ -30,13 +30,24 @@ impl Emitter<'_> {
             }
             Binary::Add => (*lhs, *rhs, "inc"),
             Binary::Sub => (*lhs, *rhs, "dec"),
+            Binary::Shl => (*lhs, *rhs, "asl"),
+            Binary::Shr if !self.ty(*lhs).signed => (*lhs, *rhs, "lsr"),
             _ => return false,
         };
         let Some(Known::Constant(amount @ 1..=255)) = self.frame.known[step] else {
             return false;
         };
-        if usize::from(self.ty(source).size) != width
-            || usize::from(self.ty(step).size) != width
+        if usize::from(self.ty(source).size) != width {
+            return false;
+        }
+        let shift = matches!(op, Binary::Shl | Binary::Shr);
+        if shift {
+            // C promotes shift operands independently. Only the value's
+            // representation matters for a single-bit shift.
+            if amount != 1 {
+                return false;
+            }
+        } else if usize::from(self.ty(step).size) != width
             || (width != 1 && (self.ty(source).signed || self.ty(step).signed))
             || (amount != 1 && width != 2)
         {
@@ -57,6 +68,18 @@ impl Emitter<'_> {
         // memory-result ABI promises neither A nor flags across entries.
         if width == 1 {
             self.line(opcode, storage);
+        } else if shift {
+            // Start at the end that supplies zero and propagate carry
+            // towards the other end. No temporary or carry setup is needed.
+            let left = *op == Binary::Shl;
+            let rotate = if left { "rol" } else { "ror" };
+            for i in 0..width {
+                let byte = if left { i } else { width - i - 1 };
+                self.line(
+                    if i == 0 { opcode } else { rotate },
+                    format!("{storage}+{byte}"),
+                );
+            }
         } else if amount != 1 {
             // A byte stride changes the high byte of a word by at most
             // one. STA preserves the carry or inverted borrow from A.

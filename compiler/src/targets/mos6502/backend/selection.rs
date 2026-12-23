@@ -237,13 +237,21 @@ fn emit(
         // the actual machine CFG after each round; keep this bounded even
         // for very large input functions. Observable accesses stay put.
         let mut transfers_changed = false;
+        // Frame symbols may name a local, a temporary, or an ABI alias.
+        // Resolve all of them against the same physical exclusion set.
+        let aliases = std::cell::OnceCell::new();
+        let private_byte = |arg: &str| {
+            let facts = aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
+            matches!(facts.location(arg, false),
+                Some(register_alloc::Location::Frame(byte)) if private.contains(&byte))
+        };
         for _ in 0..4 {
             let (lines, live) = listing(&text);
             let dead = register_dead::optimize(&lines, &live);
             if dead.stats.instructions_removed == 0 {
                 // Reuse the current CFG. The next iteration recomputes
                 // liveness after a transfer or comparison is folded.
-                let Some(folded) = transfers::optimize(&lines, &live, &private) else {
+                let Some(folded) = transfers::optimize(&lines, &live, &private_byte) else {
                     break;
                 };
                 transfers_changed = true;

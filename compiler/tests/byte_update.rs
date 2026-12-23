@@ -28,6 +28,9 @@ uint8_t local(uint8_t n) { uint8_t saved=n; uint8_t *p=&saved; ++*p; return save
 void volatile_direct(void) { ++device; }
 void volatile_load(void) { cells[1]=(uint8_t)(*(volatile uint8_t *)&cells[1]+1u); }
 void volatile_store(void) { *(volatile uint8_t *)&cells[1]=(uint8_t)(cells[1]+1u); }
+void volatile_left(void) { device <<= 1; }
+void shift_load(void) { cells[1]=(uint8_t)(*(volatile uint8_t *)&cells[1] >> 1); }
+void shift_store(void) { *(volatile uint8_t *)&cells[1]=(uint8_t)(cells[1] << 1); }
 void numeric(void) { ++*(uint8_t *)0x8000u; }
 void indirect(uint8_t *p) { ++*p; }
 "#;
@@ -216,15 +219,18 @@ fn byte_updates_preserve_snapshots_aliases_results_flags_and_volatile_accesses()
                 assert_eq!(native.cells(), expected);
                 calls += 1;
             }
-            for name in [
-                "volatile_direct",
-                "volatile_load",
-                "volatile_store",
-                "numeric",
-                "indirect",
+            for (name, expected) in [
+                ("volatile_direct", inc),
+                ("volatile_load", inc),
+                ("volatile_store", inc),
+                ("volatile_left", v << 1),
+                ("shift_load", v >> 1),
+                ("shift_store", v << 1),
+                ("numeric", inc),
+                ("indirect", inc),
             ] {
                 native.reset(v);
-                let address = if name == "volatile_direct" {
+                let address = if matches!(name, "volatile_direct" | "volatile_left") {
                     native.address("test_device")
                 } else if name == "numeric" || name == "indirect" {
                     EXTERNAL
@@ -260,7 +266,7 @@ fn byte_updates_preserve_snapshots_aliases_results_flags_and_volatile_accesses()
                         },
                         MemoryAccess::Write {
                             address: address as u16,
-                            value: inc
+                            value: expected
                         }
                     ],
                     "{name} {optimized}"
@@ -268,7 +274,16 @@ fn byte_updates_preserve_snapshots_aliases_results_flags_and_volatile_accesses()
                 native.cpu.trace_user_memory(false);
                 calls += 1;
                 assert!(
-                    !native.body(name).contains("    inc "),
+                    !native.body(name).lines().any(|line| {
+                        let mut words = line.split_whitespace();
+                        // The unoptimized path can shift a promoted word
+                        // in private frame storage. Neither byte of that
+                        // temporary is the device or the pointed-to object.
+                        matches!(words.next(), Some("inc" | "asl" | "lsr" | "rol" | "ror"))
+                            && words
+                                .next()
+                                .is_some_and(|arg| arg != "a" && !arg.starts_with("__eb_frames+"))
+                    }),
                     "RMW must not target volatile, numeric or dynamic pointer: {name}"
                 );
             }

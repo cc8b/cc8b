@@ -1,4 +1,5 @@
-//! Fuse the snapshots, byte arithmetic and copy-out of two-byte values.
+//! Bypass private store/read pairs when the saved value fits a register or
+//! the carry flag. Check the lifetime of each physical byte on every exit.
 //!
 //! Keep the second input byte in X while computing the first result in A,
 //! then keep that result in Y while computing the second. Read the optional
@@ -7,16 +8,22 @@
 use super::super::register_globals::{LOAD_MARKER, STORE_MARKER};
 use super::*;
 
-struct Pair {
+struct Bypass {
     start: usize,
     end: usize,
     replacement: Vec<String>,
+    // Only these reads are removed. A retained operand may itself be a
+    // private byte written by an earlier candidate.
+    reads: std::ops::Range<usize>,
     slots: usize,
+    bytes_saved: usize,
+    cycles_saved: usize,
 }
 
 struct Code<'a> {
     lines: &'a [String],
     analysis: &'a Analysis,
+    facts: &'a Facts,
     sources: &'a [Source],
     bounded: &'a [bool],
 }
@@ -44,7 +51,61 @@ impl Code<'_> {
         }
     }
 
-    fn candidate(&self, start: usize) -> Option<Pair> {
+    /// Materializing C as a byte, shifting another byte left and inserting
+    /// the bit is exactly ROL. The original ASL and the new ROL both leave
+    /// the old high bit in C. The merge and the ROL set identical N/Z.
+    fn insert_bit(&self, start: usize) -> Option<Bypass> {
+        use Opcode::*;
+        let end = start + 6;
+        let [zero, bit, _, input, shift, merge] = self.analysis.effects.get(start..end)? else {
+            return None;
+        };
+        if zero.opcode != Some(Lda)
+            || !matches!(self.sources[start], Source::Constant(0))
+            || bit.opcode != Some(Rol)
+            || !matches!(bit.operand.as_str(), "" | "a")
+            || shift.opcode != Some(Asl)
+            || !matches!(shift.operand.as_str(), "" | "a")
+            || !matches!(merge.opcode, Some(Ora | Eor))
+        {
+            return None;
+        }
+        let spill = self.slot(start + 2, Sta)?;
+        if self.slot(end - 1, merge.opcode?)? != spill {
+            return None;
+        }
+        // Preserve the input read and require that it cannot depend on
+        // the omitted store. No other operation may change carry here.
+        let read = start + 3;
+        match input.opcode? {
+            Txa | Tya => (),
+            Lda => {
+                // The accumulator may share a physical byte with the
+                // function result. Its read stays in place, so it needs
+                // disjointness from the spill, not private ownership.
+                let frame = self.facts.location(&input.operand, false);
+                if !matches!(frame, Some(Location::Frame(id)) if id != spill)
+                    && !matches!(self.sources[read], Source::Constant(_))
+                    && self.global(read, Lda).is_none()
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(Bypass {
+            start,
+            end,
+            replacement: vec![self.lines[read].clone(), "    rol a".into()],
+            reads: end - 1..end,
+            slots: 1,
+            // Remove LDA #0, ROL A, STA and ORA/EOR. ASL becomes ROL.
+            bytes_saved: 9,
+            cycles_saved: 12,
+        })
+    }
+
+    fn two_bytes(&self, start: usize) -> Option<Bypass> {
         use Opcode::*;
         self.global(start, Lda)?;
         let second = self.global(start + 2, Lda)?;
@@ -126,11 +187,15 @@ impl Code<'_> {
         self.global(at + 3, Sta)?;
         replacement.push(format!("    sty {low}"));
         replacement.push(self.lines[at + 3].clone());
-        Some(Pair {
+        Some(Bypass {
             start,
             end: at + 4,
             replacement,
+            reads: start..at + 4,
             slots: slots.len(),
+            // One absolute write/read pair per slot, less TAY and TXA.
+            bytes_saved: 6 * slots.len() - 2,
+            cycles_saved: 8 * slots.len() - 4,
         })
     }
 }
@@ -147,7 +212,7 @@ pub(in super::super) fn optimize(
     // likewise, but NMOS decimal arithmetic doesn't guarantee that relation.
     let n = lines.len();
     if n > MAX_LINES
-        || eligible.len() < 4
+        || eligible.is_empty()
         || eligible.len() > MAX_TRACKED_BYTES
         || analysis.effects.len() != n
         || analysis.successors.len() != n
@@ -156,22 +221,27 @@ pub(in super::super) fn optimize(
             .effects
             .iter()
             .any(|e| !e.known || matches!(e.opcode, Some(Opcode::Sed | Opcode::Plp)))
-        || !lines.iter().any(|line| line.ends_with(STORE_MARKER))
+        || !(lines.iter().any(|line| line.ends_with(STORE_MARKER))
+            || analysis
+                .effects
+                .iter()
+                .any(|e| e.opcode == Some(Opcode::Rol)))
     {
         return None;
     }
-    let (sources, bounded) =
-        address_info(eligible, analysis, &Facts::new(program, function, frame));
+    let facts = Facts::new(program, function, frame);
+    let (sources, bounded) = address_info(eligible, analysis, &facts);
     let code = Code {
         lines,
         analysis,
+        facts: &facts,
         sources: &sources,
         bounded: &bounded,
     };
     let mut candidates = Vec::new();
     let mut at = 0;
     while at < n {
-        if let Some(pair) = code.candidate(at) {
+        if let Some(pair) = code.two_bytes(at).or_else(|| code.insert_bit(at)) {
             at = pair.end;
             candidates.push(pair);
         } else {
@@ -187,7 +257,7 @@ pub(in super::super) fn optimize(
     // cannot observe a preceding candidate's stores. Solve all regions once.
     let mut removed = vec![false; n];
     for pair in &candidates {
-        for at in pair.start..pair.end {
+        for at in pair.reads.clone() {
             removed[at] = matches!(sources[at], Source::Byte(_))
                 && analysis.effects[at].opcode != Some(Opcode::Sta);
         }
@@ -210,12 +280,10 @@ pub(in super::super) fn optimize(
         output.lines.extend_from_slice(&lines[cursor..pair.start]);
         output.lines.extend(pair.replacement);
         cursor = pair.end;
-        // Each slot costs one absolute write/read pair (6 bytes, 8 cycles).
-        // The entire replacement adds only TAY and TXA (2 bytes, 4 cycles).
         output.stats.loads_removed += pair.slots;
         output.stats.stores_removed += pair.slots;
-        output.stats.bytes_saved += 6 * pair.slots - 2;
-        output.stats.cycles_saved += 8 * pair.slots - 4;
+        output.stats.bytes_saved += pair.bytes_saved;
+        output.stats.cycles_saved += pair.cycles_saved;
     }
     if cursor == 0 {
         return None;
@@ -288,6 +356,37 @@ sta __eb_obj_data+3";
                 ..Frame::default()
             },
         )
+    }
+
+    #[test]
+    fn a_saved_carry_can_feed_a_rotate_if_the_spill_is_dead() {
+        const BITS: &str =
+            "lda #0\nrol a\nsta __eb_frames+1\nlda __eb_frames+0\nasl a\nora __eb_frames+1";
+        for op in ["ora", "eor"] {
+            for input in ["txa", "tya", "lda __eb_frames+0", "lda #$fc"] {
+                let text = BITS.replace("ora", op).replace("lda __eb_frames+0", input);
+                let result = run(&format!("{text}\nrts"), 2).unwrap();
+                assert_eq!(result.lines, [input, "    rol a", "rts"]);
+                assert_eq!(
+                    (result.stats.bytes_saved, result.stats.cycles_saved),
+                    (9, 12)
+                );
+            }
+        }
+        assert!(run(&format!("{BITS}\nrts"), 1).is_none());
+        for text in [
+            BITS.replace("lda #0", "lda #1"),
+            BITS.replace("rol a", "rol __eb_frames+0"),
+            BITS.replace("asl a", "asl __eb_frames+0"),
+            BITS.replace("lda __eb_frames+0", "lda __eb_frames+1"),
+            BITS.replace("lda __eb_frames+0", "lda ($40),y"),
+            BITS.replace("asl a", "entry:\nasl a"),
+            BITS.replace("ora", "adc"),
+            BITS.replace("ora __eb_frames+1", "ora __eb_frames+0"),
+            format!("{BITS}\nbcc done\nldx __eb_frames+1\ndone:"),
+        ] {
+            assert!(run(&format!("{text}\nrts"), 2).is_none(), "{text}");
+        }
     }
 
     #[test]

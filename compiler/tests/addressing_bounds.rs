@@ -944,6 +944,34 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "support/bit_updates.rs"]
+mod bit_updates;
+
+#[test]
+fn bit_updates_preserve_sample_order_and_carry_across_bytes() {
+    let roots = bit_updates::ROOTS.map(String::from);
+    let p = c99::compile(bit_updates::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = bit_updates::compare_bits(|name, i, data, accesses, expected| {
+            check_indirect_call(&mut image, name, "samples", i, data, accesses, expected)
+        });
+        image.cpu.trace_user_memory(false);
+        let addresses = bit_updates::VARIABLES.map(|name| usize::from(image.symbols[name]));
+        bit_updates::shifts(|name, x| {
+            bit_updates::seed(&mut image.cpu.memory, addresses, x);
+            image.call(name, name, &[]);
+            bit_updates::result(&image.cpu.memory, addresses)
+        });
+        println!(
+            "6502 bit updates flat {flat}, {} bytes, {clocks} pack clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (114, 475_000) } else { (122, 520_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[test]
 fn guarded_bytes_keep_every_input_and_test_read() {
     let roots = ["distance".to_owned(), "toggle".to_owned()];
