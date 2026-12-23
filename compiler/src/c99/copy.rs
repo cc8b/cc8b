@@ -838,6 +838,14 @@ struct CallFacts {
     returns: BTreeMap<String, Fact>,
 }
 
+/// One caller's contribution to a synchronous propagation round. Retain
+/// the argument tuples separately, including calls with no arguments.
+#[derive(Default)]
+struct CallerFacts {
+    calls: Vec<(usize, Vec<Fact>)>,
+    returned: Option<Fact>,
+}
+
 fn parameter_facts_given_calls(
     program: &Program,
     safe_calls: &BTreeSet<String>,
@@ -866,67 +874,72 @@ fn parameter_facts_given_calls(
                 .collect()
         })
         .collect();
-    let mut facts = unknown.clone();
-    let mut returns = BTreeMap::<String, Fact>::new();
-    let mut last_tuples: Vec<Vec<Vec<Fact>>> = vec![Vec::new(); program.functions.len()];
-    // Each round can propagate only facts already proved in the preceding
-    // round. Stopping early therefore loses optimizations, never correctness.
-    for _ in 0..program.functions.len().min(16) {
-        let mut incoming: Vec<Option<Vec<Fact>>> = vec![None; program.functions.len()];
-        let mut tuples: Vec<Vec<Vec<Fact>>> = vec![Vec::new(); program.functions.len()];
-        let mut next_returns = BTreeMap::<String, Fact>::new();
-        for (((f, params), bounds), f_walks) in
-            program.functions.iter().zip(&facts).zip(bounds).zip(walks)
-        {
-            // An unsafe write/call can precede a textual earlier instruction
-            // through a backedge. Never reapply entry facts in that function.
-            let unknown_parameters: Vec<_> = f
-                .params
-                .iter()
-                .map(|&local| Fact::unknown(f.locals[local].size))
-                .collect();
-            let is_safe = safe_calls.contains(&f.name);
-            let params = if is_safe { params } else { &unknown_parameters };
-            let mut analysis = Analysis::for_writes(f, params, bounds, &objects, Some(&returns));
-            let mut cursors = BTreeMap::new();
-            let mut ret_fact: Option<Fact> = None;
-            for (at, inst) in f.instructions.iter().enumerate() {
-                if let Inst::Call { function, args, .. } = inst {
+    let analyze = |id: usize, params: &[Fact], returns: &BTreeMap<String, Fact>| {
+        let f = &program.functions[id];
+        // A backedge can carry an unsafe write to an earlier instruction.
+        // Never reapply entry facts in a function with unproved writes.
+        let safe = safe_calls.contains(&f.name);
+        let params = if safe { params } else { &unknown[id] };
+        let mut analysis = Analysis::for_writes(f, params, &bounds[id], &objects, Some(returns));
+        let mut cursors = BTreeMap::new();
+        let mut out = CallerFacts::default();
+        for (at, inst) in f.instructions.iter().enumerate() {
+            match inst {
+                Inst::Call { function, args, .. } => {
                     if let Some(&callee) = names.get(function.as_str()) {
-                        let values: Vec<_> = args
+                        let values = args
                             .iter()
                             .map(|&v| analysis.values[v].fact.clone())
                             .collect();
-                        if tuples[callee].len() <= 32 && !tuples[callee].contains(&values) {
-                            tuples[callee].push(values.clone());
-                        }
-                        if let Some(prior) = &mut incoming[callee] {
-                            for (a, b) in prior.iter_mut().zip(&values) {
-                                a.join(b);
-                            }
-                        } else {
-                            incoming[callee] = Some(values);
-                        }
+                        out.calls.push((callee, values));
                     }
                 }
-                if is_safe {
-                    if let Inst::Return(Some(val)) = inst {
-                        let vf = &analysis.values[*val].fact;
-                        if let Some(prior) = &mut ret_fact {
-                            prior.join(vf);
-                        } else {
-                            ret_fact = Some(vf.clone());
-                        }
+                Inst::Return(Some(val)) if safe => {
+                    let result = &analysis.values[*val].fact;
+                    if let Some(prior) = &mut out.returned {
+                        prior.join(result);
+                    } else {
+                        out.returned = Some(result.clone());
                     }
                 }
-                invalidate_unbounded(&mut analysis, at, inst, &objects, safe_calls, rom_ram);
-                analysis.step_with_calls(at, inst, safe_calls);
-                if is_safe && !f_walks.is_empty() {
-                    induction::apply(&mut analysis, at, f_walks, &mut cursors);
+                _ => {}
+            }
+            invalidate_unbounded(&mut analysis, at, inst, &objects, safe_calls, rom_ram);
+            analysis.step_with_calls(at, inst, safe_calls);
+            if safe && !walks[id].is_empty() {
+                induction::apply(&mut analysis, at, &walks[id], &mut cursors);
+            }
+        }
+        out
+    };
+    let n = program.functions.len();
+    let mut facts = unknown.clone();
+    let mut returns = BTreeMap::new();
+    let mut last_tuples = vec![Vec::new(); n];
+    let mut callers: Vec<Option<CallerFacts>> = (0..n).map(|_| None).collect();
+    // Each round can propagate only facts already proved in the preceding
+    // round. Stopping early therefore loses optimizations, never correctness.
+    for _ in 0..n.min(16) {
+        let mut incoming: Vec<Option<Vec<Fact>>> = vec![None; n];
+        let mut tuples = vec![Vec::new(); n];
+        let mut next_returns = BTreeMap::new();
+        for (id, caller) in callers.iter_mut().enumerate() {
+            let summary = caller.get_or_insert_with(|| analyze(id, &facts[id], &returns));
+            for (callee, values) in &summary.calls {
+                let distinct = &mut tuples[*callee];
+                if distinct.len() <= 32 && !distinct.contains(values) {
+                    distinct.push(values.clone());
+                }
+                if let Some(prior) = &mut incoming[*callee] {
+                    for (a, b) in prior.iter_mut().zip(values) {
+                        a.join(b);
+                    }
+                } else {
+                    incoming[*callee] = Some(values.clone());
                 }
             }
-            if let Some(rf) = ret_fact {
-                next_returns.insert(f.name.clone(), rf);
+            if let Some(result) = &summary.returned {
+                next_returns.insert(program.functions[id].name.clone(), result.clone());
             }
         }
         last_tuples = tuples;
@@ -944,6 +957,22 @@ fn parameter_facts_given_calls(
             .collect();
         if next == facts && next_returns == returns {
             break;
+        }
+        // Within this proof the IR, bounds, walks, safe set and memory map
+        // are fixed. Only incoming parameters and direct callee returns
+        // can affect a caller. Rejoin even the cached contributions above
+        // in program order, preserving tuple limits and round semantics.
+        for (id, caller) in callers.iter_mut().enumerate() {
+            if facts[id] != next[id]
+                || caller.as_ref().is_some_and(|summary| {
+                    summary.calls.iter().any(|&(callee, _)| {
+                        let name = &program.functions[callee].name;
+                        returns.get(name) != next_returns.get(name)
+                    })
+                })
+            {
+                *caller = None;
+            }
         }
         facts = next;
         returns = next_returns;
@@ -2126,6 +2155,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn private_arguments_follow_results_that_change_in_later_rounds() {
+        // Entry's inputs never change. Its first callee supplies a bound,
+        // then the second inherits it as a parameter and returns it. Only
+        // a later visit to entry can forward that return to publish.
+        for (len, bounded) in [(8, true), (7, false)] {
+            let src = format!(
+                "#include <stdint.h>\nuint8_t input, out[{len}];
+                 static uint8_t limit(void) {{ return input & 7u; }}
+                 static uint8_t pass(uint8_t x) {{ return x; }}
+                 static void publish(uint8_t i) {{ out[i] = 1u; }}
+                 void entry(void) {{ publish(pass(limit())); }}"
+            );
+            // Keep the call graph intact for this analysis test.
+            let program = crate::c99::compile(&src, &[], &["entry".into()], false).unwrap();
+            let entry = program
+                .functions
+                .iter()
+                .find(|f| f.name == "entry")
+                .unwrap();
+            let calls: Vec<_> = entry
+                .instructions
+                .iter()
+                .filter_map(|inst| match inst {
+                    Inst::Call { function, .. } => Some(function.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, ["limit", "pass", "publish"]);
+            let safe = ProofCache::default().bounded_writes(&program);
+            assert_eq!(safe.contains("publish"), bounded);
+            assert_eq!(safe.contains("entry"), bounded);
         }
     }
 
