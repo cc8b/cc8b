@@ -201,3 +201,16 @@ int main(void){uint16_t index,command,i;uint8_t p;
         &wanted,
     );
 }
+
+#[path = "support/packed_fields.rs"]
+mod packed_fields;
+
+#[test]
+fn packed_fields_keep_the_carry_on_overlapping_paths() {
+    let roots = packed_fields::NAMES.map(str::to_owned);
+    let program = eightbit_c::c99::compile(packed_fields::SOURCE, &[], &roots, true).unwrap();
+    let mut native = Native::program(&program, Default::default());
+    for name in packed_fields::NAMES {
+        packed_fields::exercise(name, |a, b| native.call(name, &[a, b]));
+    }
+}

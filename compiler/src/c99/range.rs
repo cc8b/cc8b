@@ -86,6 +86,11 @@ impl Fact {
     fn constant(self) -> Option<i64> {
         (self.lo == self.hi).then_some(self.lo)
     }
+    /// For every bit of the operation at least one operand must be zero.
+    /// This also holds for noncontiguous masks, in either operand order.
+    fn disjoint_bits(self, other: Self, ty: ValueType) -> bool {
+        (self.zero | other.zero) & mask(ty) == mask(ty)
+    }
     fn truth(self) -> Option<bool> {
         if self.lo == 0 && self.hi == 0 {
             Some(false)
@@ -252,16 +257,24 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
         base.intersect(Fact::from_bits(zero, one, ty), ty)
             .unwrap_or(base)
     };
+    let sum = || {
+        modular_bounded(
+            i128::from(a.lo) + i128::from(b.lo),
+            i128::from(a.hi) + i128::from(b.hi),
+        )
+    };
     match op {
+        // When no bit can generate a carry, all three operations have
+        // the same result. Keep interval bounds as well as known bits so
+        // selecting an OR cannot weaken a subsequent range proof.
+        Add | Or | Xor if a.disjoint_bits(b, ty) => {
+            with_bits(sum(), a.zero & b.zero, a.one | b.one)
+        }
         Add => {
-            let base = modular_bounded(
-                i128::from(a.lo) + i128::from(b.lo),
-                i128::from(a.hi) + i128::from(b.hi),
-            );
             let ma = low_zero_prefix(a.zero);
             let mb = low_zero_prefix(b.zero);
             with_bits(
-                base,
+                sum(),
                 (a.zero & mb) | (b.zero & ma),
                 (a.one & mb) | (b.one & ma),
             )
@@ -1388,6 +1401,23 @@ pub fn optimize(program: &mut Program) -> Result<bool, String> {
             if let Inst::Binary { dst, op, lhs, rhs } = inst {
                 let (a, b) = seen.operands.unwrap();
                 let old_ty = function.values[lhs];
+                // Merge a byte into a wider value without touching its high
+                // bytes. Leave immediate offsets for address selection and
+                // same-width adds for the target's arithmetic instructions.
+                let op = if op == Binary::Add
+                    && a.lo >= 0
+                    && b.lo >= 0
+                    && a.hi.min(b.hi) <= i64::from(u8::MAX)
+                    && a.hi.max(b.hi) > i64::from(u8::MAX)
+                    && a.constant().is_none()
+                    && b.constant().is_none()
+                    && a.disjoint_bits(b, old_ty)
+                {
+                    changed = true;
+                    Binary::Or
+                } else {
+                    op
+                };
                 // Preserve the full product independently of the promoted C
                 // operand width. These are facts at this exact instruction,
                 // after CFG joins/alias invalidation, not immutable-ID guesses.

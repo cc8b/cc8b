@@ -691,3 +691,16 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
         assert!(image.code.len() <= 125 && clocks <= 325_000);
     }
 }
+
+#[path = "../../../../compiler/tests/support/packed_fields.rs"]
+mod packed_fields;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn packed_fields_keep_the_carry_on_overlapping_paths() {
+    let mut image = Image::compile_source("-O1", &packed_fields::NAMES, packed_fields::SOURCE);
+    for name in packed_fields::NAMES {
+        let routine = image.routine(name, 1, 2);
+        packed_fields::exercise(name, |a, b| routine.run(&mut image, a, b));
+    }
+}

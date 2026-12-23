@@ -770,3 +770,51 @@ fn repeated_loop_products_follow_wrapped_byte_updates() {
         }
     }
 }
+
+#[path = "support/packed_fields.rs"]
+mod packed_fields;
+
+#[test]
+fn disjoint_fields_keep_the_exact_upper_bound_after_instruction_selection() {
+    // The low nine bits and the top bit of this ten-bit result can all
+    // vary. Known bits alone would give 1023 instead of 591.
+    for op in ["+", "|", "^"] {
+        let source = format!(
+            "#include <stdint.h>
+             uint16_t index_of(uint8_t row, uint8_t column) {{
+                 if (row >= 37u) return 0u;
+                 uint16_t index = (16u * row) {op} (column & 15u);
+                 /*@ prove(index < 592u); @*/
+                 return index;
+             }}"
+        );
+        compile(&source, true, false).unwrap();
+        let too_low = source.replace("592u", "591u");
+        assert!(matches!(compile(&too_low, true, false),
+            Err(message) if message.contains("could not prove")));
+    }
+}
+
+#[test]
+fn only_disjoint_packed_fields_can_drop_word_carry() {
+    let program = compile(packed_fields::SOURCE, true, false).unwrap();
+    for name in packed_fields::NAMES {
+        let f = program.functions.iter().find(|f| f.name == name).unwrap();
+        let count = |op| {
+            f.instructions
+                .iter()
+                .filter(|i| matches!(i, Inst::Binary { op: found, .. } if *found == op))
+                .count()
+        };
+        assert_eq!(
+            count(Binary::Or),
+            usize::from(name != "overlap"),
+            "{name}: {f:?}"
+        );
+        assert_eq!(count(Binary::Add), usize::from(name == "overlap"), "{name}");
+    }
+    let mut native = Native::new(packed_fields::SOURCE, true, false);
+    for name in packed_fields::NAMES {
+        packed_fields::exercise(name, |a, b| native.call(name, &[a, b]));
+    }
+}
