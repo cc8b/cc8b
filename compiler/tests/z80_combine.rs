@@ -952,17 +952,24 @@ __eb_label_return:
     let fixture = Fixture::new();
     let (mut before, _) = fixture.assemble("calls", source, &Slots::new());
     let (mut after, _) = fixture.assemble("fused", &fused, &Slots::new());
-    // A different routine uses the same carry-to-byte tail. Its entry
-    // must survive even though both original test calls are inlined.
+    // Either routine can own the shared carry-to-byte tail. The other
+    // caller must still reach it when both test calls are inlined.
     let shared = source.replace(
         "djnz __eb_label_loop\n    ret",
         "djnz __eb_label_loop\n    call __eb_fn_low\n    ld (OUTPUT+2),a\n    ret",
-    )
-        + "__eb_fn_low:\n    ld d,0\n    ld a,(hl)\n    cp 101\n    jp __eb_label_return\n";
-    let inlined = machine::private_bytes(&shared, &BTreeSet::from(["test"])).unwrap();
-    assert!(!inlined.contains("call __eb_fn_test"));
-    let (mut original_tail, _) = fixture.assemble("shared", &shared, &Slots::new());
-    let (mut kept_tail, _) = fixture.assemble("shared-fused", &inlined, &Slots::new());
+    );
+    let low = "__eb_fn_low:\n    ld d,0\n    ld a,(hl)\n    cp 101\n";
+    let (prefix, tail) = shared.split_once("__eb_label_return:\n").unwrap();
+    let mut layouts = [
+        ("local", format!("{shared}{low}    jp __eb_label_return\n")),
+        ("external", format!("{prefix}__eb_label_return:\n    jr __eb_label_common\n{low}__eb_label_common:\n{tail}")),
+    ].map(|(name, body)| {
+        let inlined = machine::private_bytes(&body, &BTreeSet::from(["test"])).unwrap();
+        assert!(!inlined.contains("call __eb_fn_test"));
+        let (original, _) = fixture.assemble(name, &body, &Slots::new());
+        let (selected, _) = fixture.assemble(&format!("{name}-fused"), &inlined, &Slots::new());
+        (original, selected)
+    });
     for a in 0..=255u8 {
         for b in 0..=255u8 {
             run(&mut before, 0x4000, &[a, b]);
@@ -971,11 +978,13 @@ __eb_label_return:
             let expected = if b > 23 && a < 137 { 1 } else { 2 };
             assert_eq!(&after.memory[0x9010..0x9012], &[expected, 0]);
             assert!(after.cycles < before.cycles);
-            run(&mut original_tail, 0x4000, &[a, b]);
-            run(&mut kept_tail, 0x4000, &[a, b]);
-            equal(&original_tail, &kept_tail);
-            assert_eq!(kept_tail.memory[0x9012], u8::from(a < 101));
-            assert!(kept_tail.cycles < original_tail.cycles);
+            for (original, selected) in &mut layouts {
+                run(original, 0x4000, &[a, b]);
+                run(selected, 0x4000, &[a, b]);
+                equal(original, selected);
+                assert_eq!(selected.memory[0x9012], u8::from(a < 101));
+                assert!(selected.cycles < original.cycles);
+            }
         }
     }
 }

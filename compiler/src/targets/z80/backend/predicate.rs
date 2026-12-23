@@ -4,6 +4,8 @@
 //! can spill the enclosing cursor and counter. Here the leaf already has a
 //! register assignment and every surviving use of its result is visible.
 use super::*;
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// A register substituted for the literal zero must have one definition,
 /// reached on every path to every use. All transfers inside a candidate
@@ -183,6 +185,40 @@ fn boundary(line: &Line) -> bool {
     matches!(line, Line::Label(s) if !s.starts_with("__eb_label_"))
 }
 
+/// Suffix sharing may leave the predicate with a jump to another
+/// routine's return sequence. Follow one direct edge to a straight-line
+/// return block. The shared label and its instructions stay in place.
+/// Keeping labels out of the appended block also keeps every label index
+/// in the parsed predicate relative to the original function body.
+fn predicate_body(lines: &[Line], range: Range<usize>) -> Option<Cow<'_, [Line]>> {
+    let body = &lines[range.clone()];
+    let Some([target]) = body.last().and_then(jump) else {
+        return Some(Cow::Borrowed(body));
+    };
+    if !target.starts_with("__eb_label_") {
+        return None;
+    }
+    let at = lines
+        .iter()
+        .position(|l| matches!(l, Line::Label(s) if s == target))?;
+    if range.contains(&at) {
+        return None;
+    }
+    let tail = &lines[at + 1..];
+    let end = tail.iter().position(|line| match line {
+        Line::Op(op, _) => matches!(op.as_str(), "jr" | "jp" | "ret"),
+        _ => true,
+    })?;
+    if !operands(&tail[end], "ret")?.is_empty() {
+        return None;
+    }
+    // Parse the combined path below, including the zero definition,
+    // scratch register uses and legality of every copied instruction.
+    Some(Cow::Owned(
+        [&body[..body.len() - 1], &tail[..=end]].concat(),
+    ))
+}
+
 // Enlarging a loop can push an existing JR out of range. Promote only the
 // affected edges and recheck all DJNZ and byte-table spans before accepting.
 fn relax(lines: &mut [Line]) -> Option<usize> {
@@ -219,7 +255,8 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     let end = (entry + 1..lines.len())
         .find(|&at| boundary(&lines[at]))
         .unwrap_or(lines.len());
-    let leaf = Predicate::parse(&lines[entry + 1..end])?;
+    let body = predicate_body(lines, entry + 1..end)?;
+    let leaf = Predicate::parse(&body)?;
     let mut sites = BTreeMap::new();
     let mut keep = end;
     for (at, line) in lines.iter().enumerate() {
@@ -436,6 +473,37 @@ __eb_fn_below:
                 &program.replace("jp __eb_label_tail", &format!("{transfer} __eb_label_tail"))
             )
             .is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_closed_external_return_can_complete_a_predicate() {
+        let (prefix, tail) = SOURCE.rsplit_once("    cp b").unwrap();
+        let code = format!(
+            "{prefix}    jr __eb_label_common\n__eb_fn_other:\n    ld d,0\n__eb_label_common:\n    cp b{tail}"
+        );
+        for op in ["jr", "jp"] {
+            let selected =
+                rewrite(&code.replace("jr __eb_label_common", &format!("{op} __eb_label_common")))
+                    .unwrap();
+            assert!(!selected.contains("__eb_fn_below"));
+            assert_eq!(selected.matches("__eb_label_common:").count(), 1);
+            assert!(selected.ends_with(&format!("    cp b{tail}\n")));
+        }
+        for invalid in [
+            code.replace("jr __eb_label_common", "jr nz,__eb_label_common"),
+            code.replace("jr __eb_label_common", "jp __eb_label_missing"),
+            code.replace("jr __eb_label_common", "jp __eb_fn_other"),
+            code.replace("ld a,c", "__eb_label_again:\n    ld a,c")
+                .replace("jr __eb_label_common", "jr __eb_label_again"),
+            code.replace("    rla", "__eb_label_mid:\n    rla"),
+            code.replace("    rla", "    call __eb_fn_other\n    rla"),
+            code.replace("    rla", "    ld d,0\n    ld a,d\n    rla"),
+            code.replace("    rla", "    jr z,__eb_label_skip\n    rla"),
+            code.replace("    rla", "    ret z\n    rla"),
+            code.replace("    rla\n    ret", "    rla"),
+        ] {
+            assert!(rewrite(&invalid).is_none(), "{invalid}");
         }
     }
 
