@@ -55,6 +55,34 @@ pub(super) struct Output {
     pub cycles: usize,
 }
 
+/// In binary mode INC/DEC give a private byte the same value and N/Z as
+/// adding or subtracting one in A. The accumulator and C/V must be dead.
+fn memory_step(analysis: &Analysis, private: &impl Fn(&str) -> bool, at: usize) -> Option<String> {
+    use Opcode::*;
+    let [first, second, arithmetic, store] = analysis.effects.get(at..at + 4)? else {
+        return None;
+    };
+    let (carry, load) = match (first.opcode?, second.opcode?) {
+        (carry @ (Sec | Clc), Lda) => (carry, second),
+        (Lda, carry @ (Sec | Clc)) => (carry, first),
+        _ => return None,
+    };
+    let step = match (carry, arithmetic.opcode?) {
+        (Clc, Adc) => Inc,
+        (Sec, Sbc) => Dec,
+        _ => return None,
+    };
+    if immediate(&arithmetic.operand) != Some(1)
+        || store.opcode != Some(Sta)
+        || load.operand != store.operand
+        || !private(&load.operand)
+        || analysis.live_out[at + 3].intersects(StateSet::A | StateSet::C | StateSet::V)
+    {
+        return None;
+    }
+    Some(operation(step, load))
+}
+
 struct IndexStep {
     replaced: Range<usize>,
     opcode: Opcode,
@@ -306,6 +334,16 @@ pub(super) fn optimize(
             start = i;
             continue;
         }
+        if let Some(line) = memory_step(analysis, private, i).filter(|_| binary) {
+            out.extend_from_slice(&lines[start..i]);
+            out.push(line);
+            // A zero-page load and store give the minimum possible savings.
+            bytes += 5;
+            cycles += 5;
+            i += 4;
+            start = i;
+            continue;
+        }
         if let Some(step) = index_step(analysis, i, &incoming).filter(|_| binary) {
             out.extend_from_slice(&lines[start..step.replaced.start]);
             out.push(format!("    {}", step.opcode.mnemonic()));
@@ -492,6 +530,38 @@ mod tests {
                 input.replace(" a\n", " __eb_frames+1\n"),
                 input.replace("sta ", "entry:\nsta "),
                 input.replace("rts", "bcs exit\ntax\nexit:\nrts"),
+            ] {
+                assert!(run_with(&invalid, flags, &private).is_none(), "{invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn memory_steps_leave_the_branch_flags_and_require_dead_arithmetic_outputs() {
+        use StateSet as S;
+        let private = BTreeSet::from([1]);
+        let flags = S::N | S::Z;
+        let end = "sta __eb_frames+1\nbne done\nnop\ndone:\nrts";
+        for (step, input) in [
+            ("dec", "sec\nlda __eb_frames+1\nsbc #$01"),
+            ("inc", "lda __eb_frames+1\nclc\nadc #$01"),
+        ] {
+            let body = format!("{input}\n{end}");
+            let folded = run_with(&body, flags, &private).unwrap();
+            assert_eq!(
+                folded.lines.join("\n"),
+                format!("    {step} __eb_frames+1\nbne done\nnop\ndone:\nrts"),
+            );
+            assert_eq!((folded.bytes, folded.cycles), (5, 5));
+            assert!(run(&body, flags).is_none());
+            for observed in [S::A, S::C, S::V] {
+                assert!(run_with(&body, flags | observed, &private).is_none());
+            }
+            for invalid in [
+                format!("sed\n{body}"),
+                body.replace("#$01", "#$02"),
+                body.replace("sta __eb_frames+1", "sta __eb_frames+2"),
+                body.replace("sta ", "entry:\nsta "),
             ] {
                 assert!(run_with(&invalid, flags, &private).is_none(), "{invalid}");
             }

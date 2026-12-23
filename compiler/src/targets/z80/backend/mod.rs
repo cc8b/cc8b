@@ -1088,6 +1088,26 @@ fn emit_placed(
     cache: &mut TrialCache,
     mut frames: Vec<Frame>,
 ) -> Result<NativeOutput, String> {
+    // One use pays for the whole helper already. Inline that body and save
+    // its CALL/RET. With multiple possible uses, keep sharing the body.
+    let inline_byte_product = options.register_arithmetic
+        && program
+            .functions
+            .iter()
+            .flat_map(|f| {
+                f.instructions.iter().filter(|inst| match inst {
+                    Inst::WideningMul { .. } => true,
+                    Inst::Binary {
+                        dst,
+                        op: Binary::Mul,
+                        ..
+                    } => f.values[*dst].size == 1,
+                    _ => false,
+                })
+            })
+            .take(2)
+            .count()
+            == 1;
     let forward_copies = if options.copy_coalescing {
         super::copy::forward_plans(program, &mut cache.proofs)
     } else {
@@ -1465,6 +1485,7 @@ fn emit_placed(
                 register_abi: options.register_abi,
                 cfg_registers: options.cfg_registers,
                 register_arithmetic: options.register_arithmetic,
+                inline_byte_product,
                 spill_webs: options.spill_webs,
                 rotate_fusion: options.rotate_fusion,
                 variable_shifts: options.variable_shifts,
@@ -1661,6 +1682,7 @@ struct Emitter<'a> {
     register_abi: bool,
     cfg_registers: bool,
     register_arithmetic: bool,
+    inline_byte_product: bool,
     spill_webs: bool,
     rotate_fusion: bool,
     variable_shifts: bool,
@@ -2967,8 +2989,14 @@ impl Emitter<'_> {
             self.line("ld", "e,a");
             self.line("ld", "d,0");
             self.load_a(lhs, 0);
-            self.helpers.insert(('w', 2, false));
-            self.line("call", "__eb_z80_w2u");
+            if self.inline_byte_product {
+                let repeat = self.fresh();
+                let skip = self.fresh();
+                emit_byte_product(&mut self.out, &repeat, &skip);
+            } else {
+                self.helpers.insert(('w', 2, false));
+                self.line("call", "__eb_z80_w2u");
+            }
             if widen {
                 self.line("ld", format!("({}),hl", self.slot(dst, 0)));
             } else {
@@ -3724,6 +3752,12 @@ impl Emitter<'_> {
     }
 }
 
+// A * zero-extended DE -> HL. Each ADD shifts out one multiplier bit
+// while accumulating the product in the remaining bits of HL.
+fn emit_byte_product(out: &mut String, repeat: &str, skip: &str) {
+    writeln!(out, "    ld h,a\n    ld l,0\n    ld b,8\n{repeat}:\n    add hl,hl\n    jr nc,{skip}\n    add hl,de\n{skip}:\n    djnz {repeat}").unwrap();
+}
+
 /// Small shared bounded arithmetic routines. Scratch belongs to the compiler;
 /// no C call occurs while these operands are live. All loops have 8/16/32 steps.
 fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register_arithmetic: bool) {
@@ -3751,20 +3785,7 @@ fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register
         let name = format!("__eb_z80_{kind}{size}{}", if signed { "s" } else { "u" });
         label(out, &name);
         if register_arithmetic && kind == 'w' {
-            // A * zero-extended DE -> HL. The high byte initially holds the
-            // multiplier; each ADD shifts out its next bit while accumulating
-            // the product below it. No RAM scratch or extra stack is needed.
-            line(out, "ld", "h,a");
-            line(out, "ld", "l,0");
-            line(out, "ld", "b,8");
-            let repeat = format!("{name}_repeat");
-            let skip = format!("{name}_skip");
-            label(out, &repeat);
-            line(out, "add", "hl,hl");
-            line(out, "jr", format!("nc,{skip}"));
-            line(out, "add", "hl,de");
-            label(out, &skip);
-            line(out, "djnz", &repeat);
+            emit_byte_product(out, &format!("{name}_repeat"), &format!("{name}_skip"));
             line(out, "ret", "");
             continue;
         }

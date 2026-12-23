@@ -499,6 +499,23 @@ fn product_function(name: &str, widen: bool, alias: usize) -> Function {
 }
 
 #[test]
+fn a_single_byte_product_does_not_need_a_helper_call() {
+    for (widen, width, mask) in [(true, 2, 65535), (false, 1, 255)] {
+        let p = program(vec![product_function("product", widen, 0)]);
+        let mut native = Native::new(&p, true, true);
+        assert!(!native.labels.contains_key("__eb_z80_w2u"));
+        for left in 0..=255u32 {
+            for right in 0..=255u32 {
+                native.put("product", 0, left, 1);
+                native.put("product", 1, right, 1);
+                native.cpu.call(native.labels["product"]).unwrap();
+                assert_eq!(native.result("product", width), (left * right) & mask);
+            }
+        }
+    }
+}
+
+#[test]
 fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
     let p = program(vec![
         product_function("full", true, 4),

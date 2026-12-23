@@ -33,7 +33,7 @@ pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>, cpu: super::MosC
         copy(out, false);
     }
     if needed.contains("copy_small") {
-        copy_small(out);
+        copy_small(out, cpu);
     }
     if needed.contains("zero") {
         copy(out, true);
@@ -148,13 +148,32 @@ fn fill(out: &mut String) {
     line(out, "rts", "");
 }
 
-/// Nonzero constant byte count in X, ordinary source/destination pointers.
-/// Keep Y zero and advance the pointers after every byte, exactly as the
-/// word-count helper does. This preserves pointer wrapping and the NMOS
-/// indexed-store dummy-read address even for arbitrary numeric pointers.
-fn copy_small(out: &mut String) {
+/// Forward copy with a nonzero byte count in X. The pointers are caller scratch.
+fn copy_small(out: &mut String, cpu: super::MosCpu) {
     label(out, "__eb_copy_small");
     line(out, "ldy", "#0");
+    if cpu == super::MosCpu::Nmos6502 {
+        // Both pointers must stay in their starting pages through byte X-1.
+        // A page-crossing indexed access can read the wrong page on the bus.
+        // Compare each low byte to 255-(X-1), with equality allowed.
+        line(out, "dex", "");
+        line(out, "txa", "");
+        line(out, "eor", "#$ff");
+        line(out, "inx", "");
+        for pointer in ["__eb_src", "__eb_dst"] {
+            line(out, "cmp", pointer);
+            line(out, "bcc", "__eb_copy_small_loop");
+        }
+        label(out, "__eb_copy_small_indexed");
+        line(out, "lda", "(__eb_src),y");
+        line(out, "sta", "(__eb_dst),y");
+        line(out, "iny", "");
+        line(out, "dex", "");
+        line(out, "bne", "__eb_copy_small_indexed");
+        line(out, "rts", "");
+    }
+    // A zero index preserves the bus addresses and near-pointer wrap at
+    // page boundaries. The native 65816 uses this path for all alignments.
     label(out, "__eb_copy_small_loop");
     line(out, "lda", "(__eb_src),y");
     line(out, "sta", "(__eb_dst),y");

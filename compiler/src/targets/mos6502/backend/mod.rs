@@ -38,6 +38,7 @@ mod reroll;
 mod result_placement;
 mod rotate;
 mod selection;
+mod shift_branch;
 mod snapshot_store;
 mod storage;
 mod stride;

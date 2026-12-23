@@ -138,6 +138,16 @@ fn emit(
             (lines, live)
         };
         let (mut lines, mut live) = listing(&text);
+        let aliases = std::cell::OnceCell::new();
+        let facts = || aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
+        let private_slot = |arg: &str| match facts().location(arg, false) {
+            Some(register_alloc::Location::Frame(byte)) if private.contains(&byte) => Some(byte),
+            _ => None,
+        };
+        if let Some(folded) = super::shift_branch::optimize(&lines, &live, &private_slot) {
+            text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
+        }
         if let Some(folded) =
             register_distance::optimize(&lines, &live, &private, program, f, frame)
         {
@@ -272,8 +282,6 @@ fn emit(
         }
         // Frame symbols may name a local, a temporary, or an ABI alias.
         // Resolve all of them against the same physical exclusion set.
-        let aliases = std::cell::OnceCell::new();
-        let facts = || aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
         let private_byte = |arg: &str| facts().private_byte(arg, &private);
         let (mut lines, mut live) = listing(&text);
         let cleanup =
@@ -298,6 +306,11 @@ fn emit(
                 text = retained;
                 (lines, live) = listing(&text);
             }
+        }
+        if let Some(folded) = super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot)
+        {
+            text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
         }
         if let Some(folded) =
             register_countdown::optimize(&lines, &live, &private, &|e| facts().access(e))
