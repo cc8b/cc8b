@@ -6,6 +6,17 @@ uint8_t keep(void) { return prefix[0]; }
 
 uint8_t rows[512];
 
+uint8_t distance(uint8_t sample) {
+    uint8_t byte = (uint8_t)(sample - 19u);
+    return byte & 128u ? (uint8_t)(0u - byte) : byte;
+}
+
+uint8_t toggle(uint8_t sample) {
+    uint8_t byte = sample ^ 0x3cu;
+    if (rows[0]) return byte ^ 0xa5u;
+    return byte;
+}
+
 uint8_t channels(uint8_t sample) {
     uint8_t i = sample & 63u;
     uint8_t old = rows[i + 128u];

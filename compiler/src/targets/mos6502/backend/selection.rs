@@ -176,6 +176,16 @@ fn emit(
             text = retained;
             (lines, live) = listing(&text);
         }
+        // Only reserve a register for a guard if the new CFG actually
+        // eliminates private traffic. Do this before assigning whole ranges.
+        if let Some(trial) =
+            register_flow::guarded_values(&lines, &private, &live, program, f, frame)
+        {
+            if let Some(retained) = forward(&mut out, &trial, &analyze(&trial)) {
+                text = retained;
+                (lines, live) = listing(&text);
+            }
+        }
         if let Some(pairs) =
             register_flow::pairs::optimize(&lines, &private, &live, program, f, frame)
         {

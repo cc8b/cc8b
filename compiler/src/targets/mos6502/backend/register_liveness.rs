@@ -91,6 +91,19 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
+    /// Include the external function entry as a predecessor. A label with
+    /// one incoming branch at the start of a function is still a join.
+    pub(super) fn incoming_counts(&self) -> Vec<usize> {
+        let mut counts = vec![0; self.effects.len()];
+        if let Some(entry) = counts.first_mut() {
+            *entry = 1;
+        }
+        for &to in self.successors.iter().flatten() {
+            counts[to] += 1;
+        }
+        counts
+    }
+
     /// Native calls enter and return in binary mode. Do not infer that ADC
     /// and SBC have binary results if an instruction can change that mode.
     pub(super) fn binary_arithmetic(&self) -> bool {

@@ -7,6 +7,20 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
 
 pub const BIASED: &[&str] = &["channels", "wrapping", "keep"];
 
+pub fn guarded(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for sample in 0..=u8::MAX {
+        let magnitude = (sample.wrapping_sub(19) as i8).unsigned_abs();
+        clocks += run("distance", sample, &[0], &[], magnitude);
+        for test in [0, 1, 128, 255] {
+            let byte = sample ^ 0x3c;
+            let expected = if test == 0 { byte } else { byte ^ 0xa5 };
+            clocks += run("toggle", sample, &[test], &[('R', 0, test)], expected);
+        }
+    }
+    clocks
+}
+
 pub fn capture(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for input in 0..=u8::MAX {

@@ -126,16 +126,12 @@ pub(super) fn optimize(
     {
         return None;
     }
-    let mut incoming = vec![0; lines.len()];
-    for &target in live.successors.iter().flatten() {
-        incoming[target] += 1;
-    }
     let code = Code {
         lines,
         live,
         facts: Facts::new(program, f, frame),
         private,
-        incoming,
+        incoming: live.incoming_counts(),
     };
     let mut out = Vec::new();
     let mut start = 0;

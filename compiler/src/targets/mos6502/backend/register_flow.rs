@@ -11,8 +11,11 @@ use super::{Address, Frame, Function, Inst, Program};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[path = "register_guards.rs"]
+mod guards;
 #[path = "register_pairs.rs"]
 pub(super) mod pairs;
+pub(super) use guards::guarded_values;
 
 const MAX_LINES: usize = 65_536;
 const MAX_TRACKED_BYTES: usize = 4_096;
@@ -253,6 +256,9 @@ impl Registers {
             Some(Tay) => out.y = self.a.clone(),
             Some(Txa) => out.a = self.x.clone(),
             Some(Tya) => out.a = self.y.clone(),
+            // These instructions refresh N/Z without changing the byte.
+            Some(Ora | Eor) if matches!(source, Source::Constant(0)) => {}
+            Some(And) if matches!(source, Source::Constant(255)) => {}
             _ => {
                 if effect.writes.contains(State::X) {
                     out.x = Values::default();
@@ -763,6 +769,65 @@ mod tests {
             &program.functions[0],
             frame,
         )
+    }
+
+    fn guarded(text: &str, returns: StateSet) -> Option<String> {
+        let (program, frame) = fixture();
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let live = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
+        let trial = guarded_values(
+            &lines,
+            &BTreeSet::from([8]),
+            &live,
+            &program,
+            &program.functions[0],
+            &frame,
+        )?;
+        Some(trial.join("\n"))
+    }
+
+    #[test]
+    fn guard_load_needs_two_reloads_and_a_free_index_on_both_paths() {
+        let source = "sta __eb_frames+8\nlda test__arg0\nbeq skip\nlda __eb_frames+8\neor #7\nrts\nskip:\nlda __eb_frames+8\nrts";
+        let returns = StateSet::A;
+        let trial = guarded(source, returns).unwrap();
+        assert!(trial.contains("ldx test__arg0"));
+        let simplified = run(&trial).lines.join("\n");
+        assert!(!simplified.contains("__eb_frames+8"));
+        let use_x = source.replace("eor #7", "stx test__local1");
+        assert!(guarded(&use_x, returns).unwrap().contains("ldy test__arg0"));
+        assert!(guarded(&use_x, returns | StateSet::Y).is_none());
+        for other in [
+            source.replace("test__arg0", "test__arg0,x"),
+            source.replace("test__arg0", "(test__arg0),y"),
+            source.replace("skip:\nlda __eb_frames+8", "skip:\nlda #0"),
+            source.replace("__eb_frames+8", "__eb_frames+9"),
+        ] {
+            assert!(guarded(&other, returns).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn sign_guard_requires_dead_mask_and_exclusive_binary_negation() {
+        let source = "sta __eb_frames+8\nand #128\nbeq keep\nminus:\nsec\nlda #0\nsbc __eb_frames+8\nrts\nkeep:\nlda __eb_frames+8\nrts";
+        let returns = StateSet::A | StateSet::C | StateSet::V;
+        let trial = guarded(source, returns).unwrap();
+        let result = run(&trial).lines.join("\n");
+        assert!(result.contains("bpl keep"));
+        assert!(result.contains("eor #$ff"));
+        assert!(!result.contains("__eb_frames+8"));
+        for prefix in ["bcs minus", "sed", "plp"] {
+            let text = format!("{prefix}\n{source}");
+            let kept = guarded(&text, returns).unwrap_or(text);
+            assert!(kept.contains("sbc __eb_frames+8"), "{kept}");
+        }
+        for changed in [
+            source.replace("minus:\nsec", "minus:\nbmi keep\nsec"),
+            source.replace("minus:\nsec", "minus:\nsta test__local1\nsec"),
+            source.replace("and #128", "and #127"),
+        ] {
+            assert!(guarded(&changed, returns).is_none(), "{changed}");
+        }
     }
 
     #[test]

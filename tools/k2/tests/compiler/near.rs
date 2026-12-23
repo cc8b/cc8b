@@ -448,6 +448,20 @@ mod scaled_access;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn guarded_bytes_keep_every_input_and_test_read() {
+    let mut image = Image::compile_source("-O1", &["distance", "toggle"], scaled_access::SOURCE);
+    let clocks = scaled_access::guarded(|entry, i, data, accesses, expected| {
+        check_indirect_call(&mut image, entry, "rows", i, data, accesses, expected)
+    });
+    println!(
+        "W65C816 guarded bytes, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 35 && clocks <= 29_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn volatile_latch_preserves_loop_bounds_and_read_order() {
     let mut image = Image::compile_source("-O1", &["capture", "keep"], scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);

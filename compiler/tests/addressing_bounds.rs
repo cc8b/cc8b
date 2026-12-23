@@ -945,6 +945,24 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 mod scaled_access;
 
 #[test]
+fn guarded_bytes_keep_every_input_and_test_read() {
+    let roots = ["distance".to_owned(), "toggle".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = scaled_access::guarded(|entry, i, data, accesses, expected| {
+            check_indirect_call(&mut image, entry, "rows", i, data, accesses, expected)
+        });
+        println!(
+            "6502 guarded bytes flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (35, 29_000) } else { (40, 32_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn volatile_latch_preserves_loop_bounds_and_read_order() {
     let roots = ["capture".to_owned(), "keep".to_owned()];
     let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
