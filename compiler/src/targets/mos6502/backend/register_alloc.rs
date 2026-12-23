@@ -256,9 +256,14 @@ fn candidates(
                 .skip(start + 1)
             {
                 let next = &analysis.effects[at];
-                // Only the separate activation proof permits a deferred
-                // frame store here. ABI inputs and actual writes still win.
-                if next.isolated_call
+                // An isolated call or bounded (zp),Y target cannot
+                // observe the spill. Do not move either pointer byte
+                // into a register, or overwrite an input such as Y.
+                let disjoint = next.isolated_call
+                    || facts
+                        .indirect_frame_pointer(next)
+                        .is_some_and(|lo| !(lo..=lo + 1).contains(&byte));
+                if disjoint
                     && next.known
                     && !next.reads.contains(state)
                     && !next.writes.contains(state)
@@ -429,10 +434,14 @@ mod tests {
     use super::*;
 
     fn run(source: &str, return_live: StateSet) -> Output {
+        trial(source, return_live, None)
+    }
+
+    fn trial(source: &str, return_live: StateSet, isolated_base: Option<usize>) -> Output {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let facts = Facts {
             frame_extent: 32,
-            isolated_base: None,
+            isolated_base,
             aliases: BTreeMap::from([
                 ("test__value0".into(), (8, 1)),
                 ("test__arg0".into(), (0, 1)),
@@ -441,6 +450,22 @@ mod tests {
         };
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), return_live);
         allocate(&lines, &BTreeSet::from([8, 9, 10]), &analysis, &facts)
+    }
+
+    #[test]
+    fn isolated_pointer_access_can_only_cross_an_unrelated_x_snapshot() {
+        for op in ["lda", "sta"] {
+            for (pointer, allowed) in [(6, 0), (7, 0), (8, 0), (9, 1), (31, 0)] {
+                let source = format!(
+                    "lda #2\nsta test__value0\nlda #7\n{op} (__eb_frames+{pointer}),y\nlda __eb_frames+8\nrts"
+                );
+                let result = trial(&source, StateSet::A, Some(7));
+                assert_eq!(result.stats.stores_removed, allowed, "{source}");
+                assert_eq!(run(&source, StateSet::A).stats.stores_removed, 0);
+                let busy = trial(&source, StateSet::A | StateSet::X, Some(7));
+                assert_eq!(busy.stats.stores_removed, 0);
+            }
+        }
     }
 
     #[test]

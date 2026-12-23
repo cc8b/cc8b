@@ -155,14 +155,25 @@ fn emit(
             text = promoted;
             (lines, live) = listing(&text);
         }
-        let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
-        if retained.stats.loads_removed != 0 || retained.stats.stores_removed != 0 {
+        let forward = |out: &mut String, lines: &[String], live: &register_liveness::Analysis| {
+            let retained = register_flow::optimize(lines, &private, live, program, f, frame);
             let stats = retained.stats;
+            if stats.loads_removed == 0 && stats.stores_removed == 0 {
+                return None;
+            }
             writeln!(out,
                 "; register-flow {}: {} loads and {} stores removed, {} bytes and {} static cycles saved before cleanup/outlining",
                 f.name, stats.loads_removed, stats.stores_removed, stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
-            text = peephole::optimize(&retained.lines.join("\n"), f, frame, &switches.edges);
+            Some(peephole::optimize(
+                &retained.lines.join("\n"),
+                f,
+                frame,
+                &switches.edges,
+            ))
+        };
+        if let Some(retained) = forward(&mut out, &lines, &live) {
+            text = retained;
             (lines, live) = listing(&text);
         }
         if let Some(pairs) =
@@ -215,6 +226,7 @@ fn emit(
         // Removing an unused result can make its producers dead. Rebuild
         // the actual machine CFG after each round; keep this bounded even
         // for very large input functions. Observable accesses stay put.
+        let mut transfers_changed = false;
         for _ in 0..4 {
             let (lines, live) = listing(&text);
             let dead = register_dead::optimize(&lines, &live);
@@ -224,6 +236,7 @@ fn emit(
                 let Some(folded) = transfers::optimize(&lines, &live, &private) else {
                     break;
                 };
+                transfers_changed = true;
                 writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
                     f.name, folded.bytes, folded.cycles).unwrap();
                 text = peephole::optimize(&folded.lines.join("\n"), f, frame, &switches.edges);
@@ -236,7 +249,16 @@ fn emit(
             ).unwrap();
             text = peephole::optimize(&dead.lines.join("\n"), f, frame, &switches.edges);
         }
-        let (lines, live) = listing(&text);
+        // Folding a transfer into STX/STY can leave A intact across a
+        // store. Recheck the physical slots and flags once on this CFG
+        // before committing any remaining spills to the output.
+        let (mut lines, mut live) = listing(&text);
+        if transfers_changed {
+            if let Some(retained) = forward(&mut out, &lines, &live) {
+                text = retained;
+                (lines, live) = listing(&text);
+            }
+        }
         let globals = register_globals::optimize(&lines, &live, program, f, frame);
         if globals.stats.loads_removed != 0 {
             let stats = globals.stats;

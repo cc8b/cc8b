@@ -29,7 +29,9 @@ fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
             match facts.access(effect) {
                 Some(Location::Frame(byte)) => byte >= base,
                 Some(Location::Other) => true,
-                None => false,
+                // The frame proof covers the target. The two bytes
+                // supplying the address must belong to this activation.
+                None => facts.indirect_frame_pointer(effect).is_some(),
             }
         };
     }
@@ -158,6 +160,27 @@ mod tests {
             &Facts::new(&p, &p.functions[0], &frame),
             frame.base,
         )
+    }
+
+    #[test]
+    fn indirect_arguments_need_both_pointer_bytes_in_the_isolated_callee() {
+        let p = crate::c99::compile("void entry(void){}", &[], &["entry".into()], false).unwrap();
+        let frame = Frame {
+            base: 8,
+            size: 4,
+            isolated: true,
+            ..Frame::default()
+        };
+        let facts = Facts::new(&p, &p.functions[0], &frame);
+        for (lo, safe) in [(7, false), (8, true), (10, true), (11, false)] {
+            let text = format!("lda (__eb_frames+{lo}),y\nsta (__eb_frames+{lo}),y\nrts");
+            let result = summarize(&analysis(&text, &BTreeMap::new()), &facts, frame.base);
+            assert_eq!(result.isolated, safe, "{text}");
+            assert_eq!(result.preserved, StateSet::X | StateSet::Y);
+            assert!(!summary(&text, &BTreeMap::new()).isolated);
+            let calls = BTreeMap::from([("leaf".into(), result)]);
+            assert_eq!(summary("jsr leaf\nrts", &calls).isolated, safe);
+        }
     }
 
     #[test]

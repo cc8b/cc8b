@@ -27,17 +27,43 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
-fn observer(effect: &LineEffects, facts: &Facts) -> bool {
-    if effect.known && effect.isolated_call {
-        return false;
+/// Frame bytes observable independently of direct references. A proven
+/// indirect target is outside the frame, but its address is read from it.
+enum Observation {
+    None,
+    Pointer(usize),
+    Unknown,
+}
+
+impl Observation {
+    fn includes(&self, byte: usize) -> bool {
+        match *self {
+            Self::None => false,
+            Self::Pointer(lo) => (lo..=lo + 1).contains(&byte),
+            Self::Unknown => true,
+        }
     }
-    !effect.known
+}
+
+fn observer(effect: &LineEffects, facts: &Facts) -> Observation {
+    if effect.known && effect.isolated_call {
+        return Observation::None;
+    }
+    if let Some(lo) = facts.indirect_frame_pointer(effect) {
+        return Observation::Pointer(lo);
+    }
+    if !effect.known
         || effect.flow == Flow::Call
         || effect.flow == Flow::Jump && effect.operand.starts_with('(')
         || !matches!(
             effect.memory,
             MemoryEffect::None | MemoryEffect::Stack { .. }
         ) && facts.access(effect).is_none()
+    {
+        Observation::Unknown
+    } else {
+        Observation::None
+    }
 }
 
 /// Keep the simple, conservative straight-line flag proof at defining stores.
@@ -85,7 +111,7 @@ fn candidate(
     references: &[usize],
     analysis: &Analysis,
     locations: &[Option<Location>],
-    observers: &[bool],
+    observers: &[Observation],
     flags: &[bool],
     predecessors: &[Vec<usize>],
 ) -> Option<Candidate> {
@@ -178,7 +204,7 @@ fn candidate(
     if observers
         .iter()
         .enumerate()
-        .any(|(at, &unknown)| unknown && (live_in[at] || live_out[at] || dirty[at]))
+        .any(|(at, access)| access.includes(byte) && (live_in[at] || live_out[at] || dirty[at]))
     {
         return None;
     }
@@ -390,6 +416,10 @@ mod tests {
     use crate::c99::ir::{Local, Object, ValueType};
 
     fn run(body: &str, returns: StateSet) -> Output {
+        trial(body, returns, false)
+    }
+
+    fn trial(body: &str, returns: StateSet, isolated: bool) -> Output {
         let function = Function {
             name: "test".into(),
             params: vec![0],
@@ -418,7 +448,8 @@ mod tests {
             ..Program::default()
         };
         let function = &program.functions[0];
-        let frame = frame(function, &program).unwrap();
+        let mut frame = frame(function, &program).unwrap();
+        frame.isolated = isolated;
         let lines: Vec<_> = format!("__eb_fn_test:\n{body}")
             .lines()
             .map(str::to_owned)
@@ -432,6 +463,20 @@ mod tests {
             function,
             &frame,
         )
+    }
+
+    #[test]
+    fn promote_a_loop_counter_only_when_the_pointer_uses_other_physical_bytes() {
+        for op in ["lda", "sta"] {
+            for (ptr, promoted) in [(0, 0), (1, 0), (2, 1)] {
+                let text = format!(
+                    "lda #7\nsta test__local1\nloop:\n{op} (__eb_frames+{ptr}),y\ndec test__local1\nbne loop\nlda test__local1\nrts"
+                );
+                let result = trial(&text, StateSet::A, true);
+                assert_eq!(result.stats.bytes_promoted, promoted, "{text}");
+                assert_eq!(run(&text, StateSet::A).stats.bytes_promoted, 0);
+            }
+        }
     }
 
     #[test]
