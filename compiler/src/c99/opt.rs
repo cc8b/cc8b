@@ -16,6 +16,8 @@ mod loops;
 mod narrow;
 #[path = "rotate.rs"]
 mod rotate;
+#[path = "selected_tests.rs"]
+mod selected_tests;
 #[path = "snapshots.rs"]
 mod snapshots;
 pub(crate) use snapshots::forwarded_locals;
@@ -1217,6 +1219,9 @@ pub fn optimize(program: &mut Program) -> Result<(), String> {
             compact(function);
         }
         shake(program);
+    }
+    for function in &mut program.functions {
+        selected_tests::specialize(function)?;
     }
     verify(program)
 }

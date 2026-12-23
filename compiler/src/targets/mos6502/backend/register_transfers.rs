@@ -4,6 +4,8 @@
 use super::super::register_constants::immediate;
 use super::super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, StateSet};
+use std::cell::OnceCell;
+use std::ops::Range;
 
 fn direct(effect: &LineEffects) -> bool {
     // LDX/Y and STX/Y cannot use the same indexed or indirect modes as A.
@@ -53,17 +55,42 @@ pub(super) struct Output {
     pub cycles: usize,
 }
 
+struct IndexStep {
+    replaced: Range<usize>,
+    opcode: Opcode,
+    restore: Option<Opcode>,
+}
+
 /// A promoted byte step may still take a round trip through A. In binary
 /// mode the index instruction has the same wrapping result and N/Z. The
 /// carry and overflow outputs of ADC/SBC must be unobservable.
-fn index_step(analysis: &Analysis, at: usize) -> Option<(Opcode, Option<Opcode>)> {
+fn index_step(
+    analysis: &Analysis,
+    at: usize,
+    incoming: &OnceCell<Vec<usize>>,
+) -> Option<IndexStep> {
     use Opcode::*;
-    let [first, second, arithmetic, last] = analysis.effects.get(at..at + 4)? else {
+    let effects = &analysis.effects;
+    let [first, second] = effects.get(at..at + 2)? else {
         return None;
     };
-    let (setup, load) = match (first.opcode?, second.opcode?) {
-        (op @ (Sec | Clc), load) | (load, op @ (Sec | Clc)) => (op, load),
+    let (load, setup, replaced) = match (first.opcode?, second.opcode?) {
+        (setup @ (Sec | Clc), load @ (Txa | Tya)) | (load @ (Txa | Tya), setup @ (Sec | Clc)) => {
+            (load, setup, at..at + 4)
+        }
+        // A loop guard may consume the flags of TXA/TYA before the step.
+        // Keep that transfer and branch. Only their fallthrough can reach
+        // the arithmetic, so A still equals the same index on this path.
+        (load @ (Txa | Tya), Beq | Bne)
+            if effects.get(at + 2)?.opcode.is_none()
+                && incoming.get_or_init(|| analysis.incoming_counts())[at + 2] == 1 =>
+        {
+            (load, effects.get(at + 3)?.opcode?, at + 3..at + 6)
+        }
         _ => return None,
+    };
+    let [arithmetic, last] = effects.get(replaced.end - 2..replaced.end)? else {
+        return None;
     };
     let step = match (setup, load, arithmetic.opcode?, last.opcode?) {
         (Sec, Txa, Sbc, Tax) => Dex,
@@ -72,11 +99,15 @@ fn index_step(analysis: &Analysis, at: usize) -> Option<(Opcode, Option<Opcode>)
         (Clc, Tya, Adc, Tay) => Iny,
         _ => return None,
     };
-    let live = analysis.live_out[at + 3];
+    let live = analysis.live_out[replaced.end - 1];
     if immediate(&arithmetic.operand) != Some(1) || live.intersects(StateSet::C | StateSet::V) {
         return None;
     }
-    Some((step, live.intersects(StateSet::A).then_some(load)))
+    Some(IndexStep {
+        replaced,
+        opcode: step,
+        restore: live.intersects(StateSet::A).then_some(load),
+    })
 }
 
 /// A fresh load supplies both A and N/Z. When Y dies here, use the
@@ -224,6 +255,7 @@ pub(super) fn optimize(
     let mut start = 0;
     let mut i = 0;
     let binary = analysis.binary_arithmetic();
+    let incoming = OnceCell::new();
     while i + 1 < lines.len() {
         let a = &effects[i];
         let b = &effects[i + 1];
@@ -242,15 +274,16 @@ pub(super) fn optimize(
             start = i;
             continue;
         }
-        if let Some((step, restore)) = index_step(analysis, i).filter(|_| binary) {
-            out.extend_from_slice(&lines[start..i]);
-            out.push(format!("    {}", step.mnemonic()));
-            if let Some(load) = restore {
+        if let Some(step) = index_step(analysis, i, &incoming).filter(|_| binary) {
+            out.extend_from_slice(&lines[start..step.replaced.start]);
+            out.push(format!("    {}", step.opcode.mnemonic()));
+            if let Some(load) = step.restore {
                 out.push(format!("    {}", load.mnemonic()));
             }
-            bytes += 4 - usize::from(restore.is_some());
-            cycles += 6 - 2 * usize::from(restore.is_some());
-            i += 4;
+            let saved = step.replaced.len() - usize::from(step.restore.is_some());
+            bytes += saved;
+            cycles += 2 * (saved - 1);
+            i = step.replaced.end;
             start = i;
             continue;
         }
@@ -453,6 +486,31 @@ mod tests {
                 assert!(run(&format!("{prefix}\n{body}"), live).is_none());
             }
         }
+    }
+
+    #[test]
+    fn guarded_index_steps_require_exclusive_fallthrough() {
+        use StateSet as S;
+        let scan = "txa\nbeq done\nbody:\nsec\nsbc #1\ntax\ndone:\nrts";
+        let dead = run(scan, S::X).unwrap();
+        assert_eq!(
+            dead.lines.join("\n"),
+            "txa\nbeq done\nbody:\n    dex\ndone:\nrts"
+        );
+        assert_eq!((dead.bytes, dead.cycles), (3, 4));
+        let forward = "tya\nbne done\nbody:\nclc\nadc #1\ntay\ndone:\nrts";
+        let live = run(forward, S::A | S::Y).unwrap();
+        assert_eq!(
+            live.lines.join("\n"),
+            "tya\nbne done\nbody:\n    iny\n    tya\ndone:\nrts"
+        );
+        assert_eq!((live.bytes, live.cycles), (2, 2));
+        for extra in ["bcc body", "sed", "plp"] {
+            assert!(run(&format!("{extra}\n{scan}"), S::X).is_none());
+        }
+        assert!(run(scan, S::C).is_none());
+        assert!(run(scan, S::V).is_none());
+        assert!(run(&scan.replace("tax", "tay"), S::Y).is_none());
     }
 
     #[test]

@@ -482,6 +482,25 @@ fn byte_predicates_use_the_bound_at_each_comparison() {
     assert!(image.code.len() <= 153 && clocks <= 225_000);
 }
 
+#[path = "../../../../compiler/tests/support/limits.rs"]
+mod limits;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn selected_limits_keep_private_bounds_and_ordered_writes() {
+    let mut image = Image::compile_source("-O1", &["classify"], limits::SOURCE);
+    let clocks = limits::exercise(|key, data, accesses, result| {
+        check_indirect_call(
+            &mut image, "classify", "samples", key, data, accesses, result,
+        )
+    });
+    println!(
+        "W65C816 limits, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 91 && clocks <= 5_800_000);
+}
+
 #[path = "../../../../compiler/tests/support/row_walk.rs"]
 mod row_walk;
 
@@ -565,6 +584,20 @@ fn computed_row_base_survives_indexed_loads_and_stores() {
         image.code.len()
     );
     assert!(image.code.len() <= 70 && clocks <= 200_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn invariant_index_keeps_read_order_and_early_exits() {
+    let mut image = Image::compile_source("-O1", &["match_row", "keep"], scaled_access::SOURCE);
+    let clocks = scaled_access::match_row(|i, data, accesses, expected| {
+        check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
+    });
+    println!(
+        "W65C816 invariant index, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 34 && clocks <= 340_000);
 }
 
 #[test]

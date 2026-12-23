@@ -737,6 +737,14 @@ release assumptions emit no guard or diagnostic storage. Facts describe values
 at the check: writes, aliases, calls and loop joins invalidate them as required.
 Proof obligations are enforced even at `-O0`; unsupported proofs diagnose.
 
+Bounds on an ordinary local can survive a call when every local access is
+direct, no local address escapes and cc8b can bound the writes of the callee
+and all the functions it calls. For example, after `if (x >= 100u) return;`,
+a call that only updates a known global can preserve the proof that
+`x < 100u`. The global itself loses its previous bound. An unknown pointer
+write or a volatile read in the caller still invalidates the memory facts
+used to discharge source proofs.
+
 ## Embedded profiles
 
 Keep the measured choice for each target in the same C file as the functions

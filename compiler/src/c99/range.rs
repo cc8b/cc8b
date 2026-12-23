@@ -609,7 +609,27 @@ pub(crate) enum LocalIsolation<'a> {
     All,
 }
 
-impl LocalIsolation<'_> {
+impl<'a> LocalIsolation<'a> {
+    /// Use only the write proof here. A callee may still read a local, so
+    /// this is insufficient to remove the slot or defer a store to it.
+    pub(crate) fn for_function(f: &Function, bounded: &'a BTreeSet<String>) -> Self {
+        let has_barrier = f.instructions.iter().any(|inst| {
+            matches!(
+                inst,
+                Inst::Call { .. } | Inst::Fill { .. } | Inst::Load { volatile: true, .. }
+            )
+        });
+        if !has_barrier || !super::copy::direct_locals(f) {
+            Self::Unknown
+        } else if bounded.contains(&f.name) {
+            Self::All
+        } else {
+            // An unbounded write on another path does not make a bounded
+            // helper capable of clobbering the caller's local slots.
+            Self::Callees(bounded)
+        }
+    }
+
     fn preserves(self, inst: &Inst) -> bool {
         match (self, inst) {
             (Self::All, Inst::Call { .. } | Inst::Fill { .. }) => true,
@@ -1438,17 +1458,30 @@ fn unsigned_width(maximum: i64) -> u16 {
     }
 }
 
+/// Obtain the transitive write proof from the unmodified input. Its own
+/// range queries use `bounds_with` directly and never request this proof.
+fn bounded_calls(program: &Program, relevant: impl Fn(&Function) -> bool) -> BTreeSet<String> {
+    if program.functions.iter().any(|f| {
+        relevant(f)
+            && f.instructions
+                .iter()
+                .any(|inst| matches!(inst, Inst::Call { .. } | Inst::Fill { .. }))
+    }) {
+        super::copy::ProofCache::default().bounded_writes(program)
+    } else {
+        BTreeSet::new()
+    }
+}
+
 /// Optimize using converged facts. Contracts remain present until `resolve`,
 /// so debug guards cannot accidentally be discharged by their own refinements.
 pub fn optimize(program: &mut Program) -> Result<bool, String> {
-    let objects = program
-        .objects
-        .iter()
-        .map(|o| (o.name.clone(), o.data.len() as u16))
-        .collect();
+    let objects = object_sizes(program);
+    let bounded = bounded_calls(program, |_| true);
     let mut changed = false;
     for function in &mut program.functions {
-        let observations = analyze(function, &objects)?;
+        let isolation = LocalIsolation::for_function(function, &bounded);
+        let observations = analyze_with(function, &objects, None, None, isolation)?;
         let old = std::mem::take(&mut function.instructions);
         let mut code = Vec::with_capacity(old.len());
         for (inst, seen) in old.into_iter().zip(observations) {
@@ -1621,17 +1654,16 @@ pub fn optimize(program: &mut Program) -> Result<bool, String> {
 /// runtime Assert always checks an unknown predicate; Assume checks only in
 /// debug mode. Guards are effects and fail without returning to computation.
 pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), String> {
-    let objects = program
-        .objects
-        .iter()
-        .map(|o| (o.name.clone(), o.data.len() as u16))
-        .collect();
-    for function in &mut program.functions {
-        if !function
+    let has_contract = |function: &Function| {
+        function
             .instructions
             .iter()
             .any(|inst| matches!(inst, Inst::Contract { .. }))
-        {
+    };
+    let objects = object_sizes(program);
+    let bounded = bounded_calls(program, has_contract);
+    for function in &mut program.functions {
+        if !has_contract(function) {
             continue;
         }
         let mut refinements = HashMap::new();
@@ -1640,7 +1672,7 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
             &objects,
             None,
             (!debug_contracts).then_some(&mut refinements),
-            LocalIsolation::Unknown,
+            LocalIsolation::for_function(function, &bounded),
         )?;
         // A load on the far side of a join may be bounded even if every
         // snapshot used in the predicates dies on its incoming edge. In a
@@ -2127,6 +2159,67 @@ void flush(void) {
             );
             let mut program = parse(&source);
             assert!(resolve(&mut program, false).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn local_bounds_survive_transitively_bounded_calls() {
+        let source = r#"
+            #include <stdint.h>
+            #include <eightbit_contracts.h>
+            uint16_t output;
+            void write_word(uint16_t n) { output = n; }
+            void publish(void) { write_word(300u); }
+            uint16_t test(uint16_t n, uint16_t *destination) {
+                EIGHTBIT_ASSUME(n < 32u);
+                publish();
+                EIGHTBIT_PROVE(n < 32u);
+                *destination = n;
+                return n;
+            }
+        "#;
+        for debug in [false, true] {
+            let mut p = parse(source);
+            // The caller has an unknown store on its exit path. Only the
+            // callee's writes are bounded, and the assumption needs a guard.
+            resolve(&mut p, debug).unwrap();
+            let test = p.functions.iter().find(|f| f.name == "test").unwrap();
+            let guards = test
+                .instructions
+                .iter()
+                .filter(|i| matches!(i, Inst::Guard { .. }))
+                .count();
+            assert_eq!(guards, usize::from(debug));
+        }
+    }
+
+    #[test]
+    fn call_proofs_do_not_preserve_shared_or_exposed_storage() {
+        for body in [
+            "shared = 1u; publish(); EIGHTBIT_PROVE(shared == 1u);",
+            "n = 1u; relay(p); EIGHTBIT_PROVE(n == 1u);",
+            "n = 1u; relay(&n); EIGHTBIT_PROVE(n == 1u);",
+            "n = 1u; publish(); shared = port; EIGHTBIT_PROVE(n == 1u);",
+        ] {
+            let source = format!(
+                r#"
+                #include <stdint.h>
+                #include <eightbit_contracts.h>
+                uint16_t shared;
+                volatile uint8_t port;
+                void publish(void) {{ shared = 300u; }}
+                void store(uint16_t *ptr) {{ *ptr = 300u; }}
+                void relay(uint16_t *ptr) {{ store(ptr); }}
+                void test(uint16_t n, uint16_t *p) {{ {body} }}
+            "#
+            );
+            for debug in [false, true] {
+                let mut p = parse(&source);
+                assert!(
+                    resolve(&mut p, debug).is_err(),
+                    "accepted stale proof: {body}"
+                );
+            }
         }
     }
 

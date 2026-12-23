@@ -69,6 +69,7 @@ pub(super) fn optimize(
         };
         let original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
         let mut live = analyze(&original);
+        let facts = Facts::new(program, f, frame);
         if live
             .effects
             .iter()
@@ -103,7 +104,9 @@ pub(super) fn optimize(
             if constants.stats.bytes_saved != 0 {
                 update(constants.lines, &mut live, &mut lines);
             }
-            if let Some(folded) = register_countdown::optimize(&lines, &live) {
+            if let Some(folded) =
+                register_countdown::optimize(&lines, &live, &private, &|e| facts.access(e))
+            {
                 update(folded, &mut live, &mut lines);
             }
             if lines != original {
@@ -131,7 +134,7 @@ pub(super) fn optimize(
                 }
             }
         }
-        let summary = summarize(&live, &Facts::new(program, f, frame), frame.base);
+        let summary = summarize(&live, &facts, frame.base);
         summaries.insert(name, summary);
     }
     changed.then_some(summaries)

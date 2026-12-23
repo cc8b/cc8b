@@ -64,6 +64,17 @@ uint8_t cap_rows(uint8_t limit) {
     return 0;
 }
 
+uint8_t match_row(uint8_t key) {
+    uint8_t n = 64;
+    while (n) {
+        --n;
+        uint8_t value = rows[n];
+        if (value != rows[key]) continue;
+        if (n != key) return n;
+    }
+    return 255;
+}
+
 uint8_t capture(uint8_t sample) {
     uint8_t n = 8;
     while (n) {

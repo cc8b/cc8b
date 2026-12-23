@@ -39,6 +39,25 @@ pub fn guarded(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u
     clocks
 }
 
+pub fn match_row(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for period in [19, 256] {
+        let data: [u8; 256] = std::array::from_fn(|i| (i % period) as u8);
+        for key in 0..=u8::MAX {
+            let target = data[usize::from(key)];
+            let mut events = Vec::new();
+            let found = (0..64u8).rev().find(|&i| {
+                let value = data[usize::from(i)];
+                events.push(('R', u16::from(i), value));
+                events.push(('R', u16::from(key), target));
+                i != key && value == target
+            });
+            clocks += run(key, &data, &events, found.unwrap_or(255));
+        }
+    }
+    clocks
+}
+
 pub fn cap_rows(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for limit in [0, 1, 63, 127, 128, 192, 254, 255] {

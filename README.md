@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–287 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–291 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -621,6 +621,10 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 285 | [Bounded comparisons](compiler/src/targets/mos6502/backend/predicates.rs) | On 6502 and 65816, extract a single bit when a range proves it determines the result. For example, `x == 2` needs only a right shift when `x` is between zero and two. |
 | 286 | [Boolean results](compiler/src/targets/mos6502/backend/predicates.rs) | Use the zero already in the accumulator after comparing equal bytes with XOR or testing a zero value. Load one only on the nonzero path and invert the bit when necessary. |
 | 287 | [Inlining hot byte helpers](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, try inlining repeated calls to a small conditional helper when the profile marks both caller and callee as hot. Keep cold calls intact and check ROM growth and zero-page placement. |
+| 288 | [Local bounds across calls](compiler/src/c99/range.rs) | Preserve bounds on private local variables when the compiler can bound the writes of a helper and every function it calls. Use those facts for arithmetic narrowing and proof obligations. Invalidate global facts on every call. |
+| 289 | [Tests with selected constants](compiler/src/c99/selected_tests.rs) | Turn a comparison or bit test with a choice of two byte constants into two immediate tests. Evaluate the input once and preserve the original control flow on both exits. |
+| 290 | [Guarded index steps](compiler/src/targets/mos6502/backend/register_transfers.rs) | On 6502 and 65816, keep a zero test that reads X or Y and update the index directly on its fallthrough path. Check for other entries, decimal mode and live flags first. |
+| 291 | [Stable indices in descending loops](compiler/src/targets/mos6502/backend/register_countdown.rs) | Load a private byte into the second index register once before a scan. Verify that the load always runs, its flags are dead and every write in the loop leaves the byte unchanged. |
 
 </details>
 

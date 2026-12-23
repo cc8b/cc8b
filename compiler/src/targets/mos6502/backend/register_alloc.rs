@@ -122,6 +122,10 @@ impl Facts {
         self.location(arg, writes)
     }
 
+    pub(super) fn private_byte(&self, operand: &str, private: &BTreeSet<usize>) -> bool {
+        matches!(self.location(operand, false), Some(Location::Frame(byte)) if private.contains(&byte))
+    }
+
     pub(super) fn location(&self, operand: &str, writes: bool) -> Option<Location> {
         if scratch_byte(operand).is_some() {
             return Some(Location::Other);

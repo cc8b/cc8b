@@ -65,10 +65,9 @@ pub(crate) fn escaped_values(function: &Function) -> HashSet<ValueId> {
         .collect()
 }
 
-/// Values with exactly one definition, one use, and no exposed address.
-/// Clients folding expression trees must additionally check that the
-/// definition and its use both belong to the region being replaced.
-pub(crate) fn single_use_values(function: &Function) -> Vec<bool> {
+/// (Definitions, uses) of each private value. An exposed address excludes
+/// the slot from every exact positive count, including multi-way definitions.
+pub(super) fn private_value_counts(function: &Function) -> Vec<(usize, usize)> {
     let mut counts = vec![(0usize, 0usize); function.values.len()];
     for inst in &function.instructions {
         if let Some(v) = destination(inst) {
@@ -81,7 +80,17 @@ pub(crate) fn single_use_values(function: &Function) -> Vec<bool> {
     for v in escaped_values(function) {
         counts[v] = (0, 0);
     }
-    counts.into_iter().map(|count| count == (1, 1)).collect()
+    counts
+}
+
+/// Values with exactly one definition, one use, and no exposed address.
+/// Clients folding expression trees must additionally check that the
+/// definition and its use both belong to the region being replaced.
+pub(crate) fn single_use_values(function: &Function) -> Vec<bool> {
+    private_value_counts(function)
+        .into_iter()
+        .map(|count| count == (1, 1))
+        .collect()
 }
 
 pub(crate) fn successors(function: &Function) -> Result<Vec<Vec<usize>>, String> {

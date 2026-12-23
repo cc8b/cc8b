@@ -240,11 +240,8 @@ fn emit(
         // Frame symbols may name a local, a temporary, or an ABI alias.
         // Resolve all of them against the same physical exclusion set.
         let aliases = std::cell::OnceCell::new();
-        let private_byte = |arg: &str| {
-            let facts = aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
-            matches!(facts.location(arg, false),
-                Some(register_alloc::Location::Frame(byte)) if private.contains(&byte))
-        };
+        let facts = || aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
+        let private_byte = |arg: &str| facts().private_byte(arg, &private);
         for _ in 0..4 {
             let (lines, live) = listing(&text);
             let dead = register_dead::optimize(&lines, &live);
@@ -277,7 +274,9 @@ fn emit(
                 (lines, live) = listing(&text);
             }
         }
-        if let Some(folded) = register_countdown::optimize(&lines, &live) {
+        if let Some(folded) =
+            register_countdown::optimize(&lines, &live, &private, &|e| facts().access(e))
+        {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;

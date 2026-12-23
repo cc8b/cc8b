@@ -987,6 +987,32 @@ fn byte_predicates_use_the_bound_at_each_comparison() {
     }
 }
 
+#[path = "support/limits.rs"]
+mod limits;
+
+#[test]
+fn selected_limits_keep_private_bounds_and_ordered_writes() {
+    let p = c99::compile(limits::SOURCE, &[], &["classify".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = limits::exercise(|key, data, accesses, result| {
+            check_indirect_call(
+                &mut image, "classify", "samples", key, data, accesses, result,
+            )
+        });
+        println!(
+            "6502 limits flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat {
+            (95, 5_800_000)
+        } else {
+            (106, 6_100_000)
+        };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/row_walk.rs"]
 mod row_walk;
 
@@ -1084,6 +1110,24 @@ fn computed_row_base_survives_indexed_loads_and_stores() {
             image.code
         );
         let (bytes, cycles) = if flat { (72, 200_000) } else { (96, 275_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn invariant_index_keeps_read_order_and_early_exits() {
+    let roots = ["match_row".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = scaled_access::match_row(|i, data, accesses, expected| {
+            check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
+        });
+        println!(
+            "6502 invariant index flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (34, 340_000) } else { (39, 342_000) };
         assert!(image.code <= bytes && clocks <= cycles);
     }
 }

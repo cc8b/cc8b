@@ -1031,6 +1031,48 @@ fn record_walks_preserve_every_element_across_early_exits_and_continues() {
 #[path = "support/row_walk.rs"]
 mod row_walk;
 
+#[path = "support/limits.rs"]
+mod limits;
+
+fn check_samples(
+    image: &mut Native,
+    entry: &str,
+    argument: u8,
+    data: &[u8],
+    accesses: &[(char, u16, u8)],
+    expected: u8,
+) -> u64 {
+    let base = image.labels["samples"];
+    image.region("samples", data.len()).copy_from_slice(data);
+    assert_eq!(image.call(entry, &[argument.into()]), u32::from(expected));
+    let events = accesses.iter().map(|&(kind, offset, value)| {
+        let address = base + offset;
+        match kind {
+            'R' => Access::Read { address, value },
+            'W' => Access::Write { address, value },
+            _ => unreachable!(),
+        }
+    });
+    assert_eq!(
+        image.cpu.accesses,
+        events.collect::<Vec<_>>(),
+        "{entry}({argument})"
+    );
+    image.cpu.cycles
+}
+
+#[test]
+fn selected_limits_keep_private_bounds_and_ordered_writes() {
+    let p = c99::compile(limits::SOURCE, &[], &["classify".into()], true).unwrap();
+    let mut image = Native::program(&p, options(true));
+    image.cpu.trace(image.labels["samples"], 2);
+    let clocks = limits::exercise(|key, data, accesses, expected| {
+        check_samples(&mut image, "classify", key, data, accesses, expected)
+    });
+    println!("Z80 limits, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 115 && clocks <= 19_100_000);
+}
+
 #[test]
 fn nested_row_walk_keeps_each_access_and_early_exit_across_pages() {
     let p = c99::compile(row_walk::SOURCE, &[], &["transform".into()], true).unwrap();
@@ -1038,22 +1080,7 @@ fn nested_row_walk_keeps_each_access_and_early_exit_across_pages() {
     let base = image.labels["samples"];
     image.cpu.trace(base, 17 * 16);
     let clocks = row_walk::exercise(|stop, data, accesses, expected| {
-        image.region("samples", data.len()).copy_from_slice(data);
-        assert_eq!(image.call("transform", &[stop.into()]), u32::from(expected));
-        let expected = accesses.iter().map(|&(kind, offset, value)| {
-            let address = base + offset;
-            match kind {
-                'R' => Access::Read { address, value },
-                'W' => Access::Write { address, value },
-                _ => unreachable!(),
-            }
-        });
-        assert_eq!(
-            image.cpu.accesses,
-            expected.collect::<Vec<_>>(),
-            "stop {stop}"
-        );
-        image.cpu.cycles
+        check_samples(&mut image, "transform", stop, data, accesses, expected)
     });
     println!("Z80 row walk, {} bytes, {clocks} clocks", image.code);
     assert!(image.code <= 70 && clocks <= 415_000);

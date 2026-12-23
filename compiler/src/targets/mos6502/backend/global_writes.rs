@@ -49,22 +49,7 @@ impl ProgramBounds {
     /// Retaining an index bound therefore needs only the write proof, unlike
     /// removing the storage itself. Recheck local uses on the current variant.
     pub fn local_isolation(&self, f: &Function) -> crate::c99::range::LocalIsolation<'_> {
-        use crate::c99::range::LocalIsolation;
-        let has_barrier = f.instructions.iter().any(|inst| {
-            matches!(
-                inst,
-                Inst::Call { .. } | Inst::Fill { .. } | Inst::Load { volatile: true, .. }
-            )
-        });
-        if !has_barrier || !crate::c99::copy::direct_locals(f) {
-            LocalIsolation::Unknown
-        } else if self.bounded_writes.contains(&f.name) {
-            LocalIsolation::All
-        } else {
-            // An unbounded write on an exit path does not make a bounded
-            // helper in the loop body capable of clobbering the counter.
-            LocalIsolation::Callees(&self.bounded_writes)
-        }
+        crate::c99::range::LocalIsolation::for_function(f, &self.bounded_writes)
     }
 
     /// A callee can read a caller's slot even when it never writes it.
