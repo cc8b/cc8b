@@ -1,11 +1,11 @@
-//! Private pointer arguments with a common, link-independent base.
+//! Private pointers with a common, link-independent base.
 //!
 //! If every caller supplies a pointer within one 256-byte interval,
 //! the callee can recover the original pointer from its distance to
 //! the start of that interval. Preserve all address observations as
 //! words. A separate backend trial prices callers and callees together.
 
-use super::{immutable_parameter, metadata, Fact, ProofCache};
+use super::{immutable_parameter, induction, metadata, Fact, ProofCache};
 use crate::c99::{ir::*, stride};
 use std::collections::BTreeMap;
 
@@ -17,21 +17,28 @@ pub(crate) struct Region {
 }
 
 impl Region {
+    fn checked(p: &Program, object: usize, start: u16, span: u8) -> Option<Self> {
+        let data = &p.objects[object];
+        let last = start.checked_add(u16::from(span))?;
+        (!data.read_only && usize::from(last) < data.data.len()).then_some(Self {
+            object,
+            start,
+            span,
+        })
+    }
+
     fn from_fact(p: &Program, fact: &Fact) -> Option<Self> {
         let objects = &fact.bounds.as_ref()?.objects;
         if objects.len() != 1 {
             return None;
         }
         let (name, &(lo, hi)) = objects.first_key_value()?;
-        let object = p
-            .objects
-            .iter()
-            .position(|o| o.name == *name && !o.read_only && (hi as usize) < o.data.len())?;
-        Some(Self {
-            object,
-            start: u16::try_from(lo).ok()?,
-            span: u8::try_from(hi.checked_sub(lo)?).ok()?,
-        })
+        Self::checked(
+            p,
+            p.objects.iter().position(|o| o.name == *name)?,
+            u16::try_from(lo).ok()?,
+            u8::try_from(hi.checked_sub(lo)?).ok()?,
+        )
     }
 
     fn field(mut self, displacement: u16) -> Option<Self> {
@@ -120,6 +127,36 @@ fn fresh(f: &mut Function, ty: ValueType) -> ValueId {
     v
 }
 
+/// A private pointer advanced explicitly in the source. All positions
+/// refer to the input function, before any walk is rewritten.
+pub(crate) struct Cursor {
+    pub slot: LocalId,
+    pub region: Region,
+    pub stride: u8,
+    pub init: usize,
+    pub head: usize,
+    pub body: usize,
+    pub update: usize,
+}
+
+/// The induction proof covers the body. Narrowing storage also requires
+/// ruling out partial reads, reads in the loop guard, and reads after exit.
+fn closed(f: &Function, locals: &[Option<LocalId>], walk: &induction::Walk) -> bool {
+    let cursor = &walk.cursor;
+    f.instructions
+        .iter()
+        .enumerate()
+        .all(|(at, inst)| match *inst {
+            Inst::Load { address, .. } if locals[address] == Some(cursor.local) => {
+                at == cursor.read || walk.loads.binary_search(&at).is_ok()
+            }
+            Inst::Store { address, .. } if locals[address] == Some(cursor.local) => {
+                at == cursor.init || at == cursor.update
+            }
+            _ => true,
+        })
+}
+
 /// A plan covers every entry and call site of a changed signature. The
 /// backend supplies the transitive frame-isolation proof for the original
 /// nonrecursive graph. This pass introduces only direct private accesses.
@@ -129,11 +166,7 @@ pub(crate) struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub(crate) fn analyze(
-        program: &'a Program,
-        cache: &mut ProofCache,
-        isolated: &[bool],
-    ) -> Option<Self> {
+    pub(crate) fn analyze(program: &'a Program, cache: &mut ProofCache, isolated: &[bool]) -> Self {
         let proof = cache.get(program);
         let mut parameters = BTreeMap::new();
         for ((f, args), &safe) in program
@@ -171,16 +204,68 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        (!parameters.is_empty()).then_some(Self {
+        Self {
             program,
             parameters,
-        })
+        }
     }
 
     pub(crate) fn affects(&self, f: &Function) -> bool {
         self.parameters.contains_key(f.name.as_str()) || f.instructions.iter().any(|inst| {
             matches!(inst, Inst::Call { function, .. } if self.parameters.contains_key(function.as_str()))
         })
+    }
+
+    /// Call only for an isolated activation, including all its callees.
+    /// Resolve the seed to a fixed object and displacement before editing
+    /// the function. The loop proof already excludes escaped local addresses.
+    pub(crate) fn existing_cursors(
+        &self,
+        f: &Function,
+        mut base: impl FnMut(ValueId) -> Option<(usize, u16)>,
+    ) -> Vec<Cursor> {
+        let walks = induction::walks(f, &[], true);
+        if walks.is_empty() {
+            return Vec::new();
+        }
+        let mut locals = vec![None; f.values.len()];
+        for inst in &f.instructions {
+            if let Inst::Address {
+                dst,
+                address: Address::Local(id),
+            } = *inst
+            {
+                locals[dst] = Some(id);
+            }
+        }
+        walks
+            .into_iter()
+            .filter_map(|walk| {
+                let c = &walk.cursor;
+                if f.params.contains(&c.local)
+                    || c.step == 0
+                    || !matches!(f.instructions[walk.body], Inst::Label(_))
+                    || !walk.loads.iter().any(|&at| at != c.read)
+                    || !closed(f, &locals, &walk)
+                {
+                    return None;
+                }
+                let Inst::Store { src, .. } = f.instructions[c.init] else {
+                    return None;
+                };
+                let (object, start) = base(src)?;
+                let span = u8::try_from(walk.last_offset).ok()?;
+                Some(Cursor {
+                    slot: c.local,
+                    region: Region::checked(self.program, object, start, span)?,
+                    stride: u8::try_from(c.step).ok()?,
+                    init: c.init,
+                    head: walk.head,
+                    body: walk.body,
+                    update: c.update,
+                })
+            })
+            .collect()
     }
 
     /// The counted walk proves the product and the only loop entry.
@@ -190,13 +275,10 @@ impl<'a> Plan<'a> {
     pub(crate) fn cursor(&self, f: &Function, walk: &stride::Walk) -> Option<Region> {
         let span = walk.count.checked_sub(1)?.checked_mul(walk.stride)?;
         let start = u16::try_from(i32::from(walk.initial) + i32::from(walk.stride)).ok()?;
-        let object = &self.program.objects[walk.object];
-        if f.params.contains(&walk.slot)
-            || object.read_only
-            || usize::from(start) + usize::from(span) >= object.data.len()
-        {
+        if f.params.contains(&walk.slot) {
             return None;
         }
+        let region = Region::checked(self.program, walk.object, start, span)?;
         let mut slot = vec![false; f.values.len()];
         for inst in &f.instructions {
             if let Inst::Address {
@@ -228,11 +310,7 @@ impl<'a> Plan<'a> {
                 _ => {}
             }
         }
-        Some(Region {
-            object: walk.object,
-            start,
-            span,
-        })
+        Some(region)
     }
 
     /// Every original pointer use still sees a word. Pass the captured

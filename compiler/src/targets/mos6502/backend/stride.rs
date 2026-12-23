@@ -5,7 +5,7 @@
 //! forwarding, the byte-stride update and the native word selector all see
 //! the recurrence, and charges any longer lifetimes to the candidate.
 use super::*;
-use crate::c99::{copy, cse, opt, stride, verify};
+use crate::c99::{copy, cse, layout::Layout, opt, stride, verify};
 
 pub(super) type Advances = BTreeMap<String, BTreeMap<usize, copy::ObjectWindow>>;
 
@@ -71,28 +71,49 @@ fn advance_at(f: &Function, label: Label) -> Option<usize> {
     (address == slot && lhs == dst && src == next).then_some(start + first + 2)
 }
 
-fn walks(program: &Program, f: &Function) -> Vec<stride::Walk> {
-    let layout = Frame {
+fn layout(program: &Program, f: &Function) -> Frame {
+    Frame {
         known: address_plan(f, program, &Default::default(), &[]).known,
         ..Frame::default()
-    };
-    stride::walks(program, f, &layout)
+    }
 }
 
-#[derive(Clone, Copy)]
-enum Cursor {
-    Pointer,
+enum Seed<'a> {
+    Pointer(&'a Object, i16),
     Offset,
 }
 
-fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk, cursor: Cursor) {
+/// Schedule every change against the same input. In particular, an explicit
+/// pointer and a computed subscript can occur in the same counted loop.
+type Edit = (std::ops::Range<usize>, Vec<Inst>);
+
+fn apply(f: &mut Function, mut edits: Vec<Edit>) -> Option<()> {
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    let mut limit = f.instructions.len();
+    for (range, replacement) in edits {
+        if range.end > limit {
+            return None;
+        }
+        limit = range.start;
+        f.instructions.splice(range, replacement);
+    }
+    Some(())
+}
+
+struct Recurrence {
+    pointer: ValueId,
+    init: Vec<Inst>,
+    advance: Vec<Inst>,
+}
+
+fn recurrence(f: &mut Function, slot: LocalId, stride: u8, start: Seed<'_>) -> Recurrence {
     let mut fresh = |ty| {
         f.values.push(ty);
         f.values.len() - 1
     };
-    let ty = match cursor {
-        Cursor::Pointer => ValueType::WORD,
-        Cursor::Offset => ValueType::BYTE,
+    let ty = match start {
+        Seed::Pointer(..) => ValueType::WORD,
+        Seed::Offset => ValueType::BYTE,
     };
     let pointer = fresh(ValueType::WORD);
     let seed = fresh(ty);
@@ -104,24 +125,24 @@ fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk, cursor: Curso
     // restores the first record address (or offset zero) before any use.
     let mut init = vec![Inst::Address {
         dst: pointer,
-        address: Address::Local(walk.slot),
+        address: Address::Local(slot),
     }];
-    match cursor {
-        Cursor::Pointer => {
+    match start {
+        Seed::Pointer(object, initial) => {
             let base = fresh(ty);
             let offset = fresh(ty);
             init.extend([
                 Inst::Address {
                     dst: base,
-                    address: Address::Global(objects[walk.object].name.clone()),
+                    address: Address::Global(object.name.clone()),
                 },
                 Inst::Const {
                     dst: offset,
-                    value: u32::from(walk.initial.unsigned_abs()),
+                    value: u32::from(initial.unsigned_abs()),
                 },
                 Inst::Binary {
                     dst: seed,
-                    op: if walk.initial < 0 {
+                    op: if initial < 0 {
                         Binary::Sub
                     } else {
                         Binary::Add
@@ -131,9 +152,9 @@ fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk, cursor: Curso
                 },
             ]);
         }
-        Cursor::Offset => init.push(Inst::Const {
+        Seed::Offset => init.push(Inst::Const {
             dst: seed,
-            value: u32::from(walk.stride.wrapping_neg()),
+            value: u32::from(stride.wrapping_neg()),
         }),
     }
     init.extend([
@@ -144,41 +165,63 @@ fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk, cursor: Curso
         },
         Inst::Const {
             dst: step,
-            value: u32::from(walk.stride),
+            value: u32::from(stride),
         },
     ]);
 
-    // Preserve all uses of the original address result. The store consumes
-    // only the sum, so an in-place increment is legal even when the first
-    // field read uses the result immediately. For an offset the typed
-    // rewrite below expands this final load back into the original word.
-    f.instructions.splice(
-        walk.address.start..=walk.address.end,
-        [
-            Inst::Load {
-                dst: current,
-                address: pointer,
-                volatile: false,
-            },
-            Inst::Binary {
-                dst: next,
-                op: Binary::Add,
-                lhs: current,
-                rhs: step,
-            },
-            Inst::Store {
-                address: pointer,
-                src: next,
-                volatile: false,
-            },
-            Inst::Load {
-                dst: walk.result,
-                address: pointer,
-                volatile: false,
-            },
-        ],
-    );
-    f.instructions.splice(walk.head..walk.head, init);
+    let advance = vec![
+        Inst::Load {
+            dst: current,
+            address: pointer,
+            volatile: false,
+        },
+        Inst::Binary {
+            dst: next,
+            op: Binary::Add,
+            lhs: current,
+            rhs: step,
+        },
+        Inst::Store {
+            address: pointer,
+            src: next,
+            volatile: false,
+        },
+    ];
+    Recurrence {
+        pointer,
+        init,
+        advance,
+    }
+}
+
+fn indexed(f: &mut Function, walk: stride::Walk, seed: Seed<'_>) -> [Edit; 2] {
+    let mut r = recurrence(f, walk.slot, walk.stride, seed);
+    // The store consumes only the sum, permitting an in-place increment.
+    // Recreate the original address result for every subsequent user.
+    r.advance.push(Inst::Load {
+        dst: walk.result,
+        address: r.pointer,
+        volatile: false,
+    });
+    [
+        (walk.head..walk.head, r.init),
+        (walk.address.start..walk.address.end + 1, r.advance),
+    ]
+}
+
+fn explicit(f: &mut Function, cursor: copy::relative::Cursor) -> [Edit; 4] {
+    let r = recurrence(f, cursor.slot, cursor.stride, Seed::Offset);
+    // Only the private stores move. Compute the next offset on entry to
+    // an executed trip so the index is available for its first field.
+    // No exit or header test observes the slot. Leave any shared operands
+    // at their original positions for the normal word rewrite and pruning.
+    let entry = cursor.body + 1;
+    [
+        (cursor.init..cursor.init + 1, Vec::new()),
+        (cursor.head..cursor.head, r.init),
+        (entry..entry, r.advance),
+        (cursor.update..cursor.update + 1, Vec::new()),
+    ]
 }
 
 pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Option<Trial> {
@@ -194,7 +237,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
         if products == 0 || !copy::direct_locals(f) {
             continue;
         }
-        let walks = walks(program, f);
+        let walks = stride::walks(program, f, &layout(program, f));
         // The counter and the cursor must survive every instruction in
         // the loop, including indirect writes in any reachable callee.
         if (walks.is_empty() && products < 2)
@@ -206,14 +249,15 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
         }
         let mut out = f.clone();
         let has_walk = !walks.is_empty();
-        // A walk has a single backedge and no nested cycle. Later walks
-        // come first so each plan still indexes the original instructions.
+        let mut edits = Vec::new();
         for walk in walks.into_iter().rev() {
             if let Some(bound) = extent(&walk, &program.objects) {
                 labels.push((id, walk.body, bound));
             }
-            apply(&mut out, &program.objects, walk, Cursor::Pointer);
+            let seed = Seed::Pointer(&program.objects[walk.object], walk.initial);
+            edits.extend(indexed(&mut out, walk, seed));
         }
+        apply(&mut out, edits)?;
         let shared = products > 1 && cse::reuse_products(program, &mut out);
         if has_walk || shared {
             opt::prune_values(&mut out).ok()?;
@@ -246,31 +290,61 @@ pub(super) fn relative_arguments(
     selected: Option<Trial>,
 ) -> Option<Trial> {
     let isolated = windows.isolated(program, &call_graph(program).ok()?);
-    let plan = copy::relative::Plan::analyze(program, proofs, &isolated)?;
-    let mut trial = program.clone();
-    for f in &mut trial.functions {
-        if !plan.affects(f) {
+    let plan = copy::relative::Plan::analyze(program, proofs, &isolated);
+    let mut trial = None;
+    let mut affected = BTreeSet::new();
+    for (id, source) in program.functions.iter().enumerate() {
+        let mut frame = None;
+        let existing = if isolated[id] {
+            plan.existing_cursors(source, |value| {
+                let frame = frame.get_or_insert_with(|| layout(program, source));
+                let (object, offset) = frame.object_address(program, value)?;
+                Some((object, u16::try_from(offset).ok()?))
+            })
+        } else {
+            Vec::new()
+        };
+        if existing.is_empty() && !plan.affects(source) {
             continue;
         }
+        affected.insert(id);
+        let f = &mut trial.get_or_insert_with(|| program.clone()).functions[id];
         let mut cursors = BTreeMap::new();
-        if f.instructions.iter().any(stride::is_product) {
-            for walk in walks(program, f).into_iter().rev() {
-                if let Some(base) = plan.cursor(f, &walk) {
-                    cursors.insert(walk.slot, base);
-                    apply(f, &program.objects, walk, Cursor::Offset);
+        let mut edits = Vec::new();
+        if source.instructions.iter().any(stride::is_product) {
+            let frame = frame.get_or_insert_with(|| layout(program, source));
+            for walk in stride::walks(program, source, frame).into_iter().rev() {
+                if let Some(base) = plan.cursor(source, &walk) {
+                    if cursors.insert(walk.slot, base).is_some() {
+                        return None;
+                    }
+                    edits.extend(indexed(f, walk, Seed::Offset));
                 }
             }
         }
+        for cursor in existing {
+            if cursors.insert(cursor.slot, cursor.region).is_some() {
+                return None;
+            }
+            edits.extend(explicit(f, cursor));
+        }
+        apply(f, edits)?;
         plan.rewrite(f, cursors)?;
         opt::prune_values(f).ok()?;
     }
+    let trial = trial?;
     verify::verify(&trial).ok()?;
     let mut program = opt::forwarded_locals(&trial).unwrap_or(trial);
     let mut advances = Advances::new();
     if let Some(previous) = selected {
         advances = previous.advances;
-        for (f, old) in program.functions.iter_mut().zip(previous.program.functions) {
-            if plan.affects(f) {
+        for (id, (f, old)) in program
+            .functions
+            .iter_mut()
+            .zip(previous.program.functions)
+            .enumerate()
+        {
+            if affected.contains(&id) {
                 advances.remove(&f.name);
             } else {
                 *f = old;
@@ -394,6 +468,78 @@ mod tests {
             "if (mask == i) p = samples.records; if (!p->valid)",
         );
         assert!(relative(&reassigned, &["scan"]).is_none());
+    }
+
+    #[test]
+    fn private_pointer_steps_require_a_closed_byte_interval() {
+        for (step, trips, body, exit, narrowed) in [
+            // The last observed offsets are 255 and 256 respectively.
+            (17, 16, "", "", true),
+            (16, 17, "", "", false),
+            (17, 16, "if (i == flag) break;", "", true),
+            (17, 16, "if (i == flag) continue;", "", true),
+            (17, 16, "", "sum ^= *p;", false),
+            (17, 16, "if (flag) p = data;", "", false),
+            (17, 16, "sum ^= *unknown;", "", false),
+            (17, 16, "sum ^= ((uint8_t *)&p)[1];", "", false),
+        ] {
+            let source = format!(
+                r#"
+                #include <stdint.h>
+                uint8_t data[300];
+                uint8_t entry(uint8_t flag, const uint8_t *unknown) {{
+                    uint8_t i, sum = 0;
+                    const uint8_t *p = data + 5;
+                    for (i = 0; i < {trips}u; p += {step}u, ++i) {{
+                        {body}
+                        sum ^= *p;
+                    }}
+                    {exit}
+                    return sum;
+                }}
+                "#
+            );
+            let trial = relative(&source, &["entry"]);
+            assert_eq!(trial.is_some(), narrowed, "{source}");
+            if let Some(trial) = trial {
+                let f = &trial.functions[0];
+                assert!(f
+                    .instructions
+                    .iter()
+                    .any(|i| { matches!(i, Inst::Refine { lo: 0, hi: 255, .. }) }));
+                assert!(f.locals.iter().any(|l| l.name == "p" && l.size == 1));
+            }
+        }
+    }
+
+    #[test]
+    fn independent_cursors_can_share_a_countdown_header() {
+        let source = r#"
+            #include <stdint.h>
+            uint8_t data[512];
+            uint8_t entry(void) {
+                const uint8_t *p = data, *q = data + 300;
+                uint8_t left = 16, sum = 0;
+                do {
+                    if (*p) sum ^= *q;
+                    p += 17;
+                    q += 5;
+                } while (--left != 0u);
+                return sum;
+            }
+        "#;
+        let program = relative(source, &["entry"]).unwrap();
+        let f = &program.functions[0];
+        for name in ["p", "q"] {
+            let slot = f.locals.iter().find(|l| l.name == name).unwrap();
+            assert_eq!(slot.size, 1, "{name}");
+        }
+        for span in [255, 75] {
+            assert!(f
+                .instructions
+                .iter()
+                .any(|inst| { matches!(inst, Inst::Refine { lo: 0, hi, .. } if *hi == span) }));
+        }
     }
 
     #[test]

@@ -6,10 +6,24 @@
 //! An unproved store anywhere in the function still rejects the whole proof.
 use super::*;
 
+/// The two stores and the exact load and arithmetic feeding the update.
+pub(super) struct Recurrence {
+    pub(super) local: LocalId,
+    pub(super) init: usize,
+    pub(super) read: usize,
+    binary: usize,
+    pub(super) update: usize,
+    pub(super) step: u32,
+}
+
 pub(super) struct Walk {
-    init: usize,
-    last_offset: u32,
-    loads: Vec<usize>,
+    /// Back edge target and first instruction of each executed trip.
+    /// They coincide for a loop tested at its latch.
+    pub(super) head: usize,
+    pub(super) body: usize,
+    pub(super) cursor: Recurrence,
+    pub(super) last_offset: u32,
+    pub(super) loads: Vec<usize>,
 }
 
 struct Counter {
@@ -48,7 +62,7 @@ impl Loop<'_> {
 
     // Return the initializer and the start of a single local += const
     // (or -= const) update. Reject even partial or volatile assignments.
-    fn recurrence(&self, local: LocalId, op: Binary) -> Option<(usize, usize, ValueId, u32)> {
+    fn recurrence(&self, local: LocalId, op: Binary) -> Option<Recurrence> {
         let code = &self.f.instructions;
         let width = self.f.locals[local].size;
         if self.f.locals[local].volatile {
@@ -106,7 +120,14 @@ impl Loop<'_> {
         {
             return None;
         }
-        Some((init, read, src, self.constant(rhs)?))
+        Some(Recurrence {
+            local,
+            init,
+            read,
+            binary,
+            update,
+            step: self.constant(rhs)?,
+        })
     }
 
     fn countdown(&self, condition: ValueId, ranges: &[Option<(u32, u32)>]) -> Option<Counter> {
@@ -131,11 +152,12 @@ impl Loop<'_> {
             return None;
         };
         let counter = self.local(address)?;
-        let (init, decrement, result, amount) = self.recurrence(counter, Binary::Sub)?;
-        if amount != 1
-            || result != lhs
+        let decrement = self.recurrence(counter, Binary::Sub)?;
+        let init = decrement.init;
+        if decrement.step != 1
+            || self.definitions[lhs]? != decrement.binary
             || self.f.values[lhs].signed
-            || self.definitions[lhs]? >= test
+            || decrement.binary >= test
         {
             return None;
         }
@@ -158,7 +180,7 @@ impl Loop<'_> {
         Some(Counter {
             local: counter,
             init,
-            update: decrement,
+            update: decrement.read,
             body: self.head,
             trips: hi,
         })
@@ -201,7 +223,12 @@ impl Loop<'_> {
             return None;
         }
         let local = self.local(address)?;
-        let (init, update, _, step) = self.recurrence(local, Binary::Add)?;
+        let Recurrence {
+            init,
+            read: update,
+            step,
+            ..
+        } = self.recurrence(local, Binary::Add)?;
         let Inst::Store { src, .. } = code[init] else {
             return None;
         };
@@ -227,16 +254,16 @@ impl Loop<'_> {
             if local == counter.local || self.f.locals[local].size != 2 {
                 continue;
             }
-            let Some((init, advance, _, stride)) = self.recurrence(local, Binary::Add) else {
+            let Some(cursor) = self.recurrence(local, Binary::Add) else {
                 continue;
             };
             if !non_recursive
-                && (counter.init.min(init)..=self.latch)
+                && (counter.init.min(cursor.init)..=self.latch)
                     .any(|i| matches!(code[i], Inst::Call { .. }))
             {
                 continue;
             }
-            let tail = advance.min(counter.update);
+            let tail = cursor.read.min(counter.update);
             if tail < counter.body {
                 continue;
             }
@@ -279,9 +306,11 @@ impl Loop<'_> {
                 })
                 .collect::<Vec<_>>();
             if !loads.is_empty() {
-                if let Some(last_offset) = (counter.trips - 1).checked_mul(stride) {
+                if let Some(last_offset) = (counter.trips - 1).checked_mul(cursor.step) {
                     found.push(Walk {
-                        init,
+                        head: self.head,
+                        body: counter.body,
+                        cursor,
                         last_offset,
                         loads,
                     });
@@ -373,7 +402,7 @@ pub(super) fn apply(
 ) {
     match analysis.f.instructions[at] {
         Inst::Store { src, .. } => {
-            for walk in walks.iter().filter(|w| w.init == at) {
+            for walk in walks.iter().filter(|w| w.cursor.init == at) {
                 let src_fact = &analysis.values[src].fact;
                 let bounds = src_fact.bounds.clone().and_then(|mut bounds| {
                     for (_, hi) in bounds.objects.values_mut() {

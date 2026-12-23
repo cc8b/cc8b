@@ -34,3 +34,16 @@ uint8_t scan(uint8_t mask) {
     }
     return sum;
 }
+
+/* Same walk with a source-level pointer. The last observable distance is
+ * 255, but the final increment takes the pointer 272 bytes from its seed. */
+uint8_t step(uint8_t mask) {
+    uint8_t sum = 0;
+    record_t *p = samples.records;
+    for (uint8_t i = 0; i < 16u; ++p, ++i) {
+        if (!p->valid) continue;
+        if (i & 1u) sum ^= update(p, mask);
+        else sum ^= select_value(p, mask);
+    }
+    return sum;
+}

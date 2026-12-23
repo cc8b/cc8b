@@ -365,6 +365,24 @@ fn check_indirect_call(
     image.cost.1
 }
 
+#[path = "../../../../compiler/tests/support/task_selection.rs"]
+mod task_selection;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn task_selection_preserves_record_reads_and_early_returns() {
+    let mut image = Image::compile_source("-O1", &["run"], task_selection::SOURCE);
+    image.memory[image.symbols["request"]] = 2;
+    let (clocks, peak) = task_selection::exercise(|tasks, reads, result| {
+        check_indirect_call(&mut image, "run", "tasks", 1, tasks, reads, result)
+    });
+    println!(
+        "W65C816 task selector, {} bytes, {clocks} clocks, peak {peak}",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 140 && clocks <= 66_000_000 && peak <= 1_900);
+}
+
 #[path = "../../../../compiler/tests/support/band_scan.rs"]
 mod band_scan;
 
@@ -661,13 +679,15 @@ mod record_arguments;
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
-    let mut image = Image::compile_source("-O1", &["scan"], record_arguments::SOURCE);
-    let clocks = record_arguments::exercise(|mask, data, events, result| {
-        check_indirect_call(&mut image, "scan", "samples", mask, data, events, result)
-    });
-    println!(
-        "W65C816 record arguments, {} bytes {clocks} clocks",
-        image.code.len()
-    );
-    assert!(image.code.len() <= 125 && clocks <= 325_000);
+    for entry in ["scan", "step"] {
+        let mut image = Image::compile_source("-O1", &[entry], record_arguments::SOURCE);
+        let clocks = record_arguments::exercise(|mask, data, events, result| {
+            check_indirect_call(&mut image, entry, "samples", mask, data, events, result)
+        });
+        println!(
+            "W65C816 record arguments {entry}, {} bytes {clocks} clocks",
+            image.code.len()
+        );
+        assert!(image.code.len() <= 125 && clocks <= 325_000);
+    }
 }

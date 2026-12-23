@@ -219,12 +219,7 @@ impl Loop<'_> {
             return None;
         };
         let slot = self.local(pointer, 2)?;
-        let (global, offset) = self.frame.address(base)?;
-        let object = self
-            .program
-            .objects
-            .iter()
-            .position(|object| self.frame.global_name(self.program, &object.name) == global)?;
+        let (object, offset) = self.frame.object_address(self.program, base)?;
         if stride < 2
             || index != counter
             || addend != product

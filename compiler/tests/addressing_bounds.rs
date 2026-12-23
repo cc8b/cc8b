@@ -841,6 +841,24 @@ fn check_indirect_call(
     image.cpu.last_cycles()
 }
 
+#[path = "support/task_selection.rs"]
+mod task_selection;
+
+#[test]
+fn task_selection_preserves_record_reads_and_early_returns() {
+    let p = c99::compile(task_selection::SOURCE, &[], &["run".into()], true).unwrap();
+    let mut image = indirect_image(&p, true);
+    image.cpu.memory[image.symbols["request"] as usize] = 2;
+    let (clocks, peak) = task_selection::exercise(|tasks, reads, result| {
+        check_indirect_call(&mut image, "run", "tasks", 1, tasks, reads, result)
+    });
+    println!(
+        "NMOS task selector, {} bytes, {clocks} clocks, peak {peak}",
+        image.code
+    );
+    assert!(image.code <= 140 && clocks <= 66_000_000 && peak <= 1_900);
+}
+
 #[path = "support/band_scan.rs"]
 mod band_scan;
 
@@ -1157,17 +1175,19 @@ mod record_arguments;
 
 #[test]
 fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
-    let p = c99::compile(record_arguments::SOURCE, &[], &["scan".into()], true).unwrap();
-    for flat in [true, false] {
-        let mut image = indirect_image(&p, flat);
-        let clocks = record_arguments::exercise(|mask, data, events, result| {
-            check_indirect_call(&mut image, "scan", "samples", mask, data, events, result)
-        });
-        println!(
-            "NMOS record arguments flat {flat}, {} bytes {clocks} clocks",
-            image.code
-        );
-        let (bytes, cycles) = if flat { (125, 325_000) } else { (155, 370_000) };
-        assert!(image.code <= bytes && clocks <= cycles);
+    for entry in ["scan", "step"] {
+        let p = c99::compile(record_arguments::SOURCE, &[], &[entry.into()], true).unwrap();
+        for flat in [true, false] {
+            let mut image = indirect_image(&p, flat);
+            let clocks = record_arguments::exercise(|mask, data, events, result| {
+                check_indirect_call(&mut image, entry, "samples", mask, data, events, result)
+            });
+            println!(
+                "NMOS record arguments {entry}, flat {flat}, {} bytes {clocks} clocks",
+                image.code
+            );
+            let (bytes, cycles) = if flat { (125, 325_000) } else { (155, 370_000) };
+            assert!(image.code <= bytes && clocks <= cycles);
+        }
     }
 }
