@@ -961,9 +961,21 @@ mod argument_tail;
 
 #[test]
 fn packed_byte_tail_keeps_the_memory_prefix_across_a_nested_call() {
-    let p = c99::compile(argument_tail::SOURCE, &[], &["entry".into()], true).unwrap();
-    for flat in [true, false] {
+    for (flat, pressure, bytes, cycles) in [
+        (true, false, 116, 308),
+        (false, false, 148, 364),
+        (true, true, 121, 308),
+    ] {
+        let mut roots = vec!["entry".into()];
+        if pressure {
+            roots.push("poll".into());
+        }
+        let p = c99::compile(argument_tail::SOURCE, &[], &roots, true).unwrap();
         let mut image = indirect_image(&p, flat);
+        if pressure {
+            assert_eq!(image.symbols["events"], 0x55);
+            assert!((0xe0..0xf0).contains(&image.symbols["entry__arg0"]));
+        }
         let clocks = argument_tail::exercise(|tag, data, events, result| {
             check_indirect_call(&mut image, "entry", "trace", tag, data, events, result)
         });
@@ -971,7 +983,6 @@ fn packed_byte_tail_keeps_the_memory_prefix_across_a_nested_call() {
             "NMOS argument tail, flat {flat}, {} bytes, {clocks} clocks",
             image.code
         );
-        let (bytes, cycles) = if flat { (116, 308) } else { (148, 364) };
         assert!(image.code <= bytes && clocks <= cycles * 65_536);
     }
 }

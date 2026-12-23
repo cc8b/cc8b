@@ -449,15 +449,21 @@ mod argument_tail;
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn packed_byte_tail_keeps_the_memory_prefix_across_a_nested_call() {
-    let mut image = Image::compile_source("-O1", &["entry"], argument_tail::SOURCE);
-    let clocks = argument_tail::exercise(|tag, data, events, result| {
-        check_indirect_call(&mut image, "entry", "trace", tag, data, events, result)
-    });
-    println!(
-        "W65C816 argument tail, {} bytes, {clocks} clocks",
-        image.code.len()
-    );
-    assert!(image.code.len() <= 116 && clocks <= 308 * 65_536);
+    for (roots, bytes) in [(&["entry"][..], 116), (&["entry", "poll"][..], 121)] {
+        let mut image = Image::compile_source("-O1", roots, argument_tail::SOURCE);
+        if roots.contains(&"poll") {
+            assert_eq!(image.symbols["events"], 0x55);
+            assert!((0xe0..0xf0).contains(&image.symbols["entry__arg0"]));
+        }
+        let clocks = argument_tail::exercise(|tag, data, events, result| {
+            check_indirect_call(&mut image, "entry", "trace", tag, data, events, result)
+        });
+        println!(
+            "W65C816 argument tail, {} bytes, {clocks} clocks",
+            image.code.len()
+        );
+        assert!(image.code.len() <= bytes && clocks <= 308 * 65_536);
+    }
 }
 
 #[path = "../../../../compiler/tests/support/argument_expressions.rs"]

@@ -221,6 +221,7 @@ pub(super) fn place_arguments(
     program: &Program,
     frames: &mut [Frame],
     graph: &CallGraph,
+    packing: frame_slots::Packing,
 ) -> Result<(), String> {
     let plans: Vec<_> = (0..frames.len())
         .map(|id| outgoing_slots(program, frames, id))
@@ -233,6 +234,7 @@ pub(super) fn place_arguments(
         }
         layout_frames(graph, frames)?;
     }
+    packing.apply(program, graph, frames)?;
     for (id, plan) in plans.into_iter().enumerate() {
         for (v, slot) in plan {
             let target = &frames[slot.function];
@@ -359,7 +361,13 @@ mod tests {
         ];
         let p = crate::c99::compile(source, &[], &roots, false).unwrap();
         let mut frames = super::super::frames(&p).unwrap();
-        place_arguments(&p, &mut frames, &call_graph(&p).unwrap()).unwrap();
+        place_arguments(
+            &p,
+            &mut frames,
+            &call_graph(&p).unwrap(),
+            frame_slots::Packing::Compact,
+        )
+        .unwrap();
         let id = p.functions.iter().position(|f| f.name == "entry").unwrap();
         let frame = &frames[id];
         assert!(frame.outgoing.is_empty());
@@ -402,7 +410,7 @@ mod tests {
             },
         );
         frames[id].bounded_accesses.clone_from(&bounds[id]);
-        place_arguments(&program, &mut frames, &graph).unwrap();
+        place_arguments(&program, &mut frames, &graph, frame_slots::Packing::Compact).unwrap();
         let caller = &frames[id];
         for (&value, &address) in &caller.outgoing {
             assert!(caller.values[value].is_none());

@@ -13,6 +13,7 @@ mod byte_update;
 mod call_preservation;
 mod cursor;
 mod finish;
+mod frame_slots;
 mod global_writes;
 mod helpers;
 mod outline;
@@ -147,6 +148,10 @@ struct Frame {
     /// Empty for custom adapters and overlays that must stay in main RAM.
     indirect_bytes: BTreeSet<usize>,
     result: usize,
+    /// End of the named locals and return slot, before temporary storage.
+    fixed_size: usize,
+    /// Required alignment of the frame in the activation arena.
+    alignment: usize,
     size: usize,
     base: usize,
 }
@@ -517,12 +522,14 @@ fn allocate_storage(
     captured: impl Fn(ValueId) -> bool,
 ) -> Result<(), String> {
     frame.size = 0;
+    frame.alignment = frame_slots::CELL;
     frame.locals.clear();
     for local in &f.locals {
         let alignment = usize::from(local.alignment.max(1));
         if !alignment.is_power_of_two() {
             return Err("invalid local alignment".into());
         }
+        frame.alignment = frame.alignment.max(alignment);
         frame.size = align(frame.size, alignment);
         frame.locals.push(frame.size);
         frame.size += usize::from(local.size);
@@ -533,7 +540,8 @@ fn allocate_storage(
         frame.result = frame.size;
         frame.size += f.return_type.map_or(0, |t| usize::from(t.size));
     }
-    let temp_base = align(frame.size, 4);
+    frame.fixed_size = frame.size;
+    let temp_base = align(frame.size, frame_slots::CELL);
     let n = f.instructions.len();
     let words = f.values.len().div_ceil(64);
     let mut labels = HashMap::new();
@@ -637,9 +645,10 @@ fn allocate_storage(
             v,
         )
     });
+    let allocation = |v: ValueId| align(usize::from(f.values[v].size), frame_slots::CELL);
     frame.values = vec![None; f.values.len()];
     for v in order {
-        let size = align(usize::from(f.values[v].size), 4);
+        let size = allocation(v);
         if size == 0 {
             return Err("zero-sized value".into());
         }
@@ -647,12 +656,10 @@ fn allocate_storage(
         loop {
             let collision = edges[v]
                 .iter()
-                .filter_map(|&other| {
-                    frame.values[other].map(|p| (p, align(usize::from(f.values[other].size), 4)))
-                })
+                .filter_map(|&other| frame.values[other].map(|p| (p, allocation(other))))
                 .find(|&(p, s)| offset < p + s && p < offset + size);
             if let Some((p, s)) = collision {
-                offset = align(p + s, 4);
+                offset = p + s;
             } else {
                 break;
             }
@@ -781,9 +788,10 @@ fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> 
         frame.base = 0;
     }
     for &i in &graph.order {
-        let base = align(frames[i].base + frames[i].size, 4);
+        let end = frames[i].base + frames[i].size;
         for &next in &graph.edges[i] {
-            frames[next].base = frames[next].base.max(base);
+            let child = &mut frames[next];
+            child.base = child.base.max(align(end, child.alignment));
         }
     }
     if frames.iter().any(|f| f.base + f.size > 65535) {
@@ -1060,17 +1068,6 @@ fn emit_selected(
     let conservative_frames = initial_frames(program, &graph)?;
     let proven_accesses = global_writes::plans(program, &conservative_frames);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
-    if cpu == MosCpu::W65C816 || options.register_allocation {
-        let bounds = global_writes::bounded_accesses(program, &frames, windows);
-        for (frame, bounded) in frames.iter_mut().zip(bounds) {
-            frame.cpu = cpu;
-            frame.bounded_accesses = bounded;
-        }
-        if options.register_allocation {
-            windows.program.mark_frames(program, &graph, &mut frames);
-            abi::place_arguments(program, &mut frames, &graph)?;
-        }
-    }
     let mut out = String::from(match cpu {
         MosCpu::Nmos6502 => "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
         MosCpu::W65C816 => "; Native W65C816. E=0, M=X=1, direct page and banks zero, binary mode.\n.setcpu \"65816\"\n.a8\n.i8\n",
@@ -1080,17 +1077,35 @@ fn emit_selected(
         ".ifdef CC8B_ZP_GLOBALS\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n",
     );
     let zp_used = emit_objects(&mut out, program)?;
-    let size = frames
+    let alignment = frames
         .iter()
-        .map(|f| f.base + f.size)
+        .map(|f| f.alignment)
         .max()
-        .unwrap_or(0)
-        .max(1);
+        .unwrap_or(frame_slots::CELL);
+    let available = super::link::ZP_BYTES.saturating_sub(align(zp_used, alignment));
+    if cpu == MosCpu::W65C816 || options.register_allocation {
+        let bounds = global_writes::bounded_accesses(program, &frames, windows);
+        for (frame, bounded) in frames.iter_mut().zip(bounds) {
+            frame.cpu = cpu;
+            frame.bounded_accesses = bounded;
+        }
+        if options.register_allocation {
+            windows.program.mark_frames(program, &graph, &mut frames);
+            let packing = if options.outline {
+                frame_slots::Packing::PreferSharing {
+                    budget: flat.then_some(available),
+                }
+            } else {
+                frame_slots::Packing::Compact
+            };
+            abi::place_arguments(program, &mut frames, &graph, packing)?;
+        }
+    }
+    let size = frame_slots::extent(&frames);
     // The flat linker owns $40..$ef. A custom adapter may have only the
     // 21 mandatory scratch bytes. Move the entire overlay or none of it:
     // aliases, array addresses and public argument offsets stay contiguous.
     out.push_str(".segment \"BSS\"\n");
-    let available = super::link::ZP_BYTES.saturating_sub(align(zp_used, 4));
     if flat && size <= available {
         // The flat target can dereference a pointer right in its frame.
         // Make this layout explicit even if its source is reassembled
@@ -1104,7 +1119,7 @@ fn emit_selected(
         }
         out.push_str(".ifdef CC8B_ZP_FRAMES\n.segment \"ZEROPAGE\"\n.endif\n");
     }
-    writeln!(out, ".align 4\n__eb_frames: .res {size}").unwrap();
+    writeln!(out, ".align {alignment}\n__eb_frames: .res {size}").unwrap();
     if contracts_checked {
         out.push_str(".segment \"BSS\"\n.export __eb_contract_site\n__eb_contract_site: .res 2\n");
     }
