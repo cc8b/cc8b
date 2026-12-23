@@ -92,6 +92,20 @@ pub(super) fn register_argument(
         });
     }
     let width = function.locals[function.params[parameter]].size;
+    // For a wider signature, keep the last scalar in A and take the
+    // preceding byte in X. Y remains available for indexed source loads.
+    // Use the same reuse threshold as a complete tuple and never split a
+    // parameter between a frame and registers.
+    if calls >= 4 && total > 3 && parameter > 0 && width == 1 {
+        let previous = parameter - 1;
+        if function.locals[function.params[previous]].size == 1 {
+            return Some(RegisterArgument {
+                first_parameter: previous,
+                bytes: [(parameter, 0), (previous, 0), (0, 0)],
+                count: 2,
+            });
+        }
+    }
     if !matches!(width, 1 | 2) {
         return None;
     }
@@ -292,6 +306,41 @@ mod tests {
     use super::*;
 
     const SOURCE: &str = include_str!("../../../../tests/fixtures/argument_loads.c");
+
+    #[test]
+    fn register_suffix_respects_visibility_widths_and_call_count() {
+        let source = include_str!("../../../../tests/fixtures/argument_tail.c");
+        let inputs = |source: &str, roots: &[&str]| {
+            let roots: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+            let p = crate::c99::compile(source, &[], &roots, false).unwrap();
+            let mix = p.functions.iter().find(|f| f.name == "mix").unwrap();
+            let suffix = register_argument(&p, mix)
+                .map(|arg| (arg.first_parameter, arg.bytes[..arg.count].to_vec()));
+            (suffix, call_inputs(&p)["__eb_fn_mix"])
+        };
+        let entry = &["entry"];
+        let ax = StateSet::A | StateSet::X | StateSet::D;
+        assert_eq!(inputs(source, entry), (Some((1, vec![(2, 0), (1, 0)])), ax));
+        assert_eq!(inputs(source, &["entry", "mix"]), (None, StateSet::D));
+        let volatile = source.replace("uint8_t left", "volatile uint8_t left");
+        assert_eq!(inputs(&volatile, entry), (None, StateSet::D));
+
+        // Never split a word between the frame and registers. Three sites
+        // also keep the single-parameter convention even for byte arguments.
+        let wide_left = source.replace("uint8_t left", "uint16_t left");
+        let three = source.replace("mix(0x89cdu, a, b)", "b");
+        for s in [&wide_left, &three] {
+            assert_eq!(
+                inputs(s, entry),
+                (Some((2, vec![(2, 0)])), StateSet::A | StateSet::D)
+            );
+        }
+        let wide_right = source.replace("uint8_t right", "uint16_t right");
+        assert_eq!(
+            inputs(&wide_right, entry),
+            (Some((2, vec![(2, 0), (2, 1)])), ax)
+        );
+    }
 
     #[test]
     fn sibling_arguments_keep_their_own_extents_without_early_capture() {

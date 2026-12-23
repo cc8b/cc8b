@@ -956,6 +956,26 @@ fn bounded_argument_loads_preserve_nested_call_order() {
     }
 }
 
+#[path = "support/argument_tail.rs"]
+mod argument_tail;
+
+#[test]
+fn packed_byte_tail_keeps_the_memory_prefix_across_a_nested_call() {
+    let p = c99::compile(argument_tail::SOURCE, &[], &["entry".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = argument_tail::exercise(|tag, data, events, result| {
+            check_indirect_call(&mut image, "entry", "trace", tag, data, events, result)
+        });
+        println!(
+            "NMOS argument tail, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (116, 308) } else { (148, 364) };
+        assert!(image.code <= bytes && clocks <= cycles * 65_536);
+    }
+}
+
 #[path = "support/argument_expressions.rs"]
 mod argument_expressions;
 
