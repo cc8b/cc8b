@@ -1046,6 +1046,21 @@ fn conditional_destination_retains_bounded_index_across_the_join() {
     assert!(image.code <= 53 && clocks <= 3_360_000);
 }
 
+#[path = "support/rounding.rs"]
+mod rounding;
+
+#[test]
+fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
+    let p = c99::compile(rounding::SOURCE, &[], &["rounding".into()], true).unwrap();
+    let mut image = Native::program(&p, options(true));
+    image.cpu.trace(image.labels["samples"], rounding::SIZE);
+    let clocks = rounding::exercise(|x, data, accesses, result| {
+        check_samples(&mut image, "rounding", x, data, accesses, result)
+    });
+    println!("Z80 rounding, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 220 && clocks <= 235_000);
+}
+
 #[path = "support/limits.rs"]
 mod limits;
 

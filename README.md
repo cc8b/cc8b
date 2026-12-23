@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–304 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–305 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -638,6 +638,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 302 | [Split word subscripts across a pointer and Y](compiler/src/targets/mos6502/backend/addressing.rs) | For a proven single-byte access to an ordinary object outside zero page, adjust the pointer’s high byte and let the processor add the low subscript in Y. Keep full pointer arithmetic for volatile, unbounded and multi-byte accesses. |
 | 303 | [In-place updates with a following test](compiler/src/targets/mos6502/backend/byte_update.rs) | Use the zero flag from a byte update for an immediate branch. After a wider update, read just the low byte if a truncating cast is the only other use. Require ordinary local storage for both cases. |
 | 304 | [Compute the address before the stored byte](compiler/src/targets/mos6502/backend/arithmetic.rs) | Prepare a bounded indirect destination before the final byte operation so the accumulator holds the result through the store. Verify that neither operand can alias the scratch pointer. |
+| 305 | [Round a widened byte with carry](compiler/src/c99/extract.rs) | Recognize a half-unit bias followed by a right shift of one to eight places and a byte conversion. The MOS targets use the last discarded bit to round. Z80 keeps the carry from the sum. Require a wide addition and retain all volatile reads. |
 
 </details>
 

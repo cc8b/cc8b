@@ -581,6 +581,23 @@ fn conditional_destination_retains_bounded_index_across_the_join() {
     assert!(image.code.len() <= 42 && clocks <= 660_000);
 }
 
+#[path = "../../../../compiler/tests/support/rounding.rs"]
+mod rounding;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
+    let mut image = Image::compile_source("-O1", &["rounding"], rounding::SOURCE);
+    let clocks = rounding::exercise(|x, data, accesses, result| {
+        check_indirect_call(&mut image, "rounding", "samples", x, data, accesses, result)
+    });
+    println!(
+        "W65C816 rounding, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 242 && clocks <= 100_000);
+}
+
 #[path = "../../../../compiler/tests/support/limits.rs"]
 mod limits;
 

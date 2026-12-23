@@ -2425,6 +2425,20 @@ impl Emitter<'_> {
             }
         }
     }
+    fn shift_accumulator_right(&mut self, count: usize) {
+        match count {
+            0 => {}
+            1 => self.line("srl", "a"),
+            _ => {
+                let forward = count > 4;
+                for _ in 0..count.min(8 - count) {
+                    self.line(if forward { "rlca" } else { "rrca" }, "");
+                }
+                self.line("and", (255u16 >> count).to_string());
+            }
+        }
+    }
+
     /// Once a constant right shift discards all lower source bytes, only the
     /// original high byte is demanded. In particular x>>31 is a one-bit
     /// extraction, not a seven-iteration shift of a four-byte temporary.
@@ -2446,15 +2460,11 @@ impl Emitter<'_> {
         if signed && count == 7 {
             self.line("add", "a,a");
             self.line("sbc", "a,a");
-        } else if !signed && count >= 2 {
-            let forward = count > 4;
-            for _ in 0..if forward { 8 - count } else { count } {
-                self.line(if forward { "rlca" } else { "rrca" }, "");
-            }
-            self.line("and", (255u16 >> count).to_string());
+        } else if !signed {
+            self.shift_accumulator_right(count);
         } else {
             for _ in 0..count {
-                self.line(if signed { "sra" } else { "srl" }, "a");
+                self.line("sra", "a");
             }
         }
         if self.spill_webs && size == 2 {
@@ -3415,6 +3425,22 @@ impl Emitter<'_> {
                             continue;
                         }
                     }
+                }
+            }
+            if self.register_arithmetic && matches!(inst, Inst::Cast { .. }) {
+                let rounded = crate::c99::extract::rounded_byte(
+                    self.function,
+                    at,
+                    |v| uses[v] == 1 && !escaped.contains(&v) && self.frame.known[v].is_none(),
+                    |v| match self.frame.known[v] {
+                        Some(Known::Constant(value)) => Some(value),
+                        _ => None,
+                    },
+                );
+                if let Some(plan) = rounded.filter(|plan| self.frame.known[plan.dst].is_none()) {
+                    self.rounded_byte(&plan);
+                    skip_until = plan.end;
+                    continue;
                 }
             }
             if let Inst::Binary { dst, op, lhs, rhs } = inst {

@@ -1143,6 +1143,26 @@ fn conditional_destination_retains_bounded_index_across_the_join() {
     }
 }
 
+#[path = "support/rounding.rs"]
+mod rounding;
+
+#[test]
+fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
+    let p = c99::compile(rounding::SOURCE, &[], &["rounding".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = rounding::exercise(|x, data, accesses, result| {
+            check_indirect_call(&mut image, "rounding", "samples", x, data, accesses, result)
+        });
+        println!(
+            "6502 rounding flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (245, 100_000) } else { (256, 103_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/limits.rs"]
 mod limits;
 

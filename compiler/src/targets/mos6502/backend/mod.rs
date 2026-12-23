@@ -2221,7 +2221,10 @@ impl Emitter<'_> {
                     continue;
                 }
             }
-            if let Some(end) = self.widening_shift(position, &uses) {
+            if let Some(end) = self
+                .rounded_byte(position, &uses)
+                .or_else(|| self.widening_shift(position, &uses))
+            {
                 skip_until = end;
                 continue;
             }

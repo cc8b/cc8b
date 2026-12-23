@@ -753,6 +753,33 @@ impl Emitter<'_> {
         }
     }
 
+    pub(super) fn rounded_byte(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+        let plan = crate::c99::extract::rounded_byte(
+            self.function,
+            at,
+            |v| uses[v] == 1 && self.frame.known[v].is_none(),
+            |v| self.scalar_constant(v),
+        )?;
+        if self.frame.known[plan.dst].is_some() {
+            return None;
+        }
+        self.line("lda", self.byte(plan.src, 0));
+        if plan.bits == 8 {
+            // The quotient is exactly the original high bit.
+            self.line("asl", "a");
+            self.line("lda", "#0");
+            self.line("rol", "a");
+        } else {
+            // The last discarded bit is the rounding increment.
+            for _ in 0..plan.bits {
+                self.line("lsr", "a");
+            }
+            self.line("adc", "#0");
+        }
+        self.line("sta", self.slot(plan.dst, 0));
+        Some(plan.end)
+    }
+
     /// Select a widened byte scaled by 128, or by 2 or 4 with an optional
     /// constant base and another zero-extended byte.
     /// Only consume adjacent single-use producers. A call, store, label or
