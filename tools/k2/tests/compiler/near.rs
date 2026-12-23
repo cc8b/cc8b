@@ -446,6 +446,42 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "../../../../compiler/tests/support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "../../../../compiler/tests/support/byte_predicates.rs"]
+mod byte_predicates;
+
+#[path = "../../../../compiler/tests/support/hot_leaf.rs"]
+mod hot_leaf;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn hot_leaf_keeps_volatile_arguments_and_live_results() {
+    let mut image = Image::compile_source("-O1", &["mix"], hot_leaf::SOURCE);
+    let clocks = hot_leaf::exercise(|key, data, accesses, result| {
+        check_indirect_call(&mut image, "mix", "samples", key, data, accesses, result)
+    });
+    println!(
+        "W65C816 hot leaf, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 33 && clocks <= 50_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn byte_predicates_use_the_bound_at_each_comparison() {
+    let mut image = Image::compile_source("-O1", &["classify"], byte_predicates::SOURCE);
+    let clocks = byte_predicates::exercise(|raw, data, accesses, result| {
+        check_indirect_call(
+            &mut image, "classify", "samples", raw, data, accesses, result,
+        )
+    });
+    println!(
+        "W65C816 predicates, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 153 && clocks <= 225_000);
+}
+
 #[path = "../../../../compiler/tests/support/row_walk.rs"]
 mod row_walk;
 

@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–284 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–287 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -618,6 +618,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 282 | [Row bounds inside nested loops](compiler/src/c99/copy/induction.rs) | Keep the bounds of a private pointer across inner loop iterations when a single assignment reaches every read and no other write or call can change it. |
 | 283 | [Word-scaled row addresses](compiler/src/c99/stride.rs) | Replace a repeated multiply or left shift of a widened byte counter with a pointer step. Allow inner loops between the address calculation and the outer update while checking every entry and back edge. |
 | 284 | [Combining walks with inlining](compiler/src/targets/mos6502/backend/stride.rs) | On 6502 and 65816, keep profitable pointer walks in functions that inlining left untouched. Recheck the resulting code size, ROM placement and call frames together. |
+| 285 | [Bounded comparisons](compiler/src/targets/mos6502/backend/predicates.rs) | On 6502 and 65816, extract a single bit when a range proves it determines the result. For example, `x == 2` needs only a right shift when `x` is between zero and two. |
+| 286 | [Boolean results](compiler/src/targets/mos6502/backend/predicates.rs) | Use the zero already in the accumulator after comparing equal bytes with XOR or testing a zero value. Load one only on the nonzero path and invert the bit when necessary. |
+| 287 | [Inlining hot byte helpers](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, try inlining repeated calls to a small conditional helper when the profile marks both caller and callee as hot. Keep cold calls intact and check ROM growth and zero-page placement. |
 
 </details>
 

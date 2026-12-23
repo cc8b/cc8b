@@ -772,6 +772,14 @@ the call and return bytes. Existing calls and tail-call optimizations remain
 eligible. GCC and Clang ignore the comment. The profile
 supplies no proofs about inputs, branch outcomes or loop bounds.
 
+On 6502 and 65816, mark both a small byte helper and its caller as hot
+to let cc8b try inlining repeated calls across a single decision. The
+compiler checks the result after allocating registers and laying out the
+whole image. It allows up to three extra bytes per expanded call, the
+size of a `JSR`, and rejects the trial if the frames spill out of zero
+page. A cold caller can still use the original helper. Compare the clocks
+and the final image size on your own input trace.
+
 | Whole-program options | Behavior |
 | --- | --- |
 | Default (`-O1`) | Use the matching profile. If the target or all listed functions are absent, compile as usual. |

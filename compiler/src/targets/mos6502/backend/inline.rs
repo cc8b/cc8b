@@ -1,14 +1,25 @@
-//! Price a bounded set of single-use private helpers as part of their callers.
+//! Price a bounded set of private helpers as part of their callers.
 //! The front end already folds small straight-line functions. Branches and
 //! early returns need a new CFG and a fresh native allocation before we can
 //! tell if eliminating the call is worthwhile.
 use super::{call_graph, Function, Inst, Program};
-use crate::c99::{copy, native_inline::inline_into_caller, verify};
+use crate::c99::{copy, native_inline::inline_into_caller, opt::inline, verify};
 use crate::profile::Profile;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CALLEE: usize = 96;
 const MAX_CALLER: usize = 512;
+
+fn expansion_cost(f: &Function) -> usize {
+    // Each value parameter needs a snapshot, address and store. Each return
+    // can add a jump. The extra exit label replaces the call instruction.
+    let returns = f
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, Inst::Return(_)))
+        .count();
+    f.instructions.len() + 3 * f.params.len() + returns
+}
 
 fn eligible(program: &Program, callee: &Function) -> bool {
     // Focus on control flow with a byte interface. Straight-line leaves
@@ -40,13 +51,9 @@ fn eligible(program: &Program, callee: &Function) -> bool {
         && copy::direct_locals(callee)
 }
 
-pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program> {
-    if program.roots.is_empty() {
-        return None;
-    }
-    let graph = call_graph(program).ok()?;
-    // A call graph edge can represent several sites. Expansion must not
-    // duplicate even a single body in this trial.
+/// A graph edge may represent several call sites. Remember the caller only
+/// for a unique site. Keep repeated sites for the separate profile trial.
+fn callers(program: &Program) -> BTreeMap<&str, Option<usize>> {
     let mut callers = BTreeMap::new();
     for (id, f) in program.functions.iter().enumerate() {
         for inst in &f.instructions {
@@ -58,6 +65,15 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
             }
         }
     }
+    callers
+}
+
+pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program> {
+    if program.roots.is_empty() {
+        return None;
+    }
+    let graph = call_graph(program).ok()?;
+    let callers = callers(program);
     // A chain of small wrappers can form a large routine. Charge every
     // expansion to its surviving caller, including argument snapshots.
     let mut owner: Vec<_> = (0..program.functions.len()).collect();
@@ -73,14 +89,7 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
             continue;
         };
         let parent = owner[caller];
-        // A returned byte can require both a copy and a jump. The extra
-        // exit label replaces the original call instruction in this bound.
-        let returns = f
-            .instructions
-            .iter()
-            .filter(|i| matches!(i, Inst::Return(_)))
-            .count();
-        let cost = f.instructions.len() + 3 * f.params.len() + returns;
+        let cost = expansion_cost(f);
         if sizes[parent] + cost > MAX_CALLER
             || profile.protects(&f.name) && !profile.protects(&program.functions[parent].name)
             || !eligible(program, f)
@@ -104,6 +113,73 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
     Some(trial)
 }
 
+/// Make one additional layout trial for small repeated leaves. Require both
+/// ends of each expanded call to be hot, and retain the original body for
+/// any cold or over-budget callers.
+pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<(Program, usize)> {
+    if program.roots.is_empty() || !program.functions.iter().any(|f| profile.protects(&f.name)) {
+        return None;
+    }
+    let callers = callers(program);
+    let targets: BTreeMap<_, _> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            profile.protects(&f.name)
+                && callers.get(f.name.as_str()) == Some(&None)
+                && f.params.len() == 1
+                && f.return_type.is_some()
+                && inline::cheap_branch_leaf(f)
+                && eligible(program, f)
+        })
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut trial = program.clone();
+    let mut growth = 0;
+    let mut sites = 0;
+    for caller in &mut trial.functions {
+        if !profile.protects(&caller.name) {
+            continue;
+        }
+        let cost: usize = caller
+            .instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                Inst::Call { function, .. } => targets.get(function).map(expansion_cost),
+                _ => None,
+            })
+            .sum();
+        if cost == 0
+            || cost > inline::MAX_FUNCTION_GROWTH
+            || growth + cost > inline::MAX_PROGRAM_GROWTH
+        {
+            continue;
+        }
+        inline_into_caller(caller, &targets, &mut sites).ok()?;
+        growth += cost;
+    }
+    if sites < 2 {
+        return None;
+    }
+    let called: BTreeSet<_> = trial
+        .functions
+        .iter()
+        .flat_map(|f| &f.instructions)
+        .filter_map(|inst| match inst {
+            Inst::Call { function, .. } => Some(function.clone()),
+            _ => None,
+        })
+        .collect();
+    trial
+        .functions
+        .retain(|f| !targets.contains_key(&f.name) || called.contains(&f.name));
+    verify::verify(&trial).ok()?;
+    Some((trial, sites))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +199,57 @@ uint8_t entry(uint8_t x) {
 
     fn parse(source: &str) -> Program {
         c99::compile(source, &[], &["entry".into()], true).unwrap()
+    }
+
+    #[test]
+    fn profile_expands_only_hot_calls_and_preserves_cold_or_public_helpers() {
+        let source = r#"
+            #include <stdint.h>
+            uint8_t fold(uint8_t x) { return (x & 128u) ? (uint8_t)~x : x; }
+            uint8_t entry(uint8_t x) { return fold(x) + fold((uint8_t)(x + 3u)); }
+            uint8_t cold(uint8_t x) { return fold(x); }
+        "#;
+        let hot = Profile::train([("fold", 1), ("entry", 1)]);
+        let body = parse(source);
+        for one in ["fold", "entry"] {
+            assert!(hot_leaves(&body, &Profile::train([(one, 1)])).is_none());
+        }
+        let (expanded, sites) = hot_leaves(&body, &hot).unwrap();
+        assert_eq!(sites, 2);
+        assert_eq!(expanded.functions.len(), 1);
+        let mixed = c99::compile(source, &[], &["entry".into(), "cold".into()], true).unwrap();
+        let (expanded, sites) = hot_leaves(&mixed, &hot).unwrap();
+        assert_eq!(sites, 2);
+        assert!(expanded.functions.iter().any(|f| f.name == "fold"));
+        for f in &expanded.functions {
+            let calls = f
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Inst::Call { .. }));
+            assert_eq!(calls, f.name == "cold", "{}", f.name);
+        }
+        let mut public = body;
+        public.roots.push("fold".into());
+        assert!(hot_leaves(&public, &hot).is_none());
+    }
+
+    #[test]
+    fn repeated_leaf_requires_acyclic_control_flow_and_bounded_expansion() {
+        let hot = Profile::train([("helper", 1), ("entry", 1)]);
+        let repeated = SOURCE.replace("return helper(x);", "return helper(helper(x));");
+        for source in [
+            repeated.replace("if (x & 128u) return x ^ 63u;", "while (x & 128u) --x;"),
+            repeated.replace("x ^ 63u", "x / 3u"),
+            repeated
+                .replace("uint8_t helper", "volatile uint8_t port; uint8_t helper")
+                .replace("x & 128u", "port & 128u"),
+            SOURCE.replace(
+                "return helper(x);",
+                &format!("{}return x;", "x = helper(x);".repeat(16)),
+            ),
+        ] {
+            assert!(hot_leaves(&parse(&source), &hot).is_none(), "{source}");
+        }
     }
 
     #[test]

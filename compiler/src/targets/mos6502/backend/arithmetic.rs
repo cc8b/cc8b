@@ -545,7 +545,7 @@ impl Emitter<'_> {
     /// Compare most-significant bytes first. The first unequal CMP (or the
     /// final low-byte CMP) leaves C = lhs >= rhs. Bias the signed high bytes
     /// only; lower bytes still compare as unsigned digits of the same word.
-    fn order_carry(&mut self, op: Binary, lhs: ValueId, rhs: ValueId) -> bool {
+    pub(super) fn order_carry(&mut self, op: Binary, lhs: ValueId, rhs: ValueId) -> bool {
         let ty = self.ty(lhs);
         let order = crate::c99::ordering::order(op, lhs, rhs, ty, |v| self.scalar_constant(v));
         let size = usize::from(ty.size);
@@ -576,33 +576,6 @@ impl Emitter<'_> {
             self.label(&done);
         }
         order.less
-    }
-    fn compare(&mut self, dst: ValueId, op: Binary, lhs: ValueId, rhs: ValueId) {
-        // Equality observes only Z, even for signed operands. Do not build a
-        // three-way ordering or flip the sign bit just to produce a boolean.
-        if matches!(op, Binary::Eq | Binary::Ne) {
-            let unequal = self.fresh();
-            let done = self.fresh();
-            for byte in 0..usize::from(self.ty(lhs).size) {
-                self.line("lda", self.byte(lhs, byte));
-                self.line("cmp", self.byte(rhs, byte));
-                self.line("bne", &unequal);
-            }
-            self.line("lda", if op == Binary::Eq { "#1" } else { "#0" });
-            self.line("jmp", &done);
-            self.label(&unequal);
-            self.line("lda", if op == Binary::Eq { "#0" } else { "#1" });
-            self.label(&done);
-            self.boolean_result(dst);
-            return;
-        }
-        let less = self.order_carry(op, lhs, rhs);
-        self.line("lda", "#0");
-        self.line("rol", "a");
-        if less {
-            self.line("eor", "#1");
-        }
-        self.boolean_result(dst);
     }
     pub(super) fn scalar_constant(&self, value: ValueId) -> Option<u32> {
         let mask = match self.ty(value).size {
@@ -1227,7 +1200,7 @@ impl Emitter<'_> {
         }
         match op {
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
-                self.compare(dst, op, lhs, rhs)
+                self.compare(position, dst, op, lhs, rhs)
             }
             Binary::Shl | Binary::Shr => self.shift(dst, op, lhs, rhs),
             Binary::Mul | Binary::Div | Binary::Mod => {

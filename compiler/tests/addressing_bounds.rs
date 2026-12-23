@@ -944,6 +944,49 @@ fn branch_calls_preserve_nested_argument_snapshots() {
 #[path = "support/scaled_access.rs"]
 mod scaled_access;
 
+#[path = "support/byte_predicates.rs"]
+mod byte_predicates;
+
+#[path = "support/hot_leaf.rs"]
+mod hot_leaf;
+
+#[test]
+fn hot_leaf_keeps_volatile_arguments_and_live_results() {
+    let p = c99::compile(hot_leaf::SOURCE, &[], &["mix".into()], true).unwrap();
+    let profile = eightbit_c::profile::Profile::from_source(hot_leaf::SOURCE, "6502", &p).unwrap();
+    let options = EmitOptions {
+        outline: true,
+        ..Default::default()
+    };
+    let asm = c99::backend::emit_flat_with_profile(&p, options, &profile).unwrap();
+    let mut image = Native::link(&p, asm, "");
+    image.cpu.trace_user_memory(true);
+    let clocks = hot_leaf::exercise(|key, data, accesses, result| {
+        check_indirect_call(&mut image, "mix", "samples", key, data, accesses, result)
+    });
+    println!("6502 hot leaf, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 33 && clocks <= 50_000);
+}
+
+#[test]
+fn byte_predicates_use_the_bound_at_each_comparison() {
+    let p = c99::compile(byte_predicates::SOURCE, &[], &["classify".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = byte_predicates::exercise(|raw, data, accesses, result| {
+            check_indirect_call(
+                &mut image, "classify", "samples", raw, data, accesses, result,
+            )
+        });
+        println!(
+            "6502 predicates flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (154, 225_000) } else { (160, 232_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/row_walk.rs"]
 mod row_walk;
 

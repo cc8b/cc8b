@@ -22,6 +22,7 @@ mod peephole;
 mod pointer_flow;
 #[cfg(test)]
 mod pointer_tests;
+mod predicates;
 mod register_alloc;
 mod register_constants;
 mod register_countdown;
@@ -923,6 +924,35 @@ fn emit_variants(
     cpu: MosCpu,
     proofs: &mut ProofCache,
 ) -> Result<Layout, String> {
+    let mut select = |p: &Program| emit_program(p, options, profile, flat, cpu, proofs);
+    let mut best = select(program)?;
+    if options.register_allocation {
+        if let Some((expanded, sites)) = inline::hot_leaves(program, profile) {
+            // Rebuild the call graph, addressing proofs and frame overlay.
+            // A profiled call can spend up to one more JSR's worth of code
+            // to save the call and return. Never buy speed with a frame spill.
+            if let Ok(trial) = select(&expanded) {
+                let budget = 3 * sites;
+                if trial.frame_spill.is_none()
+                    && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&best.text)),
+                        (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code + budget && rom <= old_rom + budget)
+                {
+                    best = trial;
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn emit_program(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    flat: bool,
+    cpu: MosCpu,
+    proofs: &mut ProofCache,
+) -> Result<Layout, String> {
     // Forwarding and stride selection preserve all effective addresses.
     // A relative argument replaces a word with a byte, so the original
     // parameter window no longer applies to it. The word-only eligibility
@@ -1785,21 +1815,6 @@ impl Emitter<'_> {
                 self.line("sta", self.slot(dst, b));
             }
         }
-    }
-    fn normalize(&mut self, dst: ValueId, src: ValueId, invert: bool) {
-        let zero = self.fresh();
-        let done = self.fresh();
-        self.line("lda", self.byte(src, 0));
-        for b in 1..usize::from(self.ty(src).size) {
-            self.line("ora", self.byte(src, b));
-        }
-        self.line("beq", &zero);
-        self.line("lda", if invert { "#0" } else { "#1" });
-        self.line("jmp", &done);
-        self.label(&zero);
-        self.line("lda", if invert { "#1" } else { "#0" });
-        self.label(&done);
-        self.boolean_result(dst);
     }
     fn cast(&mut self, dst: ValueId, src: ValueId, boolean: bool) {
         if boolean {

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod field_args;
 pub(crate) use field_args::deferred_fields;
 #[path = "inline.rs"]
-mod inline;
+pub(crate) mod inline;
 #[path = "loops.rs"]
 mod loops;
 #[path = "narrow.rs"]

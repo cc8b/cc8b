@@ -5,12 +5,42 @@ use super::*;
 
 pub(super) const MAX_BODY: usize = 24;
 pub(super) const MAX_LOCAL_BYTES: usize = 32;
-pub(super) const MAX_FUNCTION_GROWTH: usize = 128;
-pub(super) const MAX_PROGRAM_GROWTH: usize = 2048;
+pub(crate) const MAX_FUNCTION_GROWTH: usize = 128;
+pub(crate) const MAX_PROGRAM_GROWTH: usize = 2048;
 
 fn candidate(function: &Function) -> bool {
+    small_leaf_body(function).is_some_and(|body| {
+        !body.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Return(_) | Inst::Label(_) | Inst::Jump(_) | Inst::Branch { .. }
+            )
+        })
+    })
+}
+
+/// A native inliner can also clone control flow. Bound the amount of work
+/// duplicated at each site even when the decision is inside a hot loop.
+pub(crate) fn cheap_branch_leaf(function: &Function) -> bool {
+    small_leaf_body(function).is_some()
+        && function
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Inst::Branch { .. }))
+            .count()
+            == 1
+        && successors(function).is_ok_and(|edges| {
+            edges
+                .iter()
+                .enumerate()
+                .all(|(i, next)| next.iter().all(|&target| target > i))
+        })
+        && cheap_to_duplicate(function)
+}
+
+fn small_leaf_body(function: &Function) -> Option<&[Inst]> {
     let Some((Inst::Return(_), body)) = function.instructions.split_last() else {
-        return false;
+        return None;
     };
     if body.len() > MAX_BODY
         || function
@@ -20,19 +50,14 @@ fn candidate(function: &Function) -> bool {
             .sum::<usize>()
             > MAX_LOCAL_BYTES
     {
-        return false;
+        return None;
     }
-    // This first inliner deliberately excludes control flow and unresolved
-    // contracts. It also avoids duplicating arithmetic runtime kernels. A tiny
-    // IR multiply can expand into a large machine-code loop.
+    // Exclude unresolved contracts and arithmetic runtime kernels. A tiny IR
+    // multiply can expand into a large machine-code loop.
     if body.iter().any(|inst| {
         matches!(
             inst,
             Inst::Call { .. }
-                | Inst::Return(_)
-                | Inst::Label(_)
-                | Inst::Jump(_)
-                | Inst::Branch { .. }
                 | Inst::Contract { .. }
                 | Inst::Guard { .. }
                 | Inst::Trap { .. }
@@ -52,12 +77,12 @@ fn candidate(function: &Function) -> bool {
                 }
         )
     }) {
-        return false;
+        return None;
     }
     // An address observable outside the call could expose a different object
     // identity after cloning. Address-taken value temporaries are excluded
     // above; ordinary private parameter/aggregate locals remain eligible.
-    escaping_locals(function).0.is_empty()
+    escaping_locals(function).0.is_empty().then_some(body)
 }
 
 fn cheap_to_duplicate(function: &Function) -> bool {
