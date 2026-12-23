@@ -598,6 +598,20 @@ fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
     assert!(image.code.len() <= 242 && clocks <= 100_000);
 }
 
+#[path = "../../../../compiler/tests/support/masks.rs"]
+mod masks;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn word_masks_retain_unsigned_and_signed_high_bytes() {
+    let mut image = Image::compile_source("-O1", &["masks"], masks::SOURCE);
+    let clocks = masks::exercise(|x, data, accesses, result| {
+        check_indirect_call(&mut image, "masks", "samples", x, data, accesses, result)
+    });
+    println!("W65C816 masks, {} bytes, {clocks} clocks", image.code.len());
+    assert!(image.code.len() <= 115 && clocks <= 52_000);
+}
+
 #[path = "../../../../compiler/tests/support/limits.rs"]
 mod limits;
 

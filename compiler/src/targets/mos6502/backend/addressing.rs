@@ -1294,46 +1294,58 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
-    fn materialized_addresses_extend_only_a_stable_unsigned_byte() {
-        let mut p = affine_ir();
-        let f = &mut p.functions[0];
-        f.return_type = Some(ValueType::WORD);
-        // Return the full data + (uint16_t)index address.
-        f.instructions.truncate(4);
-        f.instructions.push(Inst::Binary {
-            dst: 6,
-            op: Binary::Add,
-            lhs: 0,
-            rhs: 3,
-        });
-        f.instructions.push(Inst::Return(Some(6)));
-        let deferred = |p: &Program| {
-            matches!(
-                known_values(&p.functions[0], p)[3],
-                Some(Known::WidenedByte(2))
-            )
-        };
-        assert!(deferred(&p));
-        for barrier in [
-            Inst::Store {
-                address: 1,
-                src: 2,
-                volatile: false,
-            },
-            Inst::Label(1),
-            Inst::Copy { dst: 4, src: 3 },
-            Inst::Address {
-                dst: 4,
-                address: Address::Value(2),
-            },
-            Inst::Const { dst: 2, value: 0 },
-        ] {
-            let mut changed = p.clone();
-            changed.functions[0].instructions.insert(4, barrier.clone());
-            assert!(!deferred(&changed), "{barrier:?}");
+    fn word_consumers_extend_only_a_stable_unsigned_byte() {
+        for op in [Binary::Add, Binary::And, Binary::Or, Binary::Xor] {
+            let mut p = affine_ir();
+            let f = &mut p.functions[0];
+            f.return_type = Some(ValueType::WORD);
+            if op != Binary::Add {
+                f.instructions[0] = Inst::Const {
+                    dst: 0,
+                    value: 0x55aa,
+                };
+            }
+            f.instructions.truncate(4);
+            f.instructions.push(Inst::Binary {
+                dst: 6,
+                op,
+                lhs: 0,
+                rhs: 3,
+            });
+            f.instructions.push(Inst::Return(Some(6)));
+            let deferred = |p: &Program| {
+                matches!(
+                    known_values(&p.functions[0], p)[3],
+                    Some(Known::WidenedByte(2))
+                )
+            };
+            assert!(deferred(&p));
+            for barrier in [
+                Inst::Store {
+                    address: 1,
+                    src: 2,
+                    volatile: false,
+                },
+                Inst::Load {
+                    dst: 9,
+                    address: 1,
+                    volatile: true,
+                },
+                Inst::Label(1),
+                Inst::Copy { dst: 4, src: 3 },
+                Inst::Address {
+                    dst: 4,
+                    address: Address::Value(2),
+                },
+                Inst::Const { dst: 2, value: 0 },
+            ] {
+                let mut changed = p.clone();
+                changed.functions[0].instructions.insert(4, barrier.clone());
+                assert!(!deferred(&changed), "{barrier:?}");
+            }
+            p.functions[0].values[2].signed = true;
+            assert!(!deferred(&p));
         }
-        p.functions[0].values[2].signed = true;
-        assert!(!deferred(&p));
     }
 
     #[test]

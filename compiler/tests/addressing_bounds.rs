@@ -1163,6 +1163,26 @@ fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
     }
 }
 
+#[path = "support/masks.rs"]
+mod masks;
+
+#[test]
+fn word_masks_retain_unsigned_and_signed_high_bytes() {
+    let p = c99::compile(masks::SOURCE, &[], &["masks".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = masks::exercise(|x, data, accesses, result| {
+            check_indirect_call(&mut image, "masks", "samples", x, data, accesses, result)
+        });
+        println!(
+            "6502 masks flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (118, 52_000) } else { (140, 59_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/limits.rs"]
 mod limits;
 
