@@ -922,6 +922,25 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
 mod scaled_access;
 
 #[test]
+fn volatile_latch_preserves_loop_bounds_and_read_order() {
+    let roots = ["capture".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::capture(|i, data, accesses, expected| {
+            check_indirect_call(&mut image, "capture", "rows", i, data, accesses, expected)
+        });
+        println!(
+            "6502 latch flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (37, 69_000) } else { (44, 78_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn competing_indices_preserve_every_iteration_and_exit() {
     let roots = ["last_match".to_owned(), "keep".to_owned()];
     let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();

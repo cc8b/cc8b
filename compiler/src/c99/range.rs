@@ -592,6 +592,9 @@ struct Context<'a> {
     objects: &'a HashMap<String, u16>,
     escaped: HashSet<ValueId>,
     isolation: LocalIsolation<'a>,
+    /// Only native index selection can use the direct-local proof across
+    /// a volatile read. Source contracts still see a full memory barrier.
+    private_indices: bool,
 }
 impl Context<'_> {
     fn cell(&self, state: &State, address: ValueId, ty: ValueType) -> Option<Cell> {
@@ -856,7 +859,19 @@ impl Context<'_> {
                 volatile,
             } => {
                 if *volatile {
-                    state.clobber(None, &self.escaped, self.function);
+                    // Reading a declared input may change any global fact.
+                    // It cannot change an unescaped, nonvolatile loop slot.
+                    // Keep a full barrier for arbitrary addresses, including
+                    // integer casts and out-of-object reads.
+                    if self.private_indices
+                        && self
+                            .cell(state, *address, types[*dst])
+                            .is_some_and(|cell| matches!(cell.pointer.object, Object::Global(_)))
+                    {
+                        state.clobber_preserving_locals(&self.escaped, self.function);
+                    } else {
+                        state.clobber(None, &self.escaped, self.function);
+                    }
                 } else if let Some(cell) =
                     self.cell(state, *address, types[*dst]).filter(Cell::exact)
                 {
@@ -1127,6 +1142,7 @@ fn analyze_with(
         objects,
         escaped: escaped_values(function),
         isolation,
+        private_indices: indices.is_some() && !matches!(isolation, LocalIsolation::Unknown),
     };
     let mut entries = vec![None; blocks.len()];
     let mut entry = State::full(function);
@@ -2404,6 +2420,7 @@ uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
             objects: &objects,
             escaped: HashSet::new(),
             isolation: LocalIsolation::Unknown,
+            private_indices: false,
         };
         let mut state = State::full(&function);
         for a in 0..=255 {

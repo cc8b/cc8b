@@ -31,6 +31,17 @@ uint8_t mix(uint8_t i) {
     return a;
 }
 
+uint8_t capture(uint8_t sample) {
+    uint8_t n = 8;
+    while (n) {
+        --n;
+        uint8_t input = ((volatile uint8_t *)rows)[0];
+        sample ^= input;
+        rows[n + 1u] = sample;
+    }
+    return sample;
+}
+
 uint8_t last_match(uint8_t sample) {
     uint8_t key = sample & 31u;
     uint8_t n = 32;

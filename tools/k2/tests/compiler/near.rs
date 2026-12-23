@@ -429,6 +429,18 @@ mod scaled_access;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn volatile_latch_preserves_loop_bounds_and_read_order() {
+    let mut image = Image::compile_source("-O1", &["capture", "keep"], scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::capture(|i, data, accesses, expected| {
+        check_indirect_call(&mut image, "capture", "rows", i, data, accesses, expected)
+    });
+    println!("W65C816 latch, {} bytes, {clocks} clocks", image.code.len());
+    assert!(image.code.len() <= 36 && clocks <= 69_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn competing_indices_preserve_every_iteration_and_exit() {
     let mut image = Image::compile_source("-O1", &["last_match", "keep"], scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);

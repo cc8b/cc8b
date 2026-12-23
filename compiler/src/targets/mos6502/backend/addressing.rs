@@ -761,6 +761,30 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
+    fn volatile_input_preserves_only_unescaped_local_bounds() {
+        let indexed = |sample: &str, index: &str| {
+            let source = format!(
+                "#include <stdint.h>\n\
+                 volatile uint8_t signal, latch; uint8_t table[3], current;\n\
+                 void entry(uint8_t n, volatile uint8_t *port) {{\
+                     if (n >= 3u) return; current = n; {sample} table[{index}] = 1;\
+                 }}"
+            );
+            let program = crate::c99::compile(&source, &[], &["entry".into()], false).unwrap();
+            frames(&program).unwrap()[0]
+                .known
+                .iter()
+                .any(|v| matches!(v, Some(Known::Indexed(name, ..)) if name == "__eb_obj_table"))
+        };
+        assert!(indexed("uint8_t v = signal;", "n"));
+        assert!(!indexed("uint8_t v = signal;", "current"));
+        assert!(!indexed("uint8_t v = *port;", "n"));
+        assert!(!indexed("uint8_t v = *(volatile uint8_t *)0x5000u;", "n"));
+        assert!(!indexed("latch = signal;", "n"));
+        assert!(!indexed("port = &n; uint8_t v = signal;", "n"));
+    }
+
+    #[test]
     fn guarded_and_loop_scaled_indices_use_converged_point_bounds() {
         assert_eq!(
             indexed(

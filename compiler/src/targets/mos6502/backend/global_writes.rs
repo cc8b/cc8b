@@ -50,12 +50,13 @@ impl ProgramBounds {
     /// removing the storage itself. Recheck local uses on the current variant.
     pub fn local_isolation(&self, f: &Function) -> crate::c99::range::LocalIsolation<'_> {
         use crate::c99::range::LocalIsolation;
-        if !f
-            .instructions
-            .iter()
-            .any(|inst| matches!(inst, Inst::Call { .. } | Inst::Fill { .. }))
-            || !crate::c99::copy::direct_locals(f)
-        {
+        let has_barrier = f.instructions.iter().any(|inst| {
+            matches!(
+                inst,
+                Inst::Call { .. } | Inst::Fill { .. } | Inst::Load { volatile: true, .. }
+            )
+        });
+        if !has_barrier || !crate::c99::copy::direct_locals(f) {
             LocalIsolation::Unknown
         } else if self.bounded_writes.contains(&f.name) {
             LocalIsolation::All

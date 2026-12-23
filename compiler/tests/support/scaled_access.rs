@@ -7,6 +7,23 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
 
 pub const BIASED: &[&str] = &["channels", "wrapping", "keep"];
 
+pub fn capture(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for input in 0..=u8::MAX {
+        let mut data = [0; 9];
+        data[0] = input;
+        let mut accesses = Vec::new();
+        let mut sample = 0x5a;
+        for at in (1..=8).rev() {
+            accesses.push(('R', 0, input));
+            sample ^= input;
+            accesses.push(('W', at, sample));
+        }
+        clocks += run(0x5a, &data, &accesses, sample);
+    }
+    clocks
+}
+
 pub fn last_match(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for sample in 0..=u8::MAX {
