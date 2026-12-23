@@ -952,3 +952,50 @@ fn selected_nested_callees_preserve_live_words_and_match_gcc_clang_and_reference
     }
     hosts(&format!("{SOURCE}\n#include <stdio.h>\nint main(void){{uint32_t x;uint8_t t;for(x=0;x<65536u;++x)for(t=0;t<2u;++t){{uint16_t r=entry((uint16_t)x,t);putchar((uint8_t)r);putchar((uint8_t)(r>>8));putchar(counter);putchar(port);}}return 0;}}"), &expected);
 }
+
+#[test]
+fn register_arguments_remain_copies_of_private_cells_only_on_proven_paths() {
+    let fixture = Assembly::new();
+    // Isolate value numbering from register assignment. The byte argument
+    // shares a frame slot with the later load, through an alternate name.
+    for (transfer, kill) in [
+        ("call helper", false),
+        ("or a\ncall nz,helper", false),
+        ("or a\ncall nz,helper", true),
+        ("or a\njr z,join\ncall helper\njoin:", false),
+        ("or a\njr z,join\ncall helper\njoin:", true),
+    ] {
+        let caller = format!("entry:\nld a,(INPUT)\nld (temp),a\nld h,a\nld a,(INPUT+1)\n\
+                              {transfer}\nld b,a\nld a,(alias)\nld c,a\nld a,b\nsub c\nld (OUTPUT),a\nret\n");
+        let helper = if kill {
+            "helper:\nxor h\nld b,a\nld c,a\nld de,0\nld hl,0\nret\n"
+        } else {
+            "helper:\nxor h\nld b,a\nld c,a\nld de,0\nld l,a\nret\n"
+        };
+        let mut opts = options(helper, true);
+        opts.spill_promotion = false;
+        opts.word_promotion = false;
+        opts.calls.get_mut("helper").unwrap().argument_registers = registers(&["h", "a"]);
+        let selected = clean(&caller, &opts, &BTreeSet::new());
+        // A missing callee summary must restore the conservative ABI even
+        // when the caller's argument registers are known.
+        opts.call_preserved.clear();
+        let before = clean(&caller, &opts, &BTreeSet::new());
+        let (mut raw, _) = fixture.build("raw", &caller, helper);
+        let (mut old, old_bytes) = fixture.build("old", &before, helper);
+        let (mut new, new_bytes) = fixture.build("new", &selected, helper);
+        if kill {
+            assert_eq!(before, selected);
+        } else {
+            assert_eq!(old_bytes - new_bytes, 6, "{before}\n---\n{selected}");
+        }
+        for input in 0..=u16::MAX {
+            run(&mut raw, input);
+            run(&mut old, input);
+            run(&mut new, input);
+            equal(&raw, &old);
+            equal(&raw, &new);
+            assert_eq!(old.cycles - new.cycles, if kill { 0 } else { 26 });
+        }
+    }
+}

@@ -117,6 +117,12 @@ the Rust library directly. The 65816 harness uses the executable in `CC8B`.
 
 ### Byte operations and branches
 
+- [x] **Packing disjoint fields.** The shared [range analysis](../../compiler/src/c99/range.rs)
+  can replace a word addition with OR when no bit can be set in both
+  operands. For example, `8u * block + (item & 7u)` cannot carry. The
+  [packed field tests](../../compiler/tests/fixtures/packed_fields.c)
+  exercise both operand orders and a branch that allows bit 3 to overlap.
+  That branch still needs the addition.
 - [x] **Byte extraction.** Share the two-byte window needed by a narrowed
   constant shift. Preserve other uses of the full result and distinguish
   numeric narrowing from a truth-value conversion. See
@@ -173,6 +179,7 @@ The individual savings are not additive. The compiler uses proofs for correctnes
 
 | Approach | Observation and decision |
 | --- | --- |
+| Reuse an argument register that still holds a private byte after a call | Applying the Z80 rule in the shared MOS register analysis saved seven bytes and 1.42 clocks per active update on 6502. On 65816 it saved six bytes but cost 0.09 clocks. Keep the existing call summaries and promotion passes. |
 | Import an input byte from a different register on return | Only one of 248 observed 6502 call and reload pairs suggested a reuse, worth under two clocks per active update. None of 244 native cases did. Keep the proven unchanged-register rule. |
 | Save an index only on clobbering paths | In the scan of unchanged index reloads after calls, the best site cost about 2.6 clocks per active update before paying for a save and restore. Prefer promotion when the callee preserves the index. Reconsider when a hot loop can pay for the save outside the loop. |
 | Split unrelated register lifetimes across blocks | A trial grouping definitions by reaching reads saved three bytes and two clocks per active update on 6502. Retain local allocation and the two promotion opportunities. |

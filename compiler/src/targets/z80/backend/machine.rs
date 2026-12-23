@@ -487,12 +487,17 @@ impl Registers {
         self.next += 1;
         Value::Fresh(self.next)
     }
-    fn reset(&mut self) {
-        for i in 0..7 {
-            self.bytes[i] = self.fresh();
+    fn invalidate_registers(&mut self, writes: u8) {
+        for i in 0..self.bytes.len() {
+            if writes & (1 << i) != 0 {
+                self.bytes[i] = self.fresh();
+            }
         }
-        self.memory.clear();
         self.addresses.clear();
+    }
+    fn reset(&mut self) {
+        self.invalidate_registers(REGISTERS);
+        self.memory.clear();
     }
     fn pair_values(&self, name: &str) -> [Value; 2] {
         pair(name).unwrap().map(|id| self.bytes[id].clone())
@@ -2469,7 +2474,7 @@ fn combine_instructions_inner(
     lines: &[Line],
     slots: &Slots<'_>,
     options: &MachineOptions,
-    allow_pointer_steps: bool,
+    after_promotion: bool,
 ) -> Vec<Line> {
     if lines.is_empty() {
         return Vec::new();
@@ -2480,6 +2485,23 @@ fn combine_instructions_inner(
     {
         return smaller;
     }
+    // Earlier passes still need the original spills to see both the loop
+    // counter and stride. Once those assignments are settled, forward a
+    // surviving copy through known calls, in analysis and emission alike.
+    let step = |line: &Line, state: &mut Registers, live| {
+        if after_promotion {
+            if let Some([target] | [_, target]) = operands(line, "call") {
+                if options.calls.contains_key(target) {
+                    // A conditional call keeps only facts true on both paths.
+                    // Frame isolation and register preservation are independent.
+                    state.user_write(slots);
+                    state.invalidate_registers(call_writes(target, options));
+                    return vec![line.clone()];
+                }
+            }
+        }
+        combine_step(line, slots, state, live)
+    };
     let edges = successors(lines);
     let mut leaders = BTreeSet::from([0]);
     for (at, line) in lines.iter().enumerate() {
@@ -2529,7 +2551,7 @@ fn combine_instructions_inner(
             };
             let mut registers = input.restore(slots);
             for line in &lines[starts[block]..ends[block]] {
-                let _ = combine_step(line, slots, &mut registers, None);
+                let _ = step(line, &mut registers, None);
             }
             let output = Facts::save(&mut registers, slots);
             changed |= incoming[block].as_ref() != Some(&input)
@@ -2550,7 +2572,7 @@ fn combine_instructions_inner(
         let mut registers = incoming[block].as_ref().unwrap_or(&initial).restore(slots);
         let mut at = starts[block];
         while at < ends[block] {
-            if allow_pointer_steps {
+            if after_promotion {
                 if let Some((consumed, stepped)) =
                     try_relative_pointer_step(lines, at, ends[block], &live, slots, &mut registers)
                 {
@@ -2565,7 +2587,7 @@ fn combine_instructions_inner(
                     .take_while(|line| matches!(line, Line::Label(_) | Line::Other(_)))
                     .any(|line| matches!(line, Line::Label(name) if name == target))));
             if !fallthrough {
-                output.extend(combine_step(line, slots, &mut registers, Some(live[at])));
+                output.extend(step(line, &mut registers, Some(live[at])));
             }
             at += 1;
         }
