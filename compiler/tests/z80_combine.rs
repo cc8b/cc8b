@@ -149,6 +149,36 @@ fn byte_retargeting_respects_implicit_uses_pairs_and_live_results() {
 }
 
 #[test]
+fn global_word_store_invalidates_reads_through_aliasing_pointers() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let opts = machine::MachineOptions {
+        ordinary_loads: true,
+        address_retention: true,
+        isolated_frame: true,
+        global_sizes: BTreeMap::from([("__eb_obj_pair".into(), 2)]).into(),
+        ..options(true)
+    };
+    let header = "__eb_obj_pair EQU INPUT+2\n";
+    for (base, source, displacement) in [("hl", "(hl)", 0), ("ix", "(ix-1)", 1)] {
+        let body = format!(
+            "ld {base},(INPUT)\nld de,0xa53c\nld a,{source}\nld c,a\n\
+             ld (__eb_obj_pair),de\nld a,{source}\nxor c\nld (OUTPUT),a\nret\n"
+        );
+        let code = machine::clean_with_options(&body, &slots, &BTreeSet::new(), &opts);
+        let (mut raw, _) = fixture.assemble("raw", &format!("{header}{body}"), &slots);
+        let (mut selected, _) = fixture.assemble("selected", &format!("{header}{code}"), &slots);
+        for (offset, written) in [0x3c, 0xa5].into_iter().enumerate() {
+            let input = [2 + offset as u8 + displacement, 0x90, 7, 7];
+            run(&mut raw, 0x4000, &input);
+            run(&mut selected, 0x4000, &input);
+            assert_eq!(selected.memory[0x9010], written ^ 7, "{code}");
+            equal(&raw, &selected);
+        }
+    }
+}
+
+#[test]
 fn only_the_edge_that_calls_must_reload_an_ordinary_global() {
     let fixture = Fixture::new();
     let body = "ld a,(__eb_obj_mode)\ncp 7\njr nz,__eb_label_join\ncall change\n\

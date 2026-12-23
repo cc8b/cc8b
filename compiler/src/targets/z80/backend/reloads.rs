@@ -93,6 +93,13 @@ fn transfer<'a>(
                             if let Some(at) = slots.address(src_addr, width) {
                                 return !slots.pinned(at, width);
                             }
+                            // KnownWord parses register names as symbols too.
+                            // Only a source admitted as a bounded global by
+                            // fact() can be disjoint by object name. A pointer
+                            // through HL or IX can alias the written bytes.
+                            if !src_addr.starts_with("__eb_obj_") {
+                                return false;
+                            }
                             if let (
                                 Some(KnownWord::Address(w_name, w_off)),
                                 Some(KnownWord::Address(r_name, r_off)),
