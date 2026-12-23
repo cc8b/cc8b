@@ -83,7 +83,10 @@ impl Native {
         assert!(origin + image.len() < BASE);
         let mut cpu = Cpu::new(&image, origin as u16);
         let end = field(&manifest, "bss_origin") + field(&manifest, "bss_bytes");
-        cpu.allow_user_memory(0x200, end - 0x200).unwrap();
+        // A flat all-scalar fixture can fit entirely in zero page.
+        if end != 0x200 {
+            cpu.allow_user_memory(0x200, end - 0x200).unwrap();
+        }
         cpu.memory[0x200..end].fill(0);
         let data = fs::read(dir.join("program.data.bin")).unwrap();
         cpu.memory[0x200..0x200 + data.len()].copy_from_slice(&data);
@@ -702,6 +705,33 @@ fn unsigned_distance_uses_one_subtraction_for_both_orders() {
         byte_distance::NAMES.len()
     );
     assert!(image.code <= 60, "{} bytes", image.code);
+}
+
+#[test]
+fn clamped_differences_preserve_equality_and_borrow() {
+    let roots = &byte_distance::CLAMPED.map(String::from);
+    let p = c99::compile(byte_distance::SOURCE, &[], roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let mut clocks = 0;
+        for name in byte_distance::CLAMPED {
+            byte_distance::exercise(name, |a, b| {
+                let result = image.call(name, name, &[a, b]);
+                clocks += image.cpu.last_cycles();
+                result
+            });
+        }
+        println!(
+            "6502 clamped flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat {
+            (55, 5_800_000)
+        } else {
+            (67, 6_600_000)
+        };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
 }
 
 #[path = "support/parallel_search.rs"]

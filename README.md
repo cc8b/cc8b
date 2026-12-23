@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–306 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–307 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -640,6 +640,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 304 | [Compute the address before the stored byte](compiler/src/targets/mos6502/backend/arithmetic.rs) | Prepare a bounded indirect destination before the final byte operation so the accumulator holds the result through the store. Verify that neither operand can alias the scratch pointer. |
 | 305 | [Round a widened byte with carry](compiler/src/c99/extract.rs) | Recognize a half-unit bias followed by a right shift of one to eight places and a byte conversion. The MOS targets use the last discarded bit to round. Z80 keeps the carry from the sum. Require a wide addition and retain all volatile reads. |
 | 306 | [Zero-extended operands in bitwise expressions](compiler/src/targets/mos6502/backend/addressing.rs) | Keep the source byte live until its only word AND, OR or XOR. Supply the high zero directly. Require an unsigned input with a stable value and preserve captures across calls, writes, volatile reads and control flow. |
+| 307 | [Clamp an unsigned difference to zero](compiler/src/targets/mos6502/backend/register_distance.rs) | Use the borrow from a byte subtraction to select zero or the result. Accept either branch order and both ways to compare against an immediate threshold. Require binary mode, ordinary reads, one destination, and dead carry and overflow at the join. |
 
 </details>
 

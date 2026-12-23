@@ -252,6 +252,26 @@ fn unsigned_distance_uses_one_subtraction_for_both_orders() {
     assert!(image.code.len() <= 52, "{} bytes", image.code.len());
 }
 
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn clamped_differences_preserve_equality_and_borrow() {
+    let mut image = Image::compile_source("-O1", &byte_distance::CLAMPED, byte_distance::SOURCE);
+    let mut clocks = 0;
+    for name in byte_distance::CLAMPED {
+        let routine = image.routine(name, 1, 1);
+        byte_distance::exercise(name, |a, b| {
+            let result = routine.run(&mut image, a, b);
+            clocks += image.cost.1;
+            result
+        });
+    }
+    println!(
+        "W65C816 clamped, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 55 && clocks <= 5_800_000);
+}
+
 #[path = "../../../../compiler/tests/support/parallel_search.rs"]
 mod parallel_search;
 

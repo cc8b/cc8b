@@ -1,10 +1,12 @@
-//! Use the borrow from a byte subtraction to select its absolute value.
+//! Use the borrow from a byte subtraction to select its absolute value
+//! or clamp a negative result to zero.
 //!
-//! Recognize both orderings of a comparison with two opposite subtractions
-//! before register allocation erases operand identities. In binary mode SBC
-//! leaves C clear on the negative arm. EOR preserves that carry, so ADC #1
-//! finishes the negation. A, N and Z agree on both exits. C and V may differ.
+//! Match the two arms before register allocation erases operand identities.
+//! In binary mode SBC leaves C clear on the negative arm. Either load zero
+//! or use EOR and ADC #1 to negate the result with that clear carry.
+//! A, N and Z agree on both exits. C and V may differ.
 use super::register_alloc::{Facts, Location};
+use super::register_constants::immediate;
 use super::register_liveness::Analysis;
 use super::{register_globals, Frame, Function, Program};
 use crate::machine::{Opcode, StateSet};
@@ -16,6 +18,20 @@ struct Code<'a> {
     facts: Facts,
     private: &'a BTreeSet<usize>,
     incoming: Vec<usize>,
+}
+
+struct Arm<'a> {
+    store: usize,
+    difference: Option<(&'a str, &'a str)>,
+}
+
+/// Both arms of a clamped subtraction return zero at equality. The
+/// comparison can therefore use the boundary itself or its successor
+/// (x > k becomes CMP #k+1). Never wrap a threshold of 255 to zero.
+fn same_boundary(test: &str, operand: &str) -> bool {
+    test == operand
+        || matches!((immediate(test), immediate(operand)), (Some(t), Some(k))
+            if t == k || k.checked_add(1) == Some(t))
 }
 
 impl Code<'_> {
@@ -30,20 +46,26 @@ impl Code<'_> {
         at
     }
 
-    /// Return the store index of a straight-line arm computing lhs - rhs.
-    fn arm(&self, at: usize, lhs: &str, rhs: &str) -> Option<usize> {
+    /// Recognize a straight-line arm storing either zero or a difference.
+    fn arm(&self, at: usize) -> Option<Arm<'_>> {
         use Opcode::*;
-        let [carry, load, sub, store] = self.live.effects.get(at..at + 4)? else {
-            return None;
+        let effects = &self.live.effects;
+        let (store, difference) = match effects.get(at..)? {
+            [zero, ..] if zero.opcode == Some(Lda) && immediate(&zero.operand) == Some(0) => {
+                (at + 1, None)
+            }
+            [carry, load, sub, ..]
+                if carry.opcode == Some(Sec)
+                    && load.opcode == Some(Lda)
+                    && sub.opcode == Some(Sbc) =>
+            {
+                (at + 3, Some((load.operand.as_str(), sub.operand.as_str())))
+            }
+            _ => return None,
         };
-        (carry.opcode == Some(Sec)
-            && load.opcode == Some(Lda)
-            && load.operand == lhs
-            && sub.opcode == Some(Sbc)
-            && sub.operand == rhs
-            && store.opcode == Some(Sta)
-            && !self.live.live_out[at + 3].intersects(StateSet::C | StateSet::V))
-        .then_some(at + 3)
+        (effects.get(store)?.opcode == Some(Sta)
+            && !self.live.live_out[store].intersects(StateSet::C | StateSet::V))
+        .then_some(Arm { store, difference })
     }
 
     fn fold(&self, at: usize, out: &mut Vec<String>) -> Option<usize> {
@@ -55,11 +77,7 @@ impl Code<'_> {
         if lhs.opcode != Some(Lda) || rhs.opcode != Some(Cmp) {
             return None;
         }
-        let (x, y) = match branch.opcode? {
-            Bcs => (&rhs.operand, &lhs.operand),
-            Bcc => (&lhs.operand, &rhs.operand),
-            _ => return None,
-        };
+        let (x, y) = (lhs.operand.as_str(), rhs.operand.as_str());
         if [x, y]
             .iter()
             .any(|s| !s.starts_with('#') && self.facts.location(s, false).is_none())
@@ -67,10 +85,22 @@ impl Code<'_> {
             return None;
         }
         let first = self.skip_labels(at + 3);
-        let left = self.arm(first, x, y)?;
-        let alternate = left + 2;
+        let left = self.arm(first)?;
+        let alternate = left.store + 2;
         let second = self.skip_labels(alternate);
-        let right = self.arm(second, y, x)?;
+        let right = self.arm(second)?;
+        let (positive, negative) = match branch.opcode? {
+            Bcs => (right.difference, left.difference),
+            Bcc => (left.difference, right.difference),
+            _ => return None,
+        };
+        let clamped = match (positive, negative) {
+            (Some(a), Some(b)) if a == (x, y) && b == (y, x) => None,
+            (Some((a, b)), None) if a == x && same_boundary(y, b) => Some((a, b)),
+            (None, Some((a, b))) if b == x && same_boundary(y, a) => Some((a, b)),
+            _ => return None,
+        };
+        let (left, right) = (left.store, right.store);
         // Only the comparison may enter the arms, including through any
         // consecutive labels or switch dispatch targets.
         if self.live.successors[at + 2] != [at + 3, alternate]
@@ -94,18 +124,25 @@ impl Code<'_> {
             && matches!(self.facts.location(&rhs.operand, false),
                 Some(Location::Frame(byte)) if self.private.contains(&byte)
                     && self.facts.location(&effects[at - 1].operand, true) == Some(Location::Frame(byte)));
-        let subtrahend = if resident {
-            &lhs.operand
+        let subtrahend = if let Some((a, b)) = clamped {
+            out.push(format!("    lda {a}"));
+            b
+        } else if resident {
+            x
         } else {
             out.push(self.lines[at].clone());
-            &rhs.operand
+            y
         };
         out.push("    sec".into());
         out.push(format!("    sbc {subtrahend}"));
         out.push(format!("    bcs {}", branch.operand));
         out.extend_from_slice(&self.lines[at + 3..first]);
-        out.push("    eor #$ff".into());
-        out.push("    adc #1".into());
+        if clamped.is_some() {
+            out.push("    lda #0".into());
+        } else {
+            out.push("    eor #$ff".into());
+            out.push("    adc #1".into());
+        }
         out.extend_from_slice(&self.lines[alternate..second]);
         out.push(self.lines[right].clone());
         Some(join)
@@ -236,6 +273,37 @@ rts";
             "jmp unknown",
         ] {
             assert!(!folds(&format!("{before}\n{SOURCE}"), result));
+        }
+    }
+
+    #[test]
+    fn clamping_requires_the_same_boundary_and_an_unobservable_borrow() {
+        let source = SOURCE
+            .replace("sec\nlda __eb_frames+1\nsbc __eb_frames+0", "lda #0")
+            .replace("cmp __eb_frames+1", "cmp #128")
+            .replace("sbc __eb_frames+1", "sbc #$7f");
+        let result = StateSet::A | StateSet::N | StateSet::Z;
+        let lines = run(&source, result, &BTreeSet::new()).unwrap();
+        assert!(lines.iter().any(|line| line.trim() == "sbc #$7f"));
+        assert!(lines.iter().any(|line| line.trim() == "lda #0"));
+        assert!(!lines.iter().any(|line| line.contains("cmp")));
+        assert!(folds(&source.replace("cmp #128", "cmp #127"), result));
+        for (from, to) in [
+            ("cmp #128", "cmp #129"),
+            ("cmp #128", "cmp #126"),
+            ("lda #0", "lda #1"),
+            ("bcs right", "bcc right"),
+            ("sec", "clc"),
+            ("jmp end", "jmp again"),
+        ] {
+            assert!(!folds(&source.replace(from, to), result), "{to}");
+        }
+        assert!(!same_boundary("#0", "#255"));
+        for flag in [StateSet::C, StateSet::V] {
+            assert!(!folds(&source, result | flag));
+        }
+        for before in ["sed", "plp", "bne left", "bne right", "bne again"] {
+            assert!(!folds(&format!("{before}\n{source}"), result));
         }
     }
 
