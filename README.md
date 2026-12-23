@@ -595,13 +595,14 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–268 · Predicate values and array bounds</strong></summary>
+<summary><strong>266–269 · Predicate values and array bounds</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
 | 266 | [Boolean results](compiler/src/c99/frontend/lower.rs) | Reuse the result of a comparison or logical operator in `condition ? 1 : 0`, preserving the type of the conditional expression. |
 | 267 | [Bounded indexed writes](compiler/src/c99/range.rs) | Keep facts about unrelated memory when every possible destination lies inside one object. Invalidate the full range of bytes the store could change. |
-| 268 | [Index bounds across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, retain bounds on unescaped local indices when all writes in the call tree are proven to stay within their objects. |
+| 268 | [Index bounds across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, retain bounds on unescaped local indices across each call whose transitive writes stay inside their objects. A call with unknown effects still invalidates the bounds on every path through it. |
+| 269 | [Constant array offsets](compiler/src/targets/mos6502/backend/addressing/scaled.rs) | On 6502 and 65816, fold the fixed part of a subscript into the address of each field. Keep the original arithmetic when a sum or conversion could wrap or another use needs the sum. |
 
 </details>
 

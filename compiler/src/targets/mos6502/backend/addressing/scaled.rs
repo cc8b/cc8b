@@ -32,8 +32,8 @@ impl AddressFacts<'_> {
         }
     }
 
-    // A unit scale can acquire casts on both sides during byte narrowing.
-    // Follow only a single-use chain that represents the full product
+    // Byte narrowing can leave casts on either side of a unit scale.
+    // Follow only a single-use chain that represents the full index
     // throughout. Every step advances to a later instruction.
     fn base_add(
         &self,
@@ -91,6 +91,65 @@ impl AddressFacts<'_> {
         instructions
             .iter()
             .all(|i| destination(i).is_some_and(|v| self.known[v].is_some()))
+    }
+
+    /// Turn a constant part of a subscript into a linker displacement.
+    /// Use bounds at the sum, before any narrowing or zero extension.
+    /// An upper bound on the final byte alone would also admit wraparound.
+    pub(super) fn fold_index_offsets(&self, changes: &mut BTreeMap<ValueId, Known>) -> bool {
+        let f = self.function;
+        let mut folded = false;
+        for (at, inst) in f.instructions.iter().enumerate() {
+            let Inst::Binary {
+                dst,
+                op: Binary::Add,
+                lhs,
+                rhs,
+            } = *inst
+            else {
+                continue;
+            };
+            let (source, bias) = match (&self.known[lhs], &self.known[rhs]) {
+                (_, Some(Known::Constant(n))) => (lhs, *n),
+                (Some(Known::Constant(n)), _) => (rhs, *n),
+                _ => continue,
+            };
+            if !(1..=255).contains(&bias)
+                || self.count[source] != 1
+                || self.address_taken[source]
+                || !matches!(self.known[source], None | Some(Known::Storage(_)))
+                || self.known[dst].is_some()
+            {
+                continue;
+            }
+            let Some([Some(a), Some(b)]) = self.operand_maxima.get(at) else {
+                continue;
+            };
+            let maximum = u64::from(*a) + u64::from(*b);
+            if maximum > 255 {
+                continue;
+            }
+            let Some((end, address, fixed)) = self.base_add(at, dst, maximum) else {
+                continue;
+            };
+            // Indexed already proved every leaf, including full access widths,
+            // and stability from the pointer addition to its final use.
+            if !matches!(self.known[fixed], Some(Known::Address(..)))
+                || !matches!(self.known[address], Some(Known::Indexed(_, _, i))
+                    if self.uses[i] == [end] && self.known[i].is_none())
+            {
+                continue;
+            }
+            // Only the sum and its identity conversions lack a recipe in
+            // this interval. base_add checked every intervening definition.
+            for value in f.instructions[at..end].iter().filter_map(destination) {
+                if self.known[value].is_none() {
+                    changes.insert(value, Known::Offset(source, bias as u16));
+                }
+            }
+            folded = true;
+        }
+        folded
     }
 
     fn scaled_access(&self, at: usize) -> Option<ScaledAccess> {

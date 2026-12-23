@@ -6,7 +6,7 @@
 //! before their own refinement. Loop joins widen instead of trusting the first trip.
 use super::ir::*;
 use super::verify::{destination, escaped_values};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 fn scalar(ty: ValueType) -> bool {
     matches!(ty.size, 1 | 2 | 4)
@@ -565,11 +565,33 @@ impl State {
     }
 }
 
+/// Which calls and fills are unable to modify unescaped, direct local slots.
+/// Independent of global memory, whose facts are invalidated in every case.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LocalIsolation<'a> {
+    #[default]
+    Unknown,
+    /// Only these callees have a transitive bounded-write proof.
+    Callees(&'a BTreeSet<String>),
+    /// The proof covers the caller itself, including its fills.
+    All,
+}
+
+impl LocalIsolation<'_> {
+    fn preserves(self, inst: &Inst) -> bool {
+        match (self, inst) {
+            (Self::All, Inst::Call { .. } | Inst::Fill { .. }) => true,
+            (Self::Callees(names), Inst::Call { function, .. }) => names.contains(function),
+            _ => false,
+        }
+    }
+}
+
 struct Context<'a> {
     function: &'a Function,
     objects: &'a HashMap<String, u16>,
     escaped: HashSet<ValueId>,
-    isolated_locals: bool,
+    isolation: LocalIsolation<'a>,
 }
 impl Context<'_> {
     fn cell(&self, state: &State, address: ValueId, ty: ValueType) -> Option<Cell> {
@@ -948,7 +970,7 @@ impl Context<'_> {
                     }
                 }
             }
-            Inst::Call { .. } | Inst::Fill { .. } if self.isolated_locals => {
+            Inst::Call { .. } | Inst::Fill { .. } if self.isolation.preserves(inst) => {
                 state.clobber_preserving_locals(&self.escaped, self.function)
             }
             Inst::Call { .. }
@@ -1055,15 +1077,13 @@ fn blocks(function: &Function) -> Result<Vec<Block>, String> {
 /// a bound for each byte parameter only after visiting every possible caller.
 /// Outgoing bounds are keyed by call instruction, never by mutable value ID.
 #[derive(Default)]
-pub(crate) struct IndexFacts {
+pub(crate) struct IndexFacts<'a> {
     pub inputs: Vec<u8>,
     pub calls: HashMap<usize, Vec<u8>>,
-    /// Requires direct, unescaped local storage and a whole-program proof
-    /// that every write, including transitive calls and fills, is bounded.
-    pub isolated_locals: bool,
+    pub isolation: LocalIsolation<'a>,
 }
 
-impl IndexFacts {
+impl IndexFacts<'_> {
     fn seed(&self, f: &Function, entry: &mut State) {
         for (&id, &max) in f.params.iter().zip(&self.inputs) {
             if max == u8::MAX || f.locals[id].size != 1 || f.locals[id].volatile {
@@ -1087,15 +1107,15 @@ fn analyze(
     function: &Function,
     objects: &HashMap<String, u16>,
 ) -> Result<Vec<Observation>, String> {
-    analyze_with(function, objects, None, None, false)
+    analyze_with(function, objects, None, None, LocalIsolation::Unknown)
 }
 
 fn analyze_with(
     function: &Function,
     objects: &HashMap<String, u16>,
-    mut indices: Option<&mut IndexFacts>,
+    mut indices: Option<&mut IndexFacts<'_>>,
     mut refinements: Option<&mut HashMap<usize, Vec<Inst>>>,
-    isolated_locals: bool,
+    isolation: LocalIsolation<'_>,
 ) -> Result<Vec<Observation>, String> {
     let blocks = blocks(function)?;
     let mut result = vec![Observation::default(); function.instructions.len()];
@@ -1106,7 +1126,7 @@ fn analyze_with(
         function,
         objects,
         escaped: escaped_values(function),
-        isolated_locals,
+        isolation,
     };
     let mut entries = vec![None; blocks.len()];
     let mut entry = State::full(function);
@@ -1286,11 +1306,11 @@ pub(crate) fn unsigned_operand_maxima(
 pub(crate) fn index_operand_maxima(
     function: &Function,
     program: &Program,
-    facts: &mut IndexFacts,
+    facts: &mut IndexFacts<'_>,
 ) -> Result<Vec<[Option<u32>; 2]>, String> {
     facts.calls.clear();
-    let isolated = facts.isolated_locals;
-    Ok(bounds_with(function, program, Some(facts), isolated)?.operands)
+    let isolation = facts.isolation;
+    Ok(bounds_with(function, program, Some(facts), isolation)?.operands)
 }
 
 /// The two maps share a fixed point. A result belongs to its defining
@@ -1305,26 +1325,26 @@ pub(crate) fn unsigned_bounds(
     function: &Function,
     program: &Program,
 ) -> Result<UnsignedBounds, String> {
-    bounds_with(function, program, None, false)
+    bounds_with(function, program, None, LocalIsolation::Unknown)
 }
 
 pub(crate) fn unsigned_bounds_with_isolated_locals(
     function: &Function,
     program: &Program,
 ) -> Result<UnsignedBounds, String> {
-    bounds_with(function, program, None, true)
+    bounds_with(function, program, None, LocalIsolation::All)
 }
 
 fn bounds_with(
     function: &Function,
     program: &Program,
-    indices: Option<&mut IndexFacts>,
-    isolated_locals: bool,
+    indices: Option<&mut IndexFacts<'_>>,
+    isolation: LocalIsolation<'_>,
 ) -> Result<UnsignedBounds, String> {
     let objects = object_sizes(program);
     let interval = |fact: Fact| Some((u32::try_from(fact.lo).ok()?, u32::try_from(fact.hi).ok()?));
     let mut bounds = UnsignedBounds::default();
-    for observation in analyze_with(function, &objects, indices, None, isolated_locals)? {
+    for observation in analyze_with(function, &objects, indices, None, isolation)? {
         bounds.operands.push(match observation.operands {
             Some((left, right)) if observation.reachable => {
                 [left, right].map(|fact| interval(fact).map(|(_, hi)| hi))
@@ -1572,7 +1592,7 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
             &objects,
             None,
             (!debug_contracts).then_some(&mut refinements),
-            false,
+            LocalIsolation::Unknown,
         )?;
         // A load on the far side of a join may be bounded even if every
         // snapshot used in the predicates dies on its incoming edge. In a
@@ -2383,7 +2403,7 @@ uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
             function: &function,
             objects: &objects,
             escaped: HashSet::new(),
-            isolated_locals: false,
+            isolation: LocalIsolation::Unknown,
         };
         let mut state = State::full(&function);
         for a in 0..=255 {

@@ -922,6 +922,28 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
 mod scaled_access;
 
 #[test]
+fn constant_index_offsets_preserve_byte_wrap_and_page_carries() {
+    let roots = scaled_access::BIASED
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect::<Vec<_>>();
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::biased(|entry, i, data, accesses, result| {
+            check_indirect_call(&mut image, entry, "rows", i, data, accesses, result)
+        });
+        println!(
+            "6502 indexed offsets flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (46, 12_000) } else { (54, 13_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn scaled_field_gaps_preserve_writes_in_both_directions() {
     let p = c99::compile(
         scaled_access::SOURCE,

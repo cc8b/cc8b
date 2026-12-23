@@ -6,6 +6,19 @@ uint8_t keep(void) { return prefix[0]; }
 
 uint8_t rows[512];
 
+uint8_t channels(uint8_t sample) {
+    uint8_t i = sample & 63u;
+    uint8_t old = rows[i + 128u];
+    rows[64u + i] = sample;
+    rows[i + 192u] = old;
+    rows[i] = sample;
+    return old;
+}
+
+uint8_t wrapping(uint8_t i) {
+    return rows[(uint8_t)(i + 64u)];
+}
+
 uint8_t replace(uint8_t i) {
     uint8_t *p = &rows[(uint16_t)(i & 127u) * 4u];
     uint8_t old = p[0];

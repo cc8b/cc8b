@@ -441,8 +441,8 @@ fn address_plan(
                 uses: &uses,
             };
             let scaled = facts.scaled_accesses();
-            for (cast, source) in facts.byte_indices() {
-                known[cast] = Some(Known::ByteIndex(source));
+            for (id, fact) in facts.index_rewrites() {
+                known[id] = Some(fact);
             }
             return AddressPlan { known, scaled };
         }
@@ -699,7 +699,7 @@ fn frames_with_bounds(
     for &id in &graph.order {
         let f = &program.functions[id];
         let mut facts = IndexFacts {
-            isolated_locals: bounds.preserves_locals(f),
+            isolation: bounds.local_isolation(f),
             ..IndexFacts::default()
         };
         if program.is_private(f) {

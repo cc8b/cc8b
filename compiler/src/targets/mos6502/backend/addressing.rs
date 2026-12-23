@@ -36,14 +36,33 @@ pub(super) struct AddressFacts<'a> {
 }
 
 impl AddressFacts<'_> {
+    /// Choose the final index only after proving all of its memory accesses.
+    /// Derived field addresses can share a parent's index, so a displacement
+    /// folded out of the index must move to every one of those addresses.
+    pub(super) fn index_rewrites(&self) -> BTreeMap<ValueId, Known> {
+        let mut changes = BTreeMap::new();
+        self.byte_indices(&mut changes);
+        if self.fold_index_offsets(&mut changes) {
+            for (id, fact) in self.known.iter().enumerate() {
+                let Some(Known::Indexed(name, offset, index)) = fact else {
+                    continue;
+                };
+                if let Some(&Known::Offset(source, bias)) = changes.get(index) {
+                    let adjusted = *offset + i32::from(bias);
+                    changes.insert(id, Known::Indexed(name.clone(), adjusted, source));
+                }
+            }
+        }
+        changes
+    }
+
     /// Keep the original byte live instead of storing a zero-extended word.
     /// Inspect the converged plan: an indexed access already proves that
     /// its index survives from the add to the last read or write. A full
     /// pointer (e.g. a call argument) consumes the byte at the add itself.
     /// In either case prove the earlier interval from the cast to the add.
-    pub(super) fn byte_indices(&self) -> Vec<(ValueId, ValueId)> {
+    fn byte_indices(&self, changes: &mut BTreeMap<ValueId, Known>) {
         let f = self.function;
-        let mut indices = Vec::new();
         for (at, inst) in f.instructions.iter().enumerate() {
             let Inst::Cast {
                 dst: index,
@@ -86,10 +105,9 @@ impl AddressFacts<'_> {
                 _ => false,
             };
             if valid && !f.instructions[at + 1..used].iter().any(barrier) {
-                indices.push((index, src));
+                changes.insert(index, Known::ByteIndex(src));
             }
         }
-        indices
     }
 
     /// Constants may follow the parent address in the instruction stream. Read
@@ -701,15 +719,16 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
 
     #[test]
     fn countdown_indices_survive_only_proven_disjoint_calls() {
-        let selected = |statement: &str, argument: &str| {
+        let selected = |statement: &str, argument: &str, branch: &str| {
             let source = format!(
                 "#include <stdint.h>\n\
                  uint8_t src[17], dst[17];\n\
                  static void write(uint8_t i, uint8_t *p) {{ {statement} }}\n\
                  static void forward(uint8_t i, uint8_t *p) {{ write(i, p); }}\n\
+                 static void unknown(uint8_t *p) {{ *p = 42; }}\n\
                  void entry(uint8_t *p) {{\
                      uint8_t n = 17;\
-                     while (n) {{ --n; forward(n, {argument}); dst[n] = src[n]; }}\
+                     while (n) {{ --n; forward(n, {argument}); {branch} dst[n] = src[n]; }}\
                  }}"
             );
             let program = crate::c99::compile(&source, &[], &["entry".into()], false).unwrap();
@@ -724,10 +743,21 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
                 .iter()
                 .any(|v| matches!(v, Some(Known::Indexed(name, ..)) if name == "__eb_obj_src"))
         };
-        assert!(selected("dst[i] = 1;", "p"));
-        assert!(!selected("*p = 42;", "p"));
-        assert!(!selected("*p = 42;", "&n"));
-        assert!(!selected("dst[i + 1u] = 1;", "p"));
+        assert!(selected("dst[i] = 1;", "p", ""));
+        assert!(!selected("*p = 42;", "p", ""));
+        assert!(!selected("*p = 42;", "&n", ""));
+        assert!(!selected("dst[i + 1u] = 1;", "p", ""));
+        // The helper's write must be bounded independently of the caller.
+        let bounded = "dst[i & 15u] = 1;";
+        let exit = "if (dst[0]) { unknown(p); return; }";
+        assert!(selected(bounded, "p", exit));
+        assert!(!selected(bounded, "&n", exit));
+        assert!(!selected(bounded, "p", "if (dst[0]) unknown(p);"));
+        assert!(!selected(
+            bounded,
+            "p",
+            "if (dst[0]) { unknown(p); continue; }"
+        ));
     }
 
     #[test]
@@ -946,6 +976,52 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
                 ],
             }],
             roots: vec!["entry".into()],
+        }
+    }
+
+    #[test]
+    fn constant_index_adjustment_reaches_the_base_and_derived_fields() {
+        // data[(index & 3) + 3] followed by a field one byte further on.
+        for (lhs, rhs) in [(5, 4), (4, 5)] {
+            let mut p = affine_ir();
+            let f = &mut p.functions[0];
+            f.instructions.insert(
+                6,
+                Inst::Binary {
+                    dst: 11,
+                    op: Binary::Add,
+                    lhs,
+                    rhs,
+                },
+            );
+            let Inst::Binary { rhs, .. } = &mut f.instructions[7] else {
+                unreachable!()
+            };
+            *rhs = 11;
+            let facts = known_values(&p.functions[0], &p);
+            assert!(matches!(facts[6], Some(Known::Indexed(_, 3, 5))));
+            assert!(matches!(facts[8], Some(Known::Indexed(_, 4, 5))));
+            assert!(matches!(facts[11], Some(Known::Offset(5, 3))));
+
+            // Do not defer a shared numeric sum, an escaped index or
+            // a snapshot across a store, even when the index stays small.
+            for extra in [
+                Inst::Copy { dst: 10, src: 11 },
+                Inst::Address {
+                    dst: 10,
+                    address: Address::Value(5),
+                },
+                Inst::Store {
+                    address: 1,
+                    src: 2,
+                    volatile: false,
+                },
+            ] {
+                let mut q = p.clone();
+                q.functions[0].instructions.insert(7, extra);
+                let facts = known_values(&q.functions[0], &q);
+                assert!(!matches!(facts[11], Some(Known::Offset(..))));
+            }
         }
     }
 

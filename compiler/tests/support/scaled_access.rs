@@ -5,6 +5,34 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
     (253, &["replace", "pair", "scatter", "keep"]),
 ];
 
+pub const BIASED: &[&str] = &["channels", "wrapping", "keep"];
+
+pub fn biased(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for sample in 0..=u8::MAX {
+        let rows: [u8; 512] = std::array::from_fn(|n| (n as u8).wrapping_mul(17) ^ (n >> 8) as u8);
+        let i = u16::from(sample & 63);
+        let old = rows[usize::from(i + 128)];
+        let accesses = [
+            ('R', i + 128, old),
+            ('W', i + 64, sample),
+            ('W', i + 192, old),
+            ('W', i, sample),
+        ];
+        clocks += run("channels", sample, &rows, &accesses, old);
+        let at = sample.wrapping_add(64);
+        let expected = rows[usize::from(at)];
+        run(
+            "wrapping",
+            sample,
+            &rows,
+            &[('R', at.into(), expected)],
+            expected,
+        );
+    }
+    clocks
+}
+
 pub fn gaps(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for i in 0..=u8::MAX {

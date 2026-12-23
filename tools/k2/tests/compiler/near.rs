@@ -429,6 +429,21 @@ mod scaled_access;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn constant_index_offsets_preserve_byte_wrap_and_page_carries() {
+    let mut image = Image::compile_source("-O1", scaled_access::BIASED, scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::biased(|entry, i, data, accesses, result| {
+        check_indirect_call(&mut image, entry, "rows", i, data, accesses, result)
+    });
+    println!(
+        "W65C816 indexed offsets, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 46 && clocks <= 12_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn scaled_field_gaps_preserve_writes_in_both_directions() {
     let mut image = Image::compile_source("-O1", &["gaps", "keep"], scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);
