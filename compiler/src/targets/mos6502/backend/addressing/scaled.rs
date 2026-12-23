@@ -156,23 +156,28 @@ impl AddressFacts<'_> {
 
 /// The low product is a multiple of the largest power of two dividing
 /// the scale. Fit the whole run in that alignment, including the final
-/// byte of each word. Avoid walking over gaps that cost more than a
-/// sequential traversal plus one initial adjustment.
+/// byte of each word. Compare Y setup and inter-field moves with a
+/// materialized pointer. Steps within a field cost the same either way.
 fn page_offset(fields: &[Access], scale: u32) -> Option<i32> {
     let base = fields.iter().map(|f| f.offset).min()?;
     let width = 1 << scale.trailing_zeros();
     let mut y = 0;
-    let mut steps = 0;
-    for field in fields {
+    let mut walk_bytes = 1; // TAY keeps the low product.
+    let mut pointer_bytes = 0;
+    for (i, field) in fields.iter().enumerate() {
         let offset = field.offset - base;
         let end = offset + i32::from(field.size);
         if end > width {
             return None;
         }
-        steps += offset.abs_diff(y);
+        let distance = offset.abs_diff(y);
+        walk_bytes += distance;
+        // A fixed offset can use LDY #imm, or reuse/step a previous Y.
+        // The product in Y can only move by INY or DEY.
+        pointer_bytes += if i == 0 { 2 } else { distance.min(2) };
         y = end - 1;
     }
-    (steps as usize <= fields.len()).then_some(base)
+    (walk_bytes <= pointer_bytes).then_some(base)
 }
 
 impl Emitter<'_> {
@@ -244,6 +249,19 @@ mod tests {
         let wide = "p[0] = i; p[1] = i; return p[2];";
         assert!(!selected(513, "(uint16_t)i * 2u", wide));
         assert!(selected(512, index, wide));
+    }
+
+    #[test]
+    fn price_field_gaps_in_access_order() {
+        let index = "(uint16_t)(i & 127u) * 4u";
+        // TAY and six steps tie three LDYs and one step. Keeping Y avoids
+        // adding the low product to the pointer.
+        let mixed = "uint8_t old = p[0]; p[3] = i; p[1] = old; p[2] = i; return old;";
+        assert!(selected(512, index, mixed));
+        assert!(!selected(511, index, mixed));
+        // Both fields fit the alignment, but crossing the gap twice costs
+        // more than reloading constant offsets.
+        assert!(!selected(512, index, "p[0] = i; p[3] = i; return p[0];"));
     }
 
     #[test]

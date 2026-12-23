@@ -904,6 +904,31 @@ fn counted_scan_preserves_wrapped_offsets_and_early_call_arguments() {
 mod scaled_access;
 
 #[test]
+fn scaled_field_gaps_preserve_writes_in_both_directions() {
+    let p = c99::compile(
+        scaled_access::SOURCE,
+        &[],
+        &["gaps".into(), "keep".into()],
+        true,
+    )
+    .unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::gaps(|i, data, expected, old| {
+            check_indirect_call(&mut image, "gaps", "rows", i, data, expected, old)
+        });
+        println!(
+            "NMOS scaled field gaps, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        // With a full pointer these builds cost 52/64 bytes and 21,248/24,832 clocks.
+        let (bytes, cycles) = if flat { (46, 20_000) } else { (51, 21_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn scaled_access_preserves_field_order_across_both_pages() {
     for (padding, roots) in scaled_access::LAYOUTS {
         let names: Vec<_> = roots.iter().map(|s| s.to_string()).collect();

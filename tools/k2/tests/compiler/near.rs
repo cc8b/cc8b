@@ -411,6 +411,21 @@ mod scaled_access;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn scaled_field_gaps_preserve_writes_in_both_directions() {
+    let mut image = Image::compile_source("-O1", &["gaps", "keep"], scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::gaps(|i, data, expected, old| {
+        check_indirect_call(&mut image, "gaps", "rows", i, data, expected, old)
+    });
+    println!(
+        "W65C816 scaled field gaps, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 46 && clocks <= 20_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn scaled_access_preserves_field_order_across_both_pages() {
     for (padding, roots) in scaled_access::LAYOUTS {
         let mut image = Image::compile_source("-O1", roots, scaled_access::SOURCE);

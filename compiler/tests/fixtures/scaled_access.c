@@ -30,3 +30,12 @@ uint8_t scatter(uint8_t i) {
     p[0] = i;
     return old;
 }
+
+uint8_t gaps(uint8_t i) {
+    uint8_t *p = &rows[(uint16_t)(i & 127u) * 4u];
+    uint8_t old = p[0];
+    p[3] = i;
+    p[1] = old;
+    p[2] = i;
+    return old;
+}

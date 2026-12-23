@@ -5,6 +5,23 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
     (253, &["replace", "pair", "scatter", "keep"]),
 ];
 
+pub fn gaps(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for i in 0..=u8::MAX {
+        let rows: [u8; 512] = std::array::from_fn(|n| (n as u8).wrapping_add((n >> 8) as u8) ^ !i);
+        let at = u16::from(i & 127) * 4;
+        let old = rows[usize::from(at)];
+        let accesses = [
+            ('R', at, old),
+            ('W', at + 3, i),
+            ('W', at + 1, old),
+            ('W', at + 2, i),
+        ];
+        clocks += run(i, &rows, &accesses, old);
+    }
+    clocks
+}
+
 pub fn exercise(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for i in 0..=u8::MAX {
