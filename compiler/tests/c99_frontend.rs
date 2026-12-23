@@ -14,6 +14,41 @@ use support::Cpu;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn literal_predicate_results_keep_their_type_and_evaluate_the_condition_once() {
+    let source = r#"
+#include <stdint.h>
+uint8_t test(uint8_t x) { return x == 2u ? 1u : 0u; }
+uint32_t wide(uint8_t x) { return (!x ? 1UL : 0UL) << 24; }
+uint16_t effects(uint8_t x) {
+    uint8_t n = 0;
+    uint8_t y = (x && ++n) ? 1u : 0u;
+    return (uint16_t)n * 256u + y;
+}
+uint8_t other(uint8_t x) { return x ? 1u : 0u; }
+uint8_t different(uint8_t x) { return x == 2u ? 3u : 0u; }
+"#;
+    let program = c99::compile(source, &[], &["test".into()], false).unwrap();
+    assert!(!program.functions[0]
+        .instructions
+        .iter()
+        .any(|i| matches!(i, c99::ir::Inst::Branch { .. })));
+    for optimized in [false, true] {
+        let mut native = Native::new(
+            source,
+            &["test", "wide", "effects", "other", "different"],
+            optimized,
+        );
+        for x in 0..=255 {
+            assert_eq!(native.call("test", &[x]), u32::from(x == 2));
+            assert_eq!(native.call("wide", &[x]), u32::from(x == 0) << 24);
+            assert_eq!(native.call("effects", &[x]), 257 * u32::from(x != 0));
+            assert_eq!(native.call("other", &[x]), u32::from(x != 0));
+            assert_eq!(native.call("different", &[x]), 3 * u32::from(x == 2));
+        }
+    }
+}
+
+#[test]
 fn embedded_members_use_one_full_width_offset_per_pointer_base() {
     use c99::ir::Inst;
 

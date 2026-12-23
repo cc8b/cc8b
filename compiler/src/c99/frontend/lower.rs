@@ -11,6 +11,18 @@ struct Value {
     id: ValueId,
     ty: Ty,
 }
+
+fn predicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Unary(op, _) => op == "!",
+        Expr::Binary(op, _, _) => matches!(
+            op.as_str(),
+            "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+        ),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 struct Place {
     address: ValueId,
@@ -905,7 +917,7 @@ impl<'a> FunctionLower<'a> {
                     "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
                         at
                     }
-                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => I16,
+                    _ if predicate(e) => I16,
                     "<<" | ">>" => self.env.types.promote(at),
                     "+" | "-" if matches!(self.env.types.0[at].kind, Kind::Pointer(_)) => at,
                     "+" if matches!(self.env.types.0[bt].kind, Kind::Pointer(_)) => bt,
@@ -1232,6 +1244,19 @@ impl<'a> FunctionLower<'a> {
             }
             Expr::Conditional(c, a, b) => {
                 let ty = self.typeof_expr(e)?;
+                // Comparisons and logical operators already produce exactly
+                // 0 or 1. Keep that value in the expression tree instead of
+                // adding a branch and a second materialization of the result.
+                // The arms still determine the type (e.g. 1UL : 0UL).
+                if predicate(c)
+                    && matches!(
+                        (a.as_ref(), b.as_ref()),
+                        (Expr::Number(1, _), Expr::Number(0, _))
+                    )
+                {
+                    let result = self.expression(c)?;
+                    return self.cast(result, ty);
+                }
                 let out = if ty == VOID {
                     None
                 } else {

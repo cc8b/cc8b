@@ -11,13 +11,15 @@ use crate::c99::copy::{ObjectWindow as Window, ParameterWindows};
 #[derive(Default)]
 pub(super) struct ProgramBounds {
     parameters: ParameterWindows,
+    bounded_writes: BTreeSet<String>,
     confined: BTreeSet<String>,
 }
 
 impl ProgramBounds {
     pub fn analyze(program: &Program, proofs: &mut ProofCache) -> Self {
         let parameters = proofs.parameter_windows(program);
-        let mut confined = proofs.bounded_writes(program);
+        let bounded_writes = proofs.bounded_writes(program);
+        let mut confined = bounded_writes.clone();
         let loads = proofs.bounded_loads(program);
         for f in &program.functions {
             // Bounded writes alone do not rule out observing an active slot
@@ -38,8 +40,16 @@ impl ProgramBounds {
         }
         Self {
             parameters,
+            bounded_writes,
             confined,
         }
+    }
+
+    /// A read can observe a caller's storage but cannot change its value.
+    /// Retaining an index bound therefore needs only the write proof, unlike
+    /// removing the storage itself. Recheck local uses on the current variant.
+    pub fn preserves_locals(&self, f: &Function) -> bool {
+        self.bounded_writes.contains(&f.name) && crate::c99::copy::direct_locals(f)
     }
 
     /// A callee can read a caller's slot even when it never writes it.

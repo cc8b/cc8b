@@ -594,6 +594,17 @@ The final two searches require `--search size` or `--search speed`. The compiler
 
 </details>
 
+<details>
+<summary><strong>266–268 · Predicate values and array bounds</strong></summary>
+
+| # | Optimization | What the compiler does |
+| ---: | --- | --- |
+| 266 | [Boolean results](compiler/src/c99/frontend/lower.rs) | Reuse the result of a comparison or logical operator in `condition ? 1 : 0`, preserving the type of the conditional expression. |
+| 267 | [Bounded indexed writes](compiler/src/c99/range.rs) | Keep facts about unrelated memory when every possible destination lies inside one object. Invalidate the full range of bytes the store could change. |
+| 268 | [Index bounds across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, retain bounds on unescaped local indices when all writes in the call tree are proven to stay within their objects. |
+
+</details>
+
 ### Measuring a change
 
 Start with the same C, target, entry points and linker layout. Compare

@@ -700,6 +700,37 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
+    fn countdown_indices_survive_only_proven_disjoint_calls() {
+        let selected = |statement: &str, argument: &str| {
+            let source = format!(
+                "#include <stdint.h>\n\
+                 uint8_t src[17], dst[17];\n\
+                 static void write(uint8_t i, uint8_t *p) {{ {statement} }}\n\
+                 static void forward(uint8_t i, uint8_t *p) {{ write(i, p); }}\n\
+                 void entry(uint8_t *p) {{\
+                     uint8_t n = 17;\
+                     while (n) {{ --n; forward(n, {argument}); dst[n] = src[n]; }}\
+                 }}"
+            );
+            let program = crate::c99::compile(&source, &[], &["entry".into()], false).unwrap();
+            let frames = frames(&program).unwrap();
+            let entry = program
+                .functions
+                .iter()
+                .position(|f| f.name == "entry")
+                .unwrap();
+            frames[entry]
+                .known
+                .iter()
+                .any(|v| matches!(v, Some(Known::Indexed(name, ..)) if name == "__eb_obj_src"))
+        };
+        assert!(selected("dst[i] = 1;", "p"));
+        assert!(!selected("*p = 42;", "p"));
+        assert!(!selected("*p = 42;", "&n"));
+        assert!(!selected("dst[i + 1u] = 1;", "p"));
+    }
+
+    #[test]
     fn guarded_and_loop_scaled_indices_use_converged_point_bounds() {
         assert_eq!(
             indexed(

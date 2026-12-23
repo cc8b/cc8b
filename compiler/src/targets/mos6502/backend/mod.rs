@@ -682,13 +682,26 @@ fn frames(program: &Program) -> Result<Vec<Frame>, String> {
     initial_frames(program, &call_graph(program)?)
 }
 
+#[cfg(test)]
 fn initial_frames(program: &Program, graph: &CallGraph) -> Result<Vec<Frame>, String> {
+    let bounds = global_writes::ProgramBounds::analyze(program, &mut ProofCache::default());
+    frames_with_bounds(program, graph, &bounds)
+}
+
+fn frames_with_bounds(
+    program: &Program,
+    graph: &CallGraph,
+    bounds: &global_writes::ProgramBounds,
+) -> Result<Vec<Frame>, String> {
     use crate::c99::range::{index_operand_maxima, IndexFacts};
     let mut arguments = HashMap::<&str, Vec<u8>>::new();
     let mut frames: Vec<_> = program.functions.iter().map(|_| Frame::default()).collect();
     for &id in &graph.order {
         let f = &program.functions[id];
-        let mut facts = IndexFacts::default();
+        let mut facts = IndexFacts {
+            isolated_locals: bounds.preserves_locals(f),
+            ..IndexFacts::default()
+        };
         if program.is_private(f) {
             facts.inputs = arguments.remove(f.name.as_str()).unwrap_or_default();
         }
@@ -1065,7 +1078,7 @@ fn emit_selected(
         }
     }
     let graph = call_graph(program)?;
-    let conservative_frames = initial_frames(program, &graph)?;
+    let conservative_frames = frames_with_bounds(program, &graph, windows.program)?;
     let proven_accesses = global_writes::plans(program, &conservative_frames);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
     let mut out = String::from(match cpu {

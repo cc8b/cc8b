@@ -367,7 +367,33 @@ enum Object {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pointer {
     object: Object,
-    offset: u16,
+    // Inclusive offsets in the same object. A range can invalidate facts
+    // about a write, but only a singleton can identify a stored value.
+    first: u16,
+    last: u16,
+}
+impl Pointer {
+    fn base(object: Object) -> Self {
+        Self {
+            object,
+            first: 0,
+            last: 0,
+        }
+    }
+
+    fn shifted(&self, offset: Fact, subtract: bool) -> Option<Self> {
+        let (lo, hi) = if subtract {
+            (-offset.hi, -offset.lo)
+        } else {
+            (offset.lo, offset.hi)
+        };
+        // Do not turn wrapped or negative offsets into a disjointness proof.
+        Some(Self {
+            object: self.object.clone(),
+            first: u16::try_from(i64::from(self.first) + lo).ok()?,
+            last: u16::try_from(i64::from(self.last) + hi).ok()?,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Cell {
@@ -376,6 +402,10 @@ struct Cell {
     signed: bool,
 }
 impl Cell {
+    fn exact(&self) -> bool {
+        self.pointer.first == self.pointer.last
+    }
+
     fn ty(&self) -> ValueType {
         ValueType {
             size: self.size,
@@ -384,10 +414,8 @@ impl Cell {
     }
     fn overlaps(&self, other: &Self) -> bool {
         self.pointer.object == other.pointer.object
-            && u32::from(self.pointer.offset)
-                < u32::from(other.pointer.offset) + u32::from(other.size)
-            && u32::from(other.pointer.offset)
-                < u32::from(self.pointer.offset) + u32::from(self.size)
+            && u32::from(self.pointer.first) < u32::from(other.pointer.last) + u32::from(other.size)
+            && u32::from(other.pointer.first) < u32::from(self.pointer.last) + u32::from(self.size)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -554,7 +582,7 @@ impl Context<'_> {
             Object::Global(name) => *self.objects.get(name)?,
             Object::Value(_) => return None,
         };
-        (u32::from(pointer.offset) + u32::from(ty.size) <= u32::from(size)).then_some(Cell {
+        (u32::from(pointer.last) + u32::from(ty.size) <= u32::from(size)).then_some(Cell {
             pointer,
             size: ty.size,
             signed: ty.signed,
@@ -778,14 +806,11 @@ impl Context<'_> {
                 fact = Some(Fact::exact(*value, types[*dst]))
             }
             Inst::Address { address, .. } => {
-                pointer = Some(Pointer {
-                    object: match address {
-                        Address::Global(name) => Object::Global(name.clone()),
-                        Address::Local(id) => Object::Local(*id),
-                        Address::Value(id) => Object::Value(*id),
-                    },
-                    offset: 0,
-                })
+                pointer = Some(Pointer::base(match address {
+                    Address::Global(name) => Object::Global(name.clone()),
+                    Address::Local(id) => Object::Local(*id),
+                    Address::Value(id) => Object::Value(*id),
+                }))
             }
             Inst::Copy { dst, src } if scalar(types[*dst]) => {
                 fact = Some(cast(state.facts[*src], types[*src], types[*dst], false));
@@ -810,7 +835,9 @@ impl Context<'_> {
             } => {
                 if *volatile {
                     state.clobber(None, &self.escaped, self.function);
-                } else if let Some(cell) = self.cell(state, *address, types[*dst]) {
+                } else if let Some(cell) =
+                    self.cell(state, *address, types[*dst]).filter(Cell::exact)
+                {
                     let value = *state
                         .cells
                         .entry(cell.clone())
@@ -831,7 +858,7 @@ impl Context<'_> {
                     self.cell(state, *address, types[*src])
                 };
                 state.clobber(cell.as_ref(), &self.escaped, self.function);
-                if let Some(cell) = cell {
+                if let Some(cell) = cell.filter(Cell::exact) {
                     // clobber may overwrite addressed temporary backing
                     // storage, including src itself. Do not relate that new
                     // value to the snapshot written by this instruction.
@@ -911,21 +938,13 @@ impl Context<'_> {
                             })
                         });
                 }
-                if matches!(op, Binary::Add | Binary::Sub) {
-                    if let (Some(base), Some(offset)) = (&state.pointers[*lhs], b.constant()) {
-                        let mut base = base.clone();
-                        base.offset = if *op == Binary::Add {
-                            base.offset.wrapping_add(offset as u16)
-                        } else {
-                            base.offset.wrapping_sub(offset as u16)
-                        };
-                        pointer = Some(base);
+                if types[*dst].size == 2 && matches!(op, Binary::Add | Binary::Sub) {
+                    if let Some(base) = &state.pointers[*lhs] {
+                        pointer = base.shifted(b, *op == Binary::Sub);
                     } else if *op == Binary::Add {
-                        if let (Some(base), Some(offset)) = (&state.pointers[*rhs], a.constant()) {
-                            let mut base = base.clone();
-                            base.offset = base.offset.wrapping_add(offset as u16);
-                            pointer = Some(base);
-                        }
+                        pointer = state.pointers[*rhs]
+                            .as_ref()
+                            .and_then(|base| base.shifted(a, false));
                     }
                 }
             }
@@ -1039,6 +1058,9 @@ fn blocks(function: &Function) -> Result<Vec<Block>, String> {
 pub(crate) struct IndexFacts {
     pub inputs: Vec<u8>,
     pub calls: HashMap<usize, Vec<u8>>,
+    /// Requires direct, unescaped local storage and a whole-program proof
+    /// that every write, including transitive calls and fills, is bounded.
+    pub isolated_locals: bool,
 }
 
 impl IndexFacts {
@@ -1050,10 +1072,7 @@ impl IndexFacts {
             // This is an initial memory fact, not a permanent assumption.
             // All ordinary overlap, alias, call and volatile kills apply.
             let cell = Cell {
-                pointer: Pointer {
-                    object: Object::Local(id),
-                    offset: 0,
-                },
+                pointer: Pointer::base(Object::Local(id)),
                 size: 1,
                 signed: false,
             };
@@ -1270,7 +1289,8 @@ pub(crate) fn index_operand_maxima(
     facts: &mut IndexFacts,
 ) -> Result<Vec<[Option<u32>; 2]>, String> {
     facts.calls.clear();
-    Ok(bounds_with(function, program, Some(facts), false)?.operands)
+    let isolated = facts.isolated_locals;
+    Ok(bounds_with(function, program, Some(facts), isolated)?.operands)
 }
 
 /// The two maps share a fixed point. A result belongs to its defining
@@ -1965,6 +1985,52 @@ uint16_t masked(uint16_t value) {
                  EIGHTBIT_PROVE(i < {limit}u); ++i; }} }}"
             ));
             assert_eq!(resolve(&mut program, false).is_ok(), proven, "{limit}");
+        }
+    }
+
+    #[test]
+    fn bounded_indexed_stores_preserve_disjoint_cells_on_backedges() {
+        let mut program = parse(
+            r#"
+#include <stdint.h>
+#include <eightbit_contracts.h>
+uint8_t data[18];
+void flush(void) {
+    uint8_t n = 17;
+    data[17] = 23;
+    while (n) {
+        --n;
+        data[n] = 42;
+        uint8_t sentinel = data[17];
+        EIGHTBIT_PROVE(n < 17u);
+        EIGHTBIT_PROVE(sentinel == 23u);
+    }
+}
+"#,
+        );
+        resolve(&mut program, false).unwrap();
+    }
+
+    #[test]
+    fn indexed_accesses_cannot_manufacture_exact_values_or_ignore_aliases() {
+        for (body, read) in [
+            ("data[3] = 1; data[i] = 0;", "data[3]"),
+            ("data[i] = 1;", "data[3]"),
+            ("data[i] = 1;", "data[j]"),
+            ("data[0] = 1; (data + 3)[0 - i] = 0;", "data[0]"),
+            ("data[4] = 1; *(uint16_t *)(data + i) = 0;", "data[4]"),
+            ("j = 1; data[i + 2u] = 0;", "j"),
+            ("j = 1; data[i - 1u] = 0;", "j"),
+            ("j = 1; ((volatile uint8_t *)data)[i] = 0;", "j"),
+        ] {
+            let source = format!(
+                "#include <stdint.h>\n#include <eightbit_contracts.h>\n\
+                 uint8_t data[5]; void test(uint8_t i, uint8_t j) {{\
+                     if (i > 3u || j > 3u) return; {body} \
+                     uint8_t snapshot = {read}; EIGHTBIT_PROVE(snapshot == 1); }}"
+            );
+            let mut program = parse(&source);
+            assert!(resolve(&mut program, false).is_err(), "accepted {body}");
         }
     }
 
