@@ -184,6 +184,27 @@ mod tests {
     }
 
     #[test]
+    fn only_proved_global_accesses_exclude_ancestor_frames_across_nested_calls() {
+        for (instruction, proof) in [
+            ("sta (__eb_dst),y", "cc8b:global-store"),
+            ("sta __eb_obj_table+1,x", "cc8b:global-store"),
+            ("lda __eb_obj_table+2,y", "cc8b:global-load"),
+        ] {
+            let analyze = |suffix: &str| {
+                let leaf = summary(&format!("{instruction}{suffix}\nrts"), &BTreeMap::new());
+                summary("jsr leaf\nrts", &BTreeMap::from([("leaf".into(), leaf)]))
+            };
+            let proved = analyze(&format!(" ; {proof}"));
+            assert!(proved.isolated, "{instruction}");
+            for suffix in ["", &format!(" ; {proof} extra")] {
+                let unknown = analyze(suffix);
+                assert!(!unknown.isolated, "{instruction}{suffix}");
+                assert_eq!(unknown.preserved, proved.preserved);
+            }
+        }
+    }
+
+    #[test]
     fn alternative_exits_nested_calls_and_abi_reads_constrain_live_registers() {
         let leaf = summary("bne other\nrts\nother:\niny\nrts", &BTreeMap::new());
         assert_eq!(leaf.preserved, StateSet::A | StateSet::X);

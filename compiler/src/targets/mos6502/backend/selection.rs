@@ -269,12 +269,10 @@ fn emit(
             text = peephole::optimize(&globals.lines.join("\n"), f, frame, &switches.edges);
         }
     }
-    // Machine analysis has consumed the trusted access annotations.
-    // Remove them before instruction matching and relocation.
+    // Only the local pass needs the nonvolatile-access annotations.
+    // Call summaries still need the separate bounds proofs below.
     out.push_str(
         &text
-            .replace(" ; cc8b:global-store", "")
-            .replace(" ; cc8b:global-load", "")
             .replace(" ; cc8b:ordinary-global-load", "")
             .replace(" ; cc8b:ordinary-global-store", ""),
     );
@@ -286,6 +284,19 @@ fn emit(
 }
 
 impl Candidate {
+    /// Keep proved global accesses on the selected body through call
+    /// analysis. Strip them from both images before matching instructions
+    /// for outlining or relocation.
+    pub(super) fn append_to(&self, assembly: &mut String) {
+        assembly.push_str(
+            &self
+                .text
+                .replace(" ; cc8b:global-store", "")
+                .replace(" ; cc8b:global-load", ""),
+        );
+        assembly.push_str(&self.switches.tables);
+    }
+
     fn smaller_than(&self, other: &Self) -> bool {
         matches!((self.bytes(), other.bytes()), (Some(new), Some(old)) if new < old)
     }

@@ -956,6 +956,28 @@ fn bounded_argument_loads_preserve_nested_call_order() {
     }
 }
 
+#[path = "support/bounded_call.rs"]
+mod bounded_call;
+
+#[test]
+fn bounded_nested_store_preserves_the_snapshot_and_reloads_its_index() {
+    let p = c99::compile(bounded_call::SOURCE, &[], &["entry".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert!(!image.assembly.contains("cc8b:global-"));
+        let clocks = bounded_call::exercise(|x, data, events, result| {
+            check_indirect_call(&mut image, "entry", "table", x, data, events, result)
+        });
+        println!(
+            "NMOS bounded call, flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        // Spilling the snapshot cost 36/40 bytes and 67/71 clocks per call.
+        let (bytes, cycles) = if flat { (34, 65) } else { (36, 67) };
+        assert!(image.code <= bytes && clocks <= cycles * 65_536);
+    }
+}
+
 #[path = "support/argument_tail.rs"]
 mod argument_tail;
 

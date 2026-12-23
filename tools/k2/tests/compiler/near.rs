@@ -443,6 +443,23 @@ fn bounded_argument_loads_preserve_nested_call_order() {
     assert!(image.code.len() <= 124 && clocks <= 35_000);
 }
 
+#[path = "../../../../compiler/tests/support/bounded_call.rs"]
+mod bounded_call;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn bounded_nested_store_preserves_the_snapshot_and_reloads_its_index() {
+    let mut image = Image::compile_source("-O1", &["entry"], bounded_call::SOURCE);
+    let clocks = bounded_call::exercise(|x, data, events, result| {
+        check_indirect_call(&mut image, "entry", "table", x, data, events, result)
+    });
+    println!(
+        "W65C816 bounded call, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 34 && clocks <= 65 * 65_536);
+}
+
 #[path = "../../../../compiler/tests/support/argument_tail.rs"]
 mod argument_tail;
 

@@ -1204,8 +1204,7 @@ fn emit_selected(
     let finish = |bodies: &[selection::Candidate]| {
         let mut assembly = out.clone();
         for body in bodies {
-            assembly.push_str(&body.text);
-            assembly.push_str(&body.switches.tables);
+            body.append_to(&mut assembly);
         }
         helpers::emit(&mut assembly, &helpers, cpu);
         if options.outline {
