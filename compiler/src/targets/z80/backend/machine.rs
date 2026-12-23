@@ -1414,7 +1414,11 @@ fn forward_registers(lines: &[Line]) -> Option<Vec<Line>> {
 
 /// Link-time passes on private byte-returning functions. Inlining a
 /// predicate can expose a scratch register for a surrounding counted loop.
-pub(super) fn private_bytes(code: &str, private: &BTreeSet<&str>) -> Option<String> {
+pub(super) fn private_bytes(
+    code: &str,
+    private: &BTreeSet<&str>,
+    hot: impl Fn(&str) -> bool,
+) -> Option<String> {
     if private.is_empty() || code.contains("__eb_label_inlined_") {
         return None;
     }
@@ -1422,7 +1426,7 @@ pub(super) fn private_bytes(code: &str, private: &BTreeSet<&str>) -> Option<Stri
     if !complete_dispatches(&lines) {
         return None;
     }
-    let inlined = predicate::inline(&mut lines, private);
+    let inlined = predicate::inline(&mut lines, private, hot);
     if let Some(scans) = countdown::apply(&lines, private) {
         lines = scans;
     } else if !inlined {

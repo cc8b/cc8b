@@ -179,6 +179,8 @@ The individual savings are not additive. The compiler uses proofs for correctnes
 
 | Approach | Observation and decision |
 | --- | --- |
+| Inline a profiled byte predicate in a loop before register allocation | An early IR trial lost a byte cursor and introduced pointer spills. Against the same profiles it added 103 bytes and 105.70 clocks on 6502, and 146 bytes and 149.38 clocks on 65816. Test after allocation and charge for longer branches before changing the shared backend. |
+| Reuse the zero flag after a byte call | Both default builds had 18 sites where `TAX` or `TAY` followed `JSR` immediately before `BEQ` or `BNE`. The transfers cost a total of 14.06 clocks per active update on each CPU (0.31%). This is an upper bound before proving the index dead and Z consistent with A on every return. Defer a separate pass. |
 | Reuse an argument register that still holds a private byte after a call | Applying the Z80 rule in the shared MOS register analysis saved seven bytes and 1.42 clocks per active update on 6502. On 65816 it saved six bytes but cost 0.09 clocks. Keep the existing call summaries and promotion passes. |
 | Import an input byte from a different register on return | Only one of 248 observed 6502 call and reload pairs suggested a reuse, worth under two clocks per active update. None of 244 native cases did. Keep the proven unchanged-register rule. |
 | Save an index only on clobbering paths | In the scan of unchanged index reloads after calls, the best site cost about 2.6 clocks per active update before paying for a save and restore. Prefer promotion when the callee preserves the index. Reconsider when a hot loop can pay for the save outside the loop. |

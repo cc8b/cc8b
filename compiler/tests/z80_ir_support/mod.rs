@@ -42,7 +42,17 @@ pub struct Native {
 }
 impl Native {
     pub fn program(p: &c99::ir::Program, options: z80::backend::EmitOptions) -> Self {
-        let assembly = z80::backend::emit_with_options(p, options).unwrap();
+        Self::with_profile(p, options, &Default::default())
+    }
+
+    pub fn with_profile(
+        p: &c99::ir::Program,
+        options: z80::backend::EmitOptions,
+        profile: &eightbit_c::profile::Profile,
+    ) -> Self {
+        let assembly = z80::backend::emit_with_profile(p, options, profile)
+            .unwrap()
+            .assembly;
         let dir = directory();
         let binary = dir.join("program.bin");
         z80::link::build(&assembly, &binary, &p.roots).unwrap();

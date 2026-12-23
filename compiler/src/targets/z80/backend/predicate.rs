@@ -3,6 +3,8 @@
 //! This is a link-time decision. Inlining the C expression before allocation
 //! can spill the enclosing cursor and counter. Here the leaf already has a
 //! register assignment and every surviving use of its result is visible.
+//! For a profiled leaf with mixed uses, keep the callable entry and fuse
+//! just one frequent test. The profile never relaxes a liveness check.
 use super::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -245,7 +247,22 @@ fn relax(lines: &mut [Line]) -> Option<usize> {
     lines.iter().map(bytes).sum()
 }
 
-fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
+/// The call must be followed immediately by a boolean test and branch.
+/// A caller that consumes the returned byte needs the original function.
+fn test_branch(rest: &[Line]) -> Option<(&str, &str)> {
+    let [test, branch, ..] = rest else {
+        return None;
+    };
+    if operands(test, "or")? != ["a"] {
+        return None;
+    }
+    let [cc, target] = jump(branch)? else {
+        return None;
+    };
+    (matches!(cc.as_str(), "z" | "nz") && target.starts_with("__eb_label_")).then_some((cc, target))
+}
+
+fn attempt(lines: &[Line], entry: usize, name: &str, hot: bool) -> Option<Vec<Line>> {
     if entry != 0
         && !matches!(&lines[entry - 1], Line::Op(op,a)
         if op == "ret" && a.is_empty() || matches!(op.as_str(),"jp"|"jr") && a.len()==1)
@@ -258,6 +275,7 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     let body = predicate_body(lines, entry + 1..end)?;
     let leaf = Predicate::parse(&body)?;
     let mut sites = BTreeMap::new();
+    let mut calls = 0;
     let mut keep = end;
     for (at, line) in lines.iter().enumerate() {
         if (entry..end).contains(&at) {
@@ -284,19 +302,17 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
         if !args.iter().any(|s| s.contains(name)) {
             continue;
         }
-        let [call, test, branch] = lines.get(at..at + 3)? else {
-            return None;
-        };
-        if operands(call, "call")? != [name] || operands(test, "or")? != ["a"] {
-            return None;
-        }
-        let [cc, target] = operands(branch, "jr").or_else(|| operands(branch, "jp"))? else {
-            return None;
-        };
-        if !matches!(cc.as_str(), "z" | "nz") || !target.starts_with("__eb_label_") {
+        // Only a direct, unconditional call can be retained. In particular
+        // a table entry or an address expression still vetoes the trial.
+        if operands(line, "call")? != [name] {
             return None;
         }
-        sites.insert(at, (cc.as_str(), target.as_str()));
+        calls += 1;
+        if let Some(branch) = test_branch(&lines[at + 1..]) {
+            sites.insert(at, branch);
+        } else if !hot {
+            return None;
+        }
     }
     if sites.is_empty() {
         return None;
@@ -324,25 +340,38 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     }
     let edges = successors(lines);
     let live = solve_liveness(&edges, &effects);
+    sites.retain(|&site, _| {
+        let after = live[site + 2];
+        after.registers & register_mask("a") == 0 && after.flags == 0
+    });
+    let shared = sites.len() != calls;
+    if sites.is_empty() || (shared && !hot) {
+        return None;
+    }
     let code: Vec<_> = lines.iter().map(Line::text).collect();
     let weights = timing::call_weights(&code.iter().map(String::as_str).collect::<Vec<_>>());
-    let mut trips = 0;
-    for &site in sites.keys() {
-        let after = live[site + 2];
-        if after.registers & register_mask("a") != 0 || after.flags != 0 {
-            return None;
-        }
-        // Use the outliner's own estimate of the cost of keeping each
-        // call. Allow no growth for cold sites. Cap the weight so
-        // that many callers cannot justify arbitrarily large expansions.
-        if weights[site] > 1 {
-            trips += weights[site].min(4);
-        }
+    // The profile measures the whole leaf. Rank individual calls by the
+    // outliner's estimate and pay for at most one extra copy. Other callers
+    // still need the original entry and its byte result.
+    if shared {
+        let best = *sites.keys().max_by_key(|&&at| weights[at])?;
+        sites.retain(|&at, _| at == best);
     }
+    // An unweighted site must not grow the image. With several eligible
+    // uses, cap each at four trips. Give a single hot site twice that
+    // allowance, including all branch relaxation in the final cost.
+    const MAX_TRIPS: usize = 4;
+    let cap = if shared { 2 * MAX_TRIPS } else { MAX_TRIPS };
+    let trips: usize = sites
+        .keys()
+        .map(|&at| weights[at])
+        .filter(|&weight| weight > 1)
+        .map(|weight| weight.min(cap))
+        .sum();
     let mut out = Vec::new();
     let mut at = 0;
     while at < lines.len() {
-        if at == entry {
+        if at == entry && !shared {
             at = keep;
         } else if let Some(&(cc, target)) = sites.get(&at) {
             leaf.emit(
@@ -366,7 +395,11 @@ fn attempt(lines: &[Line], entry: usize, name: &str) -> Option<Vec<Line>> {
     (4 * new.saturating_sub(old) <= trips * (17 + 10 + 4)).then_some(out)
 }
 
-pub(super) fn inline(lines: &mut Vec<Line>, private: &BTreeSet<&str>) -> bool {
+pub(super) fn inline(
+    lines: &mut Vec<Line>,
+    private: &BTreeSet<&str>,
+    hot: impl Fn(&str) -> bool,
+) -> bool {
     let mut changed = false;
     for name in private {
         let target = format!("__eb_fn_{name}");
@@ -376,7 +409,7 @@ pub(super) fn inline(lines: &mut Vec<Line>, private: &BTreeSet<&str>) -> bool {
         else {
             continue;
         };
-        if let Some(result) = attempt(lines, index, &target) {
+        if let Some(result) = attempt(lines, index, &target, hot(name)) {
             *lines = result;
             changed = true;
         }
@@ -410,7 +443,7 @@ __eb_fn_below:
     ret";
 
     fn rewrite(code: &str) -> Option<String> {
-        private_bytes(code, &BTreeSet::from(["below"]))
+        private_bytes(code, &BTreeSet::from(["below"]), |_| false)
     }
 
     #[test]
@@ -419,7 +452,7 @@ __eb_fn_below:
         assert!(!reduced.contains("__eb_fn_below"));
         assert!(!reduced.contains("ld d,0"));
         assert!(reduced.contains("jr nc,__eb_label_skip"));
-        assert!(private_bytes(SOURCE, &BTreeSet::new()).is_none());
+        assert!(private_bytes(SOURCE, &BTreeSet::new(), |_| false).is_none());
         for invalid in [
             SOURCE.replace("or a", "and 1"),
             SOURCE.replace("jr z", "jr c"),

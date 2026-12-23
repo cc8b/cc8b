@@ -888,7 +888,7 @@ fn countdown_preserves_indices_and_ordered_reads_across_page_boundaries() {
         let source = RECORD_SCAN
             .replace("ld a,248", &format!("ld a,{}", 256 - n))
             .replace("add a,8", &format!("add a,{}", n % 256));
-        let selected = machine::private_bytes(&source, &private).unwrap();
+        let selected = machine::private_bytes(&source, &private, |_| false).unwrap();
         assert!(selected.contains("djnz __eb_label_head"), "{selected}");
         let (mut old, bytes) = fixture.assemble("scan", &source, &Slots::new());
         let (mut new, size) = fixture.assemble("count", &selected, &Slots::new());
@@ -939,9 +939,9 @@ fn countdown_preserves_indices_and_ordered_reads_across_page_boundaries() {
 #[test]
 fn countdown_requires_dead_scratch_bytes_and_private_loop_edges() {
     let private = BTreeSet::from(["find"]);
-    assert!(machine::private_bytes(RECORD_SCAN, &BTreeSet::from(["report"])).is_none());
+    assert!(machine::private_bytes(RECORD_SCAN, &BTreeSet::from(["report"]), |_| false).is_none());
     let changed = RECORD_SCAN.replace("ld e,2", "ld e,3");
-    let kept = machine::private_bytes(&changed, &private).unwrap();
+    let kept = machine::private_bytes(&changed, &private, |_| false).unwrap();
     assert!(kept.contains("ld e,3"), "{kept}");
     for (old, new) in [
         ("ld a,255", "ld a,b"),
@@ -963,7 +963,10 @@ fn countdown_requires_dead_scratch_bytes_and_private_loop_edges() {
     ] {
         let source = RECORD_SCAN.replace(old, new);
         assert_ne!(source, RECORD_SCAN);
-        assert!(machine::private_bytes(&source, &private).is_none(), "{new}");
+        assert!(
+            machine::private_bytes(&source, &private, |_| false).is_none(),
+            "{new}"
+        );
     }
 }
 
@@ -1013,7 +1016,7 @@ __eb_label_return:
     ld a,d
     rla
     ret\n";
-    let fused = machine::private_bytes(source, &BTreeSet::from(["test"])).unwrap();
+    let fused = machine::private_bytes(source, &BTreeSet::from(["test"]), |_| false).unwrap();
     assert_eq!(fused.matches("ld d,0").count(), 1, "{fused}");
     assert!(!fused.contains("call"), "{fused}");
     let fixture = Fixture::new();
@@ -1031,7 +1034,7 @@ __eb_label_return:
         ("local", format!("{shared}{low}    jp __eb_label_return\n")),
         ("external", format!("{prefix}__eb_label_return:\n    jr __eb_label_common\n{low}__eb_label_common:\n{tail}")),
     ].map(|(name, body)| {
-        let inlined = machine::private_bytes(&body, &BTreeSet::from(["test"])).unwrap();
+        let inlined = machine::private_bytes(&body, &BTreeSet::from(["test"]), |_| false).unwrap();
         assert!(!inlined.contains("call __eb_fn_test"));
         let (original, _) = fixture.assemble(name, &body, &Slots::new());
         let (selected, _) = fixture.assemble(&format!("{name}-fused"), &inlined, &Slots::new());
@@ -1852,5 +1855,88 @@ fn widened_indices_require_a_closed_loop_and_a_dead_exit_byte() {
         BYTE_INDEX.replace("cp 7", "cp e"),
     ] {
         assert!(carry_byte_index(&source).is_none(), "{source}");
+    }
+}
+
+#[test]
+fn a_hot_predicate_can_keep_its_byte_return_for_another_caller() {
+    // The scan only needs a branch. The last call stores the returned
+    // byte. Check the ordered reads on both exits of the short circuit.
+    let source = "__eb_fn_scan:
+    ld hl,INPUT
+    ld b,2
+    ld c,0
+__eb_label_loop:
+    call __eb_fn_lookup
+    or a
+    jr z,__eb_label_skip
+    inc c
+__eb_label_skip:
+    xor a
+    ld a,c
+    ld (OUTPUT),a
+    djnz __eb_label_loop
+    call __eb_fn_lookup
+    ld (OUTPUT+1),a
+    ret
+__eb_fn_lookup:
+    ld a,(hl)
+    cp 7
+    ld a,0
+    ret c
+    ld a,(INPUT+1)
+    cp 193
+    ld a,0
+    rla
+    ret\n";
+    let private = BTreeSet::from(["lookup"]);
+    let select = |code: &str| machine::private_bytes(code, &private, |name| name == "lookup");
+    assert!(machine::private_bytes(source, &private, |_| false).is_none());
+    for invalid in [
+        source.replace("inc c", "ld c,a"),
+        source.replace("inc c", "adc a,c"),
+        source.replace(
+            "call __eb_fn_lookup\n    ld (OUTPUT+1)",
+            "call nz,__eb_fn_lookup\n    ld (OUTPUT+1)",
+        ),
+        format!("{source}    dw __eb_fn_lookup\n"),
+        source.replace(
+            "ld a,(hl)",
+            &format!("{}ld a,(hl)", "ld a,(hl)\n    ".repeat(32)),
+        ),
+    ] {
+        assert!(select(&invalid).is_none(), "{invalid}");
+    }
+    // A second eligible branch outside the loop cannot justify a
+    // second copy. It still calls the original predicate.
+    let mixed = source.replace(
+        "    ld b,2",
+        "    call __eb_fn_lookup\n    or a\n    jr nz,__eb_label_start\n    inc c\n__eb_label_start:\n    xor a\n    ld b,2",
+    );
+    let one = select(&mixed).unwrap();
+    let (outside, scan) = one.split_once("__eb_label_loop:").unwrap();
+    assert!(outside.contains("call __eb_fn_lookup"));
+    assert_eq!(scan.matches("call __eb_fn_lookup").count(), 1);
+
+    let selected = select(source).unwrap();
+    assert_eq!(
+        selected.matches("call __eb_fn_lookup").count(),
+        1,
+        "{selected}"
+    );
+    assert!(selected.contains("__eb_fn_lookup:"));
+    let fixture = Fixture::new();
+    let (mut old, before) = fixture.assemble("all-calls", source, &Slots::new());
+    let (mut new, after) = fixture.assemble("mixed", &selected, &Slots::new());
+    assert!(after <= before + 2 * 31 / 4);
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            run(&mut old, 0x4000, &[a, b]);
+            run(&mut new, 0x4000, &[a, b]);
+            equal(&old, &new);
+            let hit = u8::from(a >= 7 && b < 193);
+            assert_eq!(&new.memory[0x9010..0x9012], &[hit * 2, hit]);
+            assert!(new.cycles < old.cycles);
+        }
     }
 }

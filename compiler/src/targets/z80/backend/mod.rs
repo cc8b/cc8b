@@ -179,6 +179,38 @@ fn select_program(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
+    cache: TrialCache,
+) -> Result<NativeOutput, String> {
+    // Specialize surviving byte-result calls once. The layout trials should
+    // compare the cost of passing fields before spending space at hot sites.
+    let mut output = select_fields(program, options, profile, cache)?;
+    if options.outline
+        && options.register_abi
+        && options.branch_fusion
+        && options.instruction_combine
+        && !program.roots.is_empty()
+    {
+        if let Some(code) = output.code() {
+            let predicates = program
+                .functions
+                .iter()
+                .filter(|f| program.is_private(f) && f.return_type.is_some_and(|ty| ty.size == 1))
+                .map(|f| f.name.as_str())
+                .collect();
+            if let Some(faster) =
+                machine::private_bytes(code, &predicates, |name| profile.protects(name))
+            {
+                output.assembly = output.assembly.replacen(code, &faster, 1);
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn select_fields(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
     mut cache: TrialCache,
 ) -> Result<NativeOutput, String> {
     let candidate = if options.register_abi && options.branch_fusion && options.address_retention {
@@ -242,24 +274,6 @@ fn select_image(
                 .map(|f| f.name.as_str())
                 .collect();
             if let Some(faster) = machine::block_search::apply(code, &byte_results) {
-                output.assembly = output.assembly.replacen(code, &faster, 1);
-            }
-        }
-    }
-    if options.outline
-        && options.register_abi
-        && options.branch_fusion
-        && options.instruction_combine
-        && !program.roots.is_empty()
-    {
-        if let Some(code) = output.code() {
-            let predicates = program
-                .functions
-                .iter()
-                .filter(|f| program.is_private(f) && f.return_type.is_some_and(|ty| ty.size == 1))
-                .map(|f| f.name.as_str())
-                .collect();
-            if let Some(faster) = machine::private_bytes(code, &predicates) {
                 output.assembly = output.assembly.replacen(code, &faster, 1);
             }
         }

@@ -999,3 +999,56 @@ fn register_arguments_remain_copies_of_private_cells_only_on_proven_paths() {
         }
     }
 }
+
+#[test]
+fn a_profiled_filter_keeps_the_byte_result_outside_the_scan() {
+    use eightbit_c::profile::Profile;
+    const FILTER: &str = r#"
+#include <stdint.h>
+uint8_t values[256];
+uint8_t last, low, high;
+static uint8_t inside(uint8_t index) {
+    uint8_t value = values[index];
+    if (value < low) return 0;
+    return value < high;
+}
+uint8_t count(uint8_t sample) {
+    uint8_t total = 0;
+    for (uint8_t i = 0; i < 32; ++i) {
+        if (inside(i)) ++total;
+    }
+    last = inside(sample);
+    return total;
+}
+"#;
+    let p = c99::compile(FILTER, &[], &["count".into()], true).unwrap();
+    let options = z80::backend::EmitOptions {
+        outline: true,
+        ..Default::default()
+    };
+    let profile = Profile::train([("inside", 100)]);
+    let mut plain = Native::program(&p, options);
+    let mut hot = Native::with_profile(&p, options, &profile);
+    let values: [u8; 256] = std::array::from_fn(|i| (i * 53) as u8);
+    for native in [&mut plain, &mut hot] {
+        native.region("values", 256).copy_from_slice(&values);
+        for (name, size) in [("values", 256), ("last", 1), ("low", 1), ("high", 1)] {
+            native.cpu.trace(native.labels[name], size);
+        }
+    }
+    for (low, high) in [(0, 0), (0, 255), (7, 193), (96, 97), (240, 16), (255, 255)] {
+        let accepted = |v| low <= v && v < high;
+        let count = values[..32].iter().filter(|&&v| accepted(v)).count() as u32;
+        for (sample, &value) in values.iter().enumerate() {
+            for native in [&mut plain, &mut hot] {
+                native.region("low", 1)[0] = low;
+                native.region("high", 1)[0] = high;
+                assert_eq!(native.call("count", &[sample as u32]), count);
+                assert_eq!(native.data("last", 1), [u8::from(accepted(value))]);
+            }
+            assert_eq!(plain.cpu.accesses, hot.cpu.accesses);
+            assert!(hot.cpu.cycles < plain.cpu.cycles);
+        }
+    }
+    assert!(hot.code <= plain.code + 2 * 31 / 4);
+}
