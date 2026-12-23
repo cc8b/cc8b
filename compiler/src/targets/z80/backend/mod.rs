@@ -4,6 +4,7 @@
 //! call-frame arena. Ordinary C snapshots are explicit; no CPU interpreter or
 //! executable source ROM is emitted. Assembly uses documented Z80 instructions.
 use crate::c99::{ir::*, verify};
+use crate::targets::call_weights;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 mod abi;

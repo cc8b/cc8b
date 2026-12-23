@@ -1,7 +1,7 @@
 //! Reuse existing cold endings after outlining and switch dispatch. Jump to
 //! an identical terminal sequence, or call an existing straight-line suffix
 //! ending in RTS. The latter must remain a leaf even after all replacements.
-use super::outline::expression;
+use super::outline::{call_weights, expression, splits_test};
 use crate::profile::Profile;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -219,6 +219,7 @@ pub(super) fn share(source: &str, profile: &Profile, stack: usize) -> Option<(St
                 .push(start);
         }
     }
+    let weights = call_weights(&lines);
     let mut options = Vec::new();
     for at in 0..lines.len() {
         let mut bytes = 0;
@@ -240,7 +241,14 @@ pub(super) fn share(source: &str, profile: &Profile, stack: usize) -> Option<(St
                 && exits[end] != Some("rts")
                 && donors.contains_key(&(key, "rts"))
             {
-                options.push((Reverse(bytes), true, Reverse(at), end));
+                let split = if splits_test(&lines, end) {
+                    costs[id].0
+                } else {
+                    0
+                };
+                if bytes - 3 >= crate::outline::minimum_saving(weights[at], split) {
+                    options.push((Reverse(bytes), true, Reverse(at), end));
+                }
             }
         }
     }
@@ -305,6 +313,21 @@ mod tests {
     use super::*;
 
     const CODE: &str = ".segment \"CODE\"\n";
+
+    #[test]
+    fn decline_a_one_byte_saving_that_splits_a_test_or_nests_a_common_call() {
+        let source = format!(
+            "{CODE}__eb_fn_entry:\n lda #4\n cmp #5\n bcs done\ndone:\n rts\n__eb_fn_tail:\n lda #4\n cmp #5\n rts\n"
+        );
+        assert!(share(&source, &Profile::default(), 16).is_none());
+        let arithmetic = source.replace("cmp", "adc");
+        assert!(share(&arithmetic, &Profile::default(), 16).is_some());
+        let nested = arithmetic.replace(
+            "__eb_fn_entry:\n",
+            "__eb_fn_entry:\n jsr __eb_outline_0\n jsr __eb_outline_0\n jmp __eb_outline_0\n__eb_outline_0:\n",
+        );
+        assert!(share(&nested, &Profile::default(), 16).is_none());
+    }
 
     #[test]
     fn calls_cold_returning_suffixes_only_when_one_more_word_fits() {

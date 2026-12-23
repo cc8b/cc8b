@@ -13,11 +13,17 @@ pub(crate) struct Group {
     pub saved: usize,
 }
 
+/// Apply the same threshold to shared runs and to existing return suffixes.
+pub(crate) fn minimum_saving(calls: usize, split_bytes: usize) -> usize {
+    calls.div_ceil(2).max(split_bytes)
+}
+
 /// Each token identifies one instruction including all operands. None is a
 /// hard barrier (label, control transfer, stack operation, unknown size...).
 /// Use slices of the token stream as keys so long candidates need no copies.
 /// A site immediately followed by an unlabelled return can use a jump
 /// and discard that return. Credit it before deciding whether a leaf pays.
+#[cfg(test)]
 pub(crate) fn plan(
     tokens: &[Option<usize>],
     sizes: &[usize],

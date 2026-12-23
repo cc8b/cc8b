@@ -1,6 +1,5 @@
 //! Raw machine regressions for explicit indirect-dispatch CFG metadata.
-#[path = "../src/targets/z80/backend/machine.rs"]
-mod machine;
+include!("z80_support/optimizer.rs");
 #[path = "z80_support/mod.rs"]
 mod z80_support;
 use std::collections::{BTreeMap, BTreeSet};

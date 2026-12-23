@@ -4,6 +4,7 @@
 //! The hardware stack page (including inactive bytes) is ABI-owned. Programs
 //! inspecting it must leave outlining disabled.
 use super::*;
+use crate::targets::call_weights as weights;
 
 const IRQ_HEADROOM: usize = 16;
 
@@ -18,6 +19,45 @@ fn split(line: &str) -> (&str, &str) {
     line.trim()
         .split_once(char::is_whitespace)
         .map_or((line.trim(), ""), |(a, b)| (a, b.trim()))
+}
+
+fn branch(op: &str) -> bool {
+    matches!(
+        op,
+        "bcc" | "bcs" | "beq" | "bne" | "bmi" | "bpl" | "bvc" | "bvs"
+    )
+}
+
+pub(super) fn call_weights(lines: &[&str]) -> Vec<usize> {
+    use weights::Site;
+    let routine = |name: &str| name.starts_with("__eb_fn_") || name.starts_with("__eb_outline_");
+    weights::estimate(lines, |line| {
+        if let Some(label) = line.trim().strip_suffix(':') {
+            return if routine(label) {
+                Site::Entry(label)
+            } else {
+                Site::Label(label)
+            };
+        }
+        let (op, target) = split(line);
+        if matches!(op, "jsr" | "jmp") && routine(target) {
+            Site::Transfer(target)
+        } else if op == "jmp" || branch(op) {
+            Site::Branch(target)
+        } else {
+            Site::Other
+        }
+    })
+}
+
+/// If a call separates a cheap flag test from its branch, charge the
+/// test's encoded width at that site. A JSR and RTS add twelve cycles
+/// before either edge can execute.
+pub(super) fn splits_test(lines: &[&str], end: usize) -> bool {
+    let Some([test, next]) = lines.get(end.saturating_sub(1)..=end) else {
+        return false;
+    };
+    matches!(split(test).0, "cmp" | "cpx" | "cpy" | "bit") && branch(split(next).0)
 }
 
 pub(in crate::targets) fn expression(text: &str) -> Option<(Option<String>, i64)> {
@@ -748,7 +788,30 @@ fn plan(
         })
         .collect();
     let tail_return = |at: usize| lines.get(at).is_some_and(|line| line.trim() == "rts");
-    let planned = crate::outline::plan(&parsed, &sizes, tail_return);
+    let weights = call_weights(&lines);
+    let planned = crate::outline::plan_if(&parsed, &sizes, tail_return, |group| {
+        let last = group.starts[0] + group.length - 1;
+        let Some(token) = parsed[last] else {
+            return false;
+        };
+        // The helper's final JSR/RTS folds to a tail JMP. Its caller
+        // reuses the original return trip, including on the second pass.
+        if unique[token].opcode == "jsr" {
+            return true;
+        }
+        let mut calls = 0;
+        let mut split_bytes = 0;
+        for &at in &group.starts {
+            let end = at + group.length;
+            if !tail_return(end) {
+                calls += weights[at];
+                if splits_test(&lines, end) {
+                    split_bytes += sizes[token];
+                }
+            }
+        }
+        group.saved >= crate::outline::minimum_saving(calls, split_bytes)
+    });
     let mut replacements = BTreeMap::new();
     let mut helpers = String::new();
     let mut groups = 0;
@@ -874,6 +937,59 @@ mod tests {
         }
         p
     }
+
+    #[test]
+    fn shared_helpers_pay_for_incoming_calls_tail_jumps_and_local_loops() {
+        let lines = [
+            "__eb_fn_entry:",
+            " jsr __eb_outline_0",
+            " jsr __eb_outline_0",
+            " jmp __eb_outline_0",
+            "__eb_outline_0:",
+            "outer:",
+            "inner:",
+            " dex",
+            " bne inner",
+            " bne outer",
+            " rts",
+            "__eb_fn_next:",
+            " bcc outer",
+        ];
+        assert_eq!(
+            call_weights(&lines),
+            [1, 1, 1, 1, 3, 6, 6, 6, 6, 3, 3, 1, 1]
+        );
+    }
+
+    #[test]
+    fn keep_short_predicates_with_the_branch_but_share_larger_runs() {
+        let run = |extra: &str| {
+            let mut text = String::from(".segment \"CODE\"\n__eb_fn_entry:\n");
+            for i in 0..12 {
+                writeln!(
+                    text,
+                    "retry{i}:\n{extra} lda __eb_obj_data\n cmp #2\n bne retry{i}"
+                )
+                .unwrap();
+            }
+            text.push_str(" rts\n");
+            optimize(
+                text,
+                &program(),
+                &[frame()],
+                &BTreeMap::new(),
+                &Default::default(),
+            )
+        };
+        assert_eq!(run("").matches(" cmp #2\n bne").count(), 12);
+        assert_eq!(
+            run(" sta __eb_obj_data+1\n")
+                .matches("jsr __eb_outline_")
+                .count(),
+            12
+        );
+    }
+
     #[test]
     fn optional_zero_page_frames_must_pay_even_at_two_bytes_per_access() {
         let mut body = String::from(".segment \"CODE\"\n__eb_fn_entry:\n");

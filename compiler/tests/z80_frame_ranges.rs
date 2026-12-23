@@ -1,6 +1,8 @@
 //! Private spills can survive a disjoint object access without assuming that
 //! every pointer in the function is bounded. The last byte of user memory
 //! borders the first byte of the spill area, making width mistakes observable.
+#[path = "../src/targets/call_weights.rs"]
+mod call_weights;
 #[allow(dead_code)]
 #[path = "../src/targets/z80/backend/machine.rs"]
 mod machine;

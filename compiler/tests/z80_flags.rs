@@ -1,7 +1,6 @@
 //! Native flag reuse against unchanged code and same-ABI handwritten kernels.
 //! Observe every flag bit when promised, and ordered public memory accesses.
-#[path = "../src/targets/z80/backend/machine.rs"]
-mod machine;
+include!("z80_support/optimizer.rs");
 #[path = "z80_support/mod.rs"]
 mod support;
 

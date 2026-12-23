@@ -322,10 +322,7 @@ fn predicate(lines: &[&str], at: usize, accumulator: bool) -> bool {
         || test.starts_with("cp ") && matches!(condition, "c" | "nc" | "p" | "m" | "po" | "pe")
 }
 
-/// Apply the same threshold to shared runs and to existing return suffixes.
-pub(super) fn minimum_saving(calls: usize, split_bytes: usize) -> usize {
-    calls.div_ceil(2).max(split_bytes)
-}
+pub(super) use crate::outline::minimum_saving;
 
 fn plan(
     source: &str,
