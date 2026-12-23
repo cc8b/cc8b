@@ -1315,3 +1315,55 @@ fn partial_pair_updates_exchange_and_block_copy_interfere_with_promoted_bytes() 
     );
     assert!(!code.contains("(snapshot)"), "{code}");
 }
+
+#[test]
+fn final_scan_cleanup_rechecks_the_cursor_store_after_promotion() {
+    let fixture = Fixture::new();
+    let storage = slots(&[
+        ("cursor", 0x1000, 2),
+        ("counter", 0x1002, 1),
+        ("upper", 0x1001, 1),
+    ]);
+    let mut abi = walk_options();
+    abi.spill_webs = true;
+    abi.indexed_addressing = true;
+    abi.call_preserved.insert(
+        "use_item".into(),
+        BTreeSet::from(["h".into(), "l".into(), "e".into()]),
+    );
+    let helper = "use_item:\ninc hl\nld a,(hl)\ndec hl\nld (OUTPUT),a\nld bc,0\nld d,255\nret\n";
+    let source = PRE_INCREMENT
+        .replace("    ld hl,(cursor)\n    ld (OUTPUT+2),hl\n", "")
+        .replace("ld (OUTPUT+1),a", "add a,5\n    ld (OUTPUT+1),a");
+    for (name, body) in [
+        ("dead", source.clone()),
+        (
+            "upper",
+            source.replace(
+                "call use_item",
+                "ld a,(upper)\n    ld (OUTPUT+4),a\n    call use_item",
+            ),
+        ),
+    ] {
+        let split = machine::finish_transfers(&body, &storage, &BTreeSet::new(), &abi).unwrap();
+        let code =
+            machine::hot_words::apply(&split, &storage, &BTreeSet::new(), &abi, &BTreeSet::new())
+                .unwrap();
+        assert!(!code.contains("ld hl,(cursor)"), "{code}");
+        assert_eq!(code.contains("ld (cursor),hl"), name == "upper", "{code}");
+        let (mut raw, before) = fixture.assemble(&format!("{name}-in"), &(body + helper), &storage);
+        let (mut opt, after) = fixture.assemble(&format!("{name}-out"), &(code + helper), &storage);
+        assert!(after < before);
+        for mask in 0..1024 {
+            let mut input = [0u8; 15];
+            for (i, row) in input.chunks_exact_mut(3).enumerate() {
+                row[0] = u8::from(mask & (1 << i) != 0);
+                row[1] = u8::from(mask & (32 << i) != 0);
+            }
+            run(&mut raw, &input);
+            run(&mut opt, &input);
+            equal(&raw, &opt);
+            assert!(opt.cycles < raw.cycles);
+        }
+    }
+}

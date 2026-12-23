@@ -475,10 +475,12 @@ pub(in super::super) fn apply(
     options: &MachineOptions,
     captures: &BTreeSet<String>,
 ) -> Option<String> {
+    let indexed = source.contains("ld ix,(") || source.contains("pop ix");
+    let saved_hl = source.contains(",hl") && source.contains("ld hl,(");
     if !options.isolated_frame
         || !options.address_retention
         || !options.indexed_addressing
-        || !(source.contains("ld ix,(") || source.contains("pop ix"))
+        || !(indexed || saved_hl)
         || !(source.contains("call ") || source.contains("push hl"))
     {
         return None;
@@ -545,8 +547,13 @@ pub(in super::super) fn apply(
             Some(line)
         })
         .collect();
-    (kept.len() < original && relative_ranges_valid(&kept))
-        .then(|| kept.iter().map(|l| l.text() + "\n").collect())
+    if kept.len() == original {
+        return None;
+    }
+    // A preserved or returned pointer can eliminate the last read of
+    // its frame slot. Recheck both physical bytes before removing a save.
+    let kept = eliminate_stores(&kept, &slots);
+    relative_ranges_valid(&kept).then(|| kept.iter().map(|l| l.text() + "\n").collect())
 }
 
 #[cfg(test)]

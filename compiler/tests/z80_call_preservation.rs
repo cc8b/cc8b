@@ -237,14 +237,17 @@ fn saved_argument_returned_in_ix_avoids_a_caller_reload_on_both_paths() {
         .unwrap();
         let (mut old, old_bytes) = assembler.build("stored-arg", caller, helper);
         let (mut new, new_bytes) = assembler.build("returned-arg", &code, helper);
-        assert_eq!(old_bytes - new_bytes, 4);
+        // IX already holds the argument on return. Removing the load
+        // also makes the caller's three-byte save unnecessary.
+        assert!(!code.contains("(word)"), "{code}");
+        assert_eq!(old_bytes - new_bytes, 7);
         for n in 0..=255u8 {
             let value = u16::from_le_bytes([n, !n]);
             run(&mut old, value);
             run(&mut new, value);
             equal(&old, &new);
             assert_eq!(old.f, new.f);
-            assert_eq!(old.cycles - new.cycles, 20);
+            assert_eq!(old.cycles - new.cycles, 36);
         }
     }
 }
