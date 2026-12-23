@@ -553,27 +553,31 @@ fn generated_indexed_records_aliases_calls_loops_and_words_match_both_host_compi
                         capture(&new, b),
                         "{name}{args:?} seed{seed} frontend{frontend}"
                     );
-                    // In the unoptimized IR, IX keeps p stable and A still
-                    // holds the byte written to p[1]. Check the precise read
-                    // forwarded by the ordinary-load pass, including its
-                    // value, and require the entire remaining trace in order.
-                    let mut bus = old.cpu.accesses.as_slice();
+                    let bus = &mut old.cpu.accesses;
                     if reuse && !frontend && name == "aliases" {
-                        let address = old.labels["records"] + if args[0] == 2 { 17 } else { 1 };
+                        // With a stable IX, the store to p[8] cannot touch
+                        // p[3]. The second use of p[3] and the final read of
+                        // p[1] both use the value from the preceding store.
+                        // Keep every q read in order, even when q == p.
+                        let p = old.labels["records"] + if args[0] == 2 { 16 } else { 0 };
+                        let address = p + 3;
+                        assert_eq!(bus[0], Access::Write { address, value });
+                        assert!(
+                            matches!(bus[3], Access::Write { address, .. } if address == p + 8)
+                        );
+                        assert_eq!(bus.remove(4), Access::Read { address, value });
+                        let address = p + 1;
                         let value = old.cpu.memory[usize::from(address)];
-                        let (last, prefix) = bus.split_last().unwrap();
-                        assert_eq!(*last, Access::Read { address, value });
+                        assert_eq!(bus.pop(), Some(Access::Read { address, value }));
                         assert_eq!(
-                            prefix
-                                .iter()
+                            bus.iter()
                                 .rev()
                                 .find(|op| matches!(op, Access::Write { .. })),
                             Some(&Access::Write { address, value })
                         );
-                        bus = prefix;
                     }
                     assert_eq!(
-                        bus, new.cpu.accesses,
+                        *bus, new.cpu.accesses,
                         "bus order {name}{args:?} reuse={reuse}"
                     );
                     stream.extend(capture(&new, b));

@@ -911,7 +911,7 @@ fn bypassed_non_rematerialized_pointer_recipes_do_not_prove_global_addresses() {
     }
 }
 
-fn pressure_program() -> (c99::ir::Program, usize, usize) {
+fn pressure_program(clobber_a: bool) -> (c99::ir::Program, usize, usize) {
     use c99::ir::*;
     let mut ir = IrBuilder::new(&[]);
     let g = ir.global("g");
@@ -927,14 +927,40 @@ fn pressure_program() -> (c99::ir::Program, usize, usize) {
     let sum = ir.binary(wide, Binary::Add, left, right);
     let out4 = ir.binary(ValueType::WORD, Binary::Add, out, four);
     ir.store(out4, sum);
+    if clobber_a {
+        // A holds g across the pair arithmetic. Force a genuine spill
+        // choice by requiring another value in A before the final read.
+        let one = ir.constant(ValueType::WORD, 1);
+        let out1 = ir.binary(ValueType::WORD, Binary::Add, out, one);
+        let marker = ir.constant(ValueType::BYTE, 42);
+        ir.store(out1, marker);
+    }
     let after = ir.load(ValueType::BYTE, g);
     (ir.program(after), captured, after)
 }
 
 #[test]
+fn disjoint_stores_can_preserve_a_global_without_a_longer_frame() {
+    let (program, _, _) = pressure_program(false);
+    let mut baseline = Native::program(&program, false);
+    let mut delivered = Native::program(&program, true);
+    assert_eq!(delivered.code + 3, baseline.code);
+    assert_eq!(delivered.used_ram(), baseline.used_ram());
+    for seed in 0..=255u8 {
+        for n in [&mut baseline, &mut delivered] {
+            n.region("g", 8).fill(seed);
+            put(n, "h", u32::from(seed), 4);
+            n.region("h", 8)[4..].copy_from_slice(&(!u32::from(seed)).to_le_bytes());
+            assert_eq!(n.call("probe", &[]), u32::from(seed));
+            assert_eq!(n.data("out", 8)[4..], [255; 4]);
+        }
+    }
+}
+
+#[test]
 fn measured_global_reuse_falls_back_when_retained_snapshots_increase_native_cost() {
     use c99::ir::*;
-    let (program, captured, after) = pressure_program();
+    let (program, captured, after) = pressure_program(true);
     // Explicit candidate is deliberately constructed only to measure the
     // lifetime tradeoff. The delivered pass must decide by native cost.
     let mut candidate = program.clone();
@@ -1035,7 +1061,7 @@ fn absolute_and_wrapping_rom_based_writes_cannot_keep_stale_global_facts() {
 #[test]
 fn costly_function_does_not_veto_profitable_global_reuse_in_another_function() {
     let mut program = c99::compile(SOURCE, &[], &["meter".into()], true).unwrap();
-    let (pressure, _, _) = pressure_program();
+    let (pressure, _, _) = pressure_program(true);
     program.objects.extend(pressure.objects);
     program.functions.extend(pressure.functions);
     program.roots.extend(pressure.roots);

@@ -1,37 +1,77 @@
 //! Available loads across branches in functions without volatile accesses.
 //!
 //! A fact holds only while both the destination register and the effective
-//! address are unchanged. Any possible write kills all memory facts. In
-//! particular, indirect operands are never considered disjoint by spelling.
-//! Calls and unmodelled instructions kill the entire state. At a join a
-//! required reload can sometimes stay on the fallthrough path alone.
+//! address are unchanged. Stores invalidate every fact that can overlap
+//! the write. Calls and unmodelled instructions kill the entire state.
+//! At a join a required reload can sometimes stay on the fallthrough path alone.
 use super::*;
 use std::collections::VecDeque;
+use std::ops::Range;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Track memory identity separately from the spelling of the operand.
+/// Indexed facts depend on IX, so a surviving fact and a new indexed
+/// write always have the same base, even on a wrap through address zero.
+#[derive(Clone, PartialEq, Eq)]
+enum Location<'a> {
+    Global(&'a str, Range<usize>),
+    Frame(Range<usize>),
+    Indexed(i8),
+    Unknown,
+}
+
+impl<'a> Location<'a> {
+    fn of(line: &Line, operand: &str, slots: &'a Slots<'_>) -> Self {
+        if let Some(offset) = indexed_address(operand) {
+            return Self::Indexed(offset);
+        }
+        if let Some((name, bytes)) = slots.global_range(line) {
+            return Self::Global(name, bytes);
+        }
+        if let Some(slot) = slot_access(line, slots) {
+            if !slots.pinned(slot.at, slot.width) {
+                return Self::Frame(slot.at..slot.at + slot.width);
+            }
+        }
+        Self::Unknown
+    }
+
+    fn disjoint(&self, other: &Self) -> bool {
+        use Location::*;
+        match (self, other) {
+            (Indexed(a), Indexed(b)) => a != b,
+            (Global(..), Frame(_)) | (Frame(_), Global(..)) => true,
+            (Global(a, _), Global(b, _)) if a != b => true,
+            (Global(_, a), Global(_, b)) | (Frame(a), Frame(b)) => {
+                a.end <= b.start || b.end <= a.start
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Available<'a> {
     register: &'a str,
     source: &'a str,
     dependencies: u8,
+    location: Location<'a>,
 }
 
-fn fact<'a>(line: &'a Line, slots: &Slots<'_>) -> Option<Available<'a>> {
-    let Line::Op(op, args) = line else {
+fn fact<'a>(line: &'a Line, slots: &'a Slots<'_>) -> Option<Available<'a>> {
+    let [dst, src] = operands(line, "ld")? else {
         return None;
     };
-    if op != "ld" || args.len() != 2 {
-        return None;
-    }
-    let (register, source) = if memory(&args[0]).is_some() {
-        (&args[1], &args[0])
+    let (register, source) = if memory(dst).is_some() {
+        (src, dst)
     } else {
-        (&args[0], &args[1])
+        (dst, src)
     };
     let address = memory(source)?;
+    let location = Location::of(line, source, slots);
     let pointer = match address {
         "hl" | "bc" | "de" => register_mask(address),
-        _ if indexed_address(source).is_some() => register_mask("ix"),
-        _ if slots.global_access(line) || slot_access(line, slots).is_some() => 0,
+        _ if matches!(location, Location::Indexed(_)) => register_mask("ix"),
+        _ if !matches!(location, Location::Unknown) => 0,
         _ => return None,
     };
     let data = register_mask(register);
@@ -42,13 +82,14 @@ fn fact<'a>(line: &'a Line, slots: &Slots<'_>) -> Option<Available<'a>> {
         register,
         source,
         dependencies: data | pointer,
+        location,
     })
 }
 
 fn transfer<'a>(
     state: &mut Vec<Available<'a>>,
     line: &'a Line,
-    slots: &Slots<'_>,
+    slots: &'a Slots<'_>,
     options: &MachineOptions,
 ) {
     let Line::Op(op, args) = line else {
@@ -57,69 +98,20 @@ fn transfer<'a>(
         }
         return;
     };
+    if args.iter().any(|s| indexed(s)) && indexed_bytes(op, args).is_none() {
+        state.clear();
+        return;
+    }
     match op.as_str() {
         "ld" if args.len() == 2 && !args.iter().any(|s| matches!(s.as_str(), "i" | "r")) => {
-            if let Some(dst_mem) = memory(&args[0]) {
-                if slots.retain_private {
-                    if let Some(written_slot) = slot_access(line, slots) {
-                        if !slots.pinned(written_slot.at, written_slot.width) {
-                            state.retain(|f| {
-                                let Some(src_addr) = memory(f.source) else {
-                                    return false;
-                                };
-                                if src_addr.starts_with("__eb_obj_") {
-                                    return f.dependencies & register_mask("hl") == 0
-                                        && f.dependencies & register_mask("de") == 0
-                                        && f.dependencies & register_mask("bc") == 0
-                                        && f.dependencies & register_mask("ix") == 0;
-                                }
-                                let width = if reg8(f.register).is_some() { 1 } else { 2 };
-                                slots.address(src_addr, width).is_some_and(|at| {
-                                    !slots.pinned(at, width)
-                                        && (at + width <= written_slot.at
-                                            || written_slot.at + written_slot.width <= at)
-                                })
-                            });
-                        } else {
-                            state.clear();
-                        }
-                    } else if slots.global_access(line) {
-                        let written_obj = KnownWord::parse(dst_mem);
-                        state.retain(|f| {
-                            let Some(src_addr) = memory(f.source) else {
-                                return false;
-                            };
-                            let width = if reg8(f.register).is_some() { 1 } else { 2 };
-                            if let Some(at) = slots.address(src_addr, width) {
-                                return !slots.pinned(at, width);
-                            }
-                            // KnownWord parses register names as symbols too.
-                            // Only a source admitted as a bounded global by
-                            // fact() can be disjoint by object name. A pointer
-                            // through HL or IX can alias the written bytes.
-                            if !src_addr.starts_with("__eb_obj_") {
-                                return false;
-                            }
-                            if let (
-                                Some(KnownWord::Address(w_name, w_off)),
-                                Some(KnownWord::Address(r_name, r_off)),
-                            ) = (&written_obj, KnownWord::parse(src_addr))
-                            {
-                                let w_width = if reg8(&args[1]).is_some() { 1u16 } else { 2u16 };
-                                let r_width = width as u16;
-                                return w_name != &r_name
-                                    || r_off.saturating_add(r_width) <= *w_off
-                                    || w_off.saturating_add(w_width) <= r_off;
-                            }
-                            false
-                        });
-                    } else {
-                        state.clear();
-                    }
-                } else {
-                    state.clear();
-                }
+            if memory(&args[0]).is_some() {
+                let written = Location::of(line, &args[0], slots);
+                state.retain(|f| f.location.disjoint(&written));
             }
+        }
+        "inc" | "dec" if args.len() == 1 && indexed_address(&args[0]).is_some() => {
+            let written = Location::of(line, &args[0], slots);
+            state.retain(|f| f.location.disjoint(&written));
         }
         "jp" | "jr" | "djnz" | "ret" | "cp" | "bit" | "nop" | "push" | "pop" => {}
         "ex" if args == &["de", "hl"] => {}
@@ -260,6 +252,65 @@ mod tests {
                     "ld a,(hl)\nor a\njr z,next\n{between}\nnext:\nld a,(hl)\nret"
                 )),
                 count,
+                "{between}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_reads_need_disjoint_physical_bytes_in_the_same_address_space() {
+        let values = BTreeMap::from([("word".into(), (0x1000, 2)), ("high".into(), (0x1001, 1))]);
+        let options = MachineOptions {
+            address_retention: true,
+            global_sizes: BTreeMap::from([("__eb_obj_pair".into(), 4)]).into(),
+            ..Default::default()
+        };
+        for (source, store, reuse) in [
+            ("word", "high", false),
+            ("word", "__eb_obj_pair", true),
+            ("__eb_obj_pair", "word", true),
+            ("__eb_obj_pair", "__eb_obj_pair+1", false),
+            ("__eb_obj_pair+1", "__eb_obj_pair", true),
+            ("__eb_obj_pair", "__eb_obj_pair+2", true),
+            ("__eb_obj_pair", "__eb_obj_pair+4", false),
+            ("__eb_obj_pair", "hl", false),
+            ("__eb_obj_pair", "ix+2", false),
+        ] {
+            let load = format!("ld bc,({source})");
+            let body = format!("{load}\nld ({store}),a\n{load}\nret");
+            let lines: Vec<_> = body.lines().map(Line::parse).collect();
+            let slots = Slots::with_options(&values, &BTreeSet::new(), &lines, &options);
+            let result = apply(&lines, &slots, &options);
+            assert_eq!(result.len(), lines.len() - usize::from(reuse), "{body}");
+        }
+    }
+
+    #[test]
+    fn only_disjoint_fields_with_an_unchanged_base_and_value_survive() {
+        for (between, reuse) in [
+            ("ld (ix-128),h", true),
+            ("ld (ix+127),7", true),
+            ("inc (ix-1)", true),
+            ("dec (ix+1)", true),
+            ("ld (ix),l", false),
+            ("ld (ix-0),7", false),
+            ("inc (ix+0)", false),
+            ("ld ix,1234", false),
+            ("pop ix", false),
+            ("ld ixh,0", false),
+            ("ld (hl),a", false),
+            ("inc c", false),
+            ("call helper", false),
+            ("ld (ix+128),b", false),
+        ] {
+            let source = format!("ld c,(ix+0)\njr z,join\n{between}\njoin:\nld a,(ix+0)\nret");
+            let lines: Vec<_> = source.lines().map(Line::parse).collect();
+            let values = BTreeMap::new();
+            let slots = Slots::new(&values, &BTreeSet::new(), &lines);
+            let selected = apply(&lines, &slots, &MachineOptions::default());
+            assert_eq!(
+                selected[selected.len() - 2] == Line::parse("ld a,c"),
+                reuse,
                 "{between}"
             );
         }

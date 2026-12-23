@@ -354,39 +354,37 @@ impl<'a> Slots<'a> {
         self.retain_private || (options.private_frame && options.address_retention)
     }
 
-    /// Exact symbolic direct references cannot touch any frame byte if the
-    /// complete access stays within the declared global object's extent.
-    fn global_access(&self, line: &Line) -> bool {
-        let Some(sizes) = &self.global_sizes else {
-            return false;
+    /// Keep the object identity and bounds together. In particular a
+    /// pointer operand such as (hl) is never a distinct named object.
+    fn global_range(&self, line: &Line) -> Option<(&str, std::ops::Range<usize>)> {
+        let sizes = self.global_sizes.as_ref()?;
+        let [dst, src] = operands(line, "ld")? else {
+            return None;
         };
-        let Line::Op(op, args) = line else {
-            return false;
-        };
-        if op != "ld" || args.len() != 2 {
-            return false;
-        }
-        let write = memory(&args[0]).is_some();
-        let Some(address) = memory(&args[usize::from(!write)]) else {
-            return false;
+        let (address, register) = if let Some(address) = memory(dst) {
+            (address, src)
+        } else {
+            (memory(src)?, dst)
         };
         if !address.starts_with("__eb_obj_") {
-            return false;
+            return None;
         }
-        let Some(KnownWord::Address(name, offset)) = KnownWord::parse(address) else {
-            return false;
+        let KnownWord::Address(name, offset) = KnownWord::parse(address)? else {
+            return None;
         };
-        let reg = &args[usize::from(write)];
-        let width = if reg == "a" {
+        let width = if register == "a" {
             1
-        } else if pair(reg).is_some() || reg == "ix" {
+        } else if pair(register).is_some() || register == "ix" {
             2
         } else {
-            return false;
+            return None;
         };
-        sizes
-            .get(&name)
-            .is_some_and(|&size| usize::from(offset) + width <= size)
+        let (key, &size) = sizes.get_key_value(&name)?;
+        let start = usize::from(offset);
+        (start + width <= size).then_some((key, start..start + width))
+    }
+    fn global_access(&self, line: &Line) -> bool {
+        self.global_range(line).is_some()
     }
     fn global_byte(&self, word: &KnownWord) -> bool {
         let Some(sizes) = &self.global_sizes else {

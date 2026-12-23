@@ -149,6 +149,43 @@ fn byte_retargeting_respects_implicit_uses_pairs_and_live_results() {
 }
 
 #[test]
+fn ordinary_indexed_fields_keep_their_value_across_neighboring_writes() {
+    let fixture = Fixture::new();
+    let slots = Slots::new();
+    let body = "ld ix,INPUT+3\nld hl,(INPUT)\nld (ix-1),h\nld (ix+0),l\n\
+                inc (ix+1)\nld a,(ix-1)\nld (OUTPUT),a\nret\n";
+    let mut opts = options(true);
+    let lower = |opts: &machine::MachineOptions| {
+        machine::clean_with_options(body, &slots, &BTreeSet::new(), opts)
+    };
+    let guarded = lower(&opts);
+    assert!(guarded.contains("ld a,(ix-1)"), "{guarded}");
+    opts.ordinary_loads = true;
+    let selected = lower(&opts);
+    assert!(selected.contains("ld a,h"), "{selected}");
+    let (mut raw, _) = fixture.assemble("raw", body, &slots);
+    let (mut before, old_size) = fixture.assemble("guarded", &guarded, &slots);
+    let (mut after, new_size) = fixture.assemble("selected", &selected, &slots);
+    assert_eq!(old_size - new_size, 2);
+    for high in 0..=255u8 {
+        let input = [!high, high, 0, 0, high];
+        for cpu in [&mut raw, &mut before, &mut after] {
+            run(cpu, 0x4000, &input);
+        }
+        equal(&raw, &before);
+        assert_eq!(before.cycles - after.cycles, 15);
+        assert_eq!(
+            before.accesses.remove(6),
+            z80_support::Access::Read {
+                address: 0x9002,
+                value: high
+            }
+        );
+        equal(&before, &after);
+    }
+}
+
+#[test]
 fn global_word_store_invalidates_reads_through_aliasing_pointers() {
     let fixture = Fixture::new();
     let slots = Slots::new();
