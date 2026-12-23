@@ -9,15 +9,55 @@ use super::register_alloc::{Facts, Location};
 use super::register_constants::immediate;
 use super::register_liveness::Analysis;
 use super::{finish, register_globals, Frame, Function, Program};
-use crate::machine::{Opcode, StateSet};
+use crate::machine::{Flow, MemoryEffect, Opcode, StateSet};
 use std::collections::BTreeSet;
 
 struct Rotation<'a> {
     seed: usize,
+    store: usize,
     byte: usize,
     head: usize,
     branch: usize,
     body: &'a str,
+}
+
+/// Find the literal supplying the counter. Other stores of the same A
+/// (for example, a zeroed sum) must keep the original literal. A separate
+/// cursor initializer may also intervene before the first comparison.
+fn counter_seed(
+    live: &Analysis,
+    facts: &Facts,
+    head: usize,
+    byte: usize,
+) -> Option<(usize, usize)> {
+    let mut end = head;
+    loop {
+        let store = end.checked_sub(1)?;
+        let mut at = store;
+        let mut found = false;
+        while live.effects[at].opcode == Some(Opcode::Sta) {
+            let Location::Frame(written) = facts.location(&live.effects[at].operand, true)? else {
+                return None;
+            };
+            if written == byte {
+                // Only an index stored last may receive a new literal
+                // without changing a following store of the original A.
+                if at != store {
+                    return None;
+                }
+                found = true;
+            }
+            at = at.checked_sub(1)?;
+        }
+        let init = &live.effects[at];
+        if at == store || init.opcode != Some(Opcode::Lda) || !init.operand.starts_with('#') {
+            return None;
+        }
+        if found {
+            return Some((at, store));
+        }
+        end = at;
+    }
 }
 
 fn rotation<'a>(
@@ -48,29 +88,13 @@ fn rotation<'a>(
     let Location::Frame(byte) = facts.location(&load.operand, false)? else {
         return None;
     };
-    // A cursor initializer may sit between the counter seed and its
-    // first test. Cross only literal stores to known, distinct frame bytes.
-    let mut seed = head;
-    loop {
-        seed = seed.checked_sub(2)?;
-        let init = &effects[seed];
-        let store = &effects[seed + 1];
-        if init.opcode != Some(Lda) || !init.operand.starts_with('#') || store.opcode != Some(Sta) {
-            return None;
-        }
-        let Location::Frame(written) = facts.location(&store.operand, true)? else {
-            return None;
-        };
-        if written == byte {
-            if immediate(&init.operand)? >= immediate(&cmp.operand)? {
-                return None;
-            }
-            break;
-        }
+    let (seed, store) = counter_seed(live, facts, head, byte)?;
+    if immediate(&effects[seed].operand)? >= immediate(&cmp.operand)? {
+        return None;
     }
     // A still contains the byte just stored only for an adjacent seed.
     if !private.contains(&byte)
-        || (seed + 2 != head && live.live_in[body].intersects(StateSet::A))
+        || (store + 1 != head && live.live_in[body].intersects(StateSet::A))
         || live.live_in[body].intersects(StateSet::N | StateSet::Z | StateSet::C)
     {
         return None;
@@ -84,6 +108,7 @@ fn rotation<'a>(
     let body = lines[body].trim().strip_suffix(':')?;
     Some(Rotation {
         seed,
+        store,
         byte,
         head,
         branch,
@@ -92,10 +117,52 @@ fn rotation<'a>(
 }
 
 impl Rotation<'_> {
+    /// Isolation separates the target of an indirect access from the
+    /// counter, but fetching its address still reads two bytes. Reject
+    /// unknown pointer expressions, including pre-indexed addresses.
+    fn reads_pointer_byte(&self, operand: &str, facts: &Facts) -> bool {
+        let Some(ptr) = operand.strip_prefix('(') else {
+            return false;
+        };
+        let base = ptr.strip_suffix("),y").or_else(|| ptr.strip_suffix(')'));
+        match base.and_then(|s| facts.location(s, false)) {
+            Some(Location::Frame(lo)) => self.byte == lo || self.byte == lo + 1,
+            Some(Location::Other) => false,
+            None => true,
+        }
+    }
+
+    /// Recover an INC scheduled before independent cursor arithmetic.
+    /// Moving it to the latch can change N/Z, so the old flags must be
+    /// dead. Every path after INC must reach the jump and every memory
+    /// access crossed must name a different physical frame byte.
+    fn increment(&self, live: &Analysis, facts: &Facts, jump: usize) -> Option<usize> {
+        for at in (self.branch + 1..jump).rev() {
+            let e = &live.effects[at];
+            if !matches!(e.flow, Flow::Next | Flow::Branch)
+                || live.successors[at].iter().any(|&to| to <= at || to > jump)
+            {
+                return None;
+            }
+            if e.memory == MemoryEffect::None {
+                continue;
+            }
+            let Location::Frame(byte) = facts.access(e)? else {
+                return None;
+            };
+            if byte == self.byte {
+                return (e.opcode == Some(Opcode::Inc)
+                    && !live.live_out[at].intersects(StateSet::N | StateSet::Z))
+                .then_some(at);
+            }
+        }
+        None
+    }
+
     /// No entry can bypass the new seed, and every path that repeats
-    /// the loop must execute the one increment just before the backedge.
-    /// Follow early exits until the byte is killed or the function returns.
-    fn closed(&self, live: &Analysis, facts: &Facts, jump: usize) -> bool {
+    /// the loop must execute the one increment. Follow early exits until
+    /// the byte is killed or the function returns.
+    fn closed(&self, live: &Analysis, facts: &Facts, increment: usize, jump: usize) -> bool {
         let mut exits = Vec::new();
         for (at, next) in live.successors.iter().enumerate() {
             for &to in next {
@@ -103,7 +170,9 @@ impl Rotation<'_> {
                     if at == jump && to == self.head {
                         continue;
                     }
-                    if !(self.seed..jump).contains(&at) || to <= at || to == jump && at + 1 != jump
+                    if !(self.seed..jump).contains(&at)
+                        || to <= at
+                        || to > increment && at < increment
                     {
                         return false;
                     }
@@ -118,6 +187,9 @@ impl Rotation<'_> {
                 continue;
             }
             let e = &live.effects[at];
+            if self.reads_pointer_byte(&e.operand, facts) {
+                return false;
+            }
             if facts.access(e) == Some(Location::Frame(self.byte)) {
                 if !matches!(e.opcode, Some(Opcode::Sta | Opcode::Stx | Opcode::Sty)) {
                     return false;
@@ -144,12 +216,10 @@ impl Rotation<'_> {
         use Opcode::*;
         let effects = &live.effects;
         let body = self.branch + 1;
-        let end = jump - 1;
+        let end = self.increment(live, facts, jump)?;
         let slot = Some(Location::Frame(self.byte));
         let changed = StateSet::A | StateSet::N | StateSet::Z | StateSet::C;
         if !frame.isolated
-            || effects[end].opcode != Some(Inc)
-            || facts.access(&effects[end]) != slot
             || live.live_in[body].intersects(changed)
             || live.live_in[jump + 1].intersects(changed)
             || !frame.locals.iter().enumerate().any(|(id, &offset)| {
@@ -157,18 +227,25 @@ impl Rotation<'_> {
                     && f.locals[id].size == 1
                     && !f.params.contains(&id)
             })
-            || !self.closed(live, facts, jump)
+            || !self.closed(live, facts, end, jump)
         {
             return None;
         }
         let limit = immediate(&effects[self.head + 2].operand)?;
         let initial = immediate(&effects[self.seed].operand)?.wrapping_sub(limit);
-        let mut result = vec![format!("    lda #{initial}")];
-        result.extend_from_slice(&lines[self.seed + 1..self.head]);
+        let mut result = Vec::new();
+        if self.store != self.seed + 1 {
+            result.extend_from_slice(&lines[self.seed..self.store]);
+        }
+        result.push(format!("    lda #{initial}"));
+        result.extend_from_slice(&lines[self.store..self.head]);
         let mut recovered = false;
         let mut at = body;
         while at < end {
             let op = &effects[at];
+            if self.reads_pointer_byte(&op.operand, facts) {
+                return None;
+            }
             if facts.access(op) != slot {
                 result.push(lines[at].clone());
                 at += 1;
@@ -193,6 +270,7 @@ impl Rotation<'_> {
             recovered = true;
             at += 1;
         }
+        result.extend_from_slice(&lines[end + 1..jump]);
         result.extend([lines[end].clone(), format!("    bne {}", self.body)]);
         Some(result)
     }
@@ -340,7 +418,7 @@ rts";
             instructions: vec![],
         };
         let frame = Frame {
-            size: 3,
+            size: 4,
             isolated,
             locals: vec![1],
             ..Frame::default()
@@ -386,6 +464,53 @@ rts";
             .replace("body:", "body:\njmp skip")
             .replace("jmp head", "skip:\njmp head");
         assert!(!biased(&skip, true, no_flags));
+    }
+
+    #[test]
+    fn move_increment_past_a_closed_pointer_step_but_keep_the_other_seed() {
+        let source = SOURCE
+            .replace("sta __eb_frames+1", "sta __eb_frames+0\nsta __eb_frames+1")
+            .replace(
+                "jmp head",
+                "clc\nlda __eb_frames+2\nadc #5\nsta __eb_frames+2\nbcc added\ninc __eb_frames+3\nadded:\njmp head",
+            );
+        let body = trial(&source, true, StateSet::D).unwrap();
+        assert!(body.contains("lda #0\nsta __eb_frames+0\n    lda #246\nsta __eb_frames+1"));
+        assert!(body.contains("added:\ninc __eb_frames+1\n    bne body"));
+        for (old, new) in [
+            ("body:", "body:\njmp added"),
+            ("clc", "beq added\nclc"),
+            ("bcc added", "bcc done"),
+            ("lda __eb_frames+2", "lda scan__local0"),
+            ("sta __eb_frames+2", "sta (__eb_dst),y"),
+            ("sta __eb_frames+1", "sta __eb_frames+1\nsta __eb_frames+2"),
+        ] {
+            let text = source.replace(old, new);
+            assert!(
+                !trial(&text, true, StateSet::D).is_some_and(|s| s.contains("bne body")),
+                "{new}"
+            );
+        }
+    }
+
+    #[test]
+    fn bias_cannot_change_either_byte_of_an_indirect_address() {
+        for label in ["body:", "done:"] {
+            for (operand, allowed) in [
+                ("(__eb_frames+0),y", false),
+                ("(__eb_frames+1),y", false),
+                ("(scan__local0),y", false),
+                ("(__eb_frames+0,x)", false),
+                ("(__eb_frames+2),y", true),
+            ] {
+                let text = SOURCE.replace(label, &format!("{label}\nlda {operand}"));
+                assert_eq!(
+                    trial(&text, true, StateSet::D).is_some_and(|s| s.contains("bne body")),
+                    allowed,
+                    "{label} {operand}"
+                );
+            }
+        }
     }
 
     #[test]

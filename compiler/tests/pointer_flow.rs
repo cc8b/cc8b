@@ -19,6 +19,7 @@ use std::process::Command;
 
 struct Frame {
     base: usize,
+    isolated: bool,
     size: usize,
     locals: Vec<usize>,
     values: Vec<Option<usize>>,
@@ -87,6 +88,7 @@ fn fixture() -> (Program, Frame, BTreeSet<usize>) {
         program,
         Frame {
             base: 0,
+            isolated: false,
             size: 16,
             locals: vec![0, 2],
             values: vec![Some(0)],

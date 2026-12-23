@@ -365,6 +365,30 @@ fn check_indirect_call(
     image.cost.1
 }
 
+#[path = "../../../../compiler/tests/support/band_scan.rs"]
+mod band_scan;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn guarded_search_and_count_preserve_ordered_indirect_reads() {
+    let mut image = Image::compile_source("-O1", &["find", "count"], band_scan::SOURCE);
+    let cycles = band_scan::exercise(|case| {
+        image.memory[image.symbols["level"]] = case.level;
+        image.memory[image.symbols["tolerance"]] = case.tolerance;
+        check_indirect_call(
+            &mut image,
+            case.entry,
+            "bands",
+            case.sample,
+            case.bands,
+            case.reads,
+            case.result,
+        )
+    });
+    println!("W65C816 bands {} bytes {cycles:?}", image.code.len());
+    assert!(image.code.len() <= 159 && cycles[0] <= 1_940_000 && cycles[1] <= 4_420_000);
+}
+
 #[path = "../../../../compiler/tests/support/counter_scan.rs"]
 mod counter_scan;
 

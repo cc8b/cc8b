@@ -39,6 +39,7 @@ pub(super) enum Location {
 /// accidentally acquire the disjointness of its base symbol.
 pub(super) struct Facts {
     frame_extent: usize,
+    isolated_base: Option<usize>,
     aliases: BTreeMap<String, (usize, usize)>,
     globals: BTreeMap<String, (usize, bool)>,
 }
@@ -78,6 +79,7 @@ impl Facts {
         );
         Self {
             frame_extent: frame.base + frame.size,
+            isolated_base: frame.isolated.then_some(frame.base),
             aliases,
             globals: program
                 .objects
@@ -90,6 +92,24 @@ impl Facts {
                 })
                 .collect(),
         }
+    }
+
+    /// The compiler can use an existing two-byte frame pointer directly
+    /// as the operand of (zp),Y. The whole-program proof separates its
+    /// target from the frame. Both pointer bytes are still implicit reads,
+    /// even for STA. Keep this distinct from a direct, disjoint access.
+    pub(super) fn indirect_frame_pointer(&self, effect: &LineEffects) -> Option<usize> {
+        let base = self.isolated_base?;
+        if !effect.known || !matches!(effect.opcode, Some(Opcode::Lda | Opcode::Sta)) {
+            return None;
+        }
+        let offset = effect
+            .operand
+            .strip_prefix("(__eb_frames+")?
+            .strip_suffix("),y")?
+            .parse::<usize>()
+            .ok()?;
+        (offset >= base && offset.checked_add(2)? <= self.frame_extent).then_some(offset)
     }
 
     /// Direct operands have an exact physical home. An absolute indexed
@@ -412,6 +432,7 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let facts = Facts {
             frame_extent: 32,
+            isolated_base: None,
             aliases: BTreeMap::from([
                 ("test__value0".into(), (8, 1)),
                 ("test__arg0".into(), (0, 1)),

@@ -9,6 +9,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "compiler/far.rs"]
 mod far;
@@ -162,12 +163,22 @@ impl Image {
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/target/release/cc8b")
             });
-        let dir = std::env::temp_dir().join(format!(
-            "cc8b-65816-{}-{}-{level}",
-            std::process::id(),
-            entries[0]
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        // Parallel fixtures can have the same entry point and optimization level.
+        // Only remove a directory this invocation created.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "cc8b-65816-{}-{}-{level}-{id}",
+                std::process::id(),
+                entries[0]
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create {}: {e}", candidate.display()),
+            }
+        };
         let source = dir.join("test.c");
         let binary = dir.join("test.bin");
         fs::write(&source, text).unwrap();

@@ -28,6 +28,7 @@ use support::{Cpu, MemoryAccess};
 #[derive(Default)]
 struct Frame {
     locals: Vec<usize>,
+    isolated: bool,
     values: Vec<Option<usize>>,
     result: usize,
     size: usize,

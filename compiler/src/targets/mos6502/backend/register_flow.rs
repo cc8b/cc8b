@@ -117,6 +117,8 @@ pub(super) fn eligible_bytes(
 #[derive(Clone, Copy, Debug)]
 enum Source {
     Byte(usize),
+    /// Unknown user byte reached through a proved frame pointer.
+    Indirect(usize),
     Constant(u8),
     Other,
 }
@@ -148,7 +150,7 @@ impl Values {
                 self.equal.insert(byte);
             }
             Source::Constant(value) => self.constant = Some(value),
-            Source::Other => (),
+            Source::Indirect(_) | Source::Other => (),
         }
     }
 
@@ -156,7 +158,7 @@ impl Values {
         match source {
             Source::Byte(byte) => self.equal.contains(&byte),
             Source::Constant(value) => self.constant == Some(value),
-            Source::Other => false,
+            Source::Indirect(_) | Source::Other => false,
         }
     }
 }
@@ -164,6 +166,9 @@ impl Values {
 fn source(effect: &LineEffects, eligible: &BTreeSet<usize>, facts: &Facts) -> Source {
     if let Some(value) = super::register_constants::immediate(&effect.operand) {
         return Source::Constant(value);
+    }
+    if let Some(pointer) = facts.indirect_frame_pointer(effect) {
+        return Source::Indirect(pointer);
     }
     match facts.location(&effect.operand, memory_writes(effect.opcode)) {
         Some(Location::Frame(byte)) if eligible.contains(&byte) => Source::Byte(byte),
@@ -205,10 +210,11 @@ impl Registers {
 
     fn transfer(&self, effect: &LineEffects, source: Source, bounded_memory: bool) -> Self {
         use Opcode::*;
+        let indirect = matches!(source, Source::Indirect(_));
         if !effect.known
             || matches!(effect.flow, Flow::Call | Flow::Return)
             || effect.flow == Flow::Jump && effect.operand.starts_with('(')
-            || effect.barrier && effect.opcode.is_some() && effect.flow == Flow::Next
+            || effect.barrier && !indirect && effect.opcode.is_some() && effect.flow == Flow::Next
         {
             return Self::default();
         }
@@ -220,7 +226,7 @@ impl Registers {
             // A store through one alias kills every register's relation to
             // that byte. Only its source register gains a fresh relation.
             for value in [&mut out.a, &mut out.x, &mut out.y] {
-                if !bounded_memory {
+                if !bounded_memory && !indirect {
                     value.equal.clear();
                 } else if memory_writes(effect.opcode) {
                     if let Source::Byte(byte) = source {
@@ -412,6 +418,14 @@ fn dead_stores(
             predecessors.get_mut(next)?.push(at);
         }
         if removed_loads[at] || analysis.effects[at].isolated_call {
+            continue;
+        }
+        if let Source::Indirect(pointer) = sources[at] {
+            for byte in [pointer, pointer + 1] {
+                if let Some(&id) = ids.get(&byte) {
+                    used[at][id / 64] |= 1u64 << (id % 64);
+                }
+            }
             continue;
         }
         let effect = &analysis.effects[at];
@@ -650,7 +664,9 @@ fn retain(
             let operand = match sources[at] {
                 Source::Byte(_) => Operand::Absolute(0x200),
                 Source::Constant(value) => Operand::Immediate(value),
-                Source::Other => unreachable!("only exact sources can be redundant"),
+                Source::Indirect(_) | Source::Other => {
+                    unreachable!("only exact sources can be redundant")
+                }
             };
             let cost = Instruction {
                 opcode: analysis.effects[at].opcode.expect("recognized load/store"),
@@ -727,7 +743,12 @@ mod tests {
     }
 
     fn run(text: &str) -> Output {
-        let (program, frame) = fixture();
+        run_with_isolation(text, false)
+    }
+
+    fn run_with_isolation(text: &str, isolated: bool) -> Output {
+        let (program, mut frame) = fixture();
+        frame.isolated = isolated;
         let lines: Vec<_> = text.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
         optimize(
@@ -738,6 +759,44 @@ mod tests {
             &program.functions[0],
             &frame,
         )
+    }
+
+    #[test]
+    fn indirect_frame_access_reads_both_pointer_bytes_but_no_unrelated_snapshot() {
+        for op in ["lda", "sta"] {
+            let source = format!(
+                "sta __eb_frames+8\nstx __eb_frames+9\nsty __eb_frames+10\n{op} (__eb_frames+8),y\nrts"
+            );
+            let out = run_with_isolation(&source, true);
+            assert_eq!(out.stats.stores_removed, 1, "{op}");
+            assert_eq!(
+                out.lines.join("\n"),
+                source.replace("sty __eb_frames+10\n", "")
+            );
+            assert_eq!(run(&source).lines.join("\n"), source);
+            for operand in [
+                "($80),y",
+                "(__eb_frames+15),y",
+                "(__eb_frames+8,x)",
+                "(__eb_src),y",
+            ] {
+                let unknown = source.replace("(__eb_frames+8),y", operand);
+                assert_eq!(run_with_isolation(&unknown, true).lines.join("\n"), unknown);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proved_pointer_keeps_a_private_index_but_never_forwards_the_pointee() {
+        let source = "stx __eb_frames+10\nlda (__eb_frames+8),y\nsta (__eb_frames+0),y\nlda (__eb_frames+8),y\nldx __eb_frames+10\nstx __eb_frames+9\ntxa\nrts";
+        let out = run_with_isolation(source, true);
+        assert!(!out.lines.iter().any(|s| s == "ldx __eb_frames+10"));
+        assert_eq!(
+            out.lines.iter().filter(|s| s.starts_with("lda (")).count(),
+            2
+        );
+        assert!(out.lines.iter().any(|s| s == "sta (__eb_frames+0),y"));
+        assert!(run(source).lines.iter().any(|s| s == "ldx __eb_frames+10"));
     }
 
     #[test]

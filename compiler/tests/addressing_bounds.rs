@@ -841,6 +841,40 @@ fn check_indirect_call(
     image.cpu.last_cycles()
 }
 
+#[path = "support/band_scan.rs"]
+mod band_scan;
+
+#[test]
+fn guarded_search_and_count_preserve_ordered_indirect_reads() {
+    let roots = ["find".into(), "count".into()];
+    let p = c99::compile(band_scan::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let cycles = band_scan::exercise(|case| {
+            image.cpu.memory[image.symbols["level"] as usize] = case.level;
+            image.cpu.memory[image.symbols["tolerance"] as usize] = case.tolerance;
+            check_indirect_call(
+                &mut image,
+                case.entry,
+                "bands",
+                case.sample,
+                case.bands,
+                case.reads,
+                case.result,
+            )
+        });
+        println!("NMOS bands flat {flat}, {} bytes {cycles:?}", image.code);
+        // The guard may skip every record. Its shared pointer step must
+        // still finish with one counter test in both frame layouts.
+        let (bytes, find, count) = if flat {
+            (163, 1_990_000, 4_530_000)
+        } else {
+            (212, 2_670_000, 6_050_000)
+        };
+        assert!(image.code <= bytes && cycles[0] <= find && cycles[1] <= count);
+    }
+}
+
 #[path = "support/counter_scan.rs"]
 mod counter_scan;
 
