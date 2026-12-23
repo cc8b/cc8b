@@ -480,12 +480,12 @@ pointer specialization and loop addressing remain work.
 See the [standalone optimization results](BENCHMARKS.md#whole-program-abcd-optimization-passes)
 for per-kernel measurements and comparison commands.
 
-`compiler/tests/rotate.rs` passes 6,667,664 native calls plus strict Clang/GCC streams,
-including mutable snapshots, every legal count, volatile effects and partial
-physical aliases. Standalone U32 rotate-left-one matches its 33-byte/52-cycle
-hand reference. The fixed-global rotate plus outgoing-bit result remains
-96 bytes/178 cycles versus 23/44 by hand; direct global-store/carry reuse and
-aggregate field forwarding remain targets. See
+The [rotate tests](../../compiler/tests/rotate.rs) cover mutable snapshots,
+every legal count, volatile effects and partial overlaps. Two 6502 cases
+match their handwritten references. Rotating a 32-bit argument left by one
+takes 33 bytes and 52 cycles. Rotating a global and returning the outgoing
+bit takes 23 bytes and 44 cycles. The latter uses the final carry directly
+when it survives every path to the result. See the
 [rotate measurements](BENCHMARKS.md#whole-program-constant-rotates).
 
 The whole-program path does not yet use the scalar path's evolutionary

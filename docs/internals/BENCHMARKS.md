@@ -968,24 +968,23 @@ unproven signed/promoted forms retain their ordinary lowering. A narrowed output
 still observes all source bits. Native lowering uses whole-byte permutations,
 short carry chains, and physical overlap checks before streaming results.
 
-| Optimized kernel | Before bytes / cycles | After bytes / cycles | Hand bytes / cycles |
+| 6502 operation | Unoptimized bytes / cycles | Optimized bytes / cycles | Hand bytes / cycles |
 | --- | ---: | ---: | ---: |
-| U32 rotate left by one | 126 / 222 | 33 / 52 | 33 / 52 |
-| Fixed-global rotate plus old top-bit result | 165 / 316 | 96 / 178 | 23 / 44 |
+| U32 rotate left by one | 104 / 132 | 33 / 52 | 33 / 52 |
+| Rotate a global and return its old top bit | 115 / 162 | 23 / 44 | 23 / 44 |
 
-The handwritten routines share the generated memory argument/result ABI and
-binary-mode entry. Cycle counts include RTS and exclude external caller setup
-and JSR. The standalone rotate matches the hand reference; the global example
-still stages data and separately extracts the outgoing bit. Direct global-store
-lowering and carry reuse remain opportunities, alongside forwarding the private
-aggregate fields introduced by inlining. These hand sizes demonstrate feasible
-code, not proven minima. Raw compilation is unchanged at 141 bytes/222 cycles
-and 198 bytes/352 cycles respectively.
+The generated and handwritten routines use the same memory argument and
+result slots and enter in binary mode. Cycle counts include RTS and exclude
+caller setup and JSR. Both optimized routines match the handwritten versions.
+For the global, the [6502 backend](../../compiler/src/targets/mos6502/backend/rotate.rs)
+can rotate ordinary memory in place and return the carry from the last ROL
+when [the proof](../../compiler/src/c99/rotate_plan.rs) shows it survives.
+The earlier implementation took 96 bytes and 178 cycles.
 
-`compiler/tests/rotate.rs` passes 22 tests, including shared CPU guards, and strict
-Clippy. Independent numeric results and strict Clang/GCC `-O0`/`-O1` streams
-cover **2,017,344 source cases per mode**. Native coverage totals
-**6,667,664 calls**, including:
+The [rotate tests](../../compiler/tests/rotate.rs) compare independent
+numeric results with Clang and GCC at `-O0` and `-O1` on **2,017,344 source
+cases per mode**. The following counts cover selected native tests without
+an optional baseline compiler.
 
 | Native coverage | Calls |
 | --- | ---: |
@@ -994,7 +993,9 @@ cover **2,017,344 source cases per mode**. Native coverage totals
 | Mutable snapshots, intermediate/count definitions and joins | 655,360 |
 | Shifted physical overlap with misleading object-like function names | 22,984 |
 | Out-of-object global-derived addresses overlapping frame storage | 2,720 |
-| Current, saved compiler and handwritten kernel measurements | 790,368 |
+| Bounded and overlapping object destinations | 1,581,180 |
+| Generated and handwritten kernel measurements | 526,912 |
+| In-place object rotate and handwritten reference | 262,144 |
 
 Source cases exhaust all byte and word inputs at every legal left/right count;
 32-bit cases cover all counts with boundaries, individual bits and deterministic
