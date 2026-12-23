@@ -56,6 +56,43 @@ pub(super) fn choose(
     Ok(best)
 }
 
+#[derive(Default)]
+pub(super) struct Cleanup {
+    dead: register_dead::Stats,
+    transfer_bytes: usize,
+    transfer_cycles: usize,
+}
+
+/// Both the initial allocator and its later call-aware refinement can
+/// introduce redundant transfers. After each edit, rebuild the exact CFG
+/// with the caller's current ABI and callee summaries before continuing.
+pub(super) fn cleanup_registers(
+    lines: &mut Vec<String>,
+    live: &mut register_liveness::Analysis,
+    private: &impl Fn(&str) -> bool,
+    mut update: impl FnMut(Vec<String>, &mut register_liveness::Analysis, &mut Vec<String>),
+) -> Cleanup {
+    let mut stats = Cleanup::default();
+    // Deleting a dead result can expose another dead producer. Bound the
+    // number of trips even when the input contains a very long chain.
+    for _ in 0..4 {
+        let dead = register_dead::optimize(lines, live);
+        if dead.stats.instructions_removed != 0 {
+            stats.dead.instructions_removed += dead.stats.instructions_removed;
+            stats.dead.bytes_saved += dead.stats.bytes_saved;
+            stats.dead.cycles_saved += dead.stats.cycles_saved;
+            update(dead.lines, live, lines);
+        } else if let Some(folded) = transfers::optimize(lines, live, private) {
+            stats.transfer_bytes += folded.bytes;
+            stats.transfer_cycles += folded.cycles;
+            update(folded.lines, live, lines);
+        } else {
+            break;
+        }
+    }
+    stats
+}
+
 fn emit(
     program: &Program,
     f: &Function,
@@ -233,42 +270,30 @@ fn emit(
             ).unwrap();
             text = peephole::optimize(&constants.lines.join("\n"), f, frame, &switches.edges);
         }
-        // Removing an unused result can make its producers dead. Rebuild
-        // the actual machine CFG after each round; keep this bounded even
-        // for very large input functions. Observable accesses stay put.
-        let mut transfers_changed = false;
         // Frame symbols may name a local, a temporary, or an ABI alias.
         // Resolve all of them against the same physical exclusion set.
         let aliases = std::cell::OnceCell::new();
         let facts = || aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
         let private_byte = |arg: &str| facts().private_byte(arg, &private);
-        for _ in 0..4 {
-            let (lines, live) = listing(&text);
-            let dead = register_dead::optimize(&lines, &live);
-            if dead.stats.instructions_removed == 0 {
-                // Reuse the current CFG. The next iteration recomputes
-                // liveness after a transfer or comparison is folded.
-                let Some(folded) = transfers::optimize(&lines, &live, &private_byte) else {
-                    break;
-                };
-                transfers_changed = true;
-                writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
-                    f.name, folded.bytes, folded.cycles).unwrap();
-                text = peephole::optimize(&folded.lines.join("\n"), f, frame, &switches.edges);
-                continue;
-            }
+        let (mut lines, mut live) = listing(&text);
+        let cleanup =
+            cleanup_registers(&mut lines, &mut live, &private_byte, |next, live, lines| {
+                text = peephole::optimize(&next.join("\n"), f, frame, &switches.edges);
+                (*lines, *live) = listing(&text);
+            });
+        if cleanup.dead.instructions_removed != 0 {
             writeln!(out,
                 "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
-                f.name, dead.stats.instructions_removed,
-                dead.stats.bytes_saved, dead.stats.cycles_saved,
+                f.name, cleanup.dead.instructions_removed,
+                cleanup.dead.bytes_saved, cleanup.dead.cycles_saved,
             ).unwrap();
-            text = peephole::optimize(&dead.lines.join("\n"), f, frame, &switches.edges);
         }
         // Folding a transfer into STX/STY can leave A intact across a
         // store. Recheck the physical slots and flags once on this CFG
         // before committing any remaining spills to the output.
-        let (mut lines, mut live) = listing(&text);
-        if transfers_changed {
+        if cleanup.transfer_bytes != 0 {
+            writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, cleanup.transfer_bytes, cleanup.transfer_cycles).unwrap();
             if let Some(retained) = forward(&mut out, &lines, &live) {
                 text = retained;
                 (lines, live) = listing(&text);

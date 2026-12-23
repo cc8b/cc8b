@@ -482,6 +482,39 @@ fn byte_predicates_use_the_bound_at_each_comparison() {
     assert!(image.code.len() <= 153 && clocks <= 225_000);
 }
 
+#[path = "../../../../compiler/tests/support/tally.rs"]
+mod tally;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn descending_scan_preserves_calls_skips_and_early_returns() {
+    let mut image = Image::compile_source("-O1", &tally::ENTRIES, tally::SOURCE);
+    let clocks = tally::exercise(|key, data, accesses, result| {
+        check_indirect_call(&mut image, "tally", "samples", key, data, accesses, result)
+    });
+    println!("W65C816 tally, {} bytes, {clocks} clocks", image.code.len());
+    assert!(image.code.len() <= 69 && clocks <= 1_260_000);
+}
+
+#[path = "../../../../compiler/tests/support/quantize.rs"]
+mod quantize;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn conditional_destination_retains_bounded_index_across_the_join() {
+    let mut image = Image::compile_source("-O1", &["quantize"], quantize::SOURCE);
+    let clocks = quantize::exercise(|pivot, data, accesses, result| {
+        check_indirect_call(
+            &mut image, "quantize", "samples", pivot, data, accesses, result,
+        )
+    });
+    println!(
+        "W65C816 quantize, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 42 && clocks <= 660_000);
+}
+
 #[path = "../../../../compiler/tests/support/limits.rs"]
 mod limits;
 

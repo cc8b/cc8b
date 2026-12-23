@@ -131,7 +131,7 @@ pub(super) fn optimize(
         || analysis.live_in.len() != n
         || analysis.live_out.len() != n
         || analysis.successors.iter().flatten().any(|&next| next >= n)
-        || analysis.effects.iter().any(|effect| !effect.known)
+        || !analysis.complete_control_flow()
     {
         return output;
     }

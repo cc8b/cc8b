@@ -104,6 +104,14 @@ pub(super) fn optimize(
             if constants.stats.bytes_saved != 0 {
                 update(constants.lines, &mut live, &mut lines);
             }
+            if lines != original {
+                selection::cleanup_registers(
+                    &mut lines,
+                    &mut live,
+                    &|arg| facts.private_byte(arg, &private),
+                    update,
+                );
+            }
             if let Some(folded) =
                 register_countdown::optimize(&lines, &live, &private, &|e| facts.access(e))
             {
@@ -193,6 +201,7 @@ mod tests {
     fn only_proved_global_accesses_exclude_ancestor_frames_across_nested_calls() {
         for (instruction, proof) in [
             ("sta (__eb_dst),y", "cc8b:global-store"),
+            ("lda (__eb_src),y", "cc8b:global-load"),
             ("sta __eb_obj_table+1,x", "cc8b:global-store"),
             ("lda __eb_obj_table+2,y", "cc8b:global-load"),
         ] {

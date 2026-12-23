@@ -223,30 +223,8 @@ fn address_plan(
     operand_maxima: &[[Option<u32>; 2]],
 ) -> AddressPlan {
     let global_stores = storage::GlobalStores::new(f, &accesses.stores);
-    let mut count = vec![0; f.values.len()];
-    let mut address_taken = vec![false; f.values.len()];
-    let mut uses = vec![Vec::new(); f.values.len()];
-    for (i, inst) in f.instructions.iter().enumerate() {
-        for value in operands(inst) {
-            uses[value].push(i);
-        }
-    }
-    for inst in &f.instructions {
-        if let Some(dst) = destination(inst) {
-            if dst < count.len() {
-                count[dst] += 1;
-            }
-        }
-    }
-    for inst in &f.instructions {
-        if let Inst::Address {
-            address: Address::Value(v),
-            ..
-        } = inst
-        {
-            address_taken[*v] = true;
-        }
-    }
+    let inputs = addressing::AddressInputs::new(f, program, operand_maxima);
+    let (count, address_taken, uses) = (&inputs.count, &inputs.address_taken, &inputs.uses);
     let mut known = vec![None; count.len()];
     loop {
         let mut changed = false;
@@ -325,15 +303,7 @@ fn address_plan(
                         Some(Known::Address(s.clone(), o.wrapping_add(*n as i32)))
                     }
                     _ => {
-                        let facts = addressing::AddressFacts {
-                            operand_maxima,
-                            function: f,
-                            program,
-                            known: &known,
-                            count: &count,
-                            address_taken: &address_taken,
-                            uses: &uses,
-                        };
+                        let facts = inputs.facts(&known);
                         let indexed = facts.indexed(position, dst, *op, *lhs, *rhs).or_else(|| {
                             facts.indirect(position, dst, accesses.indexed.get(&position)?)
                         });
@@ -438,18 +408,17 @@ fn address_plan(
             }
         }
         if !changed {
-            addressing::relocate_words(f, &mut known, &count, &address_taken, &uses);
-            let facts = addressing::AddressFacts {
-                operand_maxima,
-                function: f,
-                program,
-                known: &known,
-                count: &count,
-                address_taken: &address_taken,
-                uses: &uses,
-            };
+            // Prefer a bounded, displaced byte index to a relocated word
+            // pointer. A relocation can otherwise consume the constant sum
+            // before we know the variable part fits in X or Y.
+            let offsets = inputs.facts(&known).displaced_indices();
+            for (id, fact) in offsets {
+                known[id] = Some(fact);
+            }
+            addressing::relocate_words(f, &mut known, count, address_taken, uses);
+            let facts = inputs.facts(&known);
             let scaled = facts.scaled_accesses();
-            for (id, fact) in facts.index_rewrites() {
+            for (id, fact) in facts.byte_indices() {
                 known[id] = Some(fact);
             }
             return AddressPlan { known, scaled };
@@ -1906,8 +1875,17 @@ impl Emitter<'_> {
             }
         } else {
             let pointer = self.prepare_indirect(address, size, "__eb_src", Some(dst));
+            // The window covers every byte at every use. Only the fixed
+            // scratch pair is disjoint from the activation arena by layout.
+            // An indirect frame operand must still expose its two reads.
+            let marker = if pointer == "__eb_src" && self.frame.bounded_accesses.contains(&address)
+            {
+                " ; cc8b:global-load"
+            } else {
+                ""
+            };
             for b in 0..usize::from(size) {
-                self.line("lda", format!("({pointer}),y"));
+                self.line("lda", format!("({pointer}),y{marker}"));
                 self.line("sta", self.slot(dst, b));
                 if b + 1 < usize::from(size) {
                     self.line("iny", "");

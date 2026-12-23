@@ -2,6 +2,7 @@
 //! live until the access, and never turn arbitrary target addresses or volatile
 //! I/O into indexed bus accesses with their additional dummy-read behavior.
 use super::*;
+use std::cell::OnceCell;
 
 mod scaled;
 pub(super) use scaled::ScaledAccess;
@@ -23,25 +24,109 @@ struct Access {
     write: bool,
 }
 
+/// The earliest and latest predecessors of each IR instruction. Lazily
+/// built once per function, only when a deferred index crosses a join.
+struct Entries(Vec<(usize, usize)>);
+
+impl Entries {
+    fn new(function: &Function) -> Option<Self> {
+        let edges = crate::c99::verify::successors(function).ok()?;
+        let mut bounds = vec![(usize::MAX, 0); edges.len()];
+        for (from, targets) in edges.iter().enumerate() {
+            for &to in targets {
+                let (first, last) = &mut bounds[to];
+                *first = (*first).min(from);
+                *last = (*last).max(from);
+            }
+        }
+        Some(Self(bounds))
+    }
+
+    fn forward_from(&self, start: usize, to: usize) -> bool {
+        let (first, last) = self.0[to];
+        start <= first && first <= last && last < to
+    }
+}
+
+/// Program properties shared by every round of address selection. Keep the
+/// value recipes separate because each successful round can change them.
+pub(super) struct AddressInputs<'a> {
+    function: &'a Function,
+    program: &'a Program,
+    operand_maxima: &'a [[Option<u32>; 2]],
+    pub count: Vec<usize>,
+    pub address_taken: Vec<bool>,
+    pub uses: Vec<Vec<usize>>,
+    entries: OnceCell<Option<Entries>>,
+}
+
+impl<'a> AddressInputs<'a> {
+    pub(super) fn new(
+        function: &'a Function,
+        program: &'a Program,
+        operand_maxima: &'a [[Option<u32>; 2]],
+    ) -> Self {
+        let n = function.values.len();
+        let mut inputs = Self {
+            function,
+            program,
+            operand_maxima,
+            count: vec![0; n],
+            address_taken: vec![false; n],
+            uses: vec![Vec::new(); n],
+            entries: OnceCell::new(),
+        };
+        for (at, inst) in function.instructions.iter().enumerate() {
+            for value in operands(inst) {
+                inputs.uses[value].push(at);
+            }
+            if let Some(count) = destination(inst).and_then(|dst| inputs.count.get_mut(dst)) {
+                *count += 1;
+            }
+            if let Inst::Address {
+                address: Address::Value(id),
+                ..
+            } = inst
+            {
+                inputs.address_taken[*id] = true;
+            }
+        }
+        inputs
+    }
+
+    pub(super) fn facts<'b>(&'b self, known: &'b [Option<Known>]) -> AddressFacts<'b> {
+        AddressFacts {
+            function: self.function,
+            program: self.program,
+            operand_maxima: self.operand_maxima,
+            count: &self.count,
+            address_taken: &self.address_taken,
+            uses: &self.uses,
+            entries: &self.entries,
+            known,
+        }
+    }
+}
+
 pub(super) struct AddressFacts<'a> {
-    pub function: &'a Function,
-    pub program: &'a Program,
-    pub known: &'a [Option<Known>],
-    pub count: &'a [usize],
-    pub address_taken: &'a [bool],
-    pub uses: &'a [Vec<usize>],
+    function: &'a Function,
+    entries: &'a OnceCell<Option<Entries>>,
+    program: &'a Program,
+    known: &'a [Option<Known>],
+    count: &'a [usize],
+    address_taken: &'a [bool],
+    uses: &'a [Vec<usize>],
     /// Bounds belong to this exact pointer-add instruction, after CFG joins,
     /// loop widening and memory invalidation; never cache them by ValueId.
-    pub operand_maxima: &'a [[Option<u32>; 2]],
+    operand_maxima: &'a [[Option<u32>; 2]],
 }
 
 impl AddressFacts<'_> {
     /// Choose the final index only after proving all of its memory accesses.
     /// Derived field addresses can share a parent's index, so a displacement
     /// folded out of the index must move to every one of those addresses.
-    pub(super) fn index_rewrites(&self) -> BTreeMap<ValueId, Known> {
+    pub(super) fn displaced_indices(&self) -> BTreeMap<ValueId, Known> {
         let mut changes = BTreeMap::new();
-        self.byte_indices(&mut changes);
         if self.fold_index_offsets(&mut changes) {
             for (id, fact) in self.known.iter().enumerate() {
                 let Some(Known::Indexed(name, offset, index)) = fact else {
@@ -61,7 +146,8 @@ impl AddressFacts<'_> {
     /// its index survives from the add to the last read or write. A full
     /// pointer (e.g. a call argument) consumes the byte at the add itself.
     /// In either case prove the earlier interval from the cast to the add.
-    fn byte_indices(&self, changes: &mut BTreeMap<ValueId, Known>) {
+    pub(super) fn byte_indices(&self) -> BTreeMap<ValueId, Known> {
+        let mut changes = BTreeMap::new();
         let f = self.function;
         for (at, inst) in f.instructions.iter().enumerate() {
             let Inst::Cast {
@@ -108,6 +194,7 @@ impl AddressFacts<'_> {
                 changes.insert(index, Known::ByteIndex(src));
             }
         }
+        changes
     }
 
     /// Constants may follow the parent address in the instruction stream. Read
@@ -405,16 +492,29 @@ impl AddressFacts<'_> {
         } = origin;
         let accesses = self.bounded_accesses(position, dst, &name, offset, maximum)?;
         let last = accesses.iter().map(|access| access.at).max()?;
-        // Even a single textual definition can execute repeatedly in a loop.
-        // Confine deferred use to the same straight-line, effect-free region;
-        // the final use itself may be the one ordinary store.
-        if self.function.instructions[formed + 1..last]
-            .iter()
-            .any(barrier)
-        {
-            return None;
-        }
+        self.stable_index(formed, last)?;
         Some(Known::Indexed(name, offset, index))
+    }
+
+    fn stable_index(&self, formed: usize, last: usize) -> Option<()> {
+        // An assignment can compute the destination before a conditional
+        // expression chooses the byte to store. Extend the same index through
+        // pure forward paths only. Every intervening label must be entered
+        // from inside this window, never from a previous loop iteration.
+        for at in formed + 1..last {
+            match &self.function.instructions[at] {
+                Inst::Label(_) => {
+                    let entries = self.entries.get_or_init(|| Entries::new(self.function));
+                    if !entries.as_ref()?.forward_from(formed, at) {
+                        return None;
+                    }
+                }
+                Inst::Branch { .. } | Inst::Jump(_) => {}
+                inst if barrier(inst) => return None,
+                _ => {}
+            }
+        }
+        Some(())
     }
 
     fn bounded_accesses(
@@ -825,6 +925,92 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
+    fn indexed_destinations_survive_only_pure_forward_choices() {
+        let assignment = |choice: &str| {
+            program(&format!(
+                "if (index >= 12u) return 0u; output[index] = {choice}; return 1u;"
+            ))
+        };
+        for choice in [
+            "data[index] ? 1u : 2u",
+            "data[index] ? data[1] : (data[2] ? 3u : 4u)",
+        ] {
+            assert_eq!(indexed(&assignment(choice), "output"), 1, "{choice}");
+        }
+        for choice in [
+            "data[index] ? ++data[1] : 2u",
+            "data[index] ? ++*unknown : 2u",
+            "data[index] ? *(volatile uint8_t *)unknown : 2u",
+        ] {
+            assert_eq!(indexed(&assignment(choice), "output"), 0, "{choice}");
+        }
+    }
+
+    #[test]
+    fn word_subscript_displaces_only_the_constant_part_without_wrapping() {
+        let compiled = |extent: u16, dest: &str, index: &str| {
+            let program = crate::c99::compile(
+                &format!(
+                    "#include <stdint.h>\nuint8_t data[{extent}];\n\
+                     void entry(uint8_t i, uint8_t select) {{\
+                         {dest}[{index}] = select ? 3u : 7u;\
+                     }}"
+                ),
+                &[],
+                &["entry".into()],
+                true,
+            )
+            .unwrap();
+            known_values(&program.functions[0], &program)
+                .into_iter()
+                .find_map(|fact| match fact {
+                    Some(Known::Indexed(_, offset, _)) => Some(offset),
+                    _ => None,
+                })
+        };
+        assert_eq!(compiled(480, "data", "224u + i"), Some(224));
+        assert_eq!(compiled(768, "data", "i + 512u"), Some(512));
+        assert_eq!(compiled(479, "data", "224u + i"), None);
+        assert_eq!(compiled(768, "data", "65535u + i"), None);
+        assert_eq!(
+            compiled(480, "((volatile uint8_t *)data)", "224u + i"),
+            None
+        );
+        // The narrowed subscript wraps for i >= 32. It may still index
+        // the first page, but adding the displacement would be wrong.
+        assert_eq!(compiled(480, "data", "(uint8_t)(224u + i)"), Some(0));
+    }
+
+    #[test]
+    fn joined_indices_reject_external_entries_and_backedges() {
+        let deferred = |p: &Program| {
+            matches!(
+                known_values(&p.functions[0], p)[6],
+                Some(Known::Indexed(..))
+            )
+        };
+        let mut p = affine_ir();
+        // A fallthrough label between the field address and load is safe.
+        p.functions[0].instructions.insert(9, Inst::Label(0));
+        assert!(deferred(&p));
+        let mut alternate = p.clone();
+        alternate.functions[0].instructions.insert(0, Inst::Jump(0));
+        assert!(!deferred(&alternate));
+        p.functions[0].instructions.splice(
+            11..11,
+            [
+                Inst::Branch {
+                    condition: 9,
+                    yes: 0,
+                    no: 1,
+                },
+                Inst::Label(1),
+            ],
+        );
+        assert!(!deferred(&p));
+    }
+
+    #[test]
     fn guarded_and_loop_scaled_indices_use_converged_point_bounds() {
         assert_eq!(
             indexed(
@@ -1150,7 +1336,6 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
                 function: "unknown".into(),
                 args: vec![],
             },
-            Inst::Label(0),
             Inst::Address {
                 dst: 10,
                 address: Address::Value(8),

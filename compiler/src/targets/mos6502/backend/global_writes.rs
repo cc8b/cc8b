@@ -281,8 +281,14 @@ impl Context<'_> {
             Some(Known::Offset(base, offset @ 0..=255)) if offset > 0 || width > 1 => {
                 (base, offset)
             }
-            // Reading or writing a word at Y=0 still needs a proof for Y=1.
-            None | Some(Known::Storage(_) | Known::Relocated(..)) if width > 1 => (address, 0),
+            // A word at Y=0 needs a proof for Y=1. Even a single-byte
+            // read can otherwise observe the active caller's private frame.
+            // Zero-offset byte stores already have their own per-site proof.
+            None | Some(Known::Storage(_) | Known::Relocated(..))
+                if width > 1 || matches!(inst, Inst::Load { .. }) =>
+            {
+                (address, 0)
+            }
             _ => return None,
         };
         let end = offset.checked_add(width)?;
@@ -917,6 +923,24 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
         let mut program = compile(body, "touch(data,n);touch(other,n);");
         program.roots.push("touch".into());
         assert!(bounded_offsets(&program, "touch").is_empty());
+    }
+
+    #[test]
+    fn byte_read_at_zero_needs_a_live_window_from_every_caller() {
+        for (second, fits) in [
+            ("other + 63u", true),
+            ("other + 64u", false),
+            ("unknown", false),
+            ("(uint8_t *)0x8000u", false),
+        ] {
+            let calls = format!("touch(data, n); touch({second}, n);");
+            let program = compile("other[0] = *p;", &calls);
+            assert_eq!(
+                bounded_offsets(&program, "touch").contains(&0),
+                fits,
+                "{second}"
+            );
+        }
     }
 
     #[test]

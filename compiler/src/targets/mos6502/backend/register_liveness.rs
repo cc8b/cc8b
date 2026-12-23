@@ -91,6 +91,16 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
+    /// Only the compiler's BRK trap has opaque effects and a known exit.
+    /// It observes all registers and storage, but cannot enter another
+    /// block. Analyses that already treat opaque operations as barriers
+    /// can still reason about paths that bypass the trap.
+    pub(super) fn complete_control_flow(&self) -> bool {
+        self.effects.iter().enumerate().all(|(at, effect)| {
+            effect.known || effect.flow == Flow::Return && self.successors[at].is_empty()
+        })
+    }
+
     /// Include the external function entry as a predecessor. A label with
     /// one incoming branch at the start of a function is still a join.
     pub(super) fn incoming_counts(&self) -> Vec<usize> {
@@ -322,6 +332,7 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
     let marker = line.split_once(';').map(|(_, comment)| comment.trim());
     let global_access = match (opcode, marker) {
         (Opcode::Sta, Some("cc8b:global-store")) => global_access_operand(&argument),
+        (Opcode::Lda, Some("cc8b:global-load")) if argument == "(__eb_src),y" => true,
         (
             Opcode::Lda
             | Opcode::Cmp
@@ -581,6 +592,10 @@ mod tests {
         }
         for source in [
             "sta (__eb_dst),y",
+            "lda (__eb_src),y",
+            "lda (__eb_src),y ; cc8b:global-load extra",
+            "lda (__eb_frames+2),y ; cc8b:global-load",
+            "lda (address),y ; cc8b:global-load",
             "lda __eb_obj_data+21+0,y",
             "lda __eb_obj_data+21+0,y ; cc8b:global-load extra",
             "lda (__eb_dst),y ; cc8b:global-load",
@@ -848,6 +863,14 @@ mod tests {
         assert!(result.successors[0].is_empty());
         assert_eq!(result.effects[0].flow, Flow::Return);
         assert_eq!(result.live_in[0], StateSet::ALL);
+        assert!(!result.complete_control_flow()); // unparsed data directive
+        let trap = run("stop:\nbrk\nnop\njmp stop", StateSet::EMPTY);
+        assert!(trap.complete_control_flow());
+        assert!(!trap.effects[1].known);
+        assert_eq!(trap.live_out[1], StateSet::ALL);
+        for unknown in ["brk #1", "xyz", "bne missing", "jmp (ptr)"] {
+            assert!(!run(unknown, StateSet::EMPTY).complete_control_flow());
+        }
     }
 
     #[test]

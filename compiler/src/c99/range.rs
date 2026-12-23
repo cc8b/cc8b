@@ -413,6 +413,28 @@ impl Pointer {
         }
     }
 
+    /// Different trips through a conditional can reach the join with
+    /// different offsets into the same object. Keep their union so a store
+    /// invalidates the entire possible span. Context::cell still checks
+    /// the width and extent, and only singletons can supply a value.
+    fn join(&self, incoming: &Self, widen: bool) -> Option<Self> {
+        if self.object != incoming.object {
+            return None;
+        }
+        let first = self.first.min(incoming.first);
+        let last = self.last.max(incoming.last);
+        // A loop-carried pointer can grow on every trip. Give up the
+        // object proof on expansion at a widening edge.
+        if widen && (first != self.first || last != self.last) {
+            return None;
+        }
+        Some(Self {
+            object: self.object.clone(),
+            first,
+            last,
+        })
+    }
+
     fn shifted(&self, offset: Fact, subtract: bool) -> Option<Self> {
         let (lo, hi) = if subtract {
             (-offset.hi, -offset.lo)
@@ -502,7 +524,10 @@ impl State {
                 self.expressions[v] = None;
             }
             if self.pointers[v] != other.pointers[v] {
-                self.pointers[v] = None;
+                self.pointers[v] = self.pointers[v]
+                    .as_ref()
+                    .zip(other.pointers[v].as_ref())
+                    .and_then(|(old, incoming)| old.join(incoming, widen));
             }
             if self.loads[v] != other.loads[v] {
                 self.loads[v] = None;
@@ -2137,6 +2162,49 @@ void flush(void) {
 "#,
         );
         resolve(&mut program, false).unwrap();
+    }
+
+    #[test]
+    fn a_conditional_value_preserves_the_destination_span_across_loop_trips() {
+        for (position, proven) in [(0, false), (8, false), (16, false), (17, true)] {
+            let mut program = parse(&format!(
+                r#"
+#include <stdint.h>
+#include <eightbit_contracts.h>
+uint8_t data[18];
+void flush(void) {{
+    uint8_t n = 17;
+    data[{position}] = 23;
+    while (n) {{
+        --n;
+        data[n] = (data[n] & 128u) ? 7u : 3u;
+        EIGHTBIT_PROVE(n < 17u);
+    }}
+    uint8_t sentinel = data[{position}];
+    EIGHTBIT_PROVE(sentinel == 23u);
+}}
+"#
+            ));
+            assert_eq!(resolve(&mut program, false).is_ok(), proven, "{position}");
+        }
+    }
+
+    #[test]
+    fn pointer_joins_require_one_object_and_widen_only_on_expansion() {
+        let offset = |id, first, last| Pointer {
+            object: Object::Local(id),
+            first,
+            last,
+        };
+        let a = offset(0, 2, 5);
+        let b = offset(0, 7, 9);
+        let span = offset(0, 2, 9);
+        assert_eq!(a.join(&b, false), Some(span.clone()));
+        assert_eq!(b.join(&a, false), Some(span.clone()));
+        assert_eq!(a.join(&offset(1, 2, 5), false), None);
+        assert_eq!(a.join(&b, true), None);
+        assert_eq!(b.join(&a, true), None);
+        assert_eq!(span.join(&b, true), Some(span.clone()));
     }
 
     #[test]

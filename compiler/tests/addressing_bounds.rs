@@ -987,6 +987,52 @@ fn byte_predicates_use_the_bound_at_each_comparison() {
     }
 }
 
+#[path = "support/tally.rs"]
+mod tally;
+
+#[test]
+fn descending_scan_preserves_calls_skips_and_early_returns() {
+    let p = c99::compile(tally::SOURCE, &[], &tally::ENTRIES.map(String::from), true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = tally::exercise(|key, data, accesses, result| {
+            check_indirect_call(&mut image, "tally", "samples", key, data, accesses, result)
+        });
+        println!(
+            "6502 tally flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat {
+            (70, 1_260_000)
+        } else {
+            (80, 1_360_000)
+        };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[path = "support/quantize.rs"]
+mod quantize;
+
+#[test]
+fn conditional_destination_retains_bounded_index_across_the_join() {
+    let p = c99::compile(quantize::SOURCE, &[], &["quantize".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = quantize::exercise(|pivot, data, accesses, result| {
+            check_indirect_call(
+                &mut image, "quantize", "samples", pivot, data, accesses, result,
+            )
+        });
+        println!(
+            "6502 quantize flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (44, 660_000) } else { (49, 710_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/limits.rs"]
 mod limits;
 

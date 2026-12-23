@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–291 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–297 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -625,6 +625,12 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 289 | [Tests with selected constants](compiler/src/c99/selected_tests.rs) | Turn a comparison or bit test with a choice of two byte constants into two immediate tests. Evaluate the input once and preserve the original control flow on both exits. |
 | 290 | [Guarded index steps](compiler/src/targets/mos6502/backend/register_transfers.rs) | On 6502 and 65816, keep a zero test that reads X or Y and update the index directly on its fallthrough path. Check for other entries, decimal mode and live flags first. |
 | 291 | [Stable indices in descending loops](compiler/src/targets/mos6502/backend/register_countdown.rs) | Load a private byte into the second index register once before a scan. Verify that the load always runs, its flags are dead and every write in the loop leaves the byte unchanged. |
+| 292 | [Pointer ranges at joins](compiler/src/c99/range.rs) | When branches select different offsets into the same object, retain the range spanning both. Check the full width of each access and drop the range if it keeps growing around a loop. |
+| 293 | [Indexed stores after a choice](compiler/src/targets/mos6502/backend/addressing.rs) | Keep an array index available while a forward branch chooses the value to store. Check every incoming edge and reject calls, side effects and paths that could bypass the index calculation. |
+| 294 | [Wide constant displacements](compiler/src/targets/mos6502/backend/addressing/scaled.rs) | On 6502 and 65816, fold the constant part of a word subscript into the address when the remaining index fits in a byte. Prove that the sum cannot wrap and that the access stays inside the object. |
+| 295 | [Register cleanup after calls](compiler/src/targets/mos6502/backend/call_preservation.rs) | Recheck transfers and dead instructions after allocating registers with the selected callees’ actual clobbers. Recompute liveness after each edit and preserve all state observed at a trap. |
+| 296 | [Descending loops with a memory counter](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, use DEC and a sign test when a private counter starts in 1 through 128 and the exit returns immediately. Verify every write and call, and preserve all live flags and register values. |
+| 297 | [Bounded indirect reads across calls](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, keep a caller’s private bytes in registers when a callee reads a global through a scratch pointer. Require proof that every caller supplies enough space for every access. |
 
 </details>
 

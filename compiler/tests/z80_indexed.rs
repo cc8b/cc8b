@@ -1031,6 +1031,21 @@ fn record_walks_preserve_every_element_across_early_exits_and_continues() {
 #[path = "support/row_walk.rs"]
 mod row_walk;
 
+#[path = "support/quantize.rs"]
+mod quantize;
+
+#[test]
+fn conditional_destination_retains_bounded_index_across_the_join() {
+    let p = c99::compile(quantize::SOURCE, &[], &["quantize".into()], true).unwrap();
+    let mut image = Native::program(&p, options(true));
+    image.cpu.trace(image.labels["samples"], quantize::SIZE);
+    let clocks = quantize::exercise(|pivot, data, accesses, result| {
+        check_samples(&mut image, "quantize", pivot, data, accesses, result)
+    });
+    println!("Z80 quantize, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 53 && clocks <= 3_360_000);
+}
+
 #[path = "support/limits.rs"]
 mod limits;
 

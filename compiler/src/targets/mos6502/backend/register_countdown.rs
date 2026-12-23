@@ -1,4 +1,4 @@
-//! Fuse the guard of a descending index into DEX or DEY. With an initial
+//! Fuse the guard of a descending index into DEX, DEY or DEC. With an initial
 //! count in 1..=128, the loop visits N-1 through zero, then $ff. Only the
 //! sentinel is negative. The other index can hold a private, invariant
 //! byte throughout the walk when its old value and load flags are dead.
@@ -11,18 +11,16 @@ use super::{
 use crate::machine::{Flow, MemoryEffect, Opcode, StateSet};
 use std::collections::BTreeSet;
 
-struct Countdown {
-    seed: usize,
+/// A loop header with a single entry, a zero test and an unconditional
+/// step on the nonempty path. The backedges all pass through the test.
+#[derive(Clone, Copy)]
+struct Guard {
     head: usize,
     step: usize,
     exit: usize,
-    reg: char,
-    count: u8,
-    restore_index: bool,
-    restore_a: bool,
 }
 
-impl Countdown {
+impl Guard {
     fn find(live: &Analysis, incoming: &[usize], jump: usize) -> Option<Self> {
         use Opcode::*;
         let [head] = *live.successors[jump].as_slice() else {
@@ -32,18 +30,7 @@ impl Countdown {
             return None;
         }
         let e = &live.effects;
-        let (reg, index, load, transfer, decrement) = match e[head + 1].opcode? {
-            Txa => ('x', StateSet::X, Ldx, Tax, Dex),
-            Tya => ('y', StateSet::Y, Ldy, Tay, Dey),
-            _ => return None,
-        };
-        let seed = match e[head - 1].opcode? {
-            op if op == load => head - 1,
-            op if op == transfer && head >= 2 && e[head - 2].opcode == Some(Lda) => head - 2,
-            _ => return None,
-        };
-        let count = immediate(&e[seed].operand)?;
-        if !(1..=128).contains(&count) {
+        if !matches!(e[head + 1].opcode, Some(Txa | Tya | Lda)) {
             return None;
         }
         // A long loop branches over a return or a jump to its exit.
@@ -68,8 +55,7 @@ impl Countdown {
         if next != branch + 1
             || step >= jump
             || e[body].opcode.is_some()
-            || e[step].opcode != Some(decrement)
-            || live.live_out[step].intersects(StateSet::A)
+            || !matches!(e[step].opcode, Some(Sec | Dex | Dey))
         {
             return None;
         }
@@ -77,14 +63,136 @@ impl Countdown {
         // and each nonempty trip must perform exactly one index update.
         let region = head..=jump;
         if incoming[head + 1..=step].iter().any(|&n| n != 1)
-            || e[step + 1..jump]
-                .iter()
-                .any(|op| op.writes.intersects(index))
             || live.successors.iter().enumerate().any(|(from, edges)| {
                 from != head - 1
                     && !region.contains(&from)
                     && edges.iter().any(|to| region.contains(to))
             })
+        {
+            return None;
+        }
+        Some(Self { head, step, exit })
+    }
+
+    fn emit_branch(self, lines: &[String], live: &Analysis, out: &mut Vec<String>) {
+        let test = &live.effects[self.head + 2];
+        let op = if test.opcode == Some(Opcode::Beq) {
+            "bmi"
+        } else {
+            "bpl"
+        };
+        out.push(format!("    {op} {}", test.operand));
+        out.extend_from_slice(&lines[self.head + 3..self.step]);
+    }
+
+    /// When calls prevent promotion, the slot itself can count down. Match
+    /// LDA slot / guard / SEC / SBC #1 / STA slot / TAY (or TAX).
+    /// Successful trips load the same index and N/Z. On exhaustion the
+    /// private slot holds $ff instead of zero, so require an immediate
+    /// return with no observable accumulator or test flags.
+    fn frame_index(
+        self,
+        live: &Analysis,
+        jump: usize,
+        private: &BTreeSet<usize>,
+        access: &impl Fn(&LineEffects) -> Option<Location>,
+    ) -> Option<char> {
+        use Opcode::*;
+        let Self { head, step, exit } = self;
+        let e = &live.effects;
+        if head < 2
+            || step + 3 >= jump
+            || e[head + 1].opcode != Some(Lda)
+            || e[head - 2].opcode != Some(Lda)
+            || e[head - 1].opcode != Some(Sta)
+            || !(1..=128).contains(&immediate(&e[head - 2].operand)?)
+            || e.get(exit + 1)?.opcode != Some(Rts)
+            || live.live_in[exit].intersects(StateSet::A | StateSet::N | StateSet::Z)
+            || e[step].opcode != Some(Sec)
+            || e[step + 1].opcode != Some(Sbc)
+            || immediate(&e[step + 1].operand) != Some(1)
+            || e[step + 2].opcode != Some(Sta)
+            || live.live_out[step + 3].intersects(StateSet::A | StateSet::C | StateSet::V)
+            || !live.binary_arithmetic()
+        {
+            return None;
+        }
+        let reg = match e[step + 3].opcode? {
+            Tax => 'x',
+            Tay => 'y',
+            _ => return None,
+        };
+        let slot = access(&e[head + 1])?;
+        let Location::Frame(byte) = slot else {
+            return None;
+        };
+        if !private.contains(&byte)
+            || access(&e[head - 1])? != slot
+            || access(&e[step + 2])? != slot
+        {
+            return None;
+        }
+        unchanged(&e[step + 4..jump], byte, access)?;
+        Some(reg)
+    }
+}
+
+fn unchanged(
+    effects: &[LineEffects],
+    byte: usize,
+    access: &impl Fn(&LineEffects) -> Option<Location>,
+) -> Option<()> {
+    // A return slot and a parameter can be spelled several ways. Compare
+    // physical locations and reject even one unresolved memory write.
+    for effect in effects {
+        if effect.isolated_call {
+            continue;
+        }
+        if effect.flow == Flow::Call
+            || matches!(effect.memory, MemoryEffect::Stack { write: true, .. })
+            || memory_writes(effect.opcode)
+                && effect.memory != MemoryEffect::None
+                && access(effect)? == Location::Frame(byte)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+struct Countdown {
+    guard: Guard,
+    seed: usize,
+    reg: char,
+    count: u8,
+    restore_index: bool,
+    restore_a: bool,
+}
+
+impl Countdown {
+    fn find(guard: Guard, live: &Analysis, incoming: &[usize], jump: usize) -> Option<Self> {
+        use Opcode::*;
+        let Guard { head, step, exit } = guard;
+        let e = &live.effects;
+        let (reg, index, load, transfer, decrement) = match e[head + 1].opcode? {
+            Txa => ('x', StateSet::X, Ldx, Tax, Dex),
+            Tya => ('y', StateSet::Y, Ldy, Tay, Dey),
+            _ => return None,
+        };
+        let seed = match e[head - 1].opcode? {
+            op if op == load => head - 1,
+            op if op == transfer && head >= 2 && e[head - 2].opcode == Some(Lda) => head - 2,
+            _ => return None,
+        };
+        let count = immediate(&e[seed].operand)?;
+        if !(1..=128).contains(&count) {
+            return None;
+        }
+        if e[step].opcode != Some(decrement)
+            || live.live_out[step].intersects(StateSet::A)
+            || e[step + 1..jump]
+                .iter()
+                .any(|op| op.writes.intersects(index))
         {
             return None;
         }
@@ -99,9 +207,7 @@ impl Countdown {
         }
         Some(Self {
             seed,
-            head,
-            step,
-            exit,
+            guard,
             reg,
             count,
             restore_index,
@@ -123,10 +229,10 @@ impl Countdown {
             'x' => (StateSet::Y, Opcode::Ldy),
             _ => (StateSet::X, Opcode::Ldx),
         };
-        if self.count < 2 || live.live_in[self.head].intersects(index) {
+        if self.count < 2 || live.live_in[self.guard.head].intersects(index) {
             return None;
         }
-        let body = self.step + 1..jump;
+        let body = self.guard.step + 1..jump;
         let mut writers = body
             .clone()
             .filter(|&at| live.effects[at].writes.intersects(index));
@@ -147,18 +253,7 @@ impl Countdown {
         if !private.contains(&byte) {
             return None;
         }
-        // A return slot and a parameter can be spelled several ways. Compare
-        // physical locations and reject even one unresolved memory write.
-        for effect in &live.effects[body] {
-            if effect.flow == Flow::Call
-                || matches!(effect.memory, MemoryEffect::Stack { write: true, .. })
-                || memory_writes(effect.opcode)
-                    && effect.memory != MemoryEffect::None
-                    && access(effect)? == Location::Frame(byte)
-            {
-                return None;
-            }
-        }
+        unchanged(&live.effects[body], byte, access)?;
         Some(at)
     }
 
@@ -175,17 +270,10 @@ impl Countdown {
         }
         let reg = self.reg;
         out.push(format!("    ld{reg} #${:02x}", self.count));
-        out.push(lines[self.head].clone());
-        out.push(lines[self.step].clone());
-        let test = &live.effects[self.head + 2];
-        let op = if test.opcode == Some(Opcode::Beq) {
-            "bmi"
-        } else {
-            "bpl"
-        };
-        out.push(format!("    {op} {}", test.operand));
-        out.extend_from_slice(&lines[self.head + 3..self.step]);
-        let mut next = self.step + 1;
+        out.push(lines[self.guard.head].clone());
+        out.push(lines[self.guard.step].clone());
+        self.guard.emit_branch(lines, live, out);
+        let mut next = self.guard.step + 1;
         if let Some(at) = invariant {
             out.extend_from_slice(&lines[next..at]);
             next = at + 1;
@@ -196,16 +284,16 @@ impl Countdown {
 
         // A successful decrement reproduces N/Z exactly. On exhaustion the
         // old transfer produced zero. INX/INY also restore its flags.
-        out.extend_from_slice(&lines[next..=self.exit]);
+        out.extend_from_slice(&lines[next..=self.guard.exit]);
         if self.restore_index {
             out.push(format!("    in{reg}"));
             if self.restore_a {
-                out.push(lines[self.head + 1].clone());
+                out.push(lines[self.guard.head + 1].clone());
             }
         } else {
             out.push("    lda #$00".into());
         }
-        self.exit + 1
+        self.guard.exit + 1
     }
 }
 
@@ -226,13 +314,24 @@ pub(super) fn optimize(
             continue;
         }
         let counts = incoming.get_or_insert_with(|| live.incoming_counts());
-        let Some(plan) = Countdown::find(live, counts, jump) else {
+        let Some(guard) = Guard::find(live, counts, jump) else {
             continue;
         };
-        if plan.seed >= next {
-            out.extend_from_slice(&lines[next..plan.seed]);
-            let invariant = plan.invariant_index(live, jump, private, access);
-            next = plan.emit(lines, live, invariant, &mut out);
+        if let Some(plan) = Countdown::find(guard, live, counts, jump) {
+            if plan.seed >= next {
+                out.extend_from_slice(&lines[next..plan.seed]);
+                let invariant = plan.invariant_index(live, jump, private, access);
+                next = plan.emit(lines, live, invariant, &mut out);
+            }
+        } else if guard.head >= next + 2 {
+            if let Some(reg) = guard.frame_index(live, jump, private, access) {
+                let operand = &live.effects[guard.head + 1].operand;
+                out.extend_from_slice(&lines[next..=guard.head]);
+                out.push(format!("    dec {operand}"));
+                guard.emit_branch(lines, live, &mut out);
+                out.push(format!("    ld{reg} {operand}"));
+                next = guard.step + 4;
+            }
         }
     }
     if out.is_empty() {
@@ -337,6 +436,51 @@ body:
             let source = scan.replace("ldy slot", change);
             let result = fold(&source, S::A, S::X | S::Y).unwrap();
             assert!(result.starts_with("    ldx #$80\n"), "{change}\n{result}");
+        }
+    }
+
+    #[test]
+    fn frame_countdown_requires_a_private_counter_and_a_dead_exhaustion_result() {
+        use StateSet as S;
+        let source = "lda #128\nsta slot\ntop:\nlda alias\nbne body\nexit:\nrts\nbody:\nsec\nsbc #1\nsta slot\ntay\nlda data,y\njmp top";
+        let expected = "lda #128\nsta slot\ntop:\n    dec alias\n    bpl body\nexit:\nrts\nbody:\n    ldy alias\nlda data,y\njmp top";
+        let changed = |source: &str, live| fold(source, live, S::EMPTY);
+        assert_eq!(changed(source, S::EMPTY).as_deref(), Some(expected));
+        let short = source
+            .replace("bne body\nexit:\nrts", "beq exit")
+            .replace("tay\nlda data,y", "tax\nlda data,x")
+            + "\nexit:\nrts";
+        assert!(changed(&short, S::EMPTY)
+            .unwrap()
+            .contains("    dec alias\n    bmi exit\nbody:\n    ldx alias"));
+        for result in [S::A, S::N, S::Z, S::C, S::V] {
+            assert!(changed(source, result).is_none());
+        }
+        for invalid in [
+            source.replace("#128", "#0"),
+            source.replace("#128", "#129"),
+            source.replace("lda alias", "lda result"),
+            source.replace("slot", "port").replace("alias", "port"),
+            source.replace("sbc #1", "sbc #2"),
+            source.replace("rts", "jmp out") + "\nout:\nlda slot\nrts",
+            format!("sed\n{source}"),
+            format!("plp\n{source}"),
+            format!("bcc top\n{source}"),
+            format!("bcc body\n{source}"),
+        ] {
+            assert!(changed(&invalid, S::EMPTY).is_none(), "{invalid}");
+        }
+        for effect in [
+            "sta slot",
+            "stx alias",
+            "sta (addr),y",
+            "jsr leaf",
+            "bvc top",
+            "bcc top",
+            "sta result",
+        ] {
+            let body = source.replace("lda data,y", &format!("{effect}\nlda data,y"));
+            assert!(changed(&body, S::EMPTY).is_none(), "{body}");
         }
     }
 

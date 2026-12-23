@@ -329,7 +329,7 @@ pub(super) fn optimize(
         || analysis.live_out.len() != n
         || analysis.successors.iter().flatten().any(|&next| next >= n)
         || lines[0].trim() != format!("__eb_fn_{}:", function.name)
-        || analysis.effects.iter().any(|effect| !effect.known)
+        || !analysis.complete_control_flow()
     {
         return output;
     }

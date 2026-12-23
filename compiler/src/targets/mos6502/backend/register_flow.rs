@@ -575,7 +575,7 @@ fn retain(
         || analysis.effects.len() != lines.len()
         || analysis.successors.len() != lines.len()
         || analysis.live_out.len() != lines.len()
-        || analysis.effects.iter().any(|effect| !effect.known)
+        || !analysis.complete_control_flow()
     {
         return unchanged();
     }
@@ -1057,6 +1057,22 @@ mod tests {
                 .loads_removed,
             0
         );
+    }
+
+    #[test]
+    fn trap_preserves_observable_stores_without_blocking_the_success_path() {
+        let source = "lda #7\nsta test__local1\nbcc ok\nstop:\nbrk\nnop\njmp stop\nok:\nlda test__local1\nrts";
+        let output = run(source);
+        assert_eq!(output.stats.loads_removed, 1);
+        assert_eq!(output.stats.stores_removed, 0);
+        assert_eq!(
+            output.lines.join("\n"),
+            source.replace("lda test__local1\n", "")
+        );
+        for invalid in ["unknown", "jmp missing", "brk #42"] {
+            let malformed = source.replace("brk", invalid);
+            assert_eq!(run(&malformed).lines.join("\n"), malformed);
+        }
     }
 
     #[test]

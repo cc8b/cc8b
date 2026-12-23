@@ -159,7 +159,7 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
         || analysis.successors.iter().flatten().any(|&next| next >= n)
         // Unknown edges could enter a nominally unreachable label with other
         // values. No facts are used from an incomplete selected-instruction CFG.
-        || analysis.effects.iter().any(|effect| !effect.known)
+        || !analysis.complete_control_flow()
     {
         return output;
     }

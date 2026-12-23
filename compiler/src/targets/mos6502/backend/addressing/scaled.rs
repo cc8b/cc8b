@@ -48,7 +48,8 @@ impl AddressFacts<'_> {
             let limit = match (ty.size, ty.signed) {
                 (1, true) => 127,
                 (1, false) => 255,
-                (2, _) => 511,
+                (2, true) => i16::MAX as u64,
+                (2, false) => u16::MAX as u64,
                 _ => return None,
             };
             let [at] = self.uses[index][..] else {
@@ -93,6 +94,40 @@ impl AddressFacts<'_> {
             .all(|i| destination(i).is_some_and(|v| self.known[v].is_some()))
     }
 
+    /// A word subscript such as 256 + i can itself exceed a byte. Only i
+    /// reaches the register. Require the complete displaced access to fit
+    /// the object, even when the write follows a conditional expression.
+    fn displaced_word(
+        &self,
+        at: usize,
+        address: ValueId,
+        fixed: ValueId,
+        source: ValueId,
+        bias: u16,
+        maximum: u8,
+    ) -> Option<Known> {
+        let Some(Known::Address(name, base)) = &self.known[fixed] else {
+            return None;
+        };
+        if *base < 0
+            || self.function.values[address].size != 2
+            || self.count[address] != 1
+            || self.address_taken[address]
+            || self.uses[address].iter().any(|&i| {
+                !matches!(
+                    self.function.instructions[i],
+                    Inst::Load { .. } | Inst::Store { .. }
+                )
+            })
+        {
+            return None;
+        }
+        let offset = base.checked_add(i32::from(bias))?;
+        let accesses = self.bounded_accesses(at, address, name, offset, u16::from(maximum))?;
+        self.stable_index(at, accesses.iter().map(|a| a.at).max()?)?;
+        Some(Known::Indexed(name.clone(), offset, source))
+    }
+
     /// Turn a constant part of a subscript into a linker displacement.
     /// Use bounds at the sum, before any narrowing or zero extension.
     /// An upper bound on the final byte alone would also admit wraparound.
@@ -114,7 +149,7 @@ impl AddressFacts<'_> {
                 (Some(Known::Constant(n)), _) => (rhs, *n),
                 _ => continue,
             };
-            if !(1..=255).contains(&bias)
+            if !(1..=u16::MAX.into()).contains(&bias)
                 || self.count[source] != 1
                 || self.address_taken[source]
                 || !matches!(self.known[source], None | Some(Known::Storage(_)))
@@ -125,20 +160,34 @@ impl AddressFacts<'_> {
             let Some([Some(a), Some(b)]) = self.operand_maxima.get(at) else {
                 continue;
             };
-            let maximum = u64::from(*a) + u64::from(*b);
-            if maximum > 255 {
+            let (variable, constant) = if source == lhs { (*a, *b) } else { (*b, *a) };
+            if constant != bias || variable > 255 {
                 continue;
             }
+            let maximum = u64::from(variable) + u64::from(bias);
             let Some((end, address, fixed)) = self.base_add(at, dst, maximum) else {
                 continue;
             };
-            // Indexed already proved every leaf, including full access widths,
-            // and stability from the pointer addition to its final use.
-            if !matches!(self.known[fixed], Some(Known::Address(..)))
-                || !matches!(self.known[address], Some(Known::Indexed(_, _, i))
-                    if self.uses[i] == [end] && self.known[i].is_none())
-            {
-                continue;
+            match self.known[address] {
+                // Indexed already proved every leaf and the entire lifetime.
+                Some(Known::Indexed(_, _, i))
+                    if self.uses[i] == [end]
+                        && self.known[i].is_none()
+                        && matches!(self.known[fixed], Some(Known::Address(..))) => {}
+                None if maximum > 255 => {
+                    let Some(plan) = self.displaced_word(
+                        end,
+                        address,
+                        fixed,
+                        source,
+                        bias as u16,
+                        variable as u8,
+                    ) else {
+                        continue;
+                    };
+                    changes.insert(address, plan);
+                }
+                _ => continue,
             }
             // Only the sum and its identity conversions lack a recipe in
             // this interval. base_add checked every intervening definition.
