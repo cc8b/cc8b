@@ -963,6 +963,33 @@ fn guarded_bytes_keep_every_input_and_test_read() {
 }
 
 #[test]
+fn computed_row_base_survives_indexed_loads_and_stores() {
+    let roots = ["insert_row".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        assert_eq!(image.symbols["rows"] & 255, 253);
+        let clocks = scaled_access::insert_row(|i, data, accesses, expected| {
+            check_indirect_call(
+                &mut image,
+                "insert_row",
+                "rows",
+                i,
+                data,
+                accesses,
+                expected,
+            )
+        });
+        println!(
+            "6502 computed row flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (72, 200_000) } else { (96, 275_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn countdown_at_sign_boundary_visits_each_byte_and_exits_with_zero() {
     let roots = ["cap_rows".to_owned(), "keep".to_owned()];
     let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();

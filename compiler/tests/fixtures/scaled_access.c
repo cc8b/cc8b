@@ -6,6 +6,19 @@ uint8_t keep(void) { return prefix[0]; }
 
 uint8_t rows[512];
 
+/* Shift a byte through one of 32 rows. The base must survive each load
+ * and remain independent of the index and the incoming and outgoing data. */
+uint8_t insert_row(uint8_t value) {
+    uint8_t *row = rows + ((uint16_t)(value & 31u) << 4);
+    uint8_t i;
+    for (i = 0; i < 16u; ++i) {
+        uint8_t old = row[i];
+        row[i] = value;
+        value = old;
+    }
+    return value;
+}
+
 uint8_t distance(uint8_t sample) {
     uint8_t byte = (uint8_t)(sample - 19u);
     return byte & 128u ? (uint8_t)(0u - byte) : byte;

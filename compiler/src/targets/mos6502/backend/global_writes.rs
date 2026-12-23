@@ -1,4 +1,4 @@
-//! Bounded global accesses at private, constant-address call sites.
+//! Bounded global accesses through arguments, cursors and temporaries.
 //! A complete window protects the compiler's pointer backing cells from
 //! stores and keeps banked addressing inside one object. It never implies
 //! that two user pointers are disjoint.
@@ -158,7 +158,7 @@ struct Context<'a> {
     function: &'a Function,
     frame: &'a Frame,
     inputs: &'a [Option<Window>],
-    // Only the bank-boundary proof tracks pointer-valued local variables.
+    // Track pointer-valued locals only in the caller-first analysis.
     // These occupy the tail of State::values, so all kills and CFG joins apply.
     tracked_locals: &'a [bool],
     advances: Option<&'a BTreeMap<usize, Window>>,
@@ -253,7 +253,7 @@ impl Context<'_> {
         };
         let &[left, right] = self.frame.operand_maxima.get(at)?;
         for (base, index, maximum) in [(lhs, rhs, right), (rhs, lhs, left)] {
-            let (Some(Known::Storage(_)), Some(maximum @ 0..=255)) =
+            let (None | Some(Known::Storage(_)), Some(maximum @ 0..=255)) =
                 (&self.frame.known[base], maximum)
             else {
                 continue;
@@ -651,13 +651,13 @@ fn fixed_bss_stores<'a>(program: &'a Program, frames: &[Frame]) -> BTreeSet<(&'a
 /// order. A missing call site (unreachable code or exhausted CFG budget)
 /// leaves its callee pending, so no partial set of callers can justify it.
 /// Contextual clobber summaries never publish their own access proofs.
-pub(super) fn bounded_accesses(
-    program: &Program,
-    frames: &[Frame],
+fn propagate(
+    mut summaries: CallSummaries<'_>,
     windows: &AccessBounds<'_>,
-) -> Vec<BTreeSet<ValueId>> {
-    let mut summaries = call_summaries(program, frames);
-    summaries.bss_stores = fixed_bss_stores(program, frames);
+    mut observe: impl FnMut(usize, &Context<'_>, &State, usize, &Inst),
+) -> Vec<Option<Plan>> {
+    let program = summaries.program;
+    let frames = summaries.frames;
     let names = summaries.names.clone();
     let mut pending = vec![0usize; frames.len()];
     for inst in program.functions.iter().flat_map(|f| &f.instructions) {
@@ -669,7 +669,7 @@ pub(super) fn bounded_accesses(
     }
     let mut ready: Vec<_> = (0..frames.len()).filter(|&id| pending[id] == 0).collect();
     let mut inputs: Vec<Option<Vec<Option<Window>>>> = vec![None; frames.len()];
-    let mut result = vec![BTreeSet::new(); frames.len()];
+    let mut result: Vec<_> = frames.iter().map(|_| None).collect();
     while let Some(id) = ready.pop() {
         let function = &program.functions[id];
         let mut args = inputs[id]
@@ -706,18 +706,8 @@ pub(super) fn bounded_accesses(
             tracked_locals: &tracked,
             advances: windows.advances.get(&function.name),
         };
-        // A single address may be used repeatedly. Every dereference must
-        // fit its entire width, even when an earlier use was narrower.
-        let mut remaining = BTreeMap::<ValueId, usize>::new();
-        for inst in &function.instructions {
-            if let Inst::Load { address, .. } | Inst::Store { address, .. } = *inst {
-                *remaining.entry(address).or_default() += 1;
-            }
-        }
-        function_plan(context, &mut summaries, |context, state, _, inst| {
-            if let Some(address) = context.bounded_access(state, inst) {
-                *remaining.get_mut(&address).unwrap() -= 1;
-            }
+        let plan = function_plan(context, &mut summaries, |context, state, at, inst| {
+            observe(id, context, state, at, inst);
             let Inst::Call { function, args, .. } = inst else {
                 return;
             };
@@ -740,83 +730,78 @@ pub(super) fn bounded_accesses(
                 ready.push(callee);
             }
         });
-        result[id] = remaining
-            .into_iter()
-            .filter_map(|(id, n)| (n == 0).then_some(id))
-            .collect();
+        result[id] = Some(plan);
     }
     result
 }
 
-pub(super) fn plans(program: &Program, frames: &[Frame]) -> Vec<AccessPlan> {
-    let mut inputs: Vec<Vec<Option<Window>>> = program
-        .functions
-        .iter()
-        .map(|f| vec![None; f.params.len()])
-        .collect();
-    let mut seen: Vec<Vec<bool>> = program
-        .functions
-        .iter()
-        .map(|f| vec![false; f.params.len()])
-        .collect();
+/// Only a complete object window can justify deferring an address or a
+/// load. Never use the weaker BSS placement fact in this analysis.
+pub(super) fn plans(
+    program: &Program,
+    frames: &[Frame],
+    windows: &AccessBounds<'_>,
+) -> Vec<AccessPlan> {
+    let mut result: Vec<_> = frames.iter().map(|_| AccessPlan::default()).collect();
+    let effects = propagate(
+        call_summaries(program, frames),
+        windows,
+        |id, context, state, at, _| {
+            if let Some(window) = context.indexed_window(state, at) {
+                result[id].indexed.insert(at, window);
+            }
+        },
+    );
+    for ((plan, effect), function) in result.iter_mut().zip(effects).zip(&program.functions) {
+        // Unreachable call sites can leave an entire callee unvisited.
+        plan.stores = effect.map_or_else(|| vec![false; function.instructions.len()], |p| p.stores);
+    }
+    result
+}
+
+pub(super) fn bounded_accesses(
+    program: &Program,
+    frames: &[Frame],
+    windows: &AccessBounds<'_>,
+) -> Vec<BTreeSet<ValueId>> {
     let mut summaries = call_summaries(program, frames);
-    for (caller, frame) in program.functions.iter().zip(frames) {
-        for inst in &caller.instructions {
-            let Inst::Call { function, args, .. } = inst else {
-                continue;
-            };
-            let Some(&id) = summaries.names.get(function.as_str()) else {
-                continue;
-            };
-            for (parameter, arg) in args.iter().enumerate() {
-                let candidate = global(program, &frame.known[*arg]);
-                inputs[id][parameter] = if seen[id][parameter] {
-                    inputs[id][parameter]
-                        .zip(candidate)
-                        .map(|(a, b)| a.union(b))
-                } else {
-                    candidate
-                };
-                seen[id][parameter] = true;
+    summaries.bss_stores = fixed_bss_stores(program, frames);
+    // A single address may be used repeatedly. Every dereference must
+    // fit its entire width, even when an earlier use was narrower.
+    let mut remaining = vec![BTreeMap::<ValueId, usize>::new(); frames.len()];
+    for (counts, f) in remaining.iter_mut().zip(&program.functions) {
+        for inst in &f.instructions {
+            if let Inst::Load { address, .. } | Inst::Store { address, .. } = *inst {
+                *counts.entry(address).or_default() += 1;
             }
         }
     }
-    for (parameters, eligibility) in inputs.iter_mut().zip(&summaries.eligible) {
-        for (parameter, &valid) in parameters.iter_mut().zip(eligibility) {
-            if !valid {
-                *parameter = None;
-            }
+    propagate(summaries, windows, |id, context, state, _, inst| {
+        if let Some(address) = context.bounded_access(state, inst) {
+            *remaining[id].get_mut(&address).unwrap() -= 1;
         }
-    }
-    program
-        .functions
-        .iter()
-        .zip(frames)
-        .zip(&inputs)
-        .map(|((function, frame), inputs)| {
-            let mut indexed = BTreeMap::new();
-            let plan = function_plan(
-                Context {
-                    program,
-                    function,
-                    frame,
-                    inputs,
-                    tracked_locals: &[],
-                    advances: None,
-                },
-                &mut summaries,
-                |context, state, at, _| {
-                    if let Some(window) = context.indexed_window(state, at) {
-                        indexed.insert(at, window);
-                    }
-                },
-            );
-            AccessPlan {
-                stores: plan.stores,
-                indexed,
-            }
+    });
+    remaining
+        .into_iter()
+        .map(|counts| {
+            counts
+                .into_iter()
+                .filter_map(|(id, n)| (n == 0).then_some(id))
+                .collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn test_plans(program: &Program, frames: &[Frame]) -> Vec<AccessPlan> {
+    plans(
+        program,
+        frames,
+        &AccessBounds {
+            program: &ProgramBounds::analyze(program, &mut ProofCache::default()),
+            advances: &Default::default(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -844,7 +829,7 @@ void entry(uint8_t n, uint8_t *unknown) {{ {calls} }}
             .iter()
             .position(|f| f.name == "touch")
             .unwrap();
-        let all = plans(program, &frames);
+        let all = test_plans(program, &frames);
         program.functions[index]
             .instructions
             .iter()
@@ -1444,7 +1429,7 @@ static void middle(uint8_t *p,uint8_t n){{leaf(p,n);}}
                 );
                 let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
                 let frames = super::super::frames(&program).unwrap();
-                let stores = plans(&program, &frames);
+                let stores = test_plans(&program, &frames);
                 assert_eq!(
                     stores[0].stores.iter().any(|&safe| safe),
                     expected,
@@ -1488,7 +1473,7 @@ static void middle(uint8_t *p,uint8_t n){{leaf(p,n);}}
             );
             let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
             let frames = super::super::frames(&program).unwrap();
-            let stores = plans(&program, &frames);
+            let stores = test_plans(&program, &frames);
             assert_eq!(
                 stores[0].stores.iter().any(|&safe| safe),
                 expected,

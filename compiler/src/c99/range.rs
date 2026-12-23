@@ -68,12 +68,7 @@ impl Fact {
         if lo >= 0 || hi < 0 {
             let a = lo as u32 & mask(ty);
             let b = hi as u32 & mask(ty);
-            let differing = a ^ b;
-            let low = if differing == 0 {
-                0
-            } else {
-                u32::MAX >> differing.leading_zeros()
-            };
+            let low = through_high_bit(a ^ b);
             result.one = a & !low;
             result.zero = !a & !low & mask(ty);
         }
@@ -213,6 +208,19 @@ fn is_comparison(op: Binary) -> bool {
         Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
     )
 }
+/// Saturate every bit through the highest set bit, including that bit.
+fn through_high_bit(bits: u32) -> u32 {
+    u32::MAX.checked_shr(bits.leading_zeros()).unwrap_or(0)
+}
+
+/// The greatest OR of two nonnegative integers bounded by a and b.
+/// Above the highest shared one, clearing any set bit of the bounds loses
+/// the corresponding bit of the result. At that shared bit one operand can
+/// drop its bit and fill every lower bit. XOR has the same upper bound.
+fn maximum_or(a: u32, b: u32) -> u32 {
+    a | b | through_high_bit(a & b)
+}
+
 fn low_zero_prefix(zero: u32) -> u32 {
     let tz = zero.trailing_ones();
     if tz >= 32 {
@@ -263,12 +271,21 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
             i128::from(a.hi) + i128::from(b.hi),
         )
     };
+    let nonnegative = a.lo >= 0 && b.lo >= 0;
+    let or_limit = || i64::from(maximum_or(a.hi as u32, b.hi as u32));
     match op {
         // When no bit can generate a carry, all three operations have
         // the same result. Keep interval bounds as well as known bits so
         // selecting an OR cannot weaken a subsequent range proof.
         Add | Or | Xor if a.disjoint_bits(b, ty) => {
-            with_bits(sum(), a.zero & b.zero, a.one | b.one)
+            // An interval endpoint need not satisfy the mask. In that
+            // case adding the two upper bounds can overestimate the OR.
+            let base = if nonnegative {
+                Fact::bounded(a.lo + b.lo, or_limit(), ty)
+            } else {
+                sum()
+            };
+            with_bits(base, a.zero & b.zero, a.one | b.one)
         }
         Add => {
             let ma = low_zero_prefix(a.zero);
@@ -302,6 +319,21 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
             let low_zeros = if tz >= 32 { u32::MAX } else { (1u32 << tz) - 1 };
             with_bits(base, low_zeros, 0)
         }
+        And if nonnegative => with_bits(
+            Fact::bounded(0, a.hi.min(b.hi), ty),
+            a.zero | b.zero,
+            a.one & b.one,
+        ),
+        Or if nonnegative => with_bits(
+            Fact::bounded(a.lo.max(b.lo), or_limit(), ty),
+            a.zero & b.zero,
+            a.one | b.one,
+        ),
+        Xor if nonnegative => with_bits(
+            Fact::bounded(0, or_limit(), ty),
+            (a.zero & b.zero) | (a.one & b.one),
+            (a.zero & b.one) | (a.one & b.zero),
+        ),
         And => Fact::from_bits(a.zero | b.zero, a.one & b.one, ty),
         Or => Fact::from_bits(a.zero & b.zero, a.one | b.one, ty),
         Xor => Fact::from_bits(
@@ -1753,6 +1785,34 @@ mod tests {
         } else {
             Some(numeric(result as u32, ty))
         }
+    }
+
+    #[test]
+    fn bitwise_ranges_cover_every_pair_of_unsigned_byte_upper_bounds() {
+        // Prefix maxima over the rectangle 0..=x by 0..=y give an
+        // independent oracle without enumerating the rectangle each time.
+        let ty = ValueType::BYTE;
+        for op in [Binary::And, Binary::Or, Binary::Xor] {
+            let mut maxima = [0; 256];
+            for x in 0..=255 {
+                let a = Fact::bounded(0, x, ty);
+                let mut left = 0;
+                for (y, above) in maxima.iter_mut().enumerate() {
+                    let y = y as i64;
+                    let b = Fact::bounded(0, y, ty);
+                    let hi = left.max(*above).max(oracle(op, x, y, ty).unwrap());
+                    *above = hi;
+                    left = hi;
+                    let result = binary(op, a, b, ty, ty);
+                    assert_eq!((result.lo, result.hi), (0, hi), "{x} {op:?} {y}");
+                    contains(result, 0, ty);
+                    contains(result, hi, ty);
+                }
+            }
+        }
+        assert_eq!(maximum_or(0, 0), 0);
+        assert_eq!(maximum_or(0x8000_0000, 0x4000_0000), 0xc000_0000);
+        assert_eq!(maximum_or(0x8000_0000, 0x8000_0000), u32::MAX);
     }
 
     #[test]

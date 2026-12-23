@@ -326,6 +326,40 @@ fn type_branch_mask_and_clamp_bounds_discharge_proofs() {
 }
 
 #[test]
+fn masked_coordinates_prove_the_packed_bound_including_the_last_slot() {
+    let source = r#"
+#include <stdint.h>
+uint16_t slot(uint8_t x, uint8_t y) {
+    if (x >= 160u) return 0u;
+    uint16_t row = (uint16_t)(x & 0xf8u) << 2;
+    uint16_t index = row | (y & 31u);
+    /*@ prove(index < 640u); @*/
+    return index;
+}
+"#;
+    let too_small = source.replace("640u", "639u");
+    for optimize in [false, true] {
+        for debug in [false, true] {
+            let program = compile(source, optimize, debug).unwrap();
+            assert_eq!(guard_count(&program), 0);
+            let mut native = Native::program(program, "");
+            for x in 0..=255 {
+                for y in [0, 1, 30, 31, 32, 255] {
+                    let expected = if x < 160 {
+                        (x & 0xf8) * 4 + (y & 31)
+                    } else {
+                        0
+                    };
+                    assert_eq!(native.call("slot", &[x, y]), expected);
+                }
+            }
+            let error = compile(&too_small, optimize, debug).unwrap_err();
+            assert!(error.contains("prove"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn mutable_joins_loops_and_reassignments_do_not_keep_stale_facts() {
     let source = r#"
         #include <stdint.h>

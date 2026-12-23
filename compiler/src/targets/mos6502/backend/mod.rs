@@ -172,24 +172,29 @@ fn operands(inst: &Inst) -> Vec<ValueId> {
     }
 }
 fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
-    operands(inst)
-        .into_iter()
-        .map(|mut value| {
-            loop {
-                value = match &known[value] {
-                    Some(Known::Offset(base, _)) => *base,
-                    Some(
-                        Known::Indexed(_, _, index)
-                        | Known::Relocated(_, _, index)
-                        | Known::IndirectIndex { index, .. },
-                    ) => *index,
-                    Some(Known::ByteIndex(source)) => *source,
-                    _ => break,
-                };
-            }
-            value
-        })
-        .collect()
+    let mut values = operands(inst);
+    // A deferred (base),Y address needs two snapshots. Either can be a
+    // temporary and the index may in turn forward a zero-extended byte.
+    // Iterate over appended bases too, just like other deferred operands.
+    let mut i = 0;
+    while i < values.len() {
+        let mut value = values[i];
+        loop {
+            value = match &known[value] {
+                Some(Known::Offset(base, _)) => *base,
+                Some(Known::IndirectIndex { base, index }) => {
+                    values.push(*base);
+                    *index
+                }
+                Some(Known::Indexed(_, _, index) | Known::Relocated(_, _, index)) => *index,
+                Some(Known::ByteIndex(source)) => *source,
+                _ => break,
+            };
+        }
+        values[i] = value;
+        i += 1;
+    }
+    values
 }
 fn expression(name: &str, addend: i32) -> String {
     if addend == 0 {
@@ -1089,7 +1094,7 @@ fn emit_selected(
     }
     let graph = call_graph(program)?;
     let conservative_frames = frames_with_bounds(program, &graph, windows.program)?;
-    let proven_accesses = global_writes::plans(program, &conservative_frames);
+    let proven_accesses = global_writes::plans(program, &conservative_frames, windows);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
     let mut out = String::from(match cpu {
         MosCpu::Nmos6502 => "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
@@ -1196,11 +1201,12 @@ fn emit_selected(
     out.push_str(".segment \"CODE\"\n");
     let mut helpers = BTreeSet::new();
     let mut indirect_edges = BTreeMap::new();
-    let global_writes = global_writes::plans(program, &frames);
     let call_inputs = abi::call_inputs(program);
     let mut bodies = Vec::with_capacity(frames.len());
     let mut transfer_proofs = ProofCache::default();
-    for ((f, frame), writes) in program.functions.iter().zip(&frames).zip(&global_writes) {
+    // Refinement and frame packing leave the IR and object identities
+    // intact. Reuse the conservative store proofs for instruction selection.
+    for ((f, frame), writes) in program.functions.iter().zip(&frames).zip(&proven_accesses) {
         let transfers = if options.aggregate_copy {
             crate::c99::byte_loop::plans(program, f, |at| {
                 transfer_proofs

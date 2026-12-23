@@ -462,6 +462,29 @@ fn guarded_bytes_keep_every_input_and_test_read() {
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn computed_row_base_survives_indexed_loads_and_stores() {
+    let mut image = Image::compile_source("-O1", &["insert_row", "keep"], scaled_access::SOURCE);
+    assert_eq!(image.symbols["rows"] & 255, 253);
+    let clocks = scaled_access::insert_row(|i, data, accesses, expected| {
+        check_indirect_call(
+            &mut image,
+            "insert_row",
+            "rows",
+            i,
+            data,
+            accesses,
+            expected,
+        )
+    });
+    println!(
+        "W65C816 computed row, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 70 && clocks <= 200_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn countdown_at_sign_boundary_visits_each_byte_and_exits_with_zero() {
     let mut image = Image::compile_source("-O1", &["cap_rows", "keep"], scaled_access::SOURCE);
     let clocks = scaled_access::cap_rows(|i, data, accesses, expected| {

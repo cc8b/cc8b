@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–276 · Predicate values, array bounds and native calls</strong></summary>
+<summary><strong>266–278 · Predicate values, array bounds and native calls</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -610,6 +610,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 274 | [Private byte helper inlining](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, try expanding single-use helpers with branches and early returns. Recheck memory bounds, register allocation and frame placement. Keep the trial only if code and ROM both shrink without introducing a frame spill. |
 | 275 | [Conditional byte updates](compiler/src/targets/mos6502/backend/register_guards.rs) | Keep a saved byte in A through a flag test on 6502 and 65816. Test a second input in a free index register, or use the sign flag and form a two’s complement directly when the original byte would be reloaded. |
 | 276 | [Descending index loops](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, let DEX or DEY test for the end of a loop with 1 to 128 entries. Check every path for index changes and restore any live result or flags at the exit. |
+| 277 | [Bounds on packed fields](compiler/src/c99/range.rs) | Combine numeric ranges with known bits for AND, OR and XOR of nonnegative values. Prove that masked or packed indices fit even when the array length is not a power of two. |
+| 278 | [Computed row pointers](compiler/src/targets/mos6502/backend/global_writes.rs) | On 6502 and 65816, index a computed pointer directly with Y when the whole access fits the object and the byte index. Keep both the pointer and subscript live until the last use. |
 
 </details>
 

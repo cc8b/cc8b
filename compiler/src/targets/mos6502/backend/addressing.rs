@@ -336,10 +336,9 @@ impl AddressFacts<'_> {
         bound.or_else(|| (ty.size == 1 && !ty.signed).then_some(255))
     }
 
-    /// Use (pointer),Y only while the caller's bounded pointer and the
-    /// byte-valued index are still the snapshots taken at the addition.
-    /// The base lives in permanent frame storage. Only the index needs a
-    /// temporary live range extended to each use of the deferred address.
+    /// Use (pointer),Y only while the bounded pointer and byte index are
+    /// still the snapshots taken at the addition. The frame allocator must
+    /// keep both operands live through each dereference of the result.
     pub(super) fn indirect(
         &self,
         position: usize,
@@ -349,10 +348,11 @@ impl AddressFacts<'_> {
         let global_writes::IndexedWindow { base, index, width } = *window;
         if self.function.values[dst].size != 2
             || [base, index].iter().any(|&v| {
-                self.function.values[v].size != 2 || self.count[v] != 1 || self.address_taken[v]
+                self.function.values[v].size != 2
+                    || self.count[v] != 1
+                    || self.address_taken[v]
+                    || !matches!(self.known[v], None | Some(Known::Storage(_)))
             })
-            || !matches!(self.known[base], Some(Known::Storage(_)))
-            || !matches!(self.known[index], None | Some(Known::Storage(_)))
         {
             return None;
         }
@@ -615,7 +615,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     fn indexed_parameter(program: &Program) -> bool {
         let graph = call_graph(program).unwrap();
         let initial = initial_frames(program, &graph).unwrap();
-        let plan = global_writes::plans(program, &initial);
+        let plan = global_writes::test_plans(program, &initial);
         let refined = refine_frames(program, &graph, initial, &plan).unwrap();
         let id = program
             .functions
@@ -626,6 +626,46 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
             .known
             .iter()
             .any(|v| matches!(v, Some(Known::IndirectIndex { .. })))
+    }
+
+    #[test]
+    fn computed_bases_require_a_live_window_through_every_access() {
+        let compile = |extent: usize, body: &str| {
+            let source = format!(
+                "#include <stdint.h>\nuint8_t rows[{extent}];\n\
+                 uint16_t touch(uint16_t offset, uint8_t column, uint8_t *unknown) {{\n\
+                     uint8_t *row = rows + (offset & 511u);\n\
+                     column &= 31u;\n\
+                     {body}\n\
+                 }}"
+            );
+            crate::c99::compile(&source, &[], &["touch".into()], true).unwrap()
+        };
+        // The row can start at byte 511. Exercise both a named local and
+        // an expression temporary, down to the last byte of the allocation.
+        for (access, size) in [
+            ("return row[column];", 543),
+            ("return *(uint16_t *)(row + column);", 544),
+        ] {
+            for (extent, fits) in [(size, true), (size - 1, false)] {
+                let expression = access.replace("row", "(rows + (offset & 511u))");
+                for body in [access, &expression] {
+                    assert_eq!(
+                        indexed_parameter(&compile(extent, body)),
+                        fits,
+                        "{extent}: {body}"
+                    );
+                }
+            }
+        }
+        for body in [
+            "if (column) row = unknown; return row[column];",
+            "while (column) { ++row; --column; } return row[offset & 31u];",
+            "return ((volatile uint8_t *)row)[column];",
+            "((volatile uint8_t *)row)[column] = 0; return column;",
+        ] {
+            assert!(!indexed_parameter(&compile(543, body)), "{body}");
+        }
     }
 
     #[test]

@@ -7,6 +7,24 @@ pub const LAYOUTS: [(u16, &[&str]); 2] = [
 
 pub const BIASED: &[&str] = &["channels", "wrapping", "keep"];
 
+pub fn insert_row(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let data: [u8; 512] = std::array::from_fn(|i| (i * 73 + i / 256 * 19) as u8);
+    let mut clocks = 0;
+    for value in 0..=u8::MAX {
+        let start = usize::from(value % 32) * 16;
+        let mut accesses = Vec::new();
+        let mut incoming = value;
+        for (offset, &old) in data[start..start + 16].iter().enumerate() {
+            let index = (start + offset) as u16;
+            accesses.push(('R', index, old));
+            accesses.push(('W', index, incoming));
+            incoming = old;
+        }
+        clocks += run(value, &data, &accesses, incoming);
+    }
+    clocks
+}
+
 pub fn guarded(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for sample in 0..=u8::MAX {
