@@ -1073,3 +1073,23 @@ fn short_circuit_arguments_read_each_required_field_once() {
         }
     }
 }
+
+#[path = "support/record_arguments.rs"]
+mod record_arguments;
+
+#[test]
+fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
+    let p = c99::compile(record_arguments::SOURCE, &[], &["scan".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = record_arguments::exercise(|mask, data, events, result| {
+            check_indirect_call(&mut image, "scan", "samples", mask, data, events, result)
+        });
+        println!(
+            "NMOS record arguments flat {flat}, {} bytes {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (125, 325_000) } else { (155, 370_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}

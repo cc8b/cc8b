@@ -1,0 +1,339 @@
+//! Private pointer arguments with a common, link-independent base.
+//!
+//! If every caller supplies a pointer within one 256-byte interval,
+//! the callee can recover the original pointer from its distance to
+//! the start of that interval. Preserve all address observations as
+//! words. A separate backend trial prices callers and callees together.
+
+use super::{immutable_parameter, metadata, Fact, ProofCache};
+use crate::c99::{ir::*, stride};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Region {
+    object: usize,
+    start: u16,
+    span: u8,
+}
+
+impl Region {
+    fn from_fact(p: &Program, fact: &Fact) -> Option<Self> {
+        let objects = &fact.bounds.as_ref()?.objects;
+        if objects.len() != 1 {
+            return None;
+        }
+        let (name, &(lo, hi)) = objects.first_key_value()?;
+        let object = p
+            .objects
+            .iter()
+            .position(|o| o.name == *name && !o.read_only && (hi as usize) < o.data.len())?;
+        Some(Self {
+            object,
+            start: u16::try_from(lo).ok()?,
+            span: u8::try_from(hi.checked_sub(lo)?).ok()?,
+        })
+    }
+
+    fn field(mut self, displacement: u16) -> Option<Self> {
+        self.start = self.start.checked_add(displacement)?;
+        Some(self)
+    }
+
+    fn base(self, p: &Program, f: &mut Function) -> ValueId {
+        let addr = fresh(f, ValueType::WORD);
+        f.instructions.push(Inst::Address {
+            dst: addr,
+            address: Address::Global(p.objects[self.object].name.clone()),
+        });
+        if self.start == 0 {
+            return addr;
+        }
+        let delta = fresh(f, ValueType::WORD);
+        f.instructions.push(Inst::Const {
+            dst: delta,
+            value: u32::from(self.start),
+        });
+        let dst = fresh(f, ValueType::WORD);
+        f.instructions.push(Inst::Binary {
+            dst,
+            op: Binary::Add,
+            lhs: addr,
+            rhs: delta,
+        });
+        dst
+    }
+
+    // The difference is independent of the final placement, including
+    // when the base and the supplied pointer lie on different pages.
+    fn encode(self, p: &Program, f: &mut Function, arg: ValueId) -> ValueId {
+        let base = self.base(p, f);
+        let delta = fresh(f, ValueType::WORD);
+        f.instructions.push(Inst::Binary {
+            dst: delta,
+            op: Binary::Sub,
+            lhs: arg,
+            rhs: base,
+        });
+        let byte = fresh(f, ValueType::BYTE);
+        f.instructions.push(Inst::Cast {
+            dst: byte,
+            src: delta,
+            boolean: false,
+        });
+        byte
+    }
+
+    // Reconstruct at the original read. A loop cursor can advance
+    // while an earlier snapshot is still live.
+    fn decode(self, p: &Program, f: &mut Function, address: ValueId, dst: ValueId) -> ValueId {
+        let byte = fresh(f, ValueType::BYTE);
+        f.instructions.push(Inst::Load {
+            dst: byte,
+            address,
+            volatile: false,
+        });
+        f.instructions.push(Inst::Refine {
+            value: byte,
+            lo: 0,
+            hi: i64::from(self.span),
+        });
+        let base = self.base(p, f);
+        let offset = fresh(f, ValueType::WORD);
+        f.instructions.push(Inst::Cast {
+            dst: offset,
+            src: byte,
+            boolean: false,
+        });
+        f.instructions.push(Inst::Binary {
+            dst,
+            op: Binary::Add,
+            lhs: base,
+            rhs: offset,
+        });
+        byte
+    }
+}
+
+fn fresh(f: &mut Function, ty: ValueType) -> ValueId {
+    let v = f.values.len();
+    f.values.push(ty);
+    v
+}
+
+/// A plan covers every entry and call site of a changed signature. The
+/// backend supplies the transitive frame-isolation proof for the original
+/// nonrecursive graph. This pass introduces only direct private accesses.
+pub(crate) struct Plan<'a> {
+    program: &'a Program,
+    parameters: BTreeMap<&'a str, Vec<(usize, Region)>>,
+}
+
+impl<'a> Plan<'a> {
+    pub(crate) fn analyze(
+        program: &'a Program,
+        cache: &mut ProofCache,
+        isolated: &[bool],
+    ) -> Option<Self> {
+        let proof = cache.get(program);
+        let mut parameters = BTreeMap::new();
+        for ((f, args), &safe) in program
+            .functions
+            .iter()
+            .zip(&proof.parameters)
+            .zip(isolated)
+        {
+            if !safe || f.params.is_empty() || !program.is_private(f) {
+                continue;
+            }
+            let (definitions, escaped) = metadata(f);
+            let mut changed = Vec::new();
+            for (i, fact) in args.iter().enumerate() {
+                let Some(region) = Region::from_fact(program, fact) else {
+                    continue;
+                };
+                let id = f.params[i];
+                if f.locals[id].size == 2 && immutable_parameter(f, id, &definitions, &escaped) {
+                    changed.push((i, region));
+                }
+            }
+            if !changed.is_empty() {
+                parameters.insert(f.name.as_str(), changed);
+            }
+        }
+        // A raw access in a sibling path may still observe a caller's
+        // frame. One unconfined caller vetoes the complete signature.
+        for (f, &safe) in program.functions.iter().zip(isolated) {
+            if !safe {
+                for inst in &f.instructions {
+                    if let Inst::Call { function, .. } = inst {
+                        parameters.remove(function.as_str());
+                    }
+                }
+            }
+        }
+        (!parameters.is_empty()).then_some(Self {
+            program,
+            parameters,
+        })
+    }
+
+    pub(crate) fn affects(&self, f: &Function) -> bool {
+        self.parameters.contains_key(f.name.as_str()) || f.instructions.iter().any(|inst| {
+            matches!(inst, Inst::Call { function, .. } if self.parameters.contains_key(function.as_str()))
+        })
+    }
+
+    /// The counted walk proves the product and the only loop entry.
+    /// Shrinking its existing slot also requires that every observation
+    /// of the slot falls between assignment and the back edge. An escaped,
+    /// partial or post-loop read must retain the original word.
+    pub(crate) fn cursor(&self, f: &Function, walk: &stride::Walk) -> Option<Region> {
+        let span = walk.count.checked_sub(1)?.checked_mul(walk.stride)?;
+        let start = u16::try_from(i32::from(walk.initial) + i32::from(walk.stride)).ok()?;
+        let object = &self.program.objects[walk.object];
+        if f.params.contains(&walk.slot)
+            || object.read_only
+            || usize::from(start) + usize::from(span) >= object.data.len()
+        {
+            return None;
+        }
+        let mut slot = vec![false; f.values.len()];
+        for inst in &f.instructions {
+            if let Inst::Address {
+                dst,
+                address: Address::Local(id),
+            } = *inst
+            {
+                slot[dst] = id == walk.slot;
+            }
+        }
+        for (at, inst) in f.instructions.iter().enumerate() {
+            match *inst {
+                Inst::Load {
+                    address,
+                    volatile,
+                    dst,
+                } if slot[address] => {
+                    if volatile
+                        || at <= walk.address.end
+                        || at >= walk.latch
+                        || f.values[dst] != ValueType::WORD
+                    {
+                        return None;
+                    }
+                }
+                Inst::Store { address, .. } if slot[address] && at != walk.address.end => {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        Some(Region {
+            object: walk.object,
+            start,
+            span,
+        })
+    }
+
+    /// Every original pointer use still sees a word. Pass the captured
+    /// byte directly through matching calls. Only immutable parameters may
+    /// be read again to form a field address at the memory instruction.
+    pub(crate) fn rewrite(
+        &self,
+        f: &mut Function,
+        mut slots: BTreeMap<LocalId, Region>,
+    ) -> Option<()> {
+        if let Some(params) = self.parameters.get(f.name.as_str()) {
+            for &(index, region) in params {
+                slots.insert(f.params[index], region);
+            }
+        }
+        for &id in slots.keys() {
+            f.locals[id].size = 1;
+        }
+        let (definitions, _) = metadata(f);
+        let mut local = vec![None; f.values.len()];
+        let mut constants = vec![None; f.values.len()];
+        for inst in &f.instructions {
+            match *inst {
+                Inst::Address {
+                    dst,
+                    address: Address::Local(id),
+                } if slots.contains_key(&id) => {
+                    local[dst] = Some(id);
+                }
+                Inst::Const { dst, value } if definitions[dst] == 1 => {
+                    constants[dst] = u16::try_from(value).ok();
+                }
+                _ => {}
+            }
+        }
+        let mut forwarded = vec![None; f.values.len()];
+        let mut fields = vec![None::<(Region, ValueId)>; f.values.len()];
+        for mut inst in std::mem::take(&mut f.instructions) {
+            match &mut inst {
+                Inst::Load { dst, address, .. } if local[*address].is_some() => {
+                    let id = local[*address]?;
+                    // The advance itself reads a byte, including the
+                    // deliberately wrapped seed on its first iteration.
+                    if f.values[*dst] == ValueType::BYTE && !f.params.contains(&id) {
+                        f.instructions.push(inst);
+                        continue;
+                    }
+                    if f.values[*dst] != ValueType::WORD {
+                        return None;
+                    }
+                    let region = slots[&id];
+                    let byte = region.decode(self.program, f, *address, *dst);
+                    if definitions[*dst] == 1 {
+                        forwarded[*dst] = Some((region, byte));
+                        if f.params.contains(&id) {
+                            fields[*dst] = Some((region, *address));
+                        }
+                    }
+                    continue;
+                }
+                Inst::Binary {
+                    dst,
+                    lhs,
+                    op: Binary::Add,
+                    rhs,
+                } if definitions[*dst] == 1 && f.values[*dst] == ValueType::WORD => {
+                    if let (Some((region, param)), Some(delta)) = (fields[*lhs], constants[*rhs]) {
+                        fields[*dst] = region.field(delta).map(|field| (field, param));
+                    }
+                }
+                Inst::Load {
+                    address,
+                    volatile: false,
+                    ..
+                }
+                | Inst::Store {
+                    address,
+                    volatile: false,
+                    ..
+                } => {
+                    if let Some((field, param)) = fields[*address] {
+                        // Form the constant field first so the original
+                        // access can use base+field,Y without a word spill.
+                        *address = fresh(f, ValueType::WORD);
+                        field.decode(self.program, f, param, *address);
+                    }
+                }
+                Inst::Call { function, args, .. } => {
+                    if let Some(params) = self.parameters.get(function.as_str()) {
+                        for &(i, region) in params {
+                            args[i] = match forwarded[args[i]] {
+                                Some((same, byte)) if region == same => byte,
+                                _ => region.encode(self.program, f, args[i]),
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+            f.instructions.push(inst);
+        }
+        Some(())
+    }
+}

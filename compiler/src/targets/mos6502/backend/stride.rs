@@ -71,24 +71,87 @@ fn advance_at(f: &Function, label: Label) -> Option<usize> {
     (address == slot && lhs == dst && src == next).then_some(start + first + 2)
 }
 
-fn word(f: &mut Function) -> ValueId {
-    let dst = f.values.len();
-    f.values.push(ValueType::WORD);
-    dst
+fn walks(program: &Program, f: &Function) -> Vec<stride::Walk> {
+    let layout = Frame {
+        known: address_plan(f, program, &Default::default(), &[]).known,
+        ..Frame::default()
+    };
+    stride::walks(program, f, &layout)
 }
 
-fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk) {
-    let pointer = word(f);
-    let base = word(f);
-    let offset = word(f);
-    let seed = word(f);
-    let step = word(f);
-    let current = word(f);
-    let next = word(f);
+#[derive(Clone, Copy)]
+enum Cursor {
+    Pointer,
+    Offset,
+}
+
+fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk, cursor: Cursor) {
+    let mut fresh = |ty| {
+        f.values.push(ty);
+        f.values.len() - 1
+    };
+    let ty = match cursor {
+        Cursor::Pointer => ValueType::WORD,
+        Cursor::Offset => ValueType::BYTE,
+    };
+    let pointer = fresh(ValueType::WORD);
+    let seed = fresh(ty);
+    let step = fresh(ty);
+    let current = fresh(ty);
+    let next = fresh(ty);
+
+    // Only the incoming fallthrough reaches the seed. The first update
+    // restores the first record address (or offset zero) before any use.
+    let mut init = vec![Inst::Address {
+        dst: pointer,
+        address: Address::Local(walk.slot),
+    }];
+    match cursor {
+        Cursor::Pointer => {
+            let base = fresh(ty);
+            let offset = fresh(ty);
+            init.extend([
+                Inst::Address {
+                    dst: base,
+                    address: Address::Global(objects[walk.object].name.clone()),
+                },
+                Inst::Const {
+                    dst: offset,
+                    value: u32::from(walk.initial.unsigned_abs()),
+                },
+                Inst::Binary {
+                    dst: seed,
+                    op: if walk.initial < 0 {
+                        Binary::Sub
+                    } else {
+                        Binary::Add
+                    },
+                    lhs: base,
+                    rhs: offset,
+                },
+            ]);
+        }
+        Cursor::Offset => init.push(Inst::Const {
+            dst: seed,
+            value: u32::from(walk.stride.wrapping_neg()),
+        }),
+    }
+    init.extend([
+        Inst::Store {
+            address: pointer,
+            src: seed,
+            volatile: false,
+        },
+        Inst::Const {
+            dst: step,
+            value: u32::from(walk.stride),
+        },
+    ]);
 
     // Preserve all uses of the original address result. The store consumes
     // only the sum, so an in-place increment is legal even when the first
-    // field read uses the result immediately.
+    // field read uses the result immediately. For an offset the typed
+    // rewrite below expands this final load back into the original word.
     f.instructions.splice(
         walk.address.start..=walk.address.end,
         [
@@ -115,44 +178,7 @@ fn apply(f: &mut Function, objects: &[Object], walk: stride::Walk) {
             },
         ],
     );
-    // Only the incoming fallthrough reaches the seed. A negative
-    // displacement is intentional and never dereferenced.
-    f.instructions.splice(
-        walk.head..walk.head,
-        [
-            Inst::Address {
-                dst: pointer,
-                address: Address::Local(walk.slot),
-            },
-            Inst::Address {
-                dst: base,
-                address: Address::Global(objects[walk.object].name.clone()),
-            },
-            Inst::Const {
-                dst: offset,
-                value: u32::from(walk.initial.unsigned_abs()),
-            },
-            Inst::Binary {
-                dst: seed,
-                op: if walk.initial < 0 {
-                    Binary::Sub
-                } else {
-                    Binary::Add
-                },
-                lhs: base,
-                rhs: offset,
-            },
-            Inst::Store {
-                address: pointer,
-                src: seed,
-                volatile: false,
-            },
-            Inst::Const {
-                dst: step,
-                value: u32::from(walk.stride),
-            },
-        ],
-    );
+    f.instructions.splice(walk.head..walk.head, init);
 }
 
 pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Option<Trial> {
@@ -168,11 +194,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
         if products == 0 || !copy::direct_locals(f) {
             continue;
         }
-        let layout = Frame {
-            known: address_plan(f, program, &Default::default(), &[]).known,
-            ..Frame::default()
-        };
-        let walks = stride::walks(program, f, &layout);
+        let walks = walks(program, f);
         // The counter and the cursor must survive every instruction in
         // the loop, including indirect writes in any reachable callee.
         if (walks.is_empty() && products < 2)
@@ -190,7 +212,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
             if let Some(bound) = extent(&walk, &program.objects) {
                 labels.push((id, walk.body, bound));
             }
-            apply(&mut out, &program.objects, walk);
+            apply(&mut out, &program.objects, walk, Cursor::Pointer);
         }
         let shared = products > 1 && cse::reuse_products(program, &mut out);
         if has_walk || shared {
@@ -209,6 +231,50 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
                 .entry(f.name.clone())
                 .or_default()
                 .insert(at, bound);
+        }
+    }
+    Some(Trial { program, advances })
+}
+
+/// Narrow the call interface and the matching record walks together.
+/// An unrelated function retains its chosen body and instruction-specific
+/// bounds. Rewriting either invalidates those instruction positions.
+pub(super) fn relative_arguments(
+    program: &Program,
+    proofs: &mut copy::ProofCache,
+    windows: &global_writes::ProgramBounds,
+    selected: Option<Trial>,
+) -> Option<Trial> {
+    let isolated = windows.isolated(program, &call_graph(program).ok()?);
+    let plan = copy::relative::Plan::analyze(program, proofs, &isolated)?;
+    let mut trial = program.clone();
+    for f in &mut trial.functions {
+        if !plan.affects(f) {
+            continue;
+        }
+        let mut cursors = BTreeMap::new();
+        if f.instructions.iter().any(stride::is_product) {
+            for walk in walks(program, f).into_iter().rev() {
+                if let Some(base) = plan.cursor(f, &walk) {
+                    cursors.insert(walk.slot, base);
+                    apply(f, &program.objects, walk, Cursor::Offset);
+                }
+            }
+        }
+        plan.rewrite(f, cursors)?;
+        opt::prune_values(f).ok()?;
+    }
+    verify::verify(&trial).ok()?;
+    let mut program = opt::forwarded_locals(&trial).unwrap_or(trial);
+    let mut advances = Advances::new();
+    if let Some(previous) = selected {
+        advances = previous.advances;
+        for (f, old) in program.functions.iter_mut().zip(previous.program.functions) {
+            if plan.affects(f) {
+                advances.remove(&f.name);
+            } else {
+                *f = old;
+            }
         }
     }
     Some(Trial { program, advances })
@@ -249,6 +315,86 @@ pub(super) fn retain_smaller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relative(source: &str, roots: &[&str]) -> Option<Program> {
+        let roots: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
+        let p = crate::c99::compile(source, &[], &roots, true).unwrap();
+        let mut proofs = copy::ProofCache::default();
+        let windows = global_writes::ProgramBounds::analyze(&p, &mut proofs);
+        let result = relative_arguments(&p, &mut proofs, &windows, None)?;
+        verify::verify(&result.program).unwrap();
+        Some(result.program)
+    }
+
+    #[test]
+    fn every_call_must_share_one_private_byte_interval() {
+        for (later, before, update, accepted) in [
+            ("rows + 510", "", "", true),
+            ("rows + 511", "", "", false),
+            ("other + 255", "", "", false),
+            ("rows + 510", "if (*raw) return 0;", "", false),
+            ("rows + 510", "", "if (*p) p = rows;", false),
+            ("rows + 510", "", "if (((uint8_t *)&p)[1]) return 0;", false),
+            (
+                "rows + 510",
+                "",
+                "if (*(volatile uint8_t *)p) return 0;",
+                false,
+            ),
+        ] {
+            let source = format!(
+                r#"
+                #include <stdint.h>
+                uint8_t rows[512], other[512];
+                uint8_t lookup(uint8_t *p) {{
+                    {update}
+                    return (uint8_t)(p[0] + p[1]);
+                }}
+                uint8_t scan(uint8_t i, const uint8_t *raw) {{
+                    {before}
+                    if (i) return lookup(rows + 255);
+                    return lookup({later});
+                }}
+                "#
+            );
+            let trial = relative(&source, &["scan"]);
+            assert_eq!(trial.is_some(), accepted, "{source}");
+            if let Some(program) = trial {
+                let lookup = program
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "lookup")
+                    .unwrap();
+                assert_eq!(lookup.locals[lookup.params[0]].size, 1);
+                let scan = program.functions.iter().find(|f| f.name == "scan").unwrap();
+                assert_eq!(scan.locals[scan.params[1]].size, 2);
+                assert!(relative(&source, &["scan", "lookup"]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn byte_cursors_require_every_slot_read_to_follow_the_update() {
+        let source = include_str!("../../../../tests/fixtures/record_arguments.c");
+        let shared = source
+            .replace("uint8_t sum = 0;", "uint8_t sum = 0; record_t *p;")
+            .replace("record_t *p = ", "p = ");
+        // Comparing the final pointer observes the slot without introducing
+        // an unproved memory access after the loop.
+        let observed = shared.replace("return sum;", "return sum ^ (p == &samples.records[15]);");
+        for (variant, width) in [(&shared, 1), (&observed, 2)] {
+            let program = relative(variant, &["scan"]).unwrap();
+            let scan = program.functions.iter().find(|f| f.name == "scan").unwrap();
+            let slot = scan.locals.iter().find(|local| local.name == "p").unwrap();
+            assert_eq!(slot.size, width, "{variant}");
+        }
+        // A conditional reassignment also loses the all-callers bound.
+        let reassigned = shared.replace(
+            "if (!p->valid)",
+            "if (mask == i) p = samples.records; if (!p->valid)",
+        );
+        assert!(relative(&reassigned, &["scan"]).is_none());
+    }
 
     #[test]
     fn bank_window_belongs_only_to_the_updated_cursor() {

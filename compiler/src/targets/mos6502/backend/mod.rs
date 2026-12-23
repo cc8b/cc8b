@@ -905,8 +905,11 @@ fn emit_variants(
     cpu: MosCpu,
     proofs: &mut ProofCache,
 ) -> Result<Layout, String> {
-    // Forwarding and stride selection preserve the call graph and all
-    // argument values. Merging bodies needs fresh parameter windows.
+    // Forwarding and stride selection preserve all effective addresses.
+    // A relative argument replaces a word with a byte, so the original
+    // parameter window no longer applies to it. The word-only eligibility
+    // check in bounded_accesses filters these out. Merging changes the graph
+    // and needs fresh windows.
     let windows = if options.register_allocation {
         global_writes::ProgramBounds::analyze(program, proofs)
     } else {
@@ -932,13 +935,14 @@ fn emit_variants(
         costs.clone_from(&trial.body_bytes);
         best.consider(trial);
     }
-    if let Some(mut walks) = stride::candidate(program, proofs) {
+    let mut stride_trial = stride::candidate(program, proofs);
+    if let Some(walks) = &mut stride_trial {
         if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
             // Forwarding can remove a pointer slot that is cheaper than
             // multiplying, or remove many more snapshots than a walk saves.
             // Compare equivalent bodies before charging the final layout.
             let mixed = stride::retain_smaller(
-                &mut walks,
+                walks,
                 forwarded.as_ref().unwrap_or(program),
                 &trial.body_bytes,
                 &costs,
@@ -949,6 +953,13 @@ fn emit_variants(
                     best.consider(trial);
                 }
             }
+        }
+    }
+    // The relative representation changes the private calling convention.
+    // Price all affected callers and callees in the same linked layout.
+    if let Some(relative) = stride::relative_arguments(program, proofs, &windows, stride_trial) {
+        if let Ok(trial) = select(&relative.program, &relative.advances, &windows) {
+            best.consider(trial);
         }
     }
     if cpu == MosCpu::Nmos6502 && options.outline {

@@ -44,10 +44,18 @@ impl ProgramBounds {
 
     /// A callee can read a caller's slot even when it never writes it.
     /// Resolve children first, using the actual nonrecursive call graph.
-    pub fn mark_frames(&self, program: &Program, graph: &CallGraph, frames: &mut [Frame]) {
+    pub fn isolated(&self, program: &Program, graph: &CallGraph) -> Vec<bool> {
+        let mut isolated = vec![false; program.functions.len()];
         for &id in graph.order.iter().rev() {
-            frames[id].isolated = self.confined.contains(&program.functions[id].name)
-                && graph.edges[id].iter().all(|&child| frames[child].isolated);
+            isolated[id] = self.confined.contains(&program.functions[id].name)
+                && graph.edges[id].iter().all(|&child| isolated[child]);
+        }
+        isolated
+    }
+
+    pub fn mark_frames(&self, program: &Program, graph: &CallGraph, frames: &mut [Frame]) {
+        for (frame, isolated) in frames.iter_mut().zip(self.isolated(program, graph)) {
+            frame.isolated = isolated;
         }
     }
 }

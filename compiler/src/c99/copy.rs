@@ -18,6 +18,7 @@
 mod induction;
 mod packed;
 mod pointers;
+pub(crate) mod relative;
 use crate::c99::{ir::*, verify};
 use std::collections::{BTreeMap, BTreeSet};
 

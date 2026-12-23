@@ -15,6 +15,7 @@ use std::ops::Range;
 /// `address.end` publishes it, including when narrowing inserted a cast.
 pub(crate) struct Walk {
     pub head: usize,
+    pub latch: usize,
     pub body: Label,
     pub count: u8,
     pub address: Range<usize>,
@@ -252,6 +253,7 @@ impl Loop<'_> {
         }
         Some(Walk {
             head,
+            latch,
             body,
             count,
             address: read + 2..store,

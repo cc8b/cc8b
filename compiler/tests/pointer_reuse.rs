@@ -1005,7 +1005,32 @@ int main(void) {{
 #[test]
 fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
     const SOURCE: &str = include_str!("fixtures/global_calls.c");
-    let hand = include_str!("fixtures/global_calls_handwritten_6502.s");
+    // This fixture enters a private function directly. Its contiguous
+    // slots use either a full p or an offset into call_data. The second
+    // pointer can target two objects and must always stay a word.
+    fn image(program: Program, assembly: String) -> Native {
+        let hand = include_str!("fixtures/global_calls_handwritten_6502.s");
+        let mut native = Native::assembly(program, assembly, hand);
+        let layout = &native.symbols;
+        let width = layout["call_middle__arg1"] - layout["call_middle__arg0"];
+        assert!(matches!(width, 1 | 2));
+        assert_eq!(layout["call_middle__arg2"] - layout["call_middle__arg1"], 2);
+        native.abi.get_mut("call_middle").unwrap().arguments[0] = usize::from(width);
+        let hand_bytes = layout["hand_call_middle_end"] - layout["hand_call_middle"];
+        assert_eq!(hand_bytes, if width == 1 { 74 } else { 70 });
+        native
+    }
+
+    fn invoke(native: &mut Native, entry: &str, p: usize, q: usize, value: u32) {
+        let first = if native.abi["call_middle"].arguments[0] == 1 {
+            let offset = p - usize::from(native.symbols["call_data"]) - 248;
+            u8::try_from(offset).unwrap().into()
+        } else {
+            p as u32
+        };
+        native.call_as(entry, "call_middle", &[first, q as u32, value]);
+    }
+
     let roots = ["call_entry".into(), "call_adversarial".into()];
     let mut costs = String::from(
         "variant,optimized,complete_call_subtree_bytes,value,alias,cycles_including_thunk\n",
@@ -1015,7 +1040,7 @@ fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
         assert!(program.functions.iter().any(|f| f.name == "call_middle"));
         assert!(program.functions.iter().any(|f| f.name == "call_leaf"));
         let assembly = c99::backend::emit(&program).unwrap();
-        let mut native = Native::assembly(program, assembly, hand);
+        let mut native = image(program, assembly);
         let data = usize::from(native.symbols["call_data"]);
         let other = usize::from(native.symbols["call_other"]);
         let wide = usize::from(native.symbols["call_wide"]);
@@ -1023,7 +1048,6 @@ fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
         let bytes = native.symbols["call_entry"] - native.symbols["call_leaf"];
         let hand_bytes =
             native.symbols["hand_call_middle_end"] - native.symbols["hand_call_middle"];
-        assert_eq!(hand_bytes, 70);
         let mut baseline =
             std::env::var_os("EIGHTBIT_CALL_POINTER_BASELINE_COMPILER").map(|compiler| {
                 let source = native.directory.join("calls.c");
@@ -1039,7 +1063,7 @@ fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
                 }
                 execute(cmd.arg(&source).arg(&asm));
                 let program = c99::compile(SOURCE, &[], &roots, optimized).unwrap();
-                Native::assembly(program, fs::read_to_string(asm).unwrap(), hand)
+                image(program, fs::read_to_string(asm).unwrap())
             });
         for seed in [0, 1, 127, 255] {
             for mode in 0..4u32 {
@@ -1084,11 +1108,7 @@ fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
                         if entry == "call_entry" {
                             native.call(entry, &[mode, value]);
                         } else {
-                            native.call_as(
-                                entry,
-                                "call_middle",
-                                &[pointer(p) as u32, pointer(q) as u32, value],
-                            );
+                            invoke(&mut native, entry, pointer(p), pointer(q), value);
                         }
                         assert_eq!(
                             &native.cpu.memory[data..data + 512],
@@ -1142,10 +1162,12 @@ fn contextual_global_calls_match_aliasing_hand_code_and_host_snapshots() {
                         };
                         old.cpu.memory[old_data..old_data + 512].copy_from_slice(&before[..512]);
                         old.cpu.memory[old_other..old_other + 512].copy_from_slice(&before[512..]);
-                        old.call_as(
+                        invoke(
+                            old,
                             "test_call_middle",
-                            "call_middle",
-                            &[old_pointer(p) as u32, old_pointer(q) as u32, value],
+                            old_pointer(p),
+                            old_pointer(q),
+                            value,
                         );
                         assert_eq!(&old.cpu.memory[old_data..old_data + 512], &wanted[..512]);
                         assert_eq!(&old.cpu.memory[old_other..old_other + 512], &wanted[512..]);

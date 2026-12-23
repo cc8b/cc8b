@@ -153,11 +153,20 @@ fn outgoing_slots(
                 continue;
             }
             let dst = match *inst {
+                // Absolute indexed selection has already checked the full
+                // width of every descendant against its allocated object.
                 Inst::Load {
                     dst,
                     address,
                     volatile: false,
-                } if frame.bounded_accesses.contains(&address) => dst,
+                } if frame.bounded_accesses.contains(&address)
+                    || matches!(frame.known[address], Some(Known::Indexed(..))) =>
+                {
+                    dst
+                }
+                // Refine is a range fact. A checked contract has its own
+                // Guard instruction, which still stops this scan.
+                Inst::Refine { .. } => continue,
                 // These operations use only captured operands and emit no
                 // helper calls. Any deferred reads must also be disjoint
                 // from the callee's frame while we assemble its arguments.

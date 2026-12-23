@@ -5,9 +5,20 @@
 hand_call_middle:
     tax
     beq done
+    ; All calls put p at call_data+248 or call_data+255. Match the
+    ; selected private slot width, including the cost of decoding it.
+.if call_middle__arg1 - call_middle__arg0 = 1
+    clc
+    lda call_middle__arg0
+    adc #<(__eb_obj_call_data+248)
+    sta __eb_src
+    lda #>(__eb_obj_call_data+248)
+    adc #0
+.else
     lda call_middle__arg0
     sta __eb_src
     lda call_middle__arg0+1
+.endif
     sta __eb_src+1
     lda call_middle__arg1
     sta __eb_dst

@@ -599,3 +599,20 @@ fn short_circuit_arguments_read_each_required_field_once() {
     assert!(image.code.len() < 83);
     field_args::check_cost(clocks, [87_046, 63_715, 34_462]);
 }
+
+#[path = "../../../../compiler/tests/support/record_arguments.rs"]
+mod record_arguments;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
+    let mut image = Image::compile_source("-O1", &["scan"], record_arguments::SOURCE);
+    let clocks = record_arguments::exercise(|mask, data, events, result| {
+        check_indirect_call(&mut image, "scan", "samples", mask, data, events, result)
+    });
+    println!(
+        "W65C816 record arguments, {} bytes {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 125 && clocks <= 325_000);
+}
