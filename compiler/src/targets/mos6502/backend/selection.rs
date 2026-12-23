@@ -269,6 +269,12 @@ fn emit(
                 (lines, live) = listing(&text);
             }
         }
+        if let Some(folded) = register_countdown::optimize(&lines, &live) {
+            text = folded.join("\n");
+            text.push('\n');
+            lines = folded;
+            live = analyze(&lines);
+        }
         let globals = register_globals::optimize(&lines, &live, program, f, frame);
         if globals.stats.loads_removed != 0 {
             let stats = globals.stats;

@@ -462,6 +462,20 @@ fn guarded_bytes_keep_every_input_and_test_read() {
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn countdown_at_sign_boundary_visits_each_byte_and_exits_with_zero() {
+    let mut image = Image::compile_source("-O1", &["cap_rows", "keep"], scaled_access::SOURCE);
+    let clocks = scaled_access::cap_rows(|i, data, accesses, expected| {
+        check_indirect_call(&mut image, "cap_rows", "rows", i, data, accesses, expected)
+    });
+    println!(
+        "W65C816 countdown, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 32 && clocks <= 26_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn volatile_latch_preserves_loop_bounds_and_read_order() {
     let mut image = Image::compile_source("-O1", &["capture", "keep"], scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);
@@ -484,7 +498,7 @@ fn competing_indices_preserve_every_iteration_and_exit() {
         "W65C816 competing indices, {} bytes, {clocks} clocks",
         image.code.len()
     );
-    assert!(image.code.len() <= 46 && clocks <= 106_000);
+    assert!(image.code.len() <= 44 && clocks <= 97_000);
 }
 
 #[test]

@@ -42,6 +42,15 @@ uint8_t mix(uint8_t i) {
     return a;
 }
 
+uint8_t cap_rows(uint8_t limit) {
+    uint8_t n = 128;
+    while (n) {
+        --n;
+        if (rows[n] > limit) rows[n] = limit;
+    }
+    return 0;
+}
+
 uint8_t capture(uint8_t sample) {
     uint8_t n = 8;
     while (n) {

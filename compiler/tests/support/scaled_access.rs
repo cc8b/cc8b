@@ -21,6 +21,22 @@ pub fn guarded(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u
     clocks
 }
 
+pub fn cap_rows(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+    let mut clocks = 0;
+    for limit in [0, 1, 63, 127, 128, 192, 254, 255] {
+        let data: [u8; 128] = std::array::from_fn(|i| (i * 137 + 3) as u8);
+        let mut accesses = Vec::new();
+        for (i, &value) in data.iter().enumerate().rev() {
+            accesses.push(('R', i as u16, value));
+            if value > limit {
+                accesses.push(('W', i as u16, limit));
+            }
+        }
+        clocks += run(limit, &data, &accesses, 0);
+    }
+    clocks
+}
+
 pub fn capture(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
     let mut clocks = 0;
     for input in 0..=u8::MAX {

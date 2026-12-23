@@ -103,6 +103,9 @@ pub(super) fn optimize(
             if constants.stats.bytes_saved != 0 {
                 update(constants.lines, &mut live, &mut lines);
             }
+            if let Some(folded) = register_countdown::optimize(&lines, &live) {
+                update(folded, &mut live, &mut lines);
+            }
             if lines != original {
                 let before = body.bytes();
                 let previous = body.text.split_off(start);

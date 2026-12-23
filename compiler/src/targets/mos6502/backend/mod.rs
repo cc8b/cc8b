@@ -24,6 +24,7 @@ mod pointer_flow;
 mod pointer_tests;
 mod register_alloc;
 mod register_constants;
+mod register_countdown;
 mod register_dead;
 mod register_distance;
 mod register_flow;

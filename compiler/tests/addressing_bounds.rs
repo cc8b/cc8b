@@ -963,6 +963,24 @@ fn guarded_bytes_keep_every_input_and_test_read() {
 }
 
 #[test]
+fn countdown_at_sign_boundary_visits_each_byte_and_exits_with_zero() {
+    let roots = ["cap_rows".to_owned(), "keep".to_owned()];
+    let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = scaled_access::cap_rows(|i, data, accesses, expected| {
+            check_indirect_call(&mut image, "cap_rows", "rows", i, data, accesses, expected)
+        });
+        println!(
+            "6502 countdown flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (34, 26_000) } else { (39, 29_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
 fn volatile_latch_preserves_loop_bounds_and_read_order() {
     let roots = ["capture".to_owned(), "keep".to_owned()];
     let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
@@ -995,7 +1013,7 @@ fn competing_indices_preserve_every_iteration_and_exit() {
             "6502 competing indices flat {flat}, {} bytes, {clocks} clocks",
             image.code
         );
-        let (bytes, cycles) = if flat { (46, 106_000) } else { (52, 112_000) };
+        let (bytes, cycles) = if flat { (45, 97_000) } else { (51, 102_000) };
         assert!(image.code <= bytes && clocks <= cycles);
     }
 }
