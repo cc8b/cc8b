@@ -101,6 +101,20 @@ fn emit(
             (lines, live)
         };
         let (mut lines, mut live) = listing(&text);
+        let aliases = std::cell::OnceCell::new();
+        let private_slot = |arg: &str| {
+            let facts = aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
+            match facts.location(arg, false) {
+                Some(register_alloc::Location::Frame(byte)) if private.contains(&byte) => {
+                    Some(byte)
+                }
+                _ => None,
+            }
+        };
+        if let Some(folded) = super::shift_branch::optimize(&lines, &live, &private_slot) {
+            text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
+        }
         if let Some(folded) =
             register_distance::optimize(&lines, &live, &private, program, f, frame)
         {
@@ -239,12 +253,7 @@ fn emit(
         let mut transfers_changed = false;
         // Frame symbols may name a local, a temporary, or an ABI alias.
         // Resolve all of them against the same physical exclusion set.
-        let aliases = std::cell::OnceCell::new();
-        let private_byte = |arg: &str| {
-            let facts = aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
-            matches!(facts.location(arg, false),
-                Some(register_alloc::Location::Frame(byte)) if private.contains(&byte))
-        };
+        let private_byte = |arg: &str| private_slot(arg).is_some();
         for _ in 0..4 {
             let (lines, live) = listing(&text);
             let dead = register_dead::optimize(&lines, &live);
@@ -276,6 +285,11 @@ fn emit(
                 text = retained;
                 (lines, live) = listing(&text);
             }
+        }
+        if let Some(folded) = super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot)
+        {
+            text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
         }
         if let Some(folded) = register_countdown::optimize(&lines, &live) {
             text = folded.join("\n");
