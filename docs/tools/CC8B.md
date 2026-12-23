@@ -58,14 +58,39 @@ option use `#if defined(COMMANDER_X16) && COMMANDER_X16`. A definition of
 because a CPU target alone cannot identify it. All native targets define
 `__EIGHTBIT__` in whole-program mode.
 
+## Compiler and library responsibilities
+
+Keep the compiler runtime small. Inline simple C operations when the cycle
+savings justify the ROM cost. Put operations that are too large to inline
+efficiently in a small runtime library. Link only the helpers the program
+uses, once each. An integer-only program should pay no ROM or RAM cost for
+floating point.
+
+cc8b does not bundle a large standard library. Applications supply their
+own higher-level routines, tailored to the machine's memory map, data
+formats and timing budget. Share those routines through application or
+platform libraries.
+
+### Floating point
+
+`float` is in scope for cc8b. The native compiler does not yet implement it.
+
+**Floating-point operations are expensive even with hardware assistance.**
+An accelerator can do the arithmetic, but the CPU may still have to move
+multi-byte operands, convert integers, wait for the result and read it back.
+Include those steps when timing a hot loop. Where the required range and
+precision allow it, compare the result with a fixed-point implementation.
+Check the linked size as well, since even one operation can pull a software
+helper into ROM.
+
 ## Deliberate exclusions
 
 cc8b uses a portable subset of C for 8-bit machines. Keep the call graph,
 memory layout and cost of each operation visible to the programmer. The
 following features are outside the scope of the native compiler.
 
-- **Runtime floating-point, complex and wider-than-32-bit integer arithmetic.**
-  Use fixed-point values or explicit multi-byte routines for wider operations.
+- **Complex arithmetic and integer arithmetic wider than 32 bits.**
+  Use explicit multi-byte routines for wider integers.
 - **Recursion and reentrant call frames.** Direct and mutual recursion would
   allow two live calls to overwrite the same static frame.
 - **Indirect calls with unknown targets.** Frame sharing and register reuse
@@ -579,9 +604,9 @@ pack from low to high bits within byte allocation units; signed fields extend
 their declared sign bit, bool fields normalize, and writes preserve neighbors.
 Object/function macros and conditional preprocessing are implemented in Rust,
 with built-in contracts for the supported standard integer headers. Arbitrary
-filesystem includes are not yet implemented. Runtime 64-bit and floating-point
-values, indirect calls, recursion, unions and variable-length arrays remain
-unsupported.
+filesystem includes and [floating point](#floating-point) are not yet
+implemented. Runtime 64-bit integers, indirect calls, recursion, unions and
+variable-length arrays are also unsupported.
 
 Public roots and address-taken functions use static argument/result slots with
 exported `__argN`/`__result` symbols. Eligible private calls use A/AX results and
