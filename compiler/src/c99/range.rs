@@ -279,7 +279,7 @@ fn comparison(op: Binary, a: Fact, b: Fact) -> Option<bool> {
         _ => None,
     }
 }
-fn is_comparison(op: Binary) -> bool {
+pub(super) fn is_comparison(op: Binary) -> bool {
     matches!(
         op,
         Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge

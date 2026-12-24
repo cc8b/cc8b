@@ -1829,3 +1829,24 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
         }
     }
 }
+
+#[path = "support/condition_join.rs"]
+mod condition_join;
+
+#[test]
+fn repeated_local_tests_preserve_conditional_reads() {
+    let roots = ["accept".into(), "gate".into()];
+    let p = c99::compile(condition_join::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let cycles = condition_join::exercise(|entry, tag, data, reads, result| {
+            check_indirect_call(&mut image, entry, "inputs", tag, data, reads, result)
+        });
+        println!(
+            "NMOS local tests flat {flat}, {} bytes, {cycles} clocks",
+            image.code
+        );
+        let (bytes, budget) = if flat { (57, 94_000) } else { (63, 102_000) };
+        assert!(image.code <= bytes && cycles <= budget);
+    }
+}

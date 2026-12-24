@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–318 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–320 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -652,6 +652,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 316 | [Index a complete bounded record](compiler/src/targets/mos6502/backend/aggregate_copy.rs) | When both objects are ordinary, in bounds and disjoint, copy 5 through 256 bytes directly with Y on 6502 and 65816. A full page ends on index wrap. |
 | 317 | [Keep bounds across identical casts](compiler/src/c99/range.rs) | Treat a numeric cast to the same type as a copy, so a guard can constrain an earlier snapshot. Keep boolean conversions separate. |
 | 318 | [Infer scalar return bounds](compiler/src/c99/range.rs) | Join all reachable returns after loops converge. Use the result in callers for arithmetic, branches and proofs while preserving the call and its memory effects. |
+| 319 | [Preserve truth through conversions](compiler/src/c99/opt.rs) | Branch directly on a boolean conversion’s input or on a predicate narrowed to a byte. Keep the converted value for numeric uses and retain truncations that can discard nonzero bits. |
+| 320 | [Thread repeated byte tests](compiler/src/c99/local_tests.rs) | When every path into a test just assigned the same byte, reuse an existing decision and test the other stored values directly. Check every incoming edge, keep volatile reads and leave store removal to alias analysis. |
 
 </details>
 

@@ -10,6 +10,8 @@ mod field_args;
 pub(crate) use field_args::deferred_fields;
 #[path = "inline.rs"]
 pub(crate) mod inline;
+#[path = "local_tests.rs"]
+mod local_tests;
 #[path = "loops.rs"]
 mod loops;
 #[path = "narrow.rs"]
@@ -463,6 +465,7 @@ pub(super) fn forward_copies(function: &mut Function) {
     // storage proof establishes that the backing bytes stayed unchanged.
     let escaped = escaped_values(function);
     let mut aliases: Vec<Option<Alias>> = vec![None; function.values.len()];
+    let mut predicate = None;
     for inst in &mut function.instructions {
         if matches!(inst, Inst::Label(_)) {
             aliases.fill(None);
@@ -513,8 +516,7 @@ pub(super) fn forward_copies(function: &mut Function) {
             Inst::Branch { condition, .. }
             | Inst::Contract { condition, .. }
             | Inst::Guard { condition, .. } => {
-                // Both sign and zero extension preserve the zero/nonzero
-                // distinction. A numeric use still needs the original cast.
+                // A numeric use still needs the original conversion.
                 if let Some(alias) = aliases[*condition] {
                     *condition = alias.source;
                 }
@@ -540,27 +542,37 @@ pub(super) fn forward_copies(function: &mut Function) {
                     *source = None;
                 }
             }
-            if let Inst::Copy { src, .. }
-            | Inst::Cast {
-                src,
-                boolean: false,
-                ..
-            } = *inst
-            {
+            if let Inst::Copy { src, .. } | Inst::Cast { src, .. } = *inst {
                 let (from, to) = (function.values[src], function.values[dst]);
+                // Ordinary truncation can discard the only nonzero byte.
+                // A comparison or logical result is already 0 or 1, while
+                // an explicit boolean conversion tests the entire input.
+                let boolean = matches!(inst, Inst::Cast { boolean: true, .. });
                 if dst != src
-                    && (from == to || from.size < to.size)
+                    && (from.size <= to.size || boolean || predicate == Some(src))
                     && to.size <= 4
                     && !escaped.contains(&dst)
                     && !escaped.contains(&src)
                 {
                     aliases[dst] = Some(Alias {
                         source: src,
-                        truth_only: from != to,
+                        truth_only: boolean || from != to,
                     });
                 }
             }
         }
+        predicate = match *inst {
+            Inst::Binary { dst, op, .. } if super::range::is_comparison(op) => Some(dst),
+            Inst::Unary {
+                dst,
+                op: Unary::LogicalNot,
+                ..
+            }
+            | Inst::Cast {
+                dst, boolean: true, ..
+            } => Some(dst),
+            _ => None,
+        };
         if matches!(
             inst,
             Inst::Label(_)
@@ -1221,6 +1233,13 @@ pub fn optimize(program: &mut Program) -> Result<(), String> {
         shake(program);
     }
     for function in &mut program.functions {
+        if local_tests::thread(function)? {
+            remove_unreachable(function)?;
+            remove_unread_local_stores(function);
+            forward_copies(function);
+            remove_dead_values(function)?;
+            compact(function);
+        }
         selected_tests::specialize(function)?;
     }
     verify(program)
@@ -1450,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn truth_forwarding_only_bypasses_a_live_extension_in_a_condition() {
+    fn truth_forwarding_bypasses_only_live_zero_preserving_conversions() {
         let byte = ValueType::BYTE;
         let word = ValueType::WORD;
         let signed = ValueType {
@@ -1482,6 +1501,7 @@ mod tests {
             for ty in [byte, signed] {
                 assert_eq!(forwarded(ty, word, vec![], test.clone()), 0);
             }
+            assert_eq!(forwarded(signed, byte, vec![], test.clone()), 0);
             // A word with only its high byte set becomes zero after truncation.
             assert_eq!(forwarded(word, byte, vec![], test.clone()), 1);
             for change in [
@@ -1501,6 +1521,47 @@ mod tests {
             }
         }
         assert_eq!(forwarded(signed, word, vec![], Inst::Return(Some(1))), 1);
+    }
+
+    #[test]
+    fn boolean_conversions_and_narrowed_predicates_preserve_only_truth() {
+        let byte = ValueType::BYTE;
+        let word = ValueType::WORD;
+        let check = |ty, op, boolean, expected| {
+            let mut f = function(
+                vec![ty, ty, ty, byte, word],
+                vec![
+                    Inst::Binary {
+                        dst: 2,
+                        op,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Inst::Cast {
+                        dst: 3,
+                        src: 2,
+                        boolean,
+                    },
+                    Inst::Store {
+                        address: 4,
+                        src: 3,
+                        volatile: true,
+                    },
+                    Inst::Branch {
+                        condition: 3,
+                        yes: 1,
+                        no: 2,
+                    },
+                ],
+            );
+            forward_copies(&mut f);
+            assert!(matches!(f.instructions[2], Inst::Store { src: 3, .. }));
+            assert_eq!(uses(&f.instructions[3]), [expected]);
+        };
+        check(word, Binary::Ge, false, 2);
+        check(word, Binary::Add, false, 3);
+        check(word, Binary::Add, true, 2);
+        check(byte, Binary::Add, true, 2);
     }
 
     #[test]

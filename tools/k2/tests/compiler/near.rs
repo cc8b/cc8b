@@ -1144,3 +1144,20 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
         packed_fields::exercise(name, |a, b| routine.run(&mut image, a, b));
     }
 }
+
+#[path = "../../../../compiler/tests/support/condition_join.rs"]
+mod condition_join;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn repeated_local_tests_preserve_conditional_reads() {
+    let mut image = Image::compile_source("-O1", &["accept", "gate"], condition_join::SOURCE);
+    let cycles = condition_join::exercise(|entry, tag, data, reads, result| {
+        check_indirect_call(&mut image, entry, "inputs", tag, data, reads, result)
+    });
+    println!(
+        "W65C816 local tests, {} bytes, {cycles} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 56 && cycles <= 94_000);
+}
