@@ -529,11 +529,23 @@ impl<'a> FunctionLower<'a> {
         Ok(out)
     }
     /// Conditions need control flow, not a stored C `int` containing 0 or 1.
-    /// Recurse only through logical operators, preserving the exact order and
-    /// short-circuit boundary of calls, volatile reads and other expressions.
+    /// Preserve the exact order and short-circuit boundaries of calls,
+    /// volatile reads and other expressions.
     fn branch(&mut self, e: &Expr, yes: ir::Label, no: ir::Label) -> Result<(), String> {
         match e {
             Expr::Unary(op, value) if op == "!" => self.branch(value, no, yes),
+            // Both predicate arms produce int 0 or 1, so the conditional
+            // needs no conversion or shared result slot. Only the selected
+            // arm executes, and it can branch straight to the user's targets.
+            Expr::Conditional(test, a, b) if predicate(a) && predicate(b) => {
+                let left = self.label();
+                let right = self.label();
+                self.branch(test, left, right)?;
+                self.emit(Inst::Label(left));
+                self.branch(a, yes, no)?;
+                self.emit(Inst::Label(right));
+                self.branch(b, yes, no)
+            }
             Expr::Binary(op, left, right) if op == "&&" || op == "||" => {
                 let next = self.label();
                 if op == "&&" {

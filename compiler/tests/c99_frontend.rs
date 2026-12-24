@@ -14,6 +14,44 @@ use support::Cpu;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn conditional_predicates_branch_directly_and_only_evaluate_the_selected_arm() {
+    use c99::ir::Inst;
+
+    let source = r#"
+#include <stdint.h>
+uint8_t classify(uint8_t select, uint8_t x) {
+    if (select ? x < 73u : x >= 169u) return 9;
+    return 2;
+}
+uint8_t effects(uint8_t select, uint8_t x) {
+    volatile uint8_t n = 0;
+    if (!(select++ ? (x && ++n) : (x || (n += 2)))) n += 4;
+    return n + 8u * select;
+}
+"#;
+    let program = c99::compile(source, &[], &["classify".into()], false).unwrap();
+    let body = &program.functions[0].instructions;
+    assert!(!body.iter().any(|inst| matches!(inst, Inst::Copy { .. })));
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["classify", "effects"], optimized);
+        for select in [0, 1] {
+            for x in 0..=255 {
+                let yes = if select != 0 { x < 73 } else { x >= 169 };
+                let result = native.call("classify", &[select, x]);
+                assert_eq!(result, if yes { 9 } else { 2 });
+                let n = match (select != 0, x != 0) {
+                    (true, true) => 1,
+                    (true, false) => 4,
+                    (false, true) => 0,
+                    (false, false) => 2,
+                };
+                assert_eq!(native.call("effects", &[select, x]), n + 8 * (select + 1));
+            }
+        }
+    }
+}
+
+#[test]
 fn literal_predicate_results_keep_their_type_and_evaluate_the_condition_once() {
     let source = r#"
 #include <stdint.h>

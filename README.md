@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–328 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–329 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -662,6 +662,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 326 | [Load the opposite index](compiler/src/targets/mos6502/backend/register_transfers.rs) | Use `LDX table,Y` or `LDY table,X` for a bounded array read followed by a transfer when A is dead. Preserve the index, the access order and the flags from the loaded byte. |
 | 327 | [Cancel matched address offsets](compiler/src/targets/mos6502/backend/addressing.rs) | Replace `base + (address - base)` with the word address when the symbols and displacements cancel and the intermediate has a single run-time use. Keep the original bounds facts and stop at checked contracts, effects and control-flow edges. |
 | 328 | [Dereference placed global pointers](compiler/src/targets/mos6502/backend/mod.rs) | On the 6502 and 65816, use `(pointer),Y` for byte accesses through a stable word in the flat linker’s zero page. Require actual space for both bytes. Keep a snapshot when a wider store could change its own pointer. |
+| 329 | [Branch through a conditional test](compiler/src/c99/frontend/lower.rs) | When both arms of `?:` are predicates used as a condition, branch directly from the selected arm. Preserve short-circuit evaluation and avoid a temporary integer at the join. |
 
 </details>
 
