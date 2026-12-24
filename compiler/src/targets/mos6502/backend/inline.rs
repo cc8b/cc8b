@@ -10,21 +10,25 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CALLEE: usize = 96;
 const MAX_CALLER: usize = 512;
 
-/// Count actual remaining direct sites, including calls inside expanded
-/// bodies. A site is hot only if its caller and callee are both protected.
+/// Price actual remaining calls between protected functions. A call under
+/// a backward edge counts twice, even in nested loops. A call elsewhere
+/// to the same helper still counts once. Unprofiled builds remain size-only.
 pub(super) fn hot_calls(program: &Program, profile: &Profile) -> usize {
-    program
-        .functions
-        .iter()
-        .filter(|caller| profile.protects(&caller.name))
-        .flat_map(|caller| &caller.instructions)
-        .filter(|i| matches!(i, Inst::Call {function,..} if profile.protects(function)))
-        .count()
+    let mut weight = 0;
+    for caller in &program.functions {
+        if profile.protects(&caller.name) {
+            inline::visit_calls(caller, |name, repeated| {
+                if profile.protects(name) {
+                    weight += 1 + usize::from(repeated);
+                }
+            });
+        }
+    }
+    weight
 }
 
-/// In a profiled build allow up to one JSR of code per removed hot
-/// call. Apply the same price to single-use and repeated calls, regardless
-/// of the order of the trials. Ties favor fewer hot calls.
+/// Allow one JSR of code per unit of hot call weight. Apply the same
+/// price to single-use and repeated calls, regardless of trial order.
 pub(super) fn prefer(
     new: (usize, usize),
     new_calls: usize,
@@ -281,6 +285,23 @@ uint8_t entry(uint8_t x) {
         let mut public = body;
         public.roots.push("fold".into());
         assert!(repeated_leaves(&public, &hot).is_none());
+    }
+
+    #[test]
+    fn only_the_repeated_hot_site_gets_a_loop_premium() {
+        let input = include_str!("../../../../tests/fixtures/loop_fold.c");
+        let nested = input.replace("while (n)", "while (n) while (n)");
+        for source in [input, &nested] {
+            let p = parse(source);
+            let hot = Profile::train([("entry", 1), ("fold", 1)]);
+            // One initial site and one under at least one backward edge.
+            assert_eq!(hot_calls(&p, &hot), 3);
+            for name in ["entry", "fold"] {
+                assert_eq!(hot_calls(&p, &Profile::train([(name, 1)])), 0);
+            }
+            let expanded = repeated_leaves(&p, &hot).unwrap();
+            assert_eq!(hot_calls(&expanded, &hot), 0);
+        }
     }
 
     #[test]

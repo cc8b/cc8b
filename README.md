@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–358 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–359 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -658,7 +658,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 322 | [Account for shared entry points](compiler/src/targets/mos6502/backend/outline.rs) | Treat a balanced fallthrough into an adjacent routine like a tail jump when bounding hardware stack use. Reject gaps, unbalanced pushes and cycles. |
 | 323 | [Infer register use inside packed addition](compiler/src/targets/mos6502/backend/call_preservation.rs) | Analyze the emitted routine from each entry point and check the entire body for register writes and frame accesses. Keep a live index in Y only when those checks permit it. |
 | 324 | [Price the zero-page layout](compiler/src/targets/mos6502/backend/selection.rs) | Count the actual globals and frame aliases that fit in zero page when choosing a flat MOS layout. Charge full width for spilled storage and instructions without a short indexed form. |
-| 325 | [Compare remaining hot calls](compiler/src/targets/mos6502/backend/inline.rs) | Apply the same three-byte budget to single-use and repeated hot calls on 6502 and 65816. Count calls after expanding the bodies and check both code and aligned ROM size. |
+| 325 | [Compare remaining hot calls](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, count calls between profiled hot functions after inlining. Allow three bytes per eliminated call, weighted by loop use. Check both code and aligned ROM size. |
 | 326 | [Load the opposite index](compiler/src/targets/mos6502/backend/register_transfers.rs) | Use `LDX table,Y` or `LDY table,X` for a bounded array read followed by a transfer when A is dead. Preserve the index, the access order and the flags from the loaded byte. |
 | 327 | [Cancel matched address offsets](compiler/src/targets/mos6502/backend/addressing.rs) | Replace `base + (address - base)` with the word address when the symbols and displacements cancel and the intermediate has a single run-time use. Keep the original bounds facts and stop at checked contracts, effects and control-flow edges. |
 | 328 | [Dereference placed global pointers](compiler/src/targets/mos6502/backend/mod.rs) | On the 6502 and 65816, use `(pointer),Y` for byte accesses through a stable word in the flat linker’s zero page. Require actual space for both bytes. Keep a snapshot when a wider store could change its own pointer. |
@@ -692,6 +692,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 356 | [Track argument copies on return](compiler/src/targets/mos6502/backend/register_forward.rs) | Check every normal return of a 6502 or 65816 callee for a copy of its input byte in X or Y. Reuse private frame values across a call only when the callee cannot access the caller’s frame. |
 | 357 | [Recover a counter after a call](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, keep a descending counter in X or Y when every path back to the loop preserves or restores it. Recheck whether any instruction still reads the frame copy. |
 | 358 | [Clear consecutive bytes](compiler/src/targets/w65816/mod.rs) | On 65816, replace a zero load and consecutive stores with STZ, including stores indexed by X. Keep the original order and count. Require A and its N and Z flags to be dead after the last store. |
+| 359 | [Price hot calls inside loops](compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, allow six bytes for a hot call inside a loop, including nested loops. A call to the same function outside the loop keeps the three-byte budget. Unprofiled builds still require a size reduction. |
 
 </details>
 
