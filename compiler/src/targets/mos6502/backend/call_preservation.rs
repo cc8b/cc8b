@@ -88,128 +88,165 @@ pub(super) fn optimize(
     frames: &[Frame],
     order: &[usize],
     calls: &CallEffects,
-    bodies: &mut [selection::Candidate],
+    bodies: &mut [selection::Choice],
     direct: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, CallSummary>> {
     let mut changed = false;
-    let inputs = &calls.inputs;
     let mut summaries = calls.summaries.clone();
     for &id in order.iter().rev() {
         let f = &program.functions[id];
-        let frame = &frames[id];
-        let body = &mut bodies[id];
-        let name = format!("__eb_fn_{}", f.name);
-        let Some(start) = body.text.find(&format!("{name}:\n")) else {
+        let choice = &mut bodies[id];
+        let refine = |body: &mut selection::Candidate| {
+            optimize_body(
+                program,
+                f,
+                &frames[id],
+                body,
+                &calls.inputs,
+                &summaries,
+                direct,
+            )
+        };
+        let Some((mut summary, edited)) = refine(&mut choice.selected) else {
             continue;
         };
-        let analyze = |lines: &[String]| {
-            register_liveness::analyze_with_calls(
-                lines,
-                &body.switches.edges,
-                inputs,
-                &summaries,
-                abi::return_live(program, f),
-            )
-        };
-        let mut original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
-        let mut live = analyze(&original);
-        // Orient index ranges before extending lifetimes across calls. The
-        // register that a callee actually preserves can then hold a caller
-        // snapshot, even when it was previously used for indexing.
-        let saved = register_indices::optimize(&mut original, &live, direct);
-        let start = if saved == 0 {
-            start
-        } else {
-            live = analyze(&original);
-            body.text.truncate(start);
-            writeln!(
-                body.text,
-                "; index-placement {}: {saved} bytes saved before outlining",
-                f.name
-            )
-            .unwrap();
-            let offset = body.text.len();
-            writeln!(body.text, "{}", original.join("\n")).unwrap();
-            changed = true;
-            offset
-        };
-        let facts = Facts::new(program, f, frame);
-        if live.effects.iter().any(|e| {
-            e.flow == Flow::Call && (e.isolated_call || e.call_sets_nz || e.writes != StateSet::ALL)
-        }) {
-            let private =
-                register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
-            let mut lines = original.clone();
-            // Recompute liveness after every rewrite. No memory value or
-            // incoming flag crosses a call. Private snapshot allocation also
-            // needs independent evidence of a disjoint activation.
-            let update = |next: Vec<String>, live: &mut Analysis, lines: &mut Vec<String>| {
-                let text = peephole::optimize(&next.join("\n"), f, frame, &body.switches.edges);
-                *lines = text.lines().map(str::to_owned).collect();
-                *live = analyze(lines);
-            };
-            if live.effects.iter().any(|e| e.isolated_call) {
-                let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
-                if retained.stats.bytes_saved != 0 {
-                    update(retained.lines, &mut live, &mut lines);
-                }
-            }
-            let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
-            if promoted.stats.bytes_promoted != 0 {
-                update(promoted.lines, &mut live, &mut lines);
-            }
-            let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
-            if allocated.stats.allocated_ranges != 0 {
-                update(allocated.lines, &mut live, &mut lines);
-            }
-            let constants = register_constants::optimize(&lines, &live);
-            if constants.stats.bytes_saved != 0 {
-                update(constants.lines, &mut live, &mut lines);
-            }
-            if lines != original || live.effects.iter().any(|e| e.call_sets_nz) {
-                selection::cleanup_registers(
-                    &mut lines,
-                    &mut live,
-                    &|arg| facts.private_byte(arg, &private),
-                    update,
-                );
-            }
-            if let Some(folded) =
-                register_countdown::optimize(&lines, &live, &private, &|e| facts.access(e))
-            {
-                update(folded, &mut live, &mut lines);
-            }
-            if lines != original {
-                let before = body.bytes();
-                let previous = body.text.split_off(start);
-                body.text.push_str(&lines.join("\n"));
-                body.text.push('\n');
-                match (before, body.bytes()) {
-                    (Some(old), Some(new)) if new < old => {
-                        body.text.insert_str(
-                            start,
-                            &format!(
-                                "; call-preservation {}: {} bytes saved before outlining\n",
-                                f.name,
-                                old - new
-                            ),
-                        );
-                        changed = true;
-                    }
-                    _ => {
-                        body.text.truncate(start);
-                        body.text.push_str(&previous);
-                        live = analyze(&original);
-                    }
+        changed |= edited;
+        // A call can make the selector cheap to retain in a register.
+        // Compare both lowerings with exactly the same callee facts. Only
+        // the winning body's effects may propagate to its callers.
+        if let Some(mut chain) = choice.linear.take() {
+            if let Some((chain_summary, _)) = refine(&mut chain) {
+                if matches!((chain.dispatch_bytes(direct), choice.selected.dispatch_bytes(direct)),
+                    (Some(linear), Some(table)) if linear < table)
+                {
+                    choice.selected = chain;
+                    summary = chain_summary;
+                    changed = true;
                 }
             }
         }
-        let mut summary = summarize(&live, &facts, frame.base);
-        summary.accumulator_flags = abi::register_result(program, f) == Some(1)
-            && register_forward::returns_accumulator_flags(&live);
-        summaries.insert(name, summary);
+        summaries.insert(format!("__eb_fn_{}", f.name), summary);
     }
     changed.then_some(summaries)
+}
+
+fn optimize_body(
+    program: &Program,
+    f: &Function,
+    frame: &Frame,
+    body: &mut selection::Candidate,
+    inputs: &BTreeMap<String, StateSet>,
+    summaries: &BTreeMap<String, CallSummary>,
+    direct: &BTreeSet<String>,
+) -> Option<(CallSummary, bool)> {
+    let mut changed = false;
+    let name = format!("__eb_fn_{}", f.name);
+    let start = body.text.find(&format!("{name}:\n"))?;
+    let analyze = |lines: &[String]| {
+        register_liveness::analyze_with_calls(
+            lines,
+            &body.switches.edges,
+            inputs,
+            summaries,
+            abi::return_live(program, f),
+        )
+    };
+    let mut original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
+    let mut live = analyze(&original);
+    // Orient index ranges before extending lifetimes across calls. The
+    // register that a callee actually preserves can then hold a caller
+    // snapshot, even when it was previously used for indexing.
+    let saved = register_indices::optimize(&mut original, &live, direct);
+    let start = if saved == 0 {
+        start
+    } else {
+        live = analyze(&original);
+        body.text.truncate(start);
+        writeln!(
+            body.text,
+            "; index-placement {}: {saved} bytes saved before outlining",
+            f.name
+        )
+        .unwrap();
+        let offset = body.text.len();
+        writeln!(body.text, "{}", original.join("\n")).unwrap();
+        changed = true;
+        offset
+    };
+    let facts = Facts::new(program, f, frame);
+    if live.effects.iter().any(|e| {
+        e.flow == Flow::Call && (e.isolated_call || e.call_sets_nz || e.writes != StateSet::ALL)
+    }) {
+        let private = register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
+        let mut lines = original.clone();
+        // Recompute liveness after every rewrite. No memory value or
+        // incoming flag crosses a call. Private snapshot allocation also
+        // needs independent evidence of a disjoint activation.
+        let update = |next: Vec<String>, live: &mut Analysis, lines: &mut Vec<String>| {
+            let text = peephole::optimize(&next.join("\n"), f, frame, &body.switches.edges);
+            *lines = text.lines().map(str::to_owned).collect();
+            *live = analyze(lines);
+        };
+        if live.effects.iter().any(|e| e.isolated_call) {
+            let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
+            if retained.stats.bytes_saved != 0 {
+                update(retained.lines, &mut live, &mut lines);
+            }
+        }
+        let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
+        if promoted.stats.bytes_promoted != 0 {
+            update(promoted.lines, &mut live, &mut lines);
+        }
+        let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
+        if allocated.stats.allocated_ranges != 0 {
+            update(allocated.lines, &mut live, &mut lines);
+        }
+        let constants = register_constants::optimize(&lines, &live);
+        if constants.stats.bytes_saved != 0 {
+            update(constants.lines, &mut live, &mut lines);
+        }
+        if lines != original || live.effects.iter().any(|e| e.call_sets_nz) {
+            selection::cleanup_registers(
+                &mut lines,
+                &mut live,
+                &|arg| facts.private_byte(arg, &private),
+                update,
+            );
+        }
+        if let Some(folded) =
+            register_countdown::optimize(&lines, &live, &private, &|e| facts.access(e))
+        {
+            update(folded, &mut live, &mut lines);
+        }
+        if lines != original {
+            let before = body.bytes();
+            let previous = body.text.split_off(start);
+            body.text.push_str(&lines.join("\n"));
+            body.text.push('\n');
+            match (before, body.bytes()) {
+                (Some(old), Some(new)) if new < old => {
+                    body.text.insert_str(
+                        start,
+                        &format!(
+                            "; call-preservation {}: {} bytes saved before outlining\n",
+                            f.name,
+                            old - new
+                        ),
+                    );
+                    changed = true;
+                }
+                _ => {
+                    body.text.truncate(start);
+                    body.text.push_str(&previous);
+                    live = analyze(&original);
+                }
+            }
+        }
+    }
+    let mut summary = summarize(&live, &facts, frame.base);
+    summary.accumulator_flags = abi::register_result(program, f) == Some(1)
+        && register_forward::returns_accumulator_flags(&live);
+    Some((summary, changed))
 }
 
 #[cfg(test)]

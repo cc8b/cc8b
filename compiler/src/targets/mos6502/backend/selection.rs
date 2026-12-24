@@ -22,6 +22,13 @@ pub(super) enum Variant<'a> {
     Cursor(&'a crate::c99::cursor::Plan),
 }
 
+/// Keep the comparison chain when a jump table wins before the
+/// call-aware pass. Both forms use the same ABI, frame, and helpers.
+pub(super) struct Choice {
+    pub selected: Candidate,
+    pub linear: Option<Candidate>,
+}
+
 pub(super) fn choose(
     program: &Program,
     f: &Function,
@@ -30,7 +37,7 @@ pub(super) fn choose(
     call_inputs: &BTreeMap<String, crate::machine::StateSet>,
     options: EmitOptions,
     transfers: &crate::c99::byte_loop::Plans<'_>,
-) -> Result<Candidate, String> {
+) -> Result<Choice, String> {
     let lower =
         |layout: &Frame, variant| emit(program, f, layout, writes, call_inputs, options, variant);
     let standard = |tables| lower(frame, Variant::Standard { tables, transfers });
@@ -41,19 +48,26 @@ pub(super) fn choose(
         // difference is not a size proof.
         if best.helpers != linear.helpers || !best.smaller_than(&linear) {
             best = linear;
+        } else {
+            return Ok(Choice {
+                selected: best,
+                linear: options.register_allocation.then_some(linear),
+            });
         }
     }
-    if !options.register_allocation || !best.switches.tables.is_empty() {
-        return Ok(best);
-    }
-    if let Some((layout, plan)) = cursor::candidate(program, f, frame, writes) {
-        if let Ok(trial) = lower(&layout, Variant::Cursor(&plan)) {
-            if trial.helpers.is_subset(&best.helpers) && trial.smaller_than(&best) {
-                return Ok(trial);
+    if options.register_allocation {
+        if let Some((layout, plan)) = cursor::candidate(program, f, frame, writes) {
+            if let Ok(trial) = lower(&layout, Variant::Cursor(&plan)) {
+                if trial.helpers.is_subset(&best.helpers) && trial.smaller_than(&best) {
+                    best = trial;
+                }
             }
         }
     }
-    Ok(best)
+    Ok(Choice {
+        selected: best,
+        linear: None,
+    })
 }
 
 #[derive(Default)]
@@ -361,6 +375,16 @@ impl Candidate {
                 .replace(" ; cc8b:global-load", ""),
         );
         assembly.push_str(&self.switches.tables);
+    }
+
+    /// Price both split tables and the branches that remain after final
+    /// jump shortening. The complete layout still checks section alignment,
+    /// shared code and any interactions with other functions.
+    pub(super) fn dispatch_bytes(&self, direct: &BTreeSet<String>) -> Option<usize> {
+        let mut text = String::from(".segment \"CODE\"\n");
+        self.append_to(&mut text);
+        let text = finish::simplify_jumps(&text).unwrap_or(text);
+        placed_bytes(&text, direct).map(|(_, rom)| rom)
     }
 
     fn smaller_than(&self, other: &Self) -> bool {

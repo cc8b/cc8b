@@ -1206,7 +1206,6 @@ fn emit_selected(
     // The page-checked copy loop costs 22 additional bytes per image.
     // In size builds, pay for it only for a profiled hot caller.
     let mut index_copies = !options.outline;
-    let mut indirect_edges = BTreeMap::new();
     let calls = call_preservation::call_effects(program);
     let mut bodies = Vec::with_capacity(frames.len());
     let mut transfer_proofs = ProofCache::default();
@@ -1223,7 +1222,7 @@ fn emit_selected(
         } else {
             BTreeMap::new()
         };
-        let mut selected = selection::choose(
+        let mut choice = selection::choose(
             program,
             f,
             frame,
@@ -1232,18 +1231,21 @@ fn emit_selected(
             options,
             &transfers,
         )?;
-        index_copies |= selected.helpers.contains("copy_small") && profile.protects(&f.name);
-        helpers.append(&mut selected.helpers);
-        indirect_edges.extend(selected.switches.edges.clone());
-        bodies.push(selected);
+        index_copies |= choice.selected.helpers.contains("copy_small") && profile.protects(&f.name);
+        helpers.append(&mut choice.selected.helpers);
+        bodies.push(choice);
     }
-    let finish = |bodies: &[selection::Candidate]| {
+    let finish = |bodies: &[selection::Choice]| {
         let mut assembly = out.clone();
         for body in bodies {
-            body.append_to(&mut assembly);
+            body.selected.append_to(&mut assembly);
         }
         helpers::emit(&mut assembly, &helpers, cpu, index_copies);
         if options.outline {
+            let mut indirect_edges = BTreeMap::new();
+            for body in bodies {
+                indirect_edges.extend(body.selected.switches.edges.clone());
+            }
             let mut code = outline::optimize(assembly, program, &frames, &indirect_edges, profile);
             // Prove the stack bound before indirect calls obscure the CFG.
             // Each subsequent pass accounts for the extra return addresses.
@@ -1284,7 +1286,7 @@ fn emit_selected(
         bytes: selection::placed_bytes(&text, &direct),
         hot_calls: inline::hot_calls(program, profile),
         text,
-        body_bytes: bodies.iter().map(selection::Candidate::bytes).collect(),
+        body_bytes: bodies.iter().map(|body| body.selected.bytes()).collect(),
         frame_spill: (flat && size > available).then_some(FrameSpill {
             required: size,
             available,

@@ -357,6 +357,10 @@ fn full_byte_table_and_page_crossing_handwritten_dispatch_keep_the_ninth_address
     hosts(&format!("{source}\n#include <stdio.h>\nint main(void){{uint16_t k;for(k=0u;k<256u;++k){{uint16_t v=complete((uint8_t)k);putchar((uint8_t)v);putchar((uint8_t)(v>>8));}}return ferror(stdout)!=0;}}"), &expected);
 }
 
+const LIVE_CONVERSION: u8 = 7;
+const OTHER_SELECTOR: u8 = 8;
+const CONVERTED_CASE: usize = 8;
+
 /// A chain built independently of the frontend. Values are mutable snapshots,
 /// and the default is observable, so a bad capture or lost CFG edge is visible.
 fn hostile(mode: u8) -> Program {
@@ -395,9 +399,25 @@ fn hostile(mode: u8) -> Program {
         b.instructions.push(Inst::Label(10));
     }
     let mut comparison = None;
+    let mut converted = None;
     for key in 0..16usize {
+        // A fresh projection inside the ladder may be eliminated only
+        // if it converts the same capture and the comparison owns it.
+        let selector = if key == CONVERTED_CASE && matches!(mode, LIVE_CONVERSION | OTHER_SELECTOR)
+        {
+            let src = if mode == OTHER_SELECTOR { flag } else { byte };
+            let copy = b.value(ValueType::WORD, |dst| Inst::Cast {
+                dst,
+                src,
+                boolean: false,
+            });
+            converted = Some(copy);
+            copy
+        } else {
+            selected
+        };
         let constant = b.constant(ValueType::WORD, key as u32);
-        let condition = b.binary(ValueType::BYTE, Binary::Eq, selected, constant);
+        let condition = b.binary(ValueType::BYTE, Binary::Eq, selector, constant);
         if key == 0 {
             comparison = Some(condition);
         }
@@ -422,6 +442,14 @@ fn hostile(mode: u8) -> Program {
         if mode == 6 {
             result = b.binary(ValueType::BYTE, Binary::Add, result, comparison.unwrap());
         }
+        if mode == LIVE_CONVERSION && key == CONVERTED_CASE {
+            let low = b.value(ValueType::BYTE, |dst| Inst::Cast {
+                dst,
+                src: converted.unwrap(),
+                boolean: false,
+            });
+            result = b.binary(ValueType::BYTE, Binary::Add, result, low);
+        }
         b.instructions.push(Inst::Return(Some(result)));
     }
     b.instructions.push(Inst::Label(300));
@@ -432,7 +460,7 @@ fn hostile(mode: u8) -> Program {
 
 #[test]
 fn mutable_escaped_captured_selectors_external_chain_entries_and_live_case_values() {
-    for mode in 0..7u8 {
+    for mode in 0..=OTHER_SELECTOR {
         let p = hostile(mode);
         c99::verify::verify(&p).unwrap();
         let mut off = Native::program(&p, options(false));
@@ -445,14 +473,14 @@ fn mutable_escaped_captured_selectors_external_chain_entries_and_live_case_value
                 "ordinary captured IR should use a table"
             );
         }
-        if matches!(mode, 1 | 2 | 4 | 5 | 6) {
+        if matches!(mode, 1 | 2 | 4 | 5 | 6 | LIVE_CONVERSION | OTHER_SELECTOR) {
             assert!(
                 !assembly(&on).contains("jp (hl)"),
                 "hostile mode {mode} unexpectedly transformed"
             );
         }
         for key in 0..=255u32 {
-            for flag in [0u32, 1, 255] {
+            for flag in [0u32, 1, CONVERTED_CASE as u32, 255] {
                 let selected = if mode == 2 {
                     99
                 } else if mode == 5 && key != 0 {
@@ -460,11 +488,21 @@ fn mutable_escaped_captured_selectors_external_chain_entries_and_live_case_value
                 } else {
                     key
                 };
-                let hit = selected < 16 && !(mode == 4 && flag != 0 && selected < 4);
-                let base = if hit { selected * 7 + 3 } else { 199 };
+                let first = if mode == 4 && flag != 0 { 4 } else { 0 };
+                let hit = (first..16u32).find(|&case| {
+                    if mode == OTHER_SELECTOR && case == CONVERTED_CASE as u32 {
+                        flag == case
+                    } else {
+                        selected == case
+                    }
+                });
+                let base = hit.map_or(199, |case| case * 7 + 3);
                 let mut want = (base ^ (key ^ flag)) as u8;
-                if mode == 6 && hit {
+                if mode == 6 && hit.is_some() {
                     want = want.wrapping_add(u8::from(key == 0));
+                }
+                if mode == LIVE_CONVERSION && key == CONVERTED_CASE as u32 {
+                    want = want.wrapping_add(key as u8);
                 }
                 assert_eq!(
                     off.call("probe", &[key, flag]),
@@ -572,7 +610,16 @@ fn dispatch_uses_the_live_promoted_selector_after_its_byte_ancestor_slot_is_reus
 
 #[test]
 fn a_profitable_table_survives_beside_a_chain_with_a_live_word_in_hl() {
-    let source=format!("#include <cc8b.h>\nuint16_t benefit(uint8_t key){{switch(key){{{}default:return 0x1357u;}}}}\nuint16_t pressure(uint8_t key,uint16_t seed){{uint16_t live=(uint16_t)(seed^0x914bu);switch(key){{{}default:return (uint16_t)(live^key);}}}}",cases(0..32,"0u +"),cases(0..32,"live +"));
+    // Exercise the direct zero test immediately before the default edge.
+    let benefit = cases(1..32, "0u +") + &cases(0..1, "0u +");
+    let pressure = cases(0..32, "live +");
+    let source = format!(
+        "#include <cc8b.h>\n\
+         uint16_t benefit(uint8_t key){{switch(key){{{benefit}default:return 0x1357u;}}}}\n\
+         uint16_t pressure(uint8_t key,uint16_t seed){{\
+         uint16_t live=(uint16_t)(seed^0x914bu);\
+         switch(key){{{pressure}default:return (uint16_t)(live^key);}}}}"
+    );
     let (mut off, mut on) = pair(&source, &["benefit", "pressure"], true);
     assert!(function_assembly(&on, "benefit").contains("jp (hl)"));
     assert_eq!(

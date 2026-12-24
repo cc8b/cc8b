@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–340 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–342 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -674,6 +674,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 338 | [Carry on conditional paths](compiler/src/targets/mos6502/backend/register_forward.rs) | On 6502 and 65816, propagate the distinct carry values on the taken and fallthrough paths of `BCC` and `BCS`. Drop redundant `CLC` or `SEC` only after selecting index and memory steps. |
 | 339 | [Direct zero tests](compiler/src/c99/opt.rs) | Branch directly on the input of an adjacent zero comparison or logical negation. Preserve numeric uses and recognize both forms in countdown and rotate proofs. |
 | 340 | [Flags from object updates](compiler/src/targets/mos6502/backend/byte_update.rs) | On 6502 and 65816, use the zero flag from an ordinary byte update when its result controls the next branch. Keep volatile and postfix operations distinct. |
+| 341 | [Byte switch recognition](compiler/src/c99/switch_plan.rs) | On all three targets, recognize zero cases in any position and single-use promotions of the same captured selector. Check every incoming branch before replacing the chain. |
+| 342 | [Switch cost after calls](compiler/src/targets/mos6502/backend/call_preservation.rs) | On 6502 and 65816, compare a jump table and its linear chain again after register allocation across calls. Propagate the selected function’s register and flag guarantees. |
 
 </details>
 

@@ -732,7 +732,10 @@ fn dispatch_pair(p: Program) -> (Native, Native) {
 
 #[test]
 fn native_switch_selection_counts_split_tables_and_preserves_a_neighboring_chain() {
-    let benefit = (0..32u16)
+    // Put zero inside the chain. After folding, its branch has neither
+    // the constant nor the equality instruction of the surrounding cases.
+    let benefit = (16..32u16)
+        .chain(0..16)
         .map(|key| format!("case {key}u:return {}u;", key.wrapping_mul(109) ^ 0xa55a))
         .collect::<String>();
     let pressure = (240..246u16)

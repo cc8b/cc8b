@@ -23,6 +23,7 @@ mod repetition;
 pub(crate) mod reroll;
 pub(crate) mod rotate_plan;
 pub(crate) mod stride;
+pub(crate) mod switch_plan;
 pub mod verify;
 
 pub fn compile(
