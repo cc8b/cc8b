@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–315 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–316 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -644,11 +644,12 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 308 | [Shift once before a conditional adjustment](compiler/src/targets/mos6502/backend/shift_branch.rs) | On 6502 and 65816, branch on the outgoing carry when both arms shift the same private byte and one adjusts the result. |
 | 309 | [Consume the shifted bit directly](compiler/src/targets/mos6502/backend/shift_branch.rs) | Use carry instead of saving a bit in X or Y and retesting it. Move independent private shifts first when their order is immaterial. |
 | 310 | [Inline a single byte product](compiler/src/targets/z80/backend/mod.rs) | Emit the Z80 byte multiply loop in place when there is only one product site. Multiple sites can share the helper. |
-| 311 | [Indexed short copies within a page](compiler/src/targets/mos6502/backend/helpers.rs) | For short NMOS 6502 copies, use Y when both spans stay within their starting pages. Keep the forward order and the pointer loop for page crossings. |
+| 311 | [Indexed short copies within a page](compiler/src/targets/mos6502/backend/helpers.rs) | For short NMOS 6502 copies through pointers, use Y when both spans stay on their starting pages. Keep the forward pointer loop for page crossings. With `--outline`, include the indexed path only for a hot caller. |
 | 312 | [Step a private counter in memory](compiler/src/targets/mos6502/backend/register_transfers.rs) | Select INC or DEC for binary updates of a private MOS byte when A, carry and overflow are dead. |
 | 313 | [Strided loop bounds](compiler/src/c99/range.rs) | Track the spacing between possible values through joins, arithmetic and loop widening. A loop that starts at zero, adds five and stops before 255 can safely address field four at index 250. |
 | 314 | [Keep a descending index on paths that repeat](compiler/src/targets/mos6502/backend/register_countdown.rs) | For 6502 and 65816, trace every edge back to the guard. A call on an exit path may overwrite the index. Successful iterations still publish its current value in the private slot. |
 | 315 | [Bitwise identities in the accumulator](compiler/src/targets/mos6502/backend/peephole.rs) | When widening leaves zero in A for OR or XOR, or all ones for AND, load the other operand directly on 6502 and 65816. Preserve the memory read and all status flags. |
+| 316 | [Index a complete bounded record](compiler/src/targets/mos6502/backend/aggregate_copy.rs) | When both objects are ordinary, in bounds and disjoint, copy 5 through 256 bytes directly with Y on 6502 and 65816. A full page ends on index wrap. |
 
 </details>
 

@@ -1207,6 +1207,9 @@ fn emit_selected(
     }
     out.push_str(".segment \"CODE\"\n");
     let mut helpers = BTreeSet::new();
+    // The page-checked copy loop costs 22 additional bytes per image.
+    // In size builds, pay for it only for a profiled hot caller.
+    let mut index_copies = !options.outline;
     let mut indirect_edges = BTreeMap::new();
     let call_inputs = abi::call_inputs(program);
     let mut bodies = Vec::with_capacity(frames.len());
@@ -1233,6 +1236,7 @@ fn emit_selected(
             options,
             &transfers,
         )?;
+        index_copies |= selected.helpers.contains("copy_small") && profile.protects(&f.name);
         helpers.append(&mut selected.helpers);
         indirect_edges.extend(selected.switches.edges.clone());
         bodies.push(selected);
@@ -1242,7 +1246,7 @@ fn emit_selected(
         for body in bodies {
             body.append_to(&mut assembly);
         }
-        helpers::emit(&mut assembly, &helpers, cpu);
+        helpers::emit(&mut assembly, &helpers, cpu, index_copies);
         if options.outline {
             let mut code = outline::optimize(assembly, program, &frames, &indirect_edges, profile);
             // Prove the stack bound before indirect calls obscure the CFG.

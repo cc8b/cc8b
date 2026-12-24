@@ -13,9 +13,10 @@ impl Emitter<'_> {
     }
 
     pub(super) fn aggregate_copy(&mut self, plan: &Plan) {
-        if plan.size <= 8 {
-            // A short counted loop avoids pulling in a runtime routine.
-            // Both addresses are proved inside their allocated objects.
+        if plan.size <= 256 {
+            // Both spans are disjoint and wholly inside ordinary objects.
+            // One Y traversal therefore covers the whole copy, including
+            // page crossings, without a runtime pointer check or helper.
             let src = self.record_operand(plan.source, "__eb_src");
             let dst = self.record_operand(plan.output, "__eb_dst");
             let repeat = self.fresh();
@@ -24,7 +25,10 @@ impl Emitter<'_> {
             self.line("lda", src);
             self.line("sta", dst);
             self.line("iny", "");
-            self.line("cpy", format!("#{}", plan.size));
+            // INY itself tests the end of a full page when Y wraps.
+            if plan.size < 256 {
+                self.line("cpy", format!("#{}", plan.size));
+            }
             self.line("bne", repeat);
             return;
         }

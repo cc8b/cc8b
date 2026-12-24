@@ -1290,24 +1290,44 @@ fn block_copy_source(size: usize) -> String {
 }
 
 #[test]
+fn only_hot_copy_sites_pay_for_indexing_in_size_builds() {
+    let program = c99::compile(&block_copy_source(16), &[], &["block_copy".into()], true).unwrap();
+    let options = c99::backend::EmitOptions {
+        outline: true,
+        ..Default::default()
+    };
+    for (selected, indexed) in [("block_copy", true), ("unrelated", false)] {
+        let profile = eightbit_c::profile::Profile::train([(selected, 1)]);
+        let text = c99::backend::emit_with_profile(&program, options, &profile).unwrap();
+        assert_eq!(text.contains("__eb_copy_small_indexed:"), indexed);
+    }
+}
+
+#[test]
 fn small_constant_copy_helpers_match_handwritten_forward_bus_order_and_wrap() {
-    for size in [9usize, 12, 14, 16, 255] {
+    for (size, compact) in [9usize, 12, 14, 16, 255]
+        .into_iter()
+        .flat_map(|size| [(size, false), (size, true)])
+    {
         let extra=format!("{}\n.export __eb_src,__eb_dst,__eb_copy_small,generated_copy_probe,hand_copy_probe\ngenerated_copy_probe:\n    ldx #{size}\n    jmp __eb_copy_small\nhand_copy_probe:\n    ldx #{size}\n    jmp hand_small_copy\n",include_str!("fixtures/small_copy_handwritten_6502.s"));
-        let mut n = Native::new(
-            &block_copy_source(size),
-            &["block_copy".into()],
-            true,
-            &extra,
-        );
+        let program =
+            c99::compile(&block_copy_source(size), &[], &["block_copy".into()], true).unwrap();
+        let options = c99::backend::EmitOptions {
+            outline: compact,
+            ..Default::default()
+        };
+        let assembly = c99::backend::emit_with_options(&program, options).unwrap();
+        let mut n = Native::assembly(program, assembly, &extra);
+        let helper_bytes = if compact { 22 } else { 44 };
         assert_eq!(
             n.symbols["generated_end"] - n.symbols["__eb_copy_small"],
-            22
+            helper_bytes
         );
         assert_eq!(
             n.symbols["hand_small_copy_end"] - n.symbols["hand_small_copy"],
             22
         );
-        assert_eq!(n.code, 67, "two snapshot passes plus one shared helper");
+        assert!(n.code <= 45 + usize::from(helper_bytes), "{}", n.code);
         let assembly = fs::read_to_string(n.directory.join("program.asm")).unwrap();
         assert!(!assembly.contains("__eb_copy:\n"));
         assert!(!assembly.contains("    sta __eb_len"));
@@ -1380,16 +1400,32 @@ fn small_constant_copy_helpers_match_handwritten_forward_bus_order_and_wrap() {
                     assert_eq!(&n.cpu.memory[..16], &expected[..16]);
                     let wraps = ((usize::from(src & 255) + size) / 256)
                         + ((usize::from(dst & 255) + size) / 256);
+                    // The compact and hand loops advance both pointers. The
+                    // speed variant first tests each last accessed byte,
+                    // then leaves both scratch words unchanged on success.
+                    let fits = |p: u16| usize::from(p & 255) + size <= 256;
+                    let checked = !compact && entry == "generated_copy_probe";
+                    let indexed = checked && fits(src) && fits(dst);
+                    let pointer_cycles = 32 * size as u64 + 12 + 4 * wraps as u64;
+                    let expected_cycles = if indexed {
+                        18 * size as u64 + 30
+                    } else if checked {
+                        pointer_cycles + if fits(src) { 19 } else { 14 }
+                    } else {
+                        pointer_cycles
+                    };
                     assert_eq!(
                         n.cpu.last_cycles(),
-                        32 * size as u64 + 12 + 4 * wraps as u64
+                        expected_cycles,
+                        "{size} {entry} compact {compact}"
                     );
-                    for (name, value) in [
-                        ("__eb_src", src.wrapping_add(size as u16)),
-                        ("__eb_dst", dst.wrapping_add(size as u16)),
-                    ] {
+                    let advance = if indexed { 0 } else { size as u16 };
+                    for (name, start) in [("__eb_src", src), ("__eb_dst", dst)] {
                         let address = usize::from(n.symbols[name]);
-                        assert_eq!(&n.cpu.memory[address..address + 2], value.to_le_bytes());
+                        assert_eq!(
+                            &n.cpu.memory[address..address + 2],
+                            start.wrapping_add(advance).to_le_bytes()
+                        );
                     }
                 }
             }

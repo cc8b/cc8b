@@ -1,6 +1,35 @@
 //! Exercise the same private helpers with and without a bounded set of callers.
 use super::Image;
 
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn disjoint_record_copies_use_the_full_index_range() {
+    for width in [16, 255, 256, 257] {
+        let source = format!(
+            "typedef struct {{ unsigned char data[{width}]; }} record;\n\
+             record input, output; void transfer(void) {{ output = input; }}"
+        );
+        let mut image = Image::compile_source("-O1", &["transfer"], &source);
+        let input = image.symbols["input"];
+        let output = image.symbols["output"];
+        let expected: Vec<_> = (0..width).map(|i| (i * 43 + 7) as u8).collect();
+        image.memory[input..input + width].copy_from_slice(&expected);
+        image.trace = output..output + width;
+        image.execute(image.symbols["transfer"] as u16, 0, |cpu, bus| {
+            cpu.step(bus)
+        });
+        assert_eq!(image.memory[input..input + width], expected);
+        assert_eq!(image.memory[output..output + width], expected);
+        assert_eq!(image.accesses.len(), width);
+        for (i, access) in image.accesses.iter().enumerate() {
+            assert_eq!(*access, ('W', (output + i) as u32, expected[i]));
+        }
+        if width <= 256 {
+            assert!(image.code.len() <= if width == 256 { 12 } else { 14 });
+        }
+    }
+}
+
 const SOURCE: &str = r#"
 #include <stdint.h>
 #include <cc8b.h>

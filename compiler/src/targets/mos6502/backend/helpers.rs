@@ -16,7 +16,12 @@ fn negate(out: &mut String, name: &str, size: usize) {
         line(out, "sta", format!("{name}+{b}"));
     }
 }
-pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>, cpu: super::MosCpu) {
+pub(super) fn emit(
+    out: &mut String,
+    needed: &BTreeSet<String>,
+    cpu: super::MosCpu,
+    index_copies: bool,
+) {
     let mut needed = needed.clone();
     for size in [1, 2, 4] {
         if needed.contains(&format!("sdiv{size}")) {
@@ -33,7 +38,7 @@ pub(super) fn emit(out: &mut String, needed: &BTreeSet<String>, cpu: super::MosC
         copy(out, false);
     }
     if needed.contains("copy_small") {
-        copy_small(out, cpu);
+        copy_small(out, index_copies && cpu == super::MosCpu::Nmos6502);
     }
     if needed.contains("zero") {
         copy(out, true);
@@ -148,11 +153,12 @@ fn fill(out: &mut String) {
     line(out, "rts", "");
 }
 
-/// Forward copy with a nonzero byte count in X. The pointers are caller scratch.
-fn copy_small(out: &mut String, cpu: super::MosCpu) {
+/// Forward copy with a nonzero byte count in X. The pointers are caller
+/// scratch. Only the unindexed path advances the two pointer words.
+fn copy_small(out: &mut String, indexed: bool) {
     label(out, "__eb_copy_small");
     line(out, "ldy", "#0");
-    if cpu == super::MosCpu::Nmos6502 {
+    if indexed {
         // Both pointers must stay in their starting pages through byte X-1.
         // A page-crossing indexed access can read the wrong page on the bus.
         // Compare each low byte to 255-(X-1), with equality allowed.

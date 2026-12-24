@@ -190,7 +190,7 @@ uint8_t copy_selected(uint8_t selector) {{
 
 #[test]
 fn guarded_readonly_table_copies_match_hosts_and_original_snapshots() {
-    for width in [5, 7, 8, 9, 12, 14, 16, 255, 256] {
+    for width in [5, 7, 8, 9, 12, 14, 16, 255, 256, 257] {
         let source = source(width);
         let program = c99::compile(&source, &[], &["copy_selected".into()], true).unwrap();
         let mut native = [
@@ -297,7 +297,7 @@ fn bounded_mutable_records_copy_both_ways_across_a_page() {
 }
 
 #[test]
-fn fixed_copy_matches_independent_same_helper_abi_assembly() {
+fn disjoint_fixed_copy_beats_independent_pointer_copy_in_bytes_and_cycles() {
     let program = c99::compile(&source(16), &[], &["copy_fixed".into()], true).unwrap();
     let extra = include_str!("fixtures/aggregate_copy_handwritten_6502.s");
     let mut baseline = Native::new(&program, false, extra);
@@ -323,8 +323,11 @@ fn fixed_copy_matches_independent_same_helper_abi_assembly() {
         native.symbols["hand_copy_loop_end"] - native.symbols["hand_copy_loop"],
         22
     );
-    assert_eq!(native.code, 44);
-    assert_eq!(cycles[1], cycles[2]);
+    // The direct loop needs only Y. The reference uses 22 bytes of setup
+    // and the 22-byte pointer helper checked above.
+    assert_eq!(native.code, 14);
+    assert!(!native.assembly.contains("jsr __eb_copy"));
+    assert!(cycles[1] < cycles[2], "{cycles:?}");
     assert!(cycles[1] < cycles[0]);
     eprintln!(
         "fixed aggregate CODE {} -> {}; cycles [snapshot,coalesced,hand] {cycles:?}",
