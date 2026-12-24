@@ -220,6 +220,16 @@ fn short_jumps(lines: &[String]) -> Vec<bool> {
         .collect()
 }
 
+/// STZ has the same direct-page and absolute forms as STA, including
+/// indexing by X. Neither indirect, long nor Y-indexed stores qualify.
+fn zero_destination(dst: &str) -> bool {
+    let base = dst.strip_suffix(",x").unwrap_or(dst);
+    !base.is_empty()
+        && !base.starts_with('(')
+        && matches!(backend::parse_operand(base), Some((symbol, offset))
+            if symbol.is_some() || u16::try_from(offset).is_ok())
+}
+
 fn select(
     out: &mut String,
     lines: &[String],
@@ -274,20 +284,28 @@ fn select(
                 continue;
             }
         }
+        // No label or intervening instruction may enter the run. STA
+        // preserves A and the flags, so one check after the last store
+        // covers the entire sequence, including a shared fallthrough.
+        if let [("lda", zero), ("sta", _), ..] = tail {
+            if byte(zero) == Some(0) {
+                let stores = tail[1..]
+                    .iter()
+                    .take_while(|&&(op, dst)| op == "sta" && zero_destination(dst))
+                    .count();
+                if stores != 0 && dead(stores + 1, S::A | S::Z | S::N) {
+                    for (_, dst) in &tail[1..=stores] {
+                        writeln!(out, "    stz {dst}").unwrap();
+                    }
+                    i += stores + 1;
+                    continue;
+                }
+            }
+        }
         match tail {
             [("jmp", target), ..] if short[i] => {
                 writeln!(out, "    bra {target}").unwrap();
                 i += 1;
-            }
-            [("lda", zero), ("sta", dst), ..]
-                if byte(zero) == Some(0)
-                    && !dst.starts_with('(')
-                    && backend::long_access_bytes(dst).is_none()
-                    && !dst.contains(',')
-                    && dead(2, S::A | S::Z | S::N) =>
-            {
-                writeln!(out, "    stz {dst}").unwrap();
-                i += 2;
             }
             [("ldy", zero), (op, ptr), ..]
                 if byte(zero) == Some(0)
@@ -505,6 +523,34 @@ mod tests {
         let read = "ldy #0\nlda (__eb_src),y\n";
         assert_eq!(rewrite(read, S::Z, true), "    lda (__eb_src)\n");
         assert_eq!(rewrite(read, S::Y, true), read);
+    }
+
+    #[test]
+    fn zero_runs_require_encodable_destinations_and_dead_accumulator_flags() {
+        let source = "lda #$00\nsta $70,x\nsta $d000\nsta cells+1,x\nsta $70,x\n";
+        assert_eq!(
+            rewrite(source, S::X | S::C | S::V, false),
+            "    stz $70,x\n    stz $d000\n    stz cells+1,x\n    stz $70,x\n"
+        );
+        for live in [S::A, S::Z, S::N] {
+            assert_eq!(rewrite(source, live, false), source);
+        }
+        for operand in [
+            "dst,y",
+            "(__eb_dst),y",
+            "[__eb_a]",
+            "f:$123456",
+            "f:$123456,x",
+            "$10000",
+        ] {
+            assert!(!zero_destination(operand), "{operand}");
+            let mixed = format!("lda #0\nsta first\nsta {operand}\nsta last\n");
+            assert_eq!(rewrite(&mixed, S::D, false), mixed);
+        }
+        for next in ["join:\nsta last", "bne join\njoin:\nlda other", "tax"] {
+            let observed = format!("lda #0\nsta first\nsta second\n{next}\n");
+            assert_eq!(rewrite(&observed, S::X, false), observed);
+        }
     }
 
     #[test]

@@ -279,3 +279,59 @@ fn adjacent_expression_matrix() {
         image.code.len()
     );
 }
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn zero_stores_preserve_indices_and_volatile_write_order() {
+    let source = r#"
+#include <cc8b.h>
+CC8B_HOT uint8_t flags[16];
+uint8_t cells[256];
+volatile uint8_t port[2];
+
+void clear(uint8_t input) {
+    uint8_t i = input & 15u;
+    flags[i] = 0;
+    cells[i + 240u] = 0;
+    flags[4] = 0;
+    flags[i] = 0;
+}
+
+void pulse(void) {
+    port[0] = 0;
+    port[1] = 0;
+    port[0] = 0;
+}
+"#;
+    let mut image = Image::compile_source("-O1", &["clear", "pulse"], source);
+    // Both runs fit without a load to seed the accumulator.
+    assert!(image.code.len() <= 25, "{} bytes", image.code.len());
+    let flags = image.symbols["flags"];
+    let cells = image.symbols["cells"];
+    let port = image.symbols["port"];
+    for input in u8::MIN..=u8::MAX {
+        let i = usize::from(input & 15);
+        image.memory[flags..flags + 16].fill(0x55);
+        image.memory[cells..cells + 256].fill(0xee);
+        image.memory[image.symbols["clear__arg0"]] = input;
+        image.execute(image.symbols["clear"] as u16, input, |cpu, bus| {
+            cpu.step(bus)
+        });
+        let mut expected_flags = [0x55; 16];
+        expected_flags[i] = 0;
+        expected_flags[4] = 0;
+        let mut expected_cells = [0xee; 256];
+        expected_cells[240 + i] = 0;
+        assert_eq!(&image.memory[flags..flags + 16], expected_flags, "{input}");
+        assert_eq!(&image.memory[cells..cells + 256], expected_cells, "{input}");
+    }
+
+    image.trace = port..port + 2;
+    image.execute(image.symbols["pulse"] as u16, 0xff, |cpu, bus| {
+        cpu.step(bus)
+    });
+    assert_eq!(
+        image.accesses,
+        [port, port + 1, port].map(|at| ('W', at as u32, 0))
+    );
+}

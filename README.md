@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–357 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–358 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -691,6 +691,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 355 | [Use a free index for an intervening copy](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, keep a saved value in A and use the freed X or Y for a direct load and store. Preserve memory order and reject the change if the copy needs A afterward. |
 | 356 | [Track argument copies on return](compiler/src/targets/mos6502/backend/register_forward.rs) | Check every normal return of a 6502 or 65816 callee for a copy of its input byte in X or Y. Reuse private frame values across a call only when the callee cannot access the caller’s frame. |
 | 357 | [Recover a counter after a call](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, keep a descending counter in X or Y when every path back to the loop preserves or restores it. Recheck whether any instruction still reads the frame copy. |
+| 358 | [Clear consecutive bytes](compiler/src/targets/w65816/mod.rs) | On 65816, replace a zero load and consecutive stores with STZ, including stores indexed by X. Keep the original order and count. Require A and its N and Z flags to be dead after the last store. |
 
 </details>
 
