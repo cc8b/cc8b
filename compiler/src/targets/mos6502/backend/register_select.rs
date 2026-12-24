@@ -241,6 +241,7 @@ fn select(
         || analysis.effects.len() != lines.len()
         || analysis.successors.len() != lines.len()
         || analysis.live_out.len() != lines.len()
+        || !analysis.complete_control_flow()
     {
         output.lines = lines.to_vec();
         return output;
@@ -250,6 +251,7 @@ fn select(
         .iter()
         .map(|effect| source(effect, private, facts))
         .collect();
+    let incoming = analysis.incoming_counts();
     let mut values = Values::default();
     let mut at = 0;
     while at < lines.len() {
@@ -324,7 +326,18 @@ fn select(
             at = next + 1;
         } else {
             output.lines.push(lines[at].clone());
-            values.step(effect, sources[at]);
+            // A conditional guard leaves A and private bytes untouched on
+            // its fallthrough. A label is transparent only if no other
+            // control path can reach it. Never move a load over the guard.
+            let fallthrough = effect.known
+                && (effect.flow == Flow::Branch
+                    || effect.opcode.is_none()
+                        && incoming[at] == 1
+                        && at > 0
+                        && analysis.successors[at - 1].contains(&at));
+            if !fallthrough {
+                values.step(effect, sources[at]);
+            }
             at += 1;
         }
     }
@@ -490,6 +503,26 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_preserves_the_fallthrough_value_but_alternate_entries_do_not() {
+        for boundary in ["", "body:\n"] {
+            let body = format!(
+                "{CAPTURES}cmp #7\nbcs done\n{boundary}lda __eb_frames+8\nadc __eb_frames+9\ndone:\nrts"
+            );
+            let out = run(&body);
+            assert_eq!(out.stats.commuted_operations, 1, "{body}");
+            assert!(out.lines.join("\n").contains("    adc __eb_frames+8"));
+            for op in ["lda #3", "inx\nstx __eb_frames+9", "jsr unknown"] {
+                let changed = body.replace("cmp #7", &format!("{op}\ncmp #7"));
+                assert_eq!(run(&changed).stats.commuted_operations, 0, "{changed}");
+            }
+        }
+        let join = format!(
+            "beq body\n{CAPTURES}cmp #7\nbcs done\nbody:\nlda __eb_frames+8\nadc __eb_frames+9\ndone:\nrts"
+        );
+        assert_eq!(run(&join).stats.commuted_operations, 0);
+    }
+
+    #[test]
     fn actual_immediate_and_absolute_costs_choose_the_profitable_orientation() {
         let output = run("lda #5\nlda __eb_frames+8\nadc #5\nrts");
         assert_eq!(
@@ -544,7 +577,7 @@ mod tests {
             "sta ($40),y",
             "lda test__arg0",
             "jsr unknown",
-            "join:",
+            "beq join\nlda #73\njoin:",
             "lda #<(__eb_frames+9)",
         ] {
             let output = run(&format!(

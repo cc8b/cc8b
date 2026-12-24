@@ -94,10 +94,34 @@ struct Plan {
     saved: usize,
 }
 
+/// While a saved index value lives in A, the index itself can handle a
+/// direct load/store pair. The pair must be self-contained. LDX and LDY
+/// set the same flags as LDA, and none of the stores disturb them.
+fn copy_via_index(live: &Analysis, at: usize, index: StateSet) -> Option<[(usize, String); 2]> {
+    use Opcode::*;
+    let load = &live.effects[at];
+    let store = live.effects.get(at + 1)?;
+    if load.opcode != Some(Lda)
+        || store.opcode != Some(Sta)
+        || live.live_out[at + 1].intersects(StateSet::A)
+    {
+        return None;
+    }
+    let (read, write) = match index {
+        StateSet::X => (Ldx, Stx),
+        StateSet::Y => (Ldy, Sty),
+        _ => return None,
+    };
+    Some([
+        (at, direct(read, load)?.0),
+        (at + 1, direct(write, store)?.0),
+    ])
+}
+
 /// Join instructions across an edge exactly when the successor needs a
 /// tracked register. At a merge, rename all reaching definitions or none.
 /// A replacement that borrows another register must reject independent
-/// writes to it anywhere on these paths.
+/// writes to it unless the whole interfering copy can move to the freed index.
 fn rename(
     live: &Analysis,
     tracked: StateSet,
@@ -141,7 +165,17 @@ fn rename(
                 valid = false;
             }
             if !(e.reads | e.writes).intersects(tracked) {
-                valid &= !e.writes.intersects(borrowed);
+                if valid && e.writes.intersects(borrowed) {
+                    // Visit the entire region even on failure. A later seed
+                    // must never rename just one incoming path to a join.
+                    if borrowed != StateSet::A {
+                        valid = false;
+                    } else if let Some(copy) = copy_via_index(live, i, tracked) {
+                        plan.edits.extend(copy);
+                    } else {
+                        valid = false;
+                    }
+                }
             } else if valid {
                 if let Some((line, bytes)) = rewrite(i, e) {
                     plan.edits.push((i, line));
@@ -301,6 +335,33 @@ mod tests {
             folded(simple, live).unwrap(),
             ("loop:\ndey\nbne loop\nand #3\nrts".into(), 2)
         );
+    }
+
+    #[test]
+    fn an_independent_copy_can_borrow_the_vacated_index() {
+        let live = StateSet::A | StateSet::C | StateSet::N | StateSet::Z;
+        for reg in ['x', 'y'] {
+            let text = format!(
+                "ta{reg}\ncmp #17\nbcs join\nlda #1\nsta flag\nlda src\nsta dest\njoin:\nt{reg}a\nand #7\nrts"
+            );
+            let (out, saved) = folded(&text, live).unwrap();
+            assert_eq!(saved, 2);
+            assert_eq!(out, format!(
+                "cmp #17\nbcs join\nld{reg} #1\nst{reg} flag\nld{reg} src\nst{reg} dest\njoin:\nand #7\nrts"
+            ));
+            assert!(folded(&out, live).is_none());
+            for change in [
+                text.replace("sta flag", "sta flag\nsta copy"),
+                text.replace("sta flag", "sta flag,x"),
+                text.replace("lda src", "lda (ptr),y"),
+                text.replace("sta dest", "sta dest\ncmp #2"),
+                text.replace("bcs join", "bcs join\nbeq store")
+                    .replace("sta dest", "store:\nsta dest"),
+                text.replace("and #7", "bcc done\nbeq join\ndone:"),
+            ] {
+                assert!(folded(&change, live).is_none(), "{change}");
+            }
+        }
     }
 
     #[test]

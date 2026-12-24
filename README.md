@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–353 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–355 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -687,6 +687,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 351 | [Use a shifted bit for selection](compiler/src/targets/mos6502/backend/shift_branch.rs) | When a 6502 or 65816 loop tests an end bit and then shifts the byte, branch on the carry from that shift. Preserve the selected value and check any intervening store, including both bytes of an indirect pointer. |
 | 352 | [Adjust both decimal digits from one sum](compiler/src/targets/mos6502/backend/helpers.rs) | On 6502 and 65816, keep the original sum in X and save carry once. Share the low-digit test between half carry and digits above nine, then apply the upper correction using the saved carry. |
 | 353 | [Avoid taken branch page crossings](compiler/src/targets/mos6502/backend/finish/placement.rs) | The NMOS 6502 flat linker aligns code to a page. Swap independent neighboring groups of routines to remove branch penalties without padding. Keep shared exits together and reject any swap that introduces a crossing on another path. |
+| 354 | [Keep byte identities past a guard](compiler/src/targets/mos6502/backend/register_select.rs) | On 6502 and 65816, keep track of the byte in A along the fallthrough of a conditional branch. Commute a later operation when that removes a reload. Stop at other incoming edges. |
+| 355 | [Use a free index for an intervening copy](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, keep a saved value in A and use the freed X or Y for a direct load and store. Preserve memory order and reject the change if the copy needs A afterward. |
 
 </details>
 
