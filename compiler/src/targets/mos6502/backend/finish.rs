@@ -276,6 +276,17 @@ impl<'a> Layout<'a> {
         self.render(patch)
     }
 
+    // A compiler-owned call always returns to the next instruction.
+    // An unknown routine might inspect or consume bytes at the return PC.
+    fn shareable(&self, at: usize) -> bool {
+        let (op, arg) = self.ops[at];
+        !op.is_empty()
+            && inverse(op).is_none()
+            && !self.terminal(at)
+            && !matches!(op, "brk" | "php" | "plp" | "pha" | "pla" | "tsx" | "txs")
+            && (op != "jsr" || arg.starts_with("__eb_fn_") || arg.starts_with("__eb_outline_"))
+    }
+
     // The two arms end with the same instructions, but one reaches the
     // join by JMP and one falls through. Move that existing JMP back to
     // the matching suffix. No extra transfer or return address is needed.
@@ -295,14 +306,7 @@ impl<'a> Layout<'a> {
             // intervening label or JMP. Neither can cross the other.
             while n < i && n < end {
                 let (src, dst) = (i - n - 1, end - n - 1);
-                let (op, arg) = self.ops[src];
-                if op.is_empty()
-                    || inverse(op).is_some()
-                    || self.terminal(src)
-                    || matches!(op, "brk" | "php" | "plp" | "pha" | "pla" | "tsx" | "txs")
-                    || (op == "jsr"
-                        && !arg.starts_with("__eb_fn_")
-                        && !arg.starts_with("__eb_outline_"))
+                if !self.shareable(src)
                     || self.ops[src] != self.ops[dst]
                     || keep[src]
                     || patch.contains_key(&src)
@@ -329,34 +333,114 @@ impl<'a> Layout<'a> {
         self.render(patch)
     }
 
-    // Bcc body / RTS / body: can branch on the inverse condition to
-    // another bare RTS. Never delete a chosen destination. Branch and
-    // return both preserve A, X, Y and the complete processor status.
-    fn returns(&self) -> Option<String> {
-        let mut patch = HashMap::new();
-        let anchors: Vec<_> = (1..self.ops.len())
-            .filter(|&i| self.ops[i].0 == "rts" && inverse(self.ops[i - 1].0).is_none())
+    // Two labels can name the same jump destination. Only equate
+    // different names when both resolve to the same instruction.
+    fn same_step(&self, a: usize, b: usize) -> bool {
+        let left = self.ops[a];
+        let right = self.ops[b];
+        left == right
+            || (left.0 == "jmp"
+                && right.0 == "jmp"
+                && self
+                    .target(left.1)
+                    .is_some_and(|to| self.target(right.1) == Some(to)))
+    }
+
+    // The native 65816 selector can still use a routine's return ABI
+    // and private storage after this pass. Do not give instructions
+    // from one routine the register-liveness assumptions of another.
+    // A bare RTS or JMP cannot change a register or flag.
+    fn compatible_exit(&self, branch: usize, end: usize, copy: &[usize]) -> bool {
+        if copy.len() == 1 {
+            return true;
+        }
+        let from = branch.min(copy[0]);
+        let to = end.max(copy[copy.len() - 1]);
+        self.ops[from..=to]
+            .iter()
+            .all(|(op, name)| !op.is_empty() || (!name.is_empty() && !name.starts_with("__eb_")))
+    }
+
+    // A removable path is straight-line code up to a return or a direct
+    // jump. Keep all entries referenced by branches, tables or exports.
+    fn exit_end(&self, branch: usize, next: usize) -> Option<usize> {
+        let start = branch + 1;
+        let last = (start..next).rfind(|&i| !self.ops[i].0.is_empty())?;
+        let (op, arg) = self.ops[last];
+        if !(op == "rts" || op == "jmp" && !arg.starts_with('(')) {
+            return None;
+        }
+        (start..last)
+            .all(|i| {
+                let (op, name) = self.ops[i];
+                if op.is_empty() {
+                    private(name) && !self.uses.contains_key(name)
+                } else {
+                    self.shareable(i)
+                }
+            })
+            .then_some(last)
+    }
+
+    // Bcc body / exit / body: can instead branch on the inverse
+    // condition to an identical nearby exit. A single RTS and a far
+    // JMP are both common cases. No new call, stack slot or jump.
+    fn exits(&self) -> Option<String> {
+        // Private labels need no space. Retain segment and entry barriers
+        // so a donor cannot span two independently movable sections.
+        let code: Vec<_> = (0..self.ops.len())
+            .filter(|&i| !self.ops[i].0.is_empty() || !private(self.ops[i].1))
             .collect();
-        for (i, &(op, arg)) in self.ops.iter().enumerate() {
+        let mut patch = HashMap::<usize, String>::new();
+        let mut keep = vec![false; self.ops.len()];
+        for (pos, &i) in code.iter().enumerate() {
+            let (op, name) = self.ops[i];
             let Some(other) = inverse(op) else { continue };
-            if self.ops.get(i + 1) != Some(&("rts", ""))
-                || !self
-                    .target(arg)
-                    .is_some_and(|j| j > i + 1 && self.pc[j] == self.pc[i] + 3)
-            {
-                continue;
-            }
-            let Some(&target) = anchors
-                .iter()
-                .filter(|&&j| self.fits(i, j, 1))
-                .min_by_key(|&&j| self.pc[i].abs_diff(self.pc[j]))
-            else {
+            let Some(next) = self.target(name) else {
                 continue;
             };
-            let label = format!("{ANCHOR}rts_{target}");
-            patch.insert(target, format!("{label}:\n{}", self.lines[target]));
+            let bytes = self.pc[next] - self.pc[i] - 2;
+            if !(1..=127).contains(&bytes) {
+                continue;
+            }
+            let Some(end) = self.exit_end(i, next) else {
+                continue;
+            };
+            let until = code.partition_point(|&j| j <= end);
+            let path = &code[pos + 1..until];
+            if path.iter().any(|&j| keep[j] || patch.contains_key(&j)) {
+                continue;
+            }
+            // For forward edges, branch displacement is measured after
+            // removing this copy. Other edits can only shorten the span.
+            let low = code.partition_point(|&j| self.pc[j] < self.pc[i] + 2 - 128);
+            let high = code.partition_point(|&j| self.pc[j] <= self.pc[next] + 127);
+            let donor = (low..high)
+                .filter_map(|at| code.get(at..at + path.len()))
+                .filter(|copy| copy[0] != path[0] && self.fits(i, copy[0], bytes))
+                .filter(|copy| {
+                    path.iter().zip(*copy).all(|(&a, &b)| {
+                        self.same_step(a, b) && !patch.get(&b).is_some_and(String::is_empty)
+                    })
+                })
+                .filter(|copy| self.compatible_exit(i, end, copy))
+                .min_by_key(|copy| self.pc[i].abs_diff(self.pc[copy[0]]));
+            let Some(donor) = donor else { continue };
+            let first = donor[0];
+            let kind = if self.ops[first].0 == "rts" {
+                "rts"
+            } else {
+                "exit"
+            };
+            let label = format!("{ANCHOR}{kind}_{first}");
+            for &j in donor {
+                keep[j] = true;
+            }
+            patch.insert(first, format!("{label}:\n{}", self.lines[first]));
             patch.insert(i, format!("    {other} {label}"));
-            patch.insert(i + 1, String::new());
+            for &j in path {
+                patch.insert(j, String::new());
+            }
         }
         self.render(patch)
     }
@@ -400,7 +484,7 @@ pub(super) fn optimize(source: &str) -> Option<String> {
     if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.joins() {
         best = Some(next);
     }
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.returns() {
+    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.exits() {
         best = Some(next);
     }
     if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.fallthrough() {
@@ -418,6 +502,97 @@ mod tests {
 
     fn code(body: &str) -> String {
         format!(".segment \"CODE\"\n__eb_fn_sample:\n{body}\n")
+    }
+
+    #[test]
+    fn branches_can_share_a_sequence_and_jump_to_different_aliases() {
+        let input = code(
+            "    bne more\n    txa\n    jsr __eb_fn_save\n    jmp f__block1\n\
+             more:\n    inx\n    txa\nf__internal8:\n    jsr __eb_fn_save\n    jmp f__block2\n\
+             f__block1:\nf__block2:\n    rts",
+        );
+        let output = Layout::new(&input).unwrap().exits().unwrap();
+        assert_eq!(output.matches("jsr __eb_fn_save").count(), 1);
+        assert!(output.contains("beq __cc8b_finish_exit_"));
+        assert_eq!(output.matches("txa").count(), 1);
+        assert!(output.contains("f__internal8:"));
+        let nested = input.replace("jsr __eb_fn_save", "bcs more");
+        let result = Layout::new(&nested).unwrap().exits().unwrap();
+        assert!(result.contains("bne more"));
+        assert_eq!(result.matches("txa").count(), 2);
+        assert_eq!(result.matches("jmp f__block").count(), 1);
+        for changed in [
+            input.replacen("txa", "tya", 1),
+            input.replacen("jmp f__block2", "jmp other", 1),
+            input.replace("__eb_fn_save", "external"),
+            input.replace("txa", "pla"),
+            input.replace("jsr __eb_fn_save", "bcs external"),
+            input.replace("f__block1:\nf__block2:", "f__block1:\n    inx\nf__block2:"),
+        ] {
+            assert!(
+                Layout::new(&changed).unwrap().exits().is_none(),
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_instructions_stay_with_their_return_abi() {
+        for boundary in ["__eb_fn_other:", "__eb_outline_8:", ".segment \"CODE\""] {
+            let input = code(&format!(
+                "    bcc more\n    lda #0\n    sta result\n    rts\nmore:\n    jmp external\n\
+                 {boundary}\n    lda #0\n    sta result\n    rts"
+            ));
+            assert!(Layout::new(&input).unwrap().exits().is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn shared_exits_do_not_remove_other_entries_or_the_last_copy() {
+        let input = code(
+            "    bcc more\n    lda #7\nf__block2:\n    rts\n\
+             more:\n    bpl done\n    lda #7\n    rts\n\
+             done:\n    jmp external",
+        );
+        let output = Layout::new(&input).unwrap().exits().unwrap();
+        assert_eq!(output.matches("lda #7").count(), 1);
+        assert_eq!(output.matches("rts").count(), 1);
+        assert!(output.contains("bcs __cc8b_finish_exit_"));
+        for visible in [
+            input.replace("f__block2:", "public_alias:"),
+            format!("{input}    jmp f__block2\n"),
+            format!("{input}.segment \"RODATA\"\n.byte <f__block2\n"),
+        ] {
+            let output = Layout::new(&visible).unwrap().exits().unwrap_or(visible);
+            assert!(output.contains("bcc more"));
+            assert!(output.contains(":\n    rts\nmore:"), "{output}");
+        }
+    }
+
+    #[test]
+    fn shared_jumps_measure_distance_after_removing_the_source() {
+        for (forward, limit) in [(true, 127), (false, 123)] {
+            for gap in limit..=limit + 1 {
+                let skip = "    bcs body\n    jmp far\nbody:\n";
+                let target = "    jmp far\n";
+                let pad = "    nop\n".repeat(gap);
+                let input = if forward {
+                    code(&format!("{skip}{pad}{target}"))
+                } else {
+                    code(&format!("{target}{pad}{skip}    rts"))
+                };
+                let changed = Layout::new(&input).unwrap().exits();
+                assert_eq!(
+                    changed.is_some(),
+                    gap == limit,
+                    "forward={forward}, gap={gap}"
+                );
+                if let Some(output) = changed {
+                    assert_eq!(output.matches("jmp far").count(), 1);
+                    assert!(output.contains("bcc __cc8b_finish_exit_"));
+                }
+            }
+        }
     }
 
     #[test]
