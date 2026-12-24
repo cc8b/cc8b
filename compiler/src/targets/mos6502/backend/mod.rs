@@ -115,6 +115,7 @@ impl CallEffects {
 pub(in crate::targets) struct Layout {
     pub text: String,
     pub calls: CallEffects,
+    direct: BTreeSet<String>,
     body_bytes: Vec<Option<usize>>,
     bytes: Option<(usize, usize)>,
     hot_calls: usize,
@@ -894,7 +895,12 @@ pub fn emit_placed(
     profile: &crate::profile::Profile,
     placement: Placement,
 ) -> Result<FlatOutput, String> {
-    let layout = emit_layout(program, options, profile, placement, MosCpu::Nmos6502)?;
+    let mut layout = emit_layout(program, options, profile, placement, MosCpu::Nmos6502)?;
+    if options.register_allocation {
+        if let Some(placed) = finish::place_pages(&layout.text, &layout.direct) {
+            layout.text = placed;
+        }
+    }
     Ok(FlatOutput {
         assembly: layout.text,
         frame_spill: layout.frame_spill,
@@ -1319,7 +1325,7 @@ fn emit_selected(
     // The page-checked copy loop costs 22 additional bytes per image.
     // In size builds, pay for it only for a profiled hot caller.
     let mut index_copies = !options.outline;
-    let calls = call_preservation::call_effects(program);
+    let mut calls = call_preservation::call_effects(program);
     let mut bodies = Vec::with_capacity(frames.len());
     let mut transfer_proofs = ProofCache::default();
     // Refinement and frame packing leave the IR and object identities
@@ -1394,10 +1400,31 @@ fn emit_selected(
     };
     // Outlining can lose a repeated sequence after a locally profitable
     // allocation. Keep the original complete image if that reverses the win.
-    let text = finish(&bodies);
-    let mut layout = Layout {
+    let mut text = finish(&bodies);
+    let mut bytes = selection::placed_bytes(&text, &direct);
+    if options.register_allocation {
+        if let Some(summaries) = call_preservation::optimize(
+            program,
+            &frames,
+            &graph.order,
+            &calls,
+            &mut bodies,
+            &direct,
+        ) {
+            let improved = finish(&bodies);
+            let candidate = selection::placed_bytes(&improved, &direct);
+            if matches!((candidate, bytes),
+                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
+            {
+                bytes = candidate;
+                text = improved;
+                calls.summaries = summaries;
+            }
+        }
+    }
+    Ok(Layout {
         spare_page,
-        bytes: selection::placed_bytes(&text, &direct),
+        bytes,
         hot_calls: inline::hot_calls(program, profile),
         text,
         body_bytes: bodies.iter().map(|body| body.selected.bytes()).collect(),
@@ -1406,28 +1433,8 @@ fn emit_selected(
             available,
         }),
         calls,
-    };
-    if options.register_allocation {
-        if let Some(summaries) = call_preservation::optimize(
-            program,
-            &frames,
-            &graph.order,
-            &layout.calls,
-            &mut bodies,
-            &direct,
-        ) {
-            let improved = finish(&bodies);
-            let bytes = selection::placed_bytes(&improved, &direct);
-            if matches!((bytes, layout.bytes),
-                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
-            {
-                layout.bytes = bytes;
-                layout.text = improved;
-                layout.calls.summaries = summaries;
-            }
-        }
-    }
-    Ok(layout)
+        direct,
+    })
 }
 // Keep the bank-safety proof and the emitted segment order in agreement.
 fn object_segment(object: &Object) -> &'static str {

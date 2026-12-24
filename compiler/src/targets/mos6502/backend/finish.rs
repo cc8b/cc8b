@@ -102,6 +102,8 @@ impl<'a> Layout<'a> {
         if indirect && !tables {
             return None;
         }
+        // Keep the end PC too, so a final group needs no special case.
+        pc.push(pos);
         Some(Self {
             lines,
             ops,
@@ -500,6 +502,12 @@ pub(super) fn optimize(source: &str, direct: &BTreeSet<String>) -> Option<String
         best = Some(next);
     }
     best
+}
+
+/// Only the flat NMOS linker guarantees a page-aligned CODE origin.
+/// Work on the winning layout after all instruction sizes have settled.
+pub(super) fn place_pages(source: &str, direct: &BTreeSet<String>) -> Option<String> {
+    Layout::parse(source, false, direct)?.pages()
 }
 
 #[cfg(test)]

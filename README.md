@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–352 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–353 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -686,6 +686,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 350 | [Keep a page pointer across iterations](compiler/src/targets/mos6502/backend/register_pages.rs) | On 6502 and 65816, form a bounded array's base pointer once and increment its high byte on the same edge as the word index. Require an exclusive scratch pair and check every path back to the header. This trades up to three code bytes for less work per element. |
 | 351 | [Use a shifted bit for selection](compiler/src/targets/mos6502/backend/shift_branch.rs) | When a 6502 or 65816 loop tests an end bit and then shifts the byte, branch on the carry from that shift. Preserve the selected value and check any intervening store, including both bytes of an indirect pointer. |
 | 352 | [Adjust both decimal digits from one sum](compiler/src/targets/mos6502/backend/helpers.rs) | On 6502 and 65816, keep the original sum in X and save carry once. Share the low-digit test between half carry and digits above nine, then apply the upper correction using the saved carry. |
+| 353 | [Avoid taken branch page crossings](compiler/src/targets/mos6502/backend/finish/placement.rs) | The NMOS 6502 flat linker aligns code to a page. Swap independent neighboring groups of routines to remove branch penalties without padding. Keep shared exits together and reject any swap that introduces a crossing on another path. |
 
 </details>
 

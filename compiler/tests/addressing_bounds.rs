@@ -2249,3 +2249,90 @@ uint8_t read_byte(void) { return *(uint8_t *)ptr ^ scratch[0]; }
     image.cpu.memory[usize::from(image.symbols["scratch"])] = 0x22;
     assert_eq!(image.call("read_byte", "read_byte", &[]), 0xf6);
 }
+
+#[test]
+fn flat_layout_preserves_size_and_never_adds_a_taken_page_crossing() {
+    use c99::backend::{emit_placed, Placement};
+    use std::fmt::Write;
+
+    // The external assembler and the flat linker get the same RAM frames.
+    // Only the flat linker guarantees a page-aligned CODE segment.
+    let mut source = String::from("#include <stdint.h>\n");
+    let mut roots = Vec::new();
+    // Mix small leaves with branching loops. Swapping two equally sized
+    // loops can simply move the crossing from one routine to the other.
+    for step in 1u8..=48 {
+        let name = format!("fold_{step}");
+        if step % 3 != 0 {
+            writeln!(
+                source,
+                "uint8_t {name}(uint8_t value) {{ return (uint8_t)(value + {step}u); }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                source,
+                "uint8_t {name}(uint8_t value) {{
+                uint8_t n = 5u;
+                while (n) {{
+                    --n;
+                    if (value & 1u) value = (uint8_t)(value + {step}u);
+                    else value >>= 1;
+                }}
+                return value;
+            }}"
+            )
+            .unwrap();
+        }
+        roots.push(name);
+    }
+    let p = c99::compile(&source, &[], &roots, true).unwrap();
+    let mut original = Native::new(&p, "");
+    let flat = emit_placed(
+        &p,
+        EmitOptions::default(),
+        &Default::default(),
+        Placement {
+            zp_frames: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut placed = Native::link(&p, flat.assembly, "");
+    assert_eq!(original.code, placed.code);
+    let mut totals = [0; 2];
+    for (step, name) in (1u8..).zip(roots) {
+        for byte in 0..=u8::MAX {
+            let value = if step % 3 != 0 {
+                byte.wrapping_add(step)
+            } else {
+                let mut value = byte;
+                for _ in 0..5 {
+                    value = if value & 1 == 0 {
+                        value >> 1
+                    } else {
+                        value.wrapping_add(step)
+                    };
+                }
+                value
+            };
+            let expected = u32::from(value);
+            let arg = [u32::from(byte)];
+            assert_eq!(original.call(&name, &name, &arg), expected);
+            assert_eq!(placed.call(&name, &name, &arg), expected);
+            let before = original.cpu.last_cycles();
+            let after = placed.cpu.last_cycles();
+            assert!(
+                after <= before,
+                "{name}({byte}) took {after} clocks instead of {before}"
+            );
+            totals[0] += before;
+            totals[1] += after;
+        }
+    }
+    println!(
+        "NMOS page placement, {} bytes, clocks {totals:?}",
+        placed.code
+    );
+    assert!(totals[1] < totals[0]);
+}
