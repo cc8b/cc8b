@@ -1173,6 +1173,28 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/wrap_flags.rs"]
+mod wrap_flags;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
+    let mut image = Image::compile_source("-O1", &wrap_flags::ENTRIES, wrap_flags::SOURCE);
+    let base = image.symbols["result"];
+    let clocks = wrap_flags::exercise(|name, width, x, y| {
+        image.memory[base..base + 2].copy_from_slice(&wrap_flags::SENTINEL);
+        let routine = image.routine(name, width, 1);
+        let value = routine.run(&mut image, x, y);
+        let result = u16::from_le_bytes(image.memory[base..base + 2].try_into().unwrap());
+        (value, result.into(), image.cost.1)
+    });
+    println!(
+        "W65C816 wrap checks, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 372);
+}
+
 #[path = "../../../../compiler/tests/support/index_placement.rs"]
 mod index_placement;
 

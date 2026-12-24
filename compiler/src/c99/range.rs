@@ -1111,6 +1111,7 @@ impl Context<'_> {
             } => {
                 let a = state.facts[*lhs];
                 let b = state.facts[*rhs];
+                seen.operands = Some((a, b));
                 fact = Some(match (a.constant(), b.constant()) {
                     (Some(a), Some(b)) => {
                         Fact::exact(super::opt::bcd_add(a as u32, b as u32, *bytes), types[*dst])
@@ -1256,32 +1257,37 @@ fn blocks(function: &Function) -> Result<Vec<Block>, String> {
     Ok(result)
 }
 
-/// Optional whole-program facts for address selection. The backend supplies
-/// a bound for each byte parameter only after visiting every possible caller.
+/// Optional whole-program facts for instruction selection. The backend supplies
+/// an unsigned bound only after visiting every possible caller. A missing
+/// proof contributes u32::MAX for every parameter width.
 /// Outgoing bounds are keyed by call instruction, never by mutable value ID.
 #[derive(Default)]
 pub(crate) struct IndexFacts<'a> {
-    pub inputs: Vec<u8>,
-    pub calls: HashMap<usize, Vec<u8>>,
+    pub inputs: Vec<u32>,
+    pub calls: HashMap<usize, Vec<u32>>,
     pub isolation: LocalIsolation<'a>,
 }
 
 impl IndexFacts<'_> {
     fn seed(&self, f: &Function, entry: &mut State) {
         for (&id, &max) in f.params.iter().zip(&self.inputs) {
-            if max == u8::MAX || f.locals[id].size != 1 || f.locals[id].volatile {
+            let ty = ValueType {
+                size: f.locals[id].size,
+                signed: false,
+            };
+            if !scalar(ty) || max >= mask(ty) || f.locals[id].volatile {
                 continue;
             }
             // This is an initial memory fact, not a permanent assumption.
             // All ordinary overlap, alias, call and volatile kills apply.
             let cell = Cell {
                 pointer: Pointer::base(Object::Local(id)),
-                size: 1,
-                signed: false,
+                size: ty.size,
+                signed: ty.signed,
             };
             entry
                 .cells
-                .insert(cell, Fact::bounded(0, i64::from(max), ValueType::BYTE));
+                .insert(cell, Fact::bounded(0, i64::from(max), ty));
         }
     }
 }
@@ -1391,11 +1397,11 @@ fn analyze_with(
                         .iter()
                         .map(|&v| {
                             let value = state.facts[v];
-                            if state.alive && function.values[v] == ValueType::BYTE && value.lo >= 0
-                            {
-                                u8::try_from(value.hi).unwrap_or(u8::MAX)
+                            let ty = function.values[v];
+                            if state.alive && scalar(ty) && !ty.signed && value.lo >= 0 {
+                                u32::try_from(value.hi).unwrap_or(u32::MAX)
                             } else {
-                                u8::MAX
+                                u32::MAX
                             }
                         })
                         .collect();
@@ -1498,7 +1504,7 @@ pub(crate) fn unsigned_operand_maxima(
     Ok(unsigned_bounds(function, program)?.operands)
 }
 
-/// Supply private call-site bounds only to native address selection.
+/// Supply private call-site bounds only to native instruction selection.
 /// An entry point's contracts must hold independently of other callers.
 pub(crate) fn index_operand_maxima(
     function: &Function,

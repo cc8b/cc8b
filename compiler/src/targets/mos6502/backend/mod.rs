@@ -49,6 +49,7 @@ mod suffix;
 mod switch;
 mod symbols;
 mod video;
+mod wrap;
 
 pub use crate::targets::w65816::{emit_65816_with_profile, image_stats_65816};
 pub use selection::image_stats;
@@ -696,7 +697,7 @@ fn frames_with_bounds(
     bounds: &global_writes::ProgramBounds,
 ) -> Result<Vec<Frame>, String> {
     use crate::c99::range::{index_operand_maxima, IndexFacts};
-    let mut arguments = HashMap::<&str, Vec<u8>>::new();
+    let mut arguments = HashMap::<&str, Vec<u32>>::new();
     let mut frames: Vec<_> = program.functions.iter().map(|_| Frame::default()).collect();
     for &id in &graph.order {
         let f = &program.functions[id];
@@ -724,7 +725,7 @@ fn frames_with_bounds(
                         *max = (*max).max(n);
                     }
                 } else {
-                    maxima.fill(u8::MAX);
+                    maxima.fill(u32::MAX);
                 }
             }
         }
@@ -2188,6 +2189,7 @@ impl Emitter<'_> {
             .flat_map(|plan| plan.omitted.iter().copied())
             .collect();
         let carry_plan = self.carry_plan();
+        let mut arithmetic_result = None;
         let mut switch_output = switch::Output::default();
         let mut skip_until = 0;
         let mut skip = None;
@@ -2321,6 +2323,11 @@ impl Emitter<'_> {
             if let Some(dst) = destination(inst).filter(|&v| uses[v] == 1) {
                 match self.function.instructions.get(position + 1) {
                     Some(Inst::Branch { condition, yes, no }) if *condition == dst => {
+                        if let Some(flag) = self.wrap_flag(arithmetic_result.take(), position) {
+                            self.branch_flags(flag, &self.block(*yes), &self.block(*no));
+                            skip = Some(position + 1);
+                            continue;
+                        }
                         if self.branch_from(inst, &self.block(*yes), &self.block(*no)) {
                             skip = Some(position + 1);
                             continue;
@@ -2430,7 +2437,10 @@ impl Emitter<'_> {
                     }
                 }
                 Inst::Binary { dst, op, lhs, rhs } => {
-                    self.binary(position, *dst, *op, *lhs, *rhs)?
+                    self.binary(position, *dst, *op, *lhs, *rhs)?;
+                    if matches!(op, Binary::Add | Binary::Sub) {
+                        arithmetic_result = Some(self.arithmetic_result(position));
+                    }
                 }
                 Inst::Rotate { dst, src, left } => self.rotate(Some(*dst), *src, *left),
                 Inst::WideningMul { dst, lhs, rhs } => {
@@ -2441,7 +2451,10 @@ impl Emitter<'_> {
                     lhs,
                     rhs,
                     bytes,
-                } => self.bcd_add(Some(*dst), *lhs, *rhs, *bytes),
+                } => {
+                    self.bcd_add(Some(*dst), *lhs, *rhs, *bytes);
+                    arithmetic_result = Some(self.arithmetic_result(position));
+                }
                 Inst::Label(l) => self.label(&self.block(*l)),
                 Inst::Jump(l) => self.line("jmp", self.block(*l)),
                 Inst::Branch { condition, yes, no } => {

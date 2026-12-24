@@ -1833,6 +1833,26 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/wrap_flags.rs"]
+mod wrap_flags;
+
+#[test]
+fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
+    let roots = wrap_flags::ENTRIES.map(String::from);
+    let p = c99::compile(wrap_flags::SOURCE, &[], &roots, true).unwrap();
+    let mut image = indirect_image(&p, true);
+    image.cpu.trace_user_memory(false);
+    let base = usize::from(image.symbols["result"]);
+    let clocks = wrap_flags::exercise(|name, _, x, y| {
+        image.cpu.memory[base..base + 2].copy_from_slice(&wrap_flags::SENTINEL);
+        let value = image.call(name, name, &[x, y]);
+        let result = u16::from_le_bytes(image.cpu.memory[base..base + 2].try_into().unwrap());
+        (value, result.into(), image.cpu.last_cycles())
+    });
+    println!("NMOS wrap checks, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 378);
+}
+
 #[path = "support/index_placement.rs"]
 mod index_placement;
 
