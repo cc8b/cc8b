@@ -8,7 +8,7 @@ pub(in crate::targets) mod far;
 mod scale;
 mod width;
 
-use super::mos6502::backend::{self, EmitOptions, MosCpu};
+use super::mos6502::backend::{self, EmitOptions, MosCpu, Placement};
 use crate::c99::ir::Program;
 use crate::machine::StateSet as S;
 use crate::profile::Profile;
@@ -22,7 +22,12 @@ pub fn emit_65816_with_profile(
     flat: bool,
     optimize: bool,
 ) -> Result<String, String> {
-    let layout = backend::emit_layout(program, options, profile, flat, MosCpu::W65C816)?;
+    let placement = if flat {
+        Placement::default()
+    } else {
+        Placement::external()
+    };
+    let layout = backend::emit_layout(program, options, profile, placement, MosCpu::W65C816)?;
     Ok(select_image(program, layout, optimize))
 }
 
@@ -34,7 +39,18 @@ pub fn emit_flat_with_diagnostics(
     profile: &Profile,
     optimize: bool,
 ) -> Result<backend::FlatOutput, String> {
-    let layout = backend::emit_layout(program, options, profile, true, MosCpu::W65C816)?;
+    emit_placed(program, options, profile, optimize, Placement::default())
+}
+
+/// Select near code within the declared window of direct page zero.
+pub fn emit_placed(
+    program: &Program,
+    options: EmitOptions,
+    profile: &Profile,
+    optimize: bool,
+    placement: Placement,
+) -> Result<backend::FlatOutput, String> {
+    let layout = backend::emit_layout(program, options, profile, placement, MosCpu::W65C816)?;
     Ok(backend::FlatOutput {
         frame_spill: layout.frame_spill,
         assembly: select_image(program, layout, optimize),

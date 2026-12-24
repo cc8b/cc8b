@@ -656,8 +656,16 @@ cc8b rejects nonzero data, relocations and read-only objects here. The
 prefixes expand away under GCC and Clang, where static storage already
 starts at zero. Z80 places both groups in ordinary BSS.
 
-Flat 6502 and 65816 builds use `$40..$ef` for zero page. The 65816 ABI
-requires a direct page base of zero. The first 21 bytes hold compiler
+Flat 6502 and 65816 builds use `$40` through `$ef` by default. For a board
+with a different allocation, pass `--zp-range START..END` to the flat
+linker. Both bounds accept decimal or `0x` hex. The end is exclusive, so
+`--zp-range 0x40..0xf0` selects the default 176 bytes. Use `0..256` only
+when the entire hardware page belongs to the program. Exclude any bytes
+reserved for peripherals, firmware or interrupt handlers. The 65816 ABI
+still requires a direct page base of zero.
+
+The linker checks the final assembled extent, including any padding
+needed to align the segment start. Allow at least 21 bytes for compiler
 scratch. `CC8B_HOT` requests space for each whole object in declaration order,
 including alignment. A request that does not fit falls back to BSS.
 `CC8B_BSS` keeps bulk state out of zero page. After the globals the flat

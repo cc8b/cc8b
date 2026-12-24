@@ -56,6 +56,7 @@ Options:
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
   --no-zp-frames    Keep call frames in ordinary RAM (6502/65816 --link)
+  --zp-range A..B   Available zero page, exclusive end (6502/65816 --link, default 0x40..0xf0)
   -o, --output PATH  Write assembly to PATH ('-' writes to stdout)
   -h, --help        Show this help
   --version         Show compiler version
@@ -116,13 +117,30 @@ struct Options {
     aggregate_copy: bool,
     defines: Vec<(String, String)>,
     link: bool,
-    zp_frames: bool,
+    placement: mos6502::backend::Placement,
 }
 
 enum Action {
     Compile(Options),
     Help,
     Version,
+}
+
+fn parse_zero_page(s: &str) -> Result<mos6502::link::ZeroPage, String> {
+    let bound = |value: &str| {
+        match value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+        {
+            Some(hex) => usize::from_str_radix(hex, 16),
+            None => value.parse::<usize>(),
+        }
+        .map_err(|_| format!("invalid --zp-range bound '{value}' (use decimal or 0x hex)"))
+    };
+    let (start, end) = s
+        .split_once("..")
+        .ok_or("--zp-range requires START..END with an exclusive end")?;
+    mos6502::link::ZeroPage::new(bound(start)?, bound(end)?)
 }
 
 fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
@@ -150,6 +168,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut defines = Vec::new();
     let mut link = false;
     let mut zp_frames = true;
+    let mut zero_page = None;
     while let Some(arg) = args.next() {
         if positional_only {
             positional.push(arg);
@@ -204,6 +223,13 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--no-aggregate-copy" => aggregate_copy = false,
             "--link" => link = true,
             "--no-zp-frames" => zp_frames = false,
+            "--zp-range" => {
+                if zero_page.is_some() {
+                    return Err("--zp-range may be supplied only once".into());
+                }
+                let range = args.next().ok_or("--zp-range requires START..END")?;
+                zero_page = Some(parse_zero_page(&range)?);
+            }
             "-D" => {
                 let define = args.next().ok_or("-D needs a macro name")?;
                 let (name, value) = define.split_once('=').unwrap_or((&define, "1"));
@@ -347,6 +373,9 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if link && !whole_program {
         return Err("--link requires --whole-program".into());
     }
+    if zero_page.is_some() && (!link || target == Target::Z80) {
+        return Err("--zp-range requires --target 6502 or 65816 and --link".into());
+    }
     if !zp_frames && (!link || target == Target::Z80) {
         return Err("--no-zp-frames requires --target 6502 or 65816 and --link".into());
     }
@@ -421,7 +450,10 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         aggregate_copy,
         defines,
         link,
-        zp_frames,
+        placement: mos6502::backend::Placement {
+            page: zero_page.unwrap_or_default(),
+            zp_frames,
+        },
     }))
 }
 
@@ -473,16 +505,17 @@ fn run(options: Options) -> Result<(), String> {
                     aggregate_copy: options.optimize && options.aggregate_copy,
                     switch_tables: options.optimize && options.z80_passes.switch_tables,
                 };
-                if options.link && options.zp_frames {
+                if options.link {
                     let flat = if options.target == Target::W65C816 {
-                        w65816::emit_flat_with_diagnostics(
+                        w65816::emit_placed(
                             &program,
                             passes,
                             &profile,
                             options.optimize,
+                            options.placement,
                         )?
                     } else {
-                        backend::emit_flat_with_diagnostics(&program, passes, &profile)?
+                        backend::emit_placed(&program, passes, &profile, options.placement)?
                     };
                     if let Some(spill) = flat.frame_spill {
                         eprintln!(
@@ -558,10 +591,11 @@ fn run(options: Options) -> Result<(), String> {
         if options.link {
             let report = match options.target {
                 Target::Mos6502 | Target::W65C816 => {
-                    let (report, bytes) = mos6502::link::build_with_size(
+                    let (report, bytes) = mos6502::link::build_in(
                         &assembly,
                         Path::new(&options.output),
                         &program.roots,
+                        options.placement.page,
                     )?;
                     if options.stats {
                         report_size(Some(bytes));
@@ -725,6 +759,55 @@ mod tests {
     fn options(args: &[&str]) -> Result<Action, String> {
         parse_options(args.iter().map(|arg| arg.to_string()))
     }
+    #[test]
+    fn page_ranges_are_checked_before_compilation() {
+        for s in ["0..256", "0x40..0xF0", "235..0X100"] {
+            assert!(parse_zero_page(s).is_ok(), "{s}");
+        }
+        for s in [
+            "0",
+            "..256",
+            "0..",
+            "1..0",
+            "28..28",
+            "0..257",
+            "0..20",
+            "-1..256",
+            "0xXX..0xf0",
+            "0..1..2",
+        ] {
+            assert!(parse_zero_page(s).is_err(), "{s}");
+        }
+        for args in [
+            vec!["--whole-program", "--zp-range", "0..256", "a.c", "a.asm"],
+            vec![
+                "--whole-program",
+                "--link",
+                "--target",
+                "z80",
+                "--zp-range",
+                "0..256",
+                "a.c",
+                "a.bin",
+            ],
+            vec![
+                "--whole-program",
+                "--link",
+                "--zp-range",
+                "20..80",
+                "--zp-range",
+                "40..160",
+                "a.c",
+                "a.bin",
+            ],
+        ] {
+            assert!(
+                options(&args).err().unwrap().contains("--zp-range"),
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn accepts_explicit_output_and_target() {
         let Action::Compile(result) =

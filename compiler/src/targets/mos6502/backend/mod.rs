@@ -1,4 +1,5 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
+use super::link::ZeroPage;
 use crate::c99::call_graph::CallGraph;
 use crate::c99::copy::ProofCache;
 use crate::c99::ir::*;
@@ -782,6 +783,32 @@ fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> 
     Ok(())
 }
 /// Size/speed choices for native whole-program emission.
+/// Storage available to the flat linker. The same bounds must be supplied
+/// to link::build_in. External adapters retain their own segment policy.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub page: ZeroPage,
+    pub zp_frames: bool,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            page: ZeroPage::default(),
+            zp_frames: true,
+        }
+    }
+}
+
+impl Placement {
+    pub(in crate::targets) fn external() -> Self {
+        Self {
+            zp_frames: false,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EmitOptions {
     /// Extract repeated leaves: twelve extra cycles and one stack level per call.
@@ -823,10 +850,17 @@ pub fn emit_with_profile(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<String, String> {
-    Ok(emit_layout(program, options, profile, false, MosCpu::Nmos6502)?.text)
+    Ok(emit_layout(
+        program,
+        options,
+        profile,
+        Placement::external(),
+        MosCpu::Nmos6502,
+    )?
+    .text)
 }
 
-/// Emit for the cc8b flat linker, which owns $40..$ef. Platform adapters
+/// Emit for the default flat window of $40..$ef. Platform adapters
 /// using emit_with_profile keep the traditional 21-byte scratch ABI.
 pub fn emit_flat_with_profile(
     program: &Program,
@@ -843,7 +877,18 @@ pub fn emit_flat_with_diagnostics(
     options: EmitOptions,
     profile: &crate::profile::Profile,
 ) -> Result<FlatOutput, String> {
-    let layout = emit_layout(program, options, profile, true, MosCpu::Nmos6502)?;
+    emit_placed(program, options, profile, Placement::default())
+}
+
+/// Use the selected memory budget for every candidate, including retries
+/// after inlining, frame packing and switch layout.
+pub fn emit_placed(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    placement: Placement,
+) -> Result<FlatOutput, String> {
+    let layout = emit_layout(program, options, profile, placement, MosCpu::Nmos6502)?;
     Ok(FlatOutput {
         assembly: layout.text,
         frame_spill: layout.frame_spill,
@@ -854,38 +899,44 @@ pub(in crate::targets) fn emit_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    flat: bool,
+    placement: Placement,
     cpu: MosCpu,
 ) -> Result<Layout, String> {
     let mut proofs = ProofCache::default();
     if options.register_allocation {
         if let Some(candidate) = crate::c99::opt::deferred_fields(program, &mut proofs, profile) {
-            if let Ok(trial) =
-                emit_variants(&candidate.program, options, profile, flat, cpu, &mut proofs)
-            {
+            if let Ok(trial) = emit_variants(
+                &candidate.program,
+                options,
+                profile,
+                placement,
+                cpu,
+                &mut proofs,
+            ) {
                 // Speed builds can trade bytes for fewer reads. Size builds
                 // and zero-page spills still require a smaller linked image.
                 if !options.outline && trial.frame_spill.is_none() {
                     return Ok(trial);
                 }
-                let mut best = emit_variants(program, options, profile, flat, cpu, &mut proofs)?;
+                let mut best =
+                    emit_variants(program, options, profile, placement, cpu, &mut proofs)?;
                 best.consider(trial);
                 return Ok(best);
             }
         }
     }
-    emit_variants(program, options, profile, flat, cpu, &mut proofs)
+    emit_variants(program, options, profile, placement, cpu, &mut proofs)
 }
 
 fn emit_variants(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    flat: bool,
+    placement: Placement,
     cpu: MosCpu,
     proofs: &mut ProofCache,
 ) -> Result<Layout, String> {
-    let mut select = |p: &Program| emit_program(p, options, profile, flat, cpu, proofs);
+    let mut select = |p: &Program| emit_program(p, options, profile, placement, cpu, proofs);
     let mut best = select(program)?;
     if options.register_allocation {
         if let Some(expanded) = inline::hot_leaves(program, profile) {
@@ -901,7 +952,7 @@ fn emit_program(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    flat: bool,
+    placement: Placement,
     cpu: MosCpu,
     proofs: &mut ProofCache,
 ) -> Result<Layout, String> {
@@ -919,7 +970,7 @@ fn emit_program(
                   advances: &stride::Advances,
                   program: &global_writes::ProgramBounds| {
         let bounds = global_writes::AccessBounds { program, advances };
-        select_layout(candidate, options, profile, flat, cpu, &bounds)
+        select_layout(candidate, options, profile, placement, cpu, &bounds)
     };
     let empty = stride::Advances::new();
     let mut best = select(program, &empty, &windows)?;
@@ -1008,11 +1059,11 @@ fn select_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    flat: bool,
+    placement: Placement,
     cpu: MosCpu,
     windows: &global_writes::AccessBounds<'_>,
 ) -> Result<Layout, String> {
-    let selected = emit_selected(program, options, profile, flat, cpu, windows)?;
+    let selected = emit_selected(program, options, profile, placement, cpu, windows)?;
     if !options.switch_tables || !selected.text.contains("jmp (__eb_dst)") {
         return Ok(selected);
     }
@@ -1023,7 +1074,7 @@ fn select_layout(
             ..options
         },
         profile,
-        flat,
+        placement,
         cpu,
         windows,
     )?;
@@ -1045,7 +1096,7 @@ fn emit_selected(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    flat: bool,
+    placement: Placement,
     cpu: MosCpu,
     windows: &global_writes::AccessBounds<'_>,
 ) -> Result<Layout, String> {
@@ -1091,7 +1142,13 @@ fn emit_selected(
     });
     out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
     let mut globals = BTreeMap::new();
-    let zp_used = emit_objects(&mut out, program, flat.then_some(&mut globals))?;
+    let flat = placement.zp_frames;
+    let (zp_used, object_alignment) = emit_objects(
+        &mut out,
+        program,
+        placement.page,
+        flat.then_some(&mut globals),
+    )?;
     // Use the actual placement, including alignment, skipped objects and
     // the page budget. A hot declaration alone cannot justify (zp),Y.
     if options.register_allocation && !globals.is_empty() {
@@ -1111,7 +1168,9 @@ fn emit_selected(
         .map(|f| f.alignment)
         .max()
         .unwrap_or(frame_slots::CELL);
-    let available = super::link::ZP_BYTES.saturating_sub(align(zp_used, alignment));
+    let capacity = placement.page.available(alignment.max(object_alignment));
+    let frame_start = align(zp_used, alignment);
+    let available = capacity.saturating_sub(frame_start);
     if cpu == MosCpu::W65C816 || options.register_allocation {
         let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
@@ -1131,11 +1190,11 @@ fn emit_selected(
         }
     }
     let size = frame_slots::extent(&frames);
-    // The flat linker owns $40..$ef. A custom adapter may have only the
-    // 21 mandatory scratch bytes. Move the entire overlay or none of it:
-    // aliases, array addresses and public argument offsets stay contiguous.
+    // Keep aliases, array addresses and public arguments contiguous.
+    // Even an empty frame can require padding past the declared end.
+    // External adapters may have only the mandatory scratch bytes.
     out.push_str(".segment \"BSS\"\n");
-    if flat && size <= available {
+    if flat && frame_start <= capacity && size <= available {
         direct.insert("__eb_frames".to_owned());
         direct.extend(symbols::frame_aliases(program, &frames).into_keys());
         // The flat target can dereference a pointer right in its frame.
@@ -1332,9 +1391,11 @@ fn object_segment(object: &Object) -> &'static str {
 fn emit_objects(
     out: &mut String,
     program: &Program,
+    page: ZeroPage,
     mut direct: Option<&mut BTreeMap<String, usize>>,
-) -> Result<usize, String> {
-    let mut zp_used = 21; // private registers through __eb_sign
+) -> Result<(usize, usize), String> {
+    let mut zp_used = ZeroPage::SCRATCH;
+    let mut zp_alignment = 1;
     for object in &program.objects {
         object.validate_placement()?;
         let segment = object_segment(object);
@@ -1342,8 +1403,10 @@ fn emit_objects(
         if object.placement == ObjectPlacement::ZeroPage {
             let alignment = usize::from(object.alignment).max(1);
             let next = align(zp_used, alignment) + object.data.len();
-            if alignment <= 0x40 && next <= super::link::ZP_BYTES {
-                if zp_used == 21 {
+            let required = alignment.max(zp_alignment);
+            if next <= page.available(required) {
+                zp_alignment = required;
+                if zp_used == ZeroPage::SCRATCH {
                     // The flat emitter may address a placed pointer directly.
                     // Its assembly must also work without the link preamble.
                     if direct.is_some() {
@@ -1405,10 +1468,10 @@ fn emit_objects(
             }
         }
     }
-    if zp_used > 21 {
+    if zp_used > ZeroPage::SCRATCH {
         out.push_str(".segment \"BSS\"\n.ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.exportzp __cc8b_zp_bss_end\n__cc8b_zp_bss_end:\n.endif\n");
     }
-    Ok(zp_used)
+    Ok((zp_used, zp_alignment))
 }
 struct Emitter<'a> {
     program: &'a Program,

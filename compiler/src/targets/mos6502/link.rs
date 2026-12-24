@@ -6,7 +6,45 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-pub(super) const ZP_BYTES: usize = 0xf0 - 0x40;
+/// One contiguous portion of the hardware page, with an exclusive upper
+/// bound. The first bytes hold the compiler registers, before any globals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroPage {
+    start: usize,
+    end: usize,
+}
+
+impl ZeroPage {
+    pub(super) const SCRATCH: usize = 21;
+
+    pub fn new(start: usize, end: usize) -> Result<Self, String> {
+        if start >= end || end > 0x100 {
+            return Err("zero-page range must satisfy 0 <= START < END <= 256".into());
+        }
+        if end - start < Self::SCRATCH {
+            return Err(format!(
+                "zero-page range needs at least {} bytes for scratch",
+                Self::SCRATCH
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// ca65 aligns the segment to the strictest object in it. Pay for
+    /// any leading padding before deciding whether an object fits.
+    pub(super) fn available(self, alignment: usize) -> usize {
+        self.end.saturating_sub(aligned(self.start, alignment))
+    }
+}
+
+impl Default for ZeroPage {
+    fn default() -> Self {
+        Self {
+            start: 0x40,
+            end: 0xf0,
+        }
+    }
+}
 
 fn command(tool: &str, args: &[&Path]) -> Result<String, String> {
     let output = Command::new(tool)
@@ -123,6 +161,17 @@ pub fn build_with_size(
     output: &Path,
     roots: &[String],
 ) -> Result<(String, usize), String> {
+    build_in(assembly, output, roots, ZeroPage::default())
+}
+
+/// Link with the same zero-page range used for instruction selection.
+/// The object file provides an independent check on the final extent.
+pub fn build_in(
+    assembly: &str,
+    output: &Path,
+    roots: &[String],
+    page: ZeroPage,
+) -> Result<(String, usize), String> {
     // The emitted ca65 CPU directive travels with the assembly, including
     // when a library caller links it outside the CLI. Both CPUs use the
     // same 16-bit flat layout. Skip comments and keep legacy input defaulting
@@ -213,13 +262,18 @@ pub fn build_with_size(
     if origin >= end || rom_end > end {
         return Err(format!("native image does not fit flat {cpu} memory: CODE={code_size}, RODATA={rodata_size}, DATA={data_size}, BSS={bss_size}; ROM starts ${origin:04x}, {} bytes available",end.saturating_sub(origin)));
     }
-    let zp_origin = aligned(0x40, alignment("ZEROPAGE"));
-    if zp_origin + size("ZEROPAGE") > 0x40 + ZP_BYTES {
-        return Err("native zero-page scratch exceeds $40..$ef".into());
+    let zp_start = page.start;
+    let zp_size = page.end - zp_start;
+    let zp_origin = aligned(zp_start, alignment("ZEROPAGE"));
+    if zp_origin + size("ZEROPAGE") > page.end {
+        return Err(format!(
+            "native zero-page scratch exceeds ${zp_start:02x}..${:02x}",
+            page.end - 1
+        ));
     }
     // Explicit segment starts make object alignment part of the image layout,
     // including padding between CODE and RODATA and between DATA and BSS.
-    let cfg=format!("MEMORY {{\n ZP: start=$0040,size=$00B0,type=rw,file=\"\";\n RAM: start=$0200,size=${:04X},type=rw,file=\"{}\";\n ROM: start=${origin:04X},size=${:04X},type=ro,file=%O;\n}}\nSEGMENTS {{\n ZEROPAGE: load=ZP,type=zp,start=${zp_origin:04X};\n DATA: load=RAM,type=rw,start=${data_origin:04X};\n BSS: load=RAM,type=bss,start=${bss_origin:04X};\n CODE: load=ROM,type=ro,start=${origin:04X};\n RODATA: load=ROM,type=ro,start=${rodata_origin:04X};\n}}\n",origin-ram_start,quoted(&data),end-origin);
+    let cfg=format!("MEMORY {{\n ZP: start=${zp_start:04X},size=${zp_size:04X},type=rw,file=\"\";\n RAM: start=$0200,size=${:04X},type=rw,file=\"{}\";\n ROM: start=${origin:04X},size=${:04X},type=ro,file=%O;\n}}\nSEGMENTS {{\n ZEROPAGE: load=ZP,type=zp,start=${zp_origin:04X};\n DATA: load=RAM,type=rw,start=${data_origin:04X};\n BSS: load=RAM,type=bss,start=${bss_origin:04X};\n CODE: load=ROM,type=ro,start=${origin:04X};\n RODATA: load=ROM,type=ro,start=${rodata_origin:04X};\n}}\n",origin-ram_start,quoted(&data),end-origin);
     fs::write(&config, cfg).map_err(|e| e.to_string())?;
     command(
         "ld65",

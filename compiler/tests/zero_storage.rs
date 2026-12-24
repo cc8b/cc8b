@@ -249,3 +249,116 @@ fn exact_page_limit_spills_frames_and_oversize_requests_to_bss() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn page_window_ends_at_ff_and_falls_back_as_one_object() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/page-window-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("sample.c");
+    fs::write(
+        &input,
+        "#include <cc8b.h>\nCC8B_HOT uint8_t bins[27];\nuint8_t bump(uint8_t i) { return ++bins[i]; }",
+    )
+    .unwrap();
+    for target in ["6502", "65816"] {
+        for (window, fits) in [("0xd0..0x100", true), ("209..256", false)] {
+            let image = dir.join(format!("{target}-{fits}.bin"));
+            let result = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"))
+                .args([
+                    "--whole-program",
+                    "--link",
+                    "--target",
+                    target,
+                    "--entry",
+                    "bump",
+                    "--zp-range",
+                    window,
+                ])
+                .arg(&input)
+                .arg(&image)
+                .output()
+                .unwrap();
+            let log = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{log}");
+            assert_eq!(log.contains("ZERO PAGE OVERFLOW"), fits, "{log}");
+            let json = fs::read_to_string(image.with_extension("json")).unwrap();
+            let at = |key| field(&json, key);
+            let symbols = linked_symbols(&image);
+            let bins = usize::from(symbols["bins"]);
+            assert_eq!(at("zero_page_bss_bytes"), if fits { 27 } else { 0 });
+            assert!(at("zero_page_origin") >= if fits { 208 } else { 209 });
+            assert!(at("zero_page_origin") + at("zero_page_bytes") <= 256);
+            if fits {
+                assert_eq!(bins + 26, 255);
+                assert!(symbols["bump__arg0"] >= 512);
+            } else {
+                assert!(bins >= 512);
+                assert!(symbols["bump__arg0"] < 256);
+            }
+            if target == "6502" {
+                let origin = at("rom_origin");
+                let mut cpu = support::Cpu::new(&fs::read(&image).unwrap(), origin as u16);
+                // The kernel harness reserves $40..$ef. Allow the top 16
+                // bytes as user RAM for this flat ABI, leaving $100 guarded.
+                cpu.allow_user_memory(0xf0, 16).unwrap();
+                if origin > 512 {
+                    cpu.allow_user_memory(512, origin - 512).unwrap();
+                }
+                cpu.memory[bins..bins + 27].fill(0);
+                for index in (0..27).rev() {
+                    cpu.memory[usize::from(symbols["bump__arg0"])] = index;
+                    cpu.call(symbols["bump"], &[]).unwrap();
+                    assert_eq!(cpu.memory[usize::from(symbols["bump__result"])], 1);
+                }
+                assert_eq!(&cpu.memory[bins..bins + 27], &[1; 27]);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn leading_segment_padding_counts_against_the_page_budget() {
+    use c99::{backend, link};
+    let src = "#include <cc8b.h>\nCC8B_HOT uint8_t bins[4];\nvoid bump(void) { ++bins[0]; }";
+    let mut p = c99::compile(src, &[], &["bump".into()], true).unwrap();
+    p.objects
+        .iter_mut()
+        .find(|obj| obj.name == "bins")
+        .unwrap()
+        .alignment = 8;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/page-alignment-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    // The segment starts at $48 and the aligned array at $60.
+    for (end, fits) in [(0x64, true), (0x63, false)] {
+        let page = link::ZeroPage::new(0x41, end).unwrap();
+        let out = backend::emit_placed(
+            &p,
+            Default::default(),
+            &Default::default(),
+            backend::Placement {
+                page,
+                zp_frames: false,
+            },
+        )
+        .unwrap();
+        assert!(out.frame_spill.is_none());
+        let image = dir.join(format!("aligned-{end}.bin"));
+        link::build_in(&out.assembly, &image, &p.roots, page).unwrap();
+        let addr = linked_symbols(&image)["bins"];
+        if fits {
+            assert_eq!(addr, 0x60);
+            // The final object check must also catch incompatible caller
+            // settings. A failed relink cannot leave a success manifest.
+            let smaller = link::ZeroPage::new(0x41, end - 1).unwrap();
+            let err = link::build_in(&out.assembly, &image, &p.roots, smaller).unwrap_err();
+            assert!(err.contains("zero-page scratch exceeds"), "{err}");
+            assert!(!image.with_extension("json").exists());
+        } else {
+            assert!(addr >= 512);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
