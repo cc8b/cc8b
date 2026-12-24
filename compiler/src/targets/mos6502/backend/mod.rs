@@ -11,6 +11,7 @@ mod abi;
 mod addressing;
 mod aggregate_copy;
 mod arithmetic;
+mod auto_page;
 mod byte_update;
 mod call_preservation;
 mod cursor;
@@ -116,6 +117,7 @@ pub(in crate::targets) struct Layout {
     body_bytes: Vec<Option<usize>>,
     bytes: Option<(usize, usize)>,
     hot_calls: usize,
+    spare_page: usize,
     pub frame_spill: Option<FrameSpill>,
 }
 
@@ -789,6 +791,8 @@ fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> 
 pub struct Placement {
     pub page: ZeroPage,
     pub zp_frames: bool,
+    /// Price unmarked objects after honoring explicit requests and frames.
+    pub auto_globals: bool,
 }
 
 impl Default for Placement {
@@ -796,6 +800,7 @@ impl Default for Placement {
         Self {
             page: ZeroPage::default(),
             zp_frames: true,
+            auto_globals: false,
         }
     }
 }
@@ -896,6 +901,33 @@ pub fn emit_placed(
 }
 
 pub(in crate::targets) fn emit_layout(
+    program: &Program,
+    options: EmitOptions,
+    profile: &crate::profile::Profile,
+    placement: Placement,
+    cpu: MosCpu,
+) -> Result<Layout, String> {
+    let emit = |p: &Program| emit_in(p, options, profile, placement, cpu);
+    let original = emit(program)?;
+    if !placement.auto_globals || original.frame_spill.is_some() {
+        return Ok(original);
+    }
+    let Some(candidate) = auto_page::candidate(program, &original.text, original.spare_page) else {
+        return Ok(original);
+    };
+    // Moving an object can invalidate relative BSS addresses and change
+    // call-frame lifetimes. Recompute proofs for the new layout.
+    if let Ok(trial) = emit(&candidate) {
+        if let (Some((code, rom)), Some((old_code, old_rom))) = (trial.bytes, original.bytes) {
+            if trial.frame_spill.is_none() && code < old_code && rom <= old_rom {
+                return Ok(trial);
+            }
+        }
+    }
+    Ok(original)
+}
+
+fn emit_in(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
@@ -1147,7 +1179,7 @@ fn emit_selected(
         &mut out,
         program,
         placement.page,
-        flat.then_some(&mut globals),
+        (flat || placement.auto_globals).then_some(&mut globals),
     )?;
     // Use the actual placement, including alignment, skipped objects and
     // the page budget. A hot declaration alone cannot justify (zp),Y.
@@ -1171,6 +1203,7 @@ fn emit_selected(
     let capacity = placement.page.available(alignment.max(object_alignment));
     let frame_start = align(zp_used, alignment);
     let available = capacity.saturating_sub(frame_start);
+    let mut compact_size = None;
     if cpu == MosCpu::W65C816 || options.register_allocation {
         let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
@@ -1179,6 +1212,14 @@ fn emit_selected(
         }
         if options.register_allocation {
             windows.program.mark_frames(program, &graph, &mut frames);
+            // Uniform slots help outlining, but their padding is reclaimable.
+            // Price the compact overlay on a copy. The candidate reruns
+            // argument binding with the actual capacity after placement.
+            if placement.auto_globals && flat && options.outline {
+                let mut compact = frames.clone();
+                abi::place_arguments(program, &mut compact, &graph, frame_slots::Packing::Compact)?;
+                compact_size = Some(frame_slots::extent(&compact));
+            }
             let packing = if options.outline {
                 frame_slots::Packing::PreferSharing {
                     budget: flat.then_some(available),
@@ -1190,6 +1231,18 @@ fn emit_selected(
         }
     }
     let size = frame_slots::extent(&frames);
+    // Extra byte-aligned objects go before the overlay. Round its
+    // last legal start down, including any usable alignment gap.
+    let spare_page = if flat {
+        let reserve = compact_size.map_or(size, |compact| compact.min(size));
+        let last = capacity.saturating_sub(reserve);
+        (last - last % alignment).saturating_sub(zp_used)
+    } else {
+        placement
+            .page
+            .available(object_alignment)
+            .saturating_sub(zp_used)
+    };
     // Keep aliases, array addresses and public arguments contiguous.
     // Even an empty frame can require padding past the declared end.
     // External adapters may have only the mandatory scratch bytes.
@@ -1342,6 +1395,7 @@ fn emit_selected(
     // allocation. Keep the original complete image if that reverses the win.
     let text = finish(&bodies);
     let mut layout = Layout {
+        spare_page,
         bytes: selection::placed_bytes(&text, &direct),
         hot_calls: inline::hot_calls(program, profile),
         text,

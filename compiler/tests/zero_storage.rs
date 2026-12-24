@@ -341,6 +341,7 @@ fn leading_segment_padding_counts_against_the_page_budget() {
             backend::Placement {
                 page,
                 zp_frames: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -358,6 +359,162 @@ fn leading_segment_padding_counts_against_the_page_budget() {
             assert!(!image.with_extension("json").exists());
         } else {
             assert!(addr >= 512);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn automatic_placement_respects_explicit_requests_and_reserved_frames() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/page-auto-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("sample.c");
+    fs::write(
+        &input,
+        r#"#include <cc8b.h>
+uint8_t often;
+CC8B_HOT uint8_t pinned;
+CC8B_BSS uint8_t bulk;
+uint8_t seed = 5u;
+uint8_t tick(uint8_t delta) {
+    often ^= delta;
+    pinned += often;
+    bulk += pinned;
+    return (uint8_t)(bulk + seed);
+}"#,
+    )
+    .unwrap();
+    for target in ["6502", "65816"] {
+        for frames in [true, false] {
+            let mut previous = 0;
+            for automatic in [false, true] {
+                let image = dir.join(format!("{target}-{frames}-{automatic}.bin"));
+                let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"));
+                cmd.args([
+                    "--whole-program",
+                    "--link",
+                    "--target",
+                    target,
+                    "--entry",
+                    "tick",
+                ]);
+                if !frames {
+                    cmd.arg("--no-zp-frames");
+                }
+                if automatic {
+                    cmd.arg("--auto-zp");
+                }
+                let result = cmd.arg(&input).arg(&image).output().unwrap();
+                let log = String::from_utf8(result.stderr).unwrap();
+                assert!(result.status.success(), "{log}");
+                assert!(!log.contains("ZERO PAGE OVERFLOW"), "{log}");
+                let labels = linked_symbols(&image);
+                assert_eq!(labels["pinned"], 0x55);
+                assert_eq!(labels["often"] < 256, automatic);
+                assert_eq!(labels["tick__arg0"] < 256, frames);
+                assert!(labels["seed"] >= 512);
+                assert!(labels["bulk"] >= 512);
+                let meta = fs::read_to_string(image.with_extension("json")).unwrap();
+                assert_eq!(
+                    field(&meta, "zero_page_bss_bytes"),
+                    if automatic { 2 } else { 1 }
+                );
+                let bytes = field(&meta, "rom_bytes");
+                if automatic {
+                    assert!(bytes < previous, "{target}: {bytes} >= {previous}");
+                }
+                previous = bytes;
+                if target == "6502" {
+                    let at = |name: &str| usize::from(labels[name]);
+                    let origin = field(&meta, "rom_origin");
+                    let mut cpu = support::Cpu::new(&fs::read(&image).unwrap(), origin as u16);
+                    cpu.allow_user_memory(512, origin - 512).unwrap();
+                    cpu.clear_zero_page_bss(&labels);
+                    let bss = field(&meta, "bss_origin");
+                    cpu.memory[bss..bss + field(&meta, "bss_bytes")].fill(0);
+                    let data = fs::read(image.with_extension("data.bin")).unwrap();
+                    cpu.memory[512..512 + data.len()].copy_from_slice(&data);
+                    let (mut often, mut pinned, mut bulk) = (0u8, 0u8, 0u8);
+                    for delta in 0..=255u8 {
+                        cpu.memory[at("tick__arg0")] = delta;
+                        cpu.call(labels["tick"], &[]).unwrap();
+                        often ^= delta;
+                        pinned = pinned.wrapping_add(often);
+                        bulk = bulk.wrapping_add(pinned);
+                        assert_eq!(cpu.memory[at("tick__result")], bulk.wrapping_add(5));
+                        assert_eq!(cpu.memory[at("often")], often);
+                        assert_eq!(cpu.memory[at("pinned")], pinned);
+                        assert_eq!(cpu.memory[at("bulk")], bulk);
+                    }
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn automatic_arrays_only_take_space_left_after_frames() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/page-frames-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("sample.c");
+    fs::write(
+        &input,
+        "#include <stdint.h>\nuint8_t bins[27];\nuint8_t bump(uint8_t i) { bins[26] += i; return bins[26]; }",
+    )
+    .unwrap();
+    for target in ["6502", "65816"] {
+        // The initial link measures the aligned frame end, including any
+        // scratch padding the array can use. Then try one byte less and
+        // the exact occupied extent.
+        let mut limit = 0;
+        for case in ["full", "short", "exact", "outline"] {
+            let image = dir.join(format!("{target}-{case}.bin"));
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"));
+            cmd.args([
+                "--whole-program",
+                "--link",
+                "--target",
+                target,
+                "--entry",
+                "bump",
+            ]);
+            cmd.arg("--auto-zp");
+            // Outlining prefers uniform slots. Their padding is reclaimable
+            // even when the original frames already fit without packing.
+            if case == "outline" {
+                cmd.arg("--outline");
+            }
+            if case != "full" {
+                let end = limit - usize::from(case == "short");
+                cmd.args(["--zp-range", &format!("64..{end}")]);
+            }
+            let result = cmd.arg(&input).arg(&image).output().unwrap();
+            let log = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{log}");
+            assert!(!log.contains("ZERO PAGE OVERFLOW"), "{log}");
+            let labels = linked_symbols(&image);
+            let meta = fs::read_to_string(image.with_extension("json")).unwrap();
+            let end = field(&meta, "zero_page_origin") + field(&meta, "zero_page_bytes");
+            if case == "full" {
+                limit = end;
+            }
+            let promote = case != "short";
+            assert_eq!(labels["bins"] < 256, promote, "{target}, {case}");
+            assert_eq!(
+                field(&meta, "zero_page_bss_bytes"),
+                if promote { 27 } else { 0 }
+            );
+            if promote {
+                assert!(labels["bins"] + 27 <= labels["bump__arg0"]);
+                assert_eq!(end, limit);
+            } else {
+                assert!(end < limit);
+            }
+            assert!(labels["bump__arg0"] < 256);
+            assert!(labels["bump__result"] < 256);
         }
     }
     fs::remove_dir_all(dir).unwrap();

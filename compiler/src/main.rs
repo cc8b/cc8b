@@ -56,6 +56,7 @@ Options:
   -DNAME[=VALUE]     Define a macro for whole-program preprocessing (repeatable)
   --link            Assemble/link a flat native .bin image and layout manifest
   --no-zp-frames    Keep call frames in ordinary RAM (6502/65816 --link)
+  --auto-zp         Fit unmarked zero-initialized objects into spare zero page (6502/65816 --link)
   --zp-range A..B   Available zero page, exclusive end (6502/65816 --link, default 0x40..0xf0)
   -o, --output PATH  Write assembly to PATH ('-' writes to stdout)
   -h, --help        Show this help
@@ -169,6 +170,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut link = false;
     let mut zp_frames = true;
     let mut zero_page = None;
+    let mut auto_globals = false;
     while let Some(arg) = args.next() {
         if positional_only {
             positional.push(arg);
@@ -223,6 +225,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--no-aggregate-copy" => aggregate_copy = false,
             "--link" => link = true,
             "--no-zp-frames" => zp_frames = false,
+            "--auto-zp" => auto_globals = true,
             "--zp-range" => {
                 if zero_page.is_some() {
                     return Err("--zp-range may be supplied only once".into());
@@ -373,6 +376,9 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if link && !whole_program {
         return Err("--link requires --whole-program".into());
     }
+    if auto_globals && (!link || target == Target::Z80) {
+        return Err("--auto-zp requires --target 6502 or 65816 and --link".into());
+    }
     if zero_page.is_some() && (!link || target == Target::Z80) {
         return Err("--zp-range requires --target 6502 or 65816 and --link".into());
     }
@@ -453,6 +459,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Action, String> {
         placement: mos6502::backend::Placement {
             page: zero_page.unwrap_or_default(),
             zp_frames,
+            auto_globals,
         },
     }))
 }
@@ -803,6 +810,27 @@ mod tests {
         ] {
             assert!(
                 options(&args).err().unwrap().contains("--zp-range"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_page_placement_requires_a_known_flat_layout() {
+        for args in [
+            vec!["--whole-program", "--auto-zp", "a.c", "a.asm"],
+            vec![
+                "--whole-program",
+                "--link",
+                "--target",
+                "z80",
+                "--auto-zp",
+                "a.c",
+                "a.bin",
+            ],
+        ] {
+            assert!(
+                options(&args).err().unwrap().contains("--auto-zp"),
                 "{args:?}"
             );
         }

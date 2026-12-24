@@ -676,6 +676,20 @@ warning with the required and available byte counts, even without `--stats`.
 The link still succeeds with all frames in ordinary RAM. This can increase
 both code size and execution time.
 
+The optional `--auto-zp` flag on 6502 and 65816 flat links fills spare
+space after budgeting for explicit requests and call frames. It considers
+whole, byte-aligned, zero-initialized globals with no placement prefix.
+It counts the bytes each emitted access could save, then chooses the
+combination with the largest estimated saving. An indexed access such
+as `LDA table,Y` still needs an absolute address and earns no saving.
+The compiler regenerates the program with that placement and keeps it
+only if the code shrinks, the ROM estimate does not grow and no frames
+spill. This extra compilation can increase build time.
+
+Use `CC8B_BSS` for objects that must stay in ordinary RAM. Startup code
+must clear the linked zero-page BSS range even if the source declares
+no `CC8B_HOT` objects.
+
 For a platform that reserves zero page for other uses, pass `--no-zp-frames`
 with `--whole-program --link` and either `--target 6502` or
 `--target 65816`. The compiler then selects
