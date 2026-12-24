@@ -38,6 +38,7 @@ fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
     CallSummary {
         preserved,
         isolated,
+        accumulator_flags: false,
     }
 }
 
@@ -112,16 +113,14 @@ pub(super) fn optimize(
         let original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
         let mut live = analyze(&original);
         let facts = Facts::new(program, f, frame);
-        if live
-            .effects
-            .iter()
-            .any(|e| e.flow == Flow::Call && (e.isolated_call || e.writes != StateSet::ALL))
-        {
+        if live.effects.iter().any(|e| {
+            e.flow == Flow::Call && (e.isolated_call || e.call_sets_nz || e.writes != StateSet::ALL)
+        }) {
             let private =
                 register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
             let mut lines = original.clone();
             // Recompute liveness after every rewrite. No memory value or
-            // flag relation crosses a call. Private snapshot allocation also
+            // incoming flag crosses a call. Private snapshot allocation also
             // needs independent evidence of a disjoint activation.
             let update = |next: Vec<String>, live: &mut Analysis, lines: &mut Vec<String>| {
                 let text = peephole::optimize(&next.join("\n"), f, frame, &body.switches.edges);
@@ -146,7 +145,7 @@ pub(super) fn optimize(
             if constants.stats.bytes_saved != 0 {
                 update(constants.lines, &mut live, &mut lines);
             }
-            if lines != original {
+            if lines != original || live.effects.iter().any(|e| e.call_sets_nz) {
                 selection::cleanup_registers(
                     &mut lines,
                     &mut live,
@@ -184,7 +183,9 @@ pub(super) fn optimize(
                 }
             }
         }
-        let summary = summarize(&live, &facts, frame.base);
+        let mut summary = summarize(&live, &facts, frame.base);
+        summary.accumulator_flags = abi::register_result(program, f) == Some(1)
+            && register_forward::returns_accumulator_flags(&live);
         summaries.insert(name, summary);
     }
     changed.then_some(summaries)
@@ -241,6 +242,72 @@ mod tests {
             &Facts::new(&p, &p.functions[0], &frame),
             frame.base,
         )
+    }
+
+    #[test]
+    fn byte_result_flags_require_every_normal_return() {
+        let proof = |source| {
+            register_forward::returns_accumulator_flags(&analysis(source, &BTreeMap::new()))
+        };
+        for body in [
+            "lda #0\nrts",
+            "bmi right\nlda #0\nrts\nright:\ntxa\nrts",
+            "beq left\nlda #3\njmp done\nleft:\nlda #0\ndone:\nsta __eb_frames+8\nrts",
+            "lda #4\nnext:\nsec\nsbc #1\nbne next\nrts",
+            "lda #0\ncmp #7\ntay\nrts",
+        ] {
+            assert!(proof(body), "{body}");
+        }
+        for body in [
+            "rts",
+            "lda #4\ncmp #7\nrts",
+            "bne other\nlda #1\nrts\nother:\nldx #2\nrts",
+            "lda #1\nbeq here\nldx #0\nhere:\nrts",
+            "lda #0\nnext:\nbeq done\ndex\nbne next\ndone:\nrts",
+            "sed\nlda #$99\nclc\nadc #1\ncld\nrts",
+            "plp\nadc #1\nrts",
+            "lda #0\njsr unknown\nrts",
+            "lda #0\nbne missing\nrts",
+            "lda #0\njmp missing",
+            "lda #0\nrts\nrts",
+            "lda #0\nbrk",
+        ] {
+            assert!(!proof(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn returned_flags_come_from_the_callee_not_the_pre_call_value() {
+        let source = "lda #0\njsr leaf\nrts";
+        let mut calls = BTreeMap::from([(
+            "leaf".into(),
+            CallSummary {
+                preserved: StateSet::A | StateSet::Y,
+                isolated: true,
+                ..CallSummary::default()
+            },
+        )]);
+        assert!(!register_forward::returns_accumulator_flags(&analysis(
+            source, &calls
+        )));
+        calls.insert(
+            "leaf".into(),
+            CallSummary {
+                accumulator_flags: true,
+                ..CallSummary::default()
+            },
+        );
+        assert!(register_forward::returns_accumulator_flags(&analysis(
+            source, &calls
+        )));
+        assert!(!register_forward::returns_accumulator_flags(&analysis(
+            "jsr leaf\nldx #0\nrts",
+            &calls
+        )));
+        assert!(!register_forward::returns_accumulator_flags(&analysis(
+            "jsr other\nrts",
+            &calls
+        )));
     }
 
     #[test]

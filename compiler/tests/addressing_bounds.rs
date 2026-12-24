@@ -1833,6 +1833,27 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/result_flags.rs"]
+mod result_flags;
+
+#[test]
+fn branches_consume_proven_byte_return_flags() {
+    let roots = result_flags::ENTRIES.map(String::from);
+    let p = c99::compile(result_flags::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = result_flags::exercise(|entry, tag, data, events, result| {
+            check_indirect_call(&mut image, entry, "inputs", tag, data, events, result)
+        });
+        println!(
+            "NMOS result flags flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        assert!(image.assembly.contains("jsr __eb_fn_sample\n    beq"));
+        assert!(image.assembly.contains("jsr __eb_fn_sample\n    bpl"));
+    }
+}
+
 #[path = "support/indexed_lookup.rs"]
 mod indexed_lookup;
 

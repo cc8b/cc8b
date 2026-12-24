@@ -6,6 +6,7 @@
 //! values in both A and the same local. Only bounded private storage and byte
 //! immediates can supply removable loads. Observable accesses remain in place.
 use super::register_alloc::{memory_writes, Facts, Location};
+use super::register_forward::{solve, validate_reloads, MAX_WORK_ITEMS};
 use super::register_liveness::{Analysis, LineEffects};
 use super::{Address, Frame, Function, Inst, Program};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
@@ -19,7 +20,6 @@ pub(super) use guards::guarded_values;
 
 const MAX_LINES: usize = 65_536;
 const MAX_TRACKED_BYTES: usize = 4_096;
-const MAX_WORK_ITEMS: usize = 2_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
@@ -290,22 +290,6 @@ impl Registers {
     }
 }
 
-fn transfer_flags(incoming: bool, effect: &LineEffects, omitted: bool) -> bool {
-    if omitted {
-        return incoming;
-    }
-    if !effect.known || matches!(effect.flow, Flow::Call | Flow::Return) {
-        return false;
-    }
-    if effect.writes.intersects(StateSet::N | StateSet::Z) {
-        effect.writes.contains(State::A) || matches!(effect.opcode, Some(Opcode::Tax | Opcode::Tay))
-    } else if effect.writes.contains(State::A) {
-        false
-    } else {
-        incoming
-    }
-}
-
 /// Index promotion can produce LDA p / TAX / LDA q while X still holds q.
 /// Read X before replacing it, then load p directly into X. Both slots are
 /// private, and the new final load sets N/Z from the index instead of A.
@@ -341,55 +325,6 @@ fn index_order(
         Tay if before.y.contains(sources[at + 2]) => Some((Tya, Ldy)),
         _ => None,
     }
-}
-
-/// Forward must analysis. Unvisited predecessors are unreachable until their
-/// output exists; later loop/backedge discoveries trigger an intersection.
-/// The external function entry always contributes the supplied empty facts.
-fn solve<T: Clone + PartialEq>(
-    analysis: &Analysis,
-    entry: T,
-    meet: impl Fn(&T, &T) -> T,
-    transfer: impl Fn(usize, &T) -> T,
-) -> Option<Vec<Option<T>>> {
-    let n = analysis.effects.len();
-    let predecessors = analysis.predecessors()?;
-    let mut incoming: Vec<Option<T>> = vec![None; n];
-    let mut outgoing: Vec<Option<T>> = vec![None; n];
-    if n == 0 {
-        return Some(incoming);
-    }
-    let mut pending = VecDeque::from([0]);
-    let mut scheduled = vec![false; n];
-    scheduled[0] = true;
-    let budget = n.saturating_mul(128).min(MAX_WORK_ITEMS);
-    let mut work = 0;
-    while let Some(at) = pending.pop_front() {
-        work += 1;
-        if work > budget {
-            return None;
-        }
-        scheduled[at] = false;
-        let mut state = (at == 0).then(|| entry.clone());
-        for &previous in &predecessors[at] {
-            if let Some(value) = &outgoing[previous] {
-                state = Some(state.map_or_else(|| value.clone(), |prior| meet(&prior, value)));
-            }
-        }
-        let Some(state) = state else { continue };
-        let next = transfer(at, &state);
-        incoming[at] = Some(state);
-        if outgoing[at].as_ref() != Some(&next) {
-            outgoing[at] = Some(next);
-            for &successor in &analysis.successors[at] {
-                if !scheduled[successor] {
-                    pending.push_back(successor);
-                    scheduled[successor] = true;
-                }
-            }
-        }
-    }
-    Some(incoming)
 }
 
 /// Backward liveness of eligible physical bytes after accepted load removal.
@@ -616,27 +551,8 @@ fn retain(
             reordered[at + 2] = index_order(analysis, &values, &sources, at);
         }
     }
-    // Deleting one load also deletes its N/Z definition. Compute flags with
-    // *all* value-redundant loads omitted, then restore every live definition
-    // which is still needed. Restoring a redundant LDA can only strengthen
-    // N/Z-equals-A facts; it cannot invalidate another accepted removal.
-    let Some(flags) = solve(
-        analysis,
-        false,
-        |a, b| *a && *b,
-        |at, incoming| {
-            reordered[at].is_none() && transfer_flags(*incoming, &analysis.effects[at], remove[at])
-        },
-    ) else {
+    if !validate_reloads(analysis, &mut remove, |at| reordered[at].is_some()) {
         return unchanged();
-    };
-    for at in 0..lines.len() {
-        if remove[at]
-            && analysis.live_out[at].intersects(StateSet::N | StateSet::Z)
-            && flags[at] != Some(true)
-        {
-            remove[at] = false;
-        }
     }
     // Replaced loads no longer observe the frame. Include them in the same
     // backwards pass as deleted loads so their spills can disappear too.

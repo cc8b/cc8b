@@ -78,7 +78,7 @@ fn select_image(program: &Program, layout: backend::Layout, optimize: bool) -> S
                 .strip_prefix("__eb_fn_")
                 .and_then(|s| s.strip_suffix(':'));
             let function = name.and_then(|n| program.functions.iter().find(|f| f.name == n));
-            live = function.map_or(S::ALL, |f| backend::return_live(program, f));
+            live = function.map_or(S::ALL, |f| calls.return_live(program, f));
             // Frame slots can be reused across lifetimes. Reject a whole
             // routine if a local or temporary escapes or has a volatile alias.
             private_storage = function.is_some_and(|f| {

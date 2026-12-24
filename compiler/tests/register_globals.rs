@@ -7,6 +7,8 @@ pub use eightbit_c::machine;
 mod mos_frame;
 #[path = "../src/targets/mos6502/backend/register_alloc.rs"]
 mod register_alloc;
+#[path = "../src/targets/mos6502/backend/register_forward.rs"]
+mod register_forward;
 #[path = "../src/targets/mos6502/backend/register_globals.rs"]
 mod register_globals;
 #[path = "../src/targets/mos6502/backend/register_liveness.rs"]
@@ -82,7 +84,9 @@ const CASES:&[(&str,&str,usize)]=&[
  ("alias","ldx $9101\nlda __eb_obj_data ; cc8b:ordinary-global-load\nstx $9000\nlda __eb_obj_data ; cc8b:ordinary-global-load",0),
  ("readonly","lda $9100\nsta __eb_obj_rom ; cc8b:ordinary-global-store\nlda __eb_obj_rom ; cc8b:ordinary-global-load",0),
  ("bounds","lda __eb_obj_data+16 ; cc8b:ordinary-global-load\nlda __eb_obj_data+16 ; cc8b:ordinary-global-load",0),
- ("join","lda __eb_obj_data ; cc8b:ordinary-global-load\nbmi @join\nnop\n@join:\nlda __eb_obj_data ; cc8b:ordinary-global-load",0),
+ ("join","lda __eb_obj_data ; cc8b:ordinary-global-load\nbmi @join\nnop\n@join:\nlda __eb_obj_data ; cc8b:ordinary-global-load",1),
+ ("indexed","lda $9101\nand #15\ntay\nlda $9100\nsta __eb_obj_data,y ; cc8b:global-store\nbpl @join\nnop\n@join:\nlda __eb_obj_data,y ; cc8b:global-load",1),
+ ("changed","lda $9101\nand #1\ntax\nlda __eb_obj_data,x ; cc8b:global-load\nbmi @join\ninx\n@join:\nlda __eb_obj_data,x ; cc8b:global-load",0),
  ("loop","ldx #3\n@loop:\nlda __eb_obj_data ; cc8b:ordinary-global-load\nsta __eb_frames+8\nlda __eb_obj_data ; cc8b:ordinary-global-load\nsta $9104\ndex\nbne @loop",1),
  ("decimal","sed\nlda $9100\nldx #0\nsta __eb_obj_data ; cc8b:ordinary-global-store\nlda __eb_obj_data ; cc8b:ordinary-global-load",0),
  ("call","lda __eb_obj_data ; cc8b:ordinary-global-load\njsr change_global\nlda __eb_obj_data ; cc8b:ordinary-global-load",0),
@@ -220,16 +224,13 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
                     }
                     // Only explicitly ordinary reads removed by positive kernels may
                     // differ. Every write and every unknown/volatile observation stays.
-                    let observable = |access: &&MemoryAccess| {
-                        !(*removed != 0
-                            && matches!(
-                                access,
-                                MemoryAccess::Read {
-                                    address: 0x9000,
-                                    ..
-                                }
-                            ))
+                    let selected = if *name == "indexed" {
+                        0x9000 + u16::from(b & 15)
+                    } else {
+                        0x9000
                     };
+                    let ordinary = |access: &&MemoryAccess| matches!(access, MemoryAccess::Read { address, .. } if *address == selected);
+                    let observable = |access: &&MemoryAccess| *removed == 0 || !ordinary(access);
                     assert!(
                         cpus[0]
                             .memory_accesses()
@@ -243,20 +244,7 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
                         cpus[2].memory_accesses(),
                         "{name}: optimized versus hand complete trace"
                     );
-                    let reads = |cpu: &Cpu| {
-                        cpu.memory_accesses()
-                            .iter()
-                            .filter(|access| {
-                                matches!(
-                                    access,
-                                    MemoryAccess::Read {
-                                        address: 0x9000,
-                                        ..
-                                    }
-                                )
-                            })
-                            .count()
-                    };
+                    let reads = |cpu: &Cpu| cpu.memory_accesses().iter().filter(ordinary).count();
                     assert_eq!(
                         reads(&cpus[0]) - reads(&cpus[1]),
                         if *name == "loop" {

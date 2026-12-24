@@ -60,7 +60,6 @@ hand_overflow_branch_end:
 hand_negative_branch:
     enter_case
     lda data
-    tax
     bmi @minus
     lda data+1
     jmp @join

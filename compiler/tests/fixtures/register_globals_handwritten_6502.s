@@ -91,9 +91,34 @@ hand_join:
     bmi @join
     nop
 @join:
-    lda __eb_obj_data
     leave_case
 hand_join_end:
+.export hand_indexed,hand_indexed_end
+hand_indexed:
+    enter_case
+    lda $9101
+    and #15
+    tay
+    lda $9100
+    sta __eb_obj_data,y
+    bpl @join
+    nop
+@join:
+    leave_case
+hand_indexed_end:
+.export hand_changed,hand_changed_end
+hand_changed:
+    enter_case
+    lda $9101
+    and #1
+    tax
+    lda __eb_obj_data,x
+    bmi @join
+    inx
+@join:
+    lda __eb_obj_data,x
+    leave_case
+hand_changed_end:
 .export hand_loop,hand_loop_end
 hand_loop:
     enter_case

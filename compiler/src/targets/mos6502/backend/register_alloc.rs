@@ -127,10 +127,7 @@ impl Facts {
         matches!(self.location(operand, false), Some(Location::Frame(byte)) if private.contains(&byte))
     }
 
-    pub(super) fn location(&self, operand: &str, writes: bool) -> Option<Location> {
-        if scratch_byte(operand).is_some() {
-            return Some(Location::Other);
-        }
+    fn symbol_offset(operand: &str) -> Option<(&str, usize)> {
         let split = operand.find(['+', '-']).unwrap_or(operand.len());
         let (name, mut suffix) = operand.split_at(split);
         let mut offset = 0i64;
@@ -150,6 +147,32 @@ impl Facts {
             suffix = &suffix[end..];
         }
         let offset = usize::try_from(offset).ok()?;
+        Some((name, offset))
+    }
+
+    /// Normalize addends only for bytes inside the named object. Reject
+    /// writes to ROM and never conflate frame aliases or helper symbols.
+    pub(super) fn global_byte<'a>(
+        &self,
+        operand: &'a str,
+        writes: bool,
+    ) -> Option<(&'a str, usize)> {
+        let (name, offset) = Self::symbol_offset(operand)?;
+        (name.starts_with("__eb_obj_") && self.in_global(name, offset, writes))
+            .then_some((name, offset))
+    }
+
+    fn in_global(&self, name: &str, offset: usize, writes: bool) -> bool {
+        self.globals
+            .get(name)
+            .is_some_and(|&(extent, readonly)| offset < extent && !(writes && readonly))
+    }
+
+    pub(super) fn location(&self, operand: &str, writes: bool) -> Option<Location> {
+        if scratch_byte(operand).is_some() {
+            return Some(Location::Other);
+        }
+        let (name, offset) = Self::symbol_offset(operand)?;
         if name == "__eb_frames" {
             return (offset < self.frame_extent || self.outgoing.contains(&offset))
                 .then_some(Location::Frame(offset));
@@ -160,8 +183,8 @@ impl Facts {
                 .flatten()
                 .map(Location::Frame);
         }
-        let &(extent, readonly) = self.globals.get(name)?;
-        (offset < extent && !(writes && readonly)).then_some(Location::Other)
+        self.in_global(name, offset, writes)
+            .then_some(Location::Other)
     }
 }
 

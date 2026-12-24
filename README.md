@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–329 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–332 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -663,6 +663,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 327 | [Cancel matched address offsets](compiler/src/targets/mos6502/backend/addressing.rs) | Replace `base + (address - base)` with the word address when the symbols and displacements cancel and the intermediate has a single run-time use. Keep the original bounds facts and stop at checked contracts, effects and control-flow edges. |
 | 328 | [Dereference placed global pointers](compiler/src/targets/mos6502/backend/mod.rs) | On the 6502 and 65816, use `(pointer),Y` for byte accesses through a stable word in the flat linker’s zero page. Require actual space for both bytes. Keep a snapshot when a wider store could change its own pointer. |
 | 329 | [Branch through a conditional test](compiler/src/c99/frontend/lower.rs) | When both arms of `?:` are predicates used as a condition, branch directly from the selected arm. Preserve short-circuit evaluation and avoid a temporary integer at the join. |
+| 330 | [Retain global bytes across branches](compiler/src/targets/mos6502/backend/register_globals.rs) | Reuse A at a join only when every incoming path agrees on the same ordinary byte. For indexed accesses, require proven bounds and the same index register with no intervening change. |
+| 331 | [Reuse a callee’s result flags](compiler/src/targets/mos6502/backend/call_preservation.rs) | Branch directly on a private byte result when every return path leaves N and Z describing A. Preserve those flags through final 65816 instruction selection. |
+| 332 | [Remove redundant flag refreshes](compiler/src/targets/mos6502/backend/register_dead.rs) | Drop an identity mask or a transfer to an unused register when retained instructions already set N and Z for the source byte. Keep the operation when a flag or the destination is still needed. |
 
 </details>
 

@@ -460,7 +460,7 @@ body:
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let summary = CallSummary {
             preserved,
-            isolated: false,
+            ..CallSummary::default()
         };
         let live = analyze_with_calls(
             &lines,

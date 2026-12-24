@@ -1,12 +1,13 @@
 //! Retain the current accumulator value of an ordinary allocated global byte.
 //!
 //! Qualification comes from trusted emitter metadata, not a symbol's spelling.
-//! Relations follow fallthrough paths and never cross a possible second entry.
+//! At a join all reachable predecessors must agree on the address in A.
 //! Stores remain observable; only a redundant, explicitly ordinary LDA can go.
 use super::register_alloc::{memory_writes, Facts, Location};
-use super::register_liveness::Analysis;
+use super::register_forward;
+use super::register_liveness::{Analysis, LineEffects};
 use super::{Frame, Function, Inst, Program};
-use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
+use crate::machine::{Flow, MemoryEffect, Opcode, StateSet};
 use std::fmt::Write;
 
 pub(super) const LOAD_MARKER: &str = "cc8b:ordinary-global-load";
@@ -36,15 +37,19 @@ pub(super) fn ordinary_loads(function: &Function) -> bool {
     })
 }
 
-/// Called only on raw compiler emission, before assembly rewrites.
-pub(super) fn annotate(source: &str, function: &Function) -> String {
-    let ordinary_loads = ordinary_loads(function);
-    let ordinary_stores = !function.instructions.iter().any(|inst| {
+fn ordinary_stores(function: &Function) -> bool {
+    !function.instructions.iter().any(|inst| {
         matches!(
             inst,
             Inst::Store { volatile: true, .. } | Inst::FarStore { .. }
         )
-    });
+    })
+}
+
+/// Called only on raw compiler emission, before assembly rewrites.
+pub(super) fn annotate(source: &str, function: &Function) -> String {
+    let ordinary_loads = ordinary_loads(function);
+    let ordinary_stores = ordinary_stores(function);
     let mut output = String::with_capacity(source.len());
     for line in source.lines() {
         let marker = if !line.contains(';') {
@@ -73,44 +78,85 @@ pub(super) fn annotate(source: &str, function: &Function) -> String {
     output
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GlobalByte {
-    object: String,
+// Data-flow identity names a storage byte, optionally relative to the
+// *current* X or Y. An index write always invalidates such an identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalByte<'a> {
+    object: &'a str,
     offset: usize,
+    index: StateSet,
 }
 
-/// Facts checks the named object's own extent and write permission, before
-/// normalization can merge alternate addend spellings. No numeric, indexed,
-/// function, frame, scratch or out-of-object operand can acquire this identity.
-fn global_byte(operand: &str, write: bool, facts: &Facts) -> Option<GlobalByte> {
-    if !operand.starts_with("__eb_obj_") || facts.location(operand, write) != Some(Location::Other)
-    {
-        return None;
-    }
-    let end = operand.find(['+', '-']).unwrap_or(operand.len());
-    let (name, mut rest) = operand.split_at(end);
-    let mut offset = 0i64;
-    while !rest.is_empty() {
-        let sign = rest.as_bytes()[0];
-        rest = &rest[1..];
-        let end = rest.find(['+', '-']).unwrap_or(rest.len());
-        let amount = rest[..end].parse::<i64>().ok()?;
-        offset = if sign == b'+' {
-            offset.checked_add(amount)?
+#[derive(Clone, Copy)]
+enum Update<'a> {
+    Remember(GlobalByte<'a>),
+    Forget,
+    Preserve,
+}
+
+impl<'a> Update<'a> {
+    /// Only the original emitter can certify an ordinary direct access or
+    /// the bounds of an indexed one. A bounds proof alone does not exclude
+    /// a volatile read or write. An indirect operand never has a fixed base.
+    fn classify(line: &str, effect: &'a LineEffects, facts: &Facts, stores: bool) -> Self {
+        if !effect.known || effect.flow == Flow::Call {
+            return Self::Forget;
+        }
+        if matches!(
+            effect.memory,
+            MemoryEffect::None | MemoryEffect::Stack { .. }
+        ) {
+            return if effect.writes.intersects(StateSet::A) {
+                Self::Forget
+            } else {
+                Self::Preserve
+            };
+        }
+        let write = memory_writes(effect.opcode);
+        let arg = effect.operand.as_str();
+        let (base, index) = if effect.global_access {
+            if let Some(base) = arg.strip_suffix(",x") {
+                (base, StateSet::X)
+            } else if let Some(base) = arg.strip_suffix(",y") {
+                (base, StateSet::Y)
+            } else {
+                return Self::Forget;
+            }
         } else {
-            offset.checked_sub(amount)?
+            (arg, StateSet::EMPTY)
         };
-        rest = &rest[end..];
+        if let Some((object, offset)) = facts.global_byte(base, write) {
+            let marked = |marker| {
+                effect.global_access
+                    || line
+                        .split_once(';')
+                        .is_some_and(|(_, text)| text.trim() == marker)
+            };
+            let ordinary = match effect.opcode {
+                Some(Opcode::Lda) => marked(LOAD_MARKER),
+                Some(Opcode::Sta) => stores && marked(STORE_MARKER),
+                _ => false,
+            };
+            if ordinary {
+                return Self::Remember(GlobalByte {
+                    object,
+                    offset,
+                    index,
+                });
+            }
+            if !write && !effect.writes.intersects(StateSet::A) {
+                return Self::Preserve;
+            }
+        } else if !effect.writes.intersects(StateSet::A)
+            && (matches!(facts.location(arg, write), Some(Location::Frame(_)))
+                || super::scratch_byte(arg).is_some())
+        {
+            return Self::Preserve;
+        }
+        // An arbitrary write, including a bounded indirect STA, may alias
+        // the held byte. Unknown reads can have device side effects.
+        Self::Forget
     }
-    Some(GlobalByte {
-        object: name.to_owned(),
-        offset: usize::try_from(offset).ok()?,
-    })
-}
-
-fn marked(line: &str, expected: &str) -> bool {
-    line.split_once(';')
-        .is_some_and(|(_, comment)| comment.trim() == expected)
 }
 
 pub(super) fn optimize(
@@ -120,7 +166,7 @@ pub(super) fn optimize(
     function: &Function,
     frame: &Frame,
 ) -> Output {
-    let mut output = Output {
+    let unchanged = || Output {
         lines: lines.to_vec(),
         stats: Stats::default(),
     };
@@ -130,80 +176,58 @@ pub(super) fn optimize(
         || analysis.successors.len() != n
         || analysis.live_in.len() != n
         || analysis.live_out.len() != n
-        || analysis.successors.iter().flatten().any(|&next| next >= n)
         || !analysis.complete_control_flow()
+        || !ordinary_loads(function)
     {
-        return output;
+        return unchanged();
     }
     let facts = Facts::new(program, function, frame);
-    let mut accumulator = None;
-    let mut nz_matches_a = false;
-    // The entry ABI is binary. A function without SED/PLP stays binary across
-    // every compiler-generated edge/call; otherwise joins conservatively lose
-    // that fact. This avoids treating NMOS decimal ADC/SBC flags as adjusted A.
-    let binary_only = !analysis
-        .effects
+    let stores = ordinary_stores(function);
+    let changes: Vec<_> = lines
         .iter()
-        .any(|effect| matches!(effect.opcode, Some(Opcode::Sed | Opcode::Plp)));
-    let mut binary = true;
-    output.lines.clear();
-    for (at, line) in lines.iter().enumerate() {
-        let effect = &analysis.effects[at];
-        let write = memory_writes(effect.opcode);
-        let global = global_byte(&effect.operand, write, &facts);
-        let ordinary_load = effect.opcode == Some(Opcode::Lda) && marked(line, LOAD_MARKER);
-        let ordinary_store = effect.opcode == Some(Opcode::Sta) && marked(line, STORE_MARKER);
-        if ordinary_load
-            && global.is_some()
-            && global == accumulator
-            && (nz_matches_a || !analysis.live_out[at].intersects(StateSet::N | StateSet::Z))
-        {
-            output.stats.loads_removed += 1;
-            output.stats.bytes_saved += 3;
-            output.stats.cycles_saved += 4;
-            // The omitted load does not establish a new N/Z definition.
-            continue;
-        }
-        output.lines.push(line.clone());
-        // A conditional branch preserves A, memory and status on its
-        // fallthrough edge. Its target label is still an entry barrier.
-        if !matches!(effect.flow, Flow::Next | Flow::Branch)
-            || effect.opcode.is_none() && effect.barrier
-        {
-            accumulator = None;
-            nz_matches_a = false;
-            binary = binary_only || at == 0;
-            continue;
-        }
-        if !matches!(
-            effect.memory,
-            MemoryEffect::None | MemoryEffect::Stack { .. }
-        ) {
-            let private = matches!(
-                facts.location(&effect.operand, write),
-                Some(Location::Frame(_))
-            ) || super::scratch_byte(&effect.operand).is_some();
-            if !private && (write || global.is_none()) {
-                // Even a bounded indirect global write can hit the held byte.
-                // Only an ordinary direct STA proves a new exact A relation.
-                accumulator = if ordinary_store { global.clone() } else { None };
-            }
-        }
-        if effect.writes.contains(State::A) {
-            accumulator = if ordinary_load { global } else { None };
-        }
-        if effect.writes.intersects(StateSet::N | StateSet::Z) {
-            nz_matches_a = (effect.writes.contains(State::A)
-                && (!matches!(effect.opcode, Some(Opcode::Adc | Opcode::Sbc)) || binary))
-                || matches!(effect.opcode, Some(Opcode::Tax | Opcode::Tay));
-        } else if effect.writes.contains(State::A) {
-            nz_matches_a = false;
-        }
-        if effect.writes.contains(State::D) {
-            binary = effect.opcode == Some(Opcode::Cld);
-        }
+        .zip(&analysis.effects)
+        .map(|(line, effect)| Update::classify(line, effect, &facts, stores))
+        .collect();
+    let Some(values) = register_forward::solve(
+        analysis,
+        None,
+        |a, b| if a == b { *a } else { None },
+        |at, incoming| match changes[at] {
+            Update::Remember(byte) => Some(byte),
+            Update::Forget => None,
+            Update::Preserve => incoming
+                .filter(|byte: &GlobalByte| !analysis.effects[at].writes.intersects(byte.index)),
+        },
+    ) else {
+        return unchanged();
+    };
+    let mut remove: Vec<_> = changes
+        .iter()
+        .enumerate()
+        .map(|(at, change)| {
+            let Update::Remember(byte) = change else {
+                return false;
+            };
+            analysis.effects[at].opcode == Some(Opcode::Lda) && values[at] == Some(Some(*byte))
+        })
+        .collect();
+    if !register_forward::validate_reloads(analysis, &mut remove, |_| false) {
+        return unchanged();
     }
-    output
+    let loads_removed = remove.iter().filter(|&&omit| omit).count();
+    Output {
+        lines: lines
+            .iter()
+            .zip(remove)
+            .filter(|(_, omit)| !omit)
+            .map(|(line, _)| line.clone())
+            .collect(),
+        stats: Stats {
+            loads_removed,
+            bytes_saved: 3 * loads_removed,
+            cycles_saved: 4 * loads_removed,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -416,31 +440,133 @@ mod tests {
     }
 
     #[test]
-    fn only_the_fallthrough_of_a_conditional_retains_the_ordinary_byte() {
+    fn agreeing_predecessors_keep_the_byte_but_not_stale_flags() {
         let read = load("__eb_obj_data");
         let body = format!("{read}\ncmp #10\nbcc done\n{read}\ncmp #20\ndone:\n{read}\nrts");
         let out = run(&body);
+        assert_eq!(out.stats.loads_removed, 2);
+        assert_eq!(out.lines.iter().filter(|line| **line == read).count(), 1);
+        // The fallthrough reload must refresh Z after CMP before branching.
+        let out = run(&body.replace("cmp #20", "beq done"));
         assert_eq!(out.stats.loads_removed, 1);
-        assert_eq!(out.lines.iter().filter(|line| **line == read).count(), 2);
-        // CMP's Z is still live here, so the load must refresh it.
+        assert!(out.lines.join("\n").contains(&format!("{read}\nbeq done")));
+
+        // Both arms can put different values in A as long as they also
+        // write the corresponding value to the same ordinary object.
+        let save = store("__eb_obj_data");
+        let source = format!(
+            "bne right\nlda #1\n{save}\njmp done\nright:\nlda #2\n{save}\ndone:\n{read}\nphp\nrts"
+        );
+        assert_eq!(run(&source).stats.loads_removed, 1);
         assert_eq!(
-            run(&body.replace("cmp #20", "beq done"))
-                .stats
-                .loads_removed,
+            run(&source.replace("lda #2", "ldx #2")).stats.loads_removed,
             0
         );
     }
 
     #[test]
-    fn control_flow_boundaries_discard_local_relations() {
-        for middle in ["join:", "beq join\njoin:", "jmp join\njoin:"] {
-            let source = format!(
-                "{}\n{middle}\n{}\nrts",
-                load("__eb_obj_data"),
-                load("__eb_obj_data")
-            );
+    fn joins_and_backedges_require_agreement_including_entry() {
+        let read = load("__eb_obj_data");
+        for middle in [
+            "join:",
+            "beq join\njoin:",
+            "jmp join\njoin:",
+            "spin:\ndex\nbne spin",
+        ] {
+            let source = format!("{read}\n{middle}\n{read}\nrts");
+            assert_eq!(run(&source).stats.loads_removed, 1, "{middle}");
+        }
+        for middle in [
+            "bmi join\nlda #0\njoin:",
+            "bne join\ninc __eb_obj_data\njoin:",
+            "bcs join\nsta (__eb_dst),y ; cc8b:global-store\njoin:",
+            "bmi join\njsr callee\njoin:",
+            "beq missing",
+            "jmp (__eb_dst)",
+        ] {
+            let source = format!("{read}\n{middle}\n{read}\nrts");
             assert_eq!(run(&source).stats.loads_removed, 0, "{middle}");
         }
+        let loop_body = format!("{read}\nhead:\n{read}\nlda #0\ndex\nbne head\nrts");
+        assert_eq!(run(&loop_body).stats.loads_removed, 0);
+        let entry = format!("again:\n{read}\nbne again\nrts");
+        assert_eq!(run(&entry).stats.loads_removed, 0);
+    }
+
+    #[test]
+    fn joined_reloads_cannot_supply_their_own_flag_proof() {
+        let read = load("__eb_obj_data");
+        let source = format!(
+            "{read}\ncmp #1\nbcc left\n{read}\njmp end\nleft:\n{read}\nend:\n{read}\nphp\nrts"
+        );
+        let out = run(&source);
+        assert_eq!(out.stats.loads_removed, 2);
+        assert!(out.lines.join("\n").contains(&format!("end:\n{read}\nphp")));
+    }
+
+    #[test]
+    fn indexed_access_needs_proven_bounds_and_the_same_index() {
+        for (index, step, unrelated) in [("x", "inx", "iny"), ("y", "dey", "dex")] {
+            let read = format!("lda __eb_obj_data+1,{index} ; cc8b:global-load");
+            let save = format!("sta __eb_obj_data+2-1,{index} ; cc8b:global-store");
+            for producer in [&read, &save] {
+                for middle in ["nop", unrelated, "cmp #5\nbne join\njoin:"] {
+                    let source = format!("{producer}\n{middle}\n{read}\nrts");
+                    assert_eq!(run(&source).stats.loads_removed, 1, "{source}");
+                }
+                for middle in [
+                    step,
+                    "sta __eb_obj_data",
+                    "jsr helper",
+                    "inc __eb_obj_data+1",
+                ] {
+                    let source = format!("{producer}\n{middle}\n{read}\nrts");
+                    assert_eq!(run(&source).stats.loads_removed, 0, "{source}");
+                }
+            }
+            let source = format!("{read}\nbcs join\n{step}\njoin:\n{read}\nrts");
+            assert_eq!(run(&source).stats.loads_removed, 0);
+        }
+        for first in [
+            "lda __eb_obj_data,x",
+            "lda __eb_obj_data+8,x ; cc8b:global-load",
+            "lda __eb_obj_data,y ; cc8b:global-load",
+            "lda __eb_obj_data+1,x ; cc8b:global-load",
+            "lda __eb_obj_data ; cc8b:ordinary-global-load",
+            "lda (__eb_src),y ; cc8b:global-load",
+            "sta __eb_obj_data,x",
+        ] {
+            let source = format!("{first}\nlda __eb_obj_data,x ; cc8b:global-load\nrts");
+            assert_eq!(run(&source).stats.loads_removed, 0, "{first}");
+        }
+    }
+
+    #[test]
+    fn bounded_indexed_reads_do_not_imply_ordinary_accesses() {
+        let (program, mut function, frame) = context();
+        let read = "lda __eb_obj_data,y ; cc8b:global-load";
+        let save = "sta __eb_obj_data,y ; cc8b:global-store";
+        let removed = |first: &str, f: &Function| {
+            let lines = vec![first.to_owned(), read.to_owned(), "rts".to_owned()];
+            let live = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
+            optimize(&lines, &live, &program, f, &frame)
+                .stats
+                .loads_removed
+        };
+        assert_eq!(removed(save, &function), 1);
+        function.instructions.push(Inst::Store {
+            address: 1,
+            src: 0,
+            volatile: true,
+        });
+        assert_eq!(removed(save, &function), 0);
+        assert_eq!(removed(read, &function), 1);
+        function.instructions.push(Inst::Load {
+            dst: 0,
+            address: 1,
+            volatile: true,
+        });
+        assert_eq!(removed(read, &function), 0);
     }
 
     #[test]

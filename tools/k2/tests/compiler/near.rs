@@ -1173,6 +1173,23 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/result_flags.rs"]
+mod result_flags;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn branches_consume_proven_byte_return_flags() {
+    let mut image = Image::compile_source("-O1", &result_flags::ENTRIES, result_flags::SOURCE);
+    let clocks = result_flags::exercise(|entry, tag, data, events, result| {
+        check_indirect_call(&mut image, entry, "inputs", tag, data, events, result)
+    });
+    println!(
+        "W65C816 result flags, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 70);
+}
+
 #[path = "../../../../compiler/tests/support/indexed_lookup.rs"]
 mod indexed_lookup;
 

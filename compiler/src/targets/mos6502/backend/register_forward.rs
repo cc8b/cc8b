@@ -1,0 +1,139 @@
+//! Forward proofs on the selected instruction graph. The same meet rules
+//! apply to private bytes, ordinary global loads and caller-visible flags.
+use super::register_liveness::Analysis;
+use crate::machine::{Flow, Opcode, StateSet};
+use std::collections::VecDeque;
+
+pub(super) const MAX_WORK_ITEMS: usize = 2_000_000;
+
+/// Forward must analysis. Unvisited predecessors are unreachable until their
+/// output exists; later loop/backedge discoveries trigger an intersection.
+/// The external function entry always contributes the supplied empty facts.
+pub(super) fn solve<T: Clone + PartialEq>(
+    analysis: &Analysis,
+    entry: T,
+    meet: impl Fn(&T, &T) -> T,
+    transfer: impl Fn(usize, &T) -> T,
+) -> Option<Vec<Option<T>>> {
+    let n = analysis.effects.len();
+    if analysis.successors.len() != n || !analysis.complete_control_flow() {
+        return None;
+    }
+    let predecessors = analysis.predecessors()?;
+    let mut incoming: Vec<Option<T>> = vec![None; n];
+    let mut outgoing: Vec<Option<T>> = vec![None; n];
+    if n == 0 {
+        return Some(incoming);
+    }
+    let mut pending = VecDeque::from([0]);
+    let mut scheduled = vec![false; n];
+    scheduled[0] = true;
+    let budget = n.saturating_mul(128).min(MAX_WORK_ITEMS);
+    let mut work = 0;
+    while let Some(at) = pending.pop_front() {
+        work += 1;
+        if work > budget {
+            return None;
+        }
+        scheduled[at] = false;
+        let mut state = (at == 0).then(|| entry.clone());
+        for &previous in &predecessors[at] {
+            if let Some(value) = &outgoing[previous] {
+                state = Some(state.map_or_else(|| value.clone(), |prior| meet(&prior, value)));
+            }
+        }
+        let Some(state) = state else { continue };
+        let next = transfer(at, &state);
+        incoming[at] = Some(state);
+        if outgoing[at].as_ref() != Some(&next) {
+            outgoing[at] = Some(next);
+            for &successor in &analysis.successors[at] {
+                if !scheduled[successor] {
+                    pending.push_back(successor);
+                    scheduled[successor] = true;
+                }
+            }
+        }
+    }
+    Some(incoming)
+}
+
+/// Intersect the sets of registers described by N/Z after applying
+/// proposed edits. An instruction moved across a load may change N/Z.
+fn accumulator_flags(
+    analysis: &Analysis,
+    omit: impl Fn(usize) -> bool,
+    reordered: impl Fn(usize) -> bool,
+) -> Option<Vec<Option<StateSet>>> {
+    let binary = analysis.binary_arithmetic();
+    solve(
+        analysis,
+        StateSet::EMPTY,
+        |a, b| *a & *b,
+        |at, incoming| {
+            if reordered(at) {
+                StateSet::EMPTY
+            } else if omit(at) {
+                *incoming
+            } else {
+                analysis.effects[at].flags_after(*incoming, binary)
+            }
+        },
+    )
+}
+
+/// Check the final machine body, including paths through shared exits.
+/// A caller can test A without refreshing the flags only when every RTS
+/// has this property. An unreachable or unresolved exit supplies no proof.
+pub(super) fn returns_accumulator_flags(analysis: &Analysis) -> bool {
+    let Some(flags) = accumulator_flags(analysis, |_| false, |_| false) else {
+        return false;
+    };
+    let mut returns = false;
+    for (effect, known) in analysis.effects.iter().zip(flags) {
+        if effect.flow == Flow::Return {
+            if effect.opcode != Some(Opcode::Rts)
+                || !known.is_some_and(|set| set.intersects(StateSet::A))
+            {
+                return false;
+            }
+            returns = true;
+        }
+    }
+    returns
+}
+
+/// Validate simultaneous reload deletions for both private and global bytes.
+/// Only redundant LDA may be proposed when its N or Z output is live.
+pub(super) fn validate_reloads(
+    analysis: &Analysis,
+    remove: &mut [bool],
+    reordered: impl Fn(usize) -> bool,
+) -> bool {
+    if remove.len() != analysis.effects.len() || remove.len() != analysis.live_out.len() {
+        return false;
+    }
+    if !remove
+        .iter()
+        .zip(&analysis.live_out)
+        .any(|(&omit, live)| omit && live.intersects(StateSet::N | StateSet::Z))
+    {
+        return true;
+    }
+    // Deleting one load also deletes its N/Z definition. Compute flags with
+    // *all* value-redundant loads omitted, then restore every live definition
+    // which is still needed. Restoring a redundant LDA can only strengthen
+    // N/Z-equals-A facts; it cannot invalidate another accepted removal.
+    let Some(flags) = accumulator_flags(analysis, |at| remove[at], reordered) else {
+        return false;
+    };
+    for at in 0..remove.len() {
+        if remove[at]
+            && analysis.live_out[at].intersects(StateSet::N | StateSet::Z)
+            && !flags[at].is_some_and(|set| set.intersects(StateSet::A))
+        {
+            remove[at] = false;
+        }
+    }
+    true
+}

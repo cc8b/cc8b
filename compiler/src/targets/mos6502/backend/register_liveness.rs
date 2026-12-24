@@ -13,6 +13,9 @@ pub(super) struct CallSummary {
     pub preserved: StateSet,
     /// Separate proof that no access can touch an ancestor's activation.
     pub isolated: bool,
+    /// On every normal return, N and Z describe the byte in A. These are
+    /// newly computed flags, independent of the caller's incoming flags.
+    pub accumulator_flags: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +37,7 @@ pub(super) struct LineEffects {
     /// It does not prove ordinary access or disjointness of user pointers.
     pub global_access: bool,
     pub isolated_call: bool,
+    pub call_sets_nz: bool,
 }
 
 impl LineEffects {
@@ -42,6 +46,9 @@ impl LineEffects {
     /// decimal ADC and SBC need not describe the final accumulator.
     pub(super) fn result_flags(&self, binary: bool) -> StateSet {
         use Opcode::*;
+        if self.known && self.flow == Flow::Call && self.call_sets_nz {
+            return StateSet::A;
+        }
         if !self.known
             || self.flow != Flow::Next
             || !self.writes.intersects(StateSet::N)
@@ -57,6 +64,29 @@ impl LineEffects {
             _ if self.writes.intersects(StateSet::X) => StateSet::X,
             _ if self.writes.intersects(StateSet::Y) => StateSet::Y,
             _ => StateSet::EMPTY,
+        }
+    }
+
+    /// Registers described by N/Z on the outgoing edge. A call never
+    /// preserves incoming flags, even if it preserves the register itself.
+    pub(super) fn flags_after(&self, incoming: StateSet, binary: bool) -> StateSet {
+        if !self.known
+            || self.flow == Flow::Call
+            || self.writes.intersects(StateSet::N | StateSet::Z)
+        {
+            self.result_flags(binary)
+        } else {
+            incoming.without(self.writes)
+        }
+    }
+
+    /// Linear passes lack a meet over incoming edges. Forget their facts
+    /// at a label, where a branch may enter with different flags.
+    pub(super) fn fallthrough_flags(&self, incoming: StateSet, binary: bool) -> StateSet {
+        if self.opcode.is_none() && self.barrier || matches!(self.flow, Flow::Jump | Flow::Return) {
+            StateSet::EMPTY
+        } else {
+            self.flags_after(incoming, binary)
         }
     }
 
@@ -90,6 +120,7 @@ impl LineEffects {
             barrier,
             global_access: false,
             isolated_call: false,
+            call_sets_nz: false,
         }
     }
 
@@ -119,22 +150,12 @@ impl Analysis {
     /// Stores preserve flags, but do not establish them. Stop at every join.
     pub(super) fn accumulator_flags(&self) -> Vec<bool> {
         let binary = self.binary_arithmetic();
-        let mut known = false;
+        let mut known = StateSet::EMPTY;
         self.effects
             .iter()
             .map(|effect| {
-                let before = known;
-                if !effect.known
-                    || effect.flow != Flow::Next
-                    || effect.opcode.is_none() && effect.barrier
-                {
-                    known = false;
-                } else if effect
-                    .writes
-                    .intersects(StateSet::N | StateSet::Z | StateSet::A)
-                {
-                    known = effect.result_flags(binary).intersects(StateSet::A);
-                }
+                let before = known.intersects(StateSet::A);
+                known = effect.fallthrough_flags(known, binary);
                 before
             })
             .collect()
@@ -474,6 +495,7 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
         barrier: memory_barrier && !global_access || effects.flow != Flow::Next,
         global_access,
         isolated_call: false,
+        call_sets_nz: false,
     }
 }
 
@@ -560,6 +582,7 @@ pub(super) fn analyze_fragment(
                     .without(StateSet::A | StateSet::X | StateSet::Y)
                     | clobbered;
                 effect.isolated_call = summary.isolated;
+                effect.call_sets_nz = summary.accumulator_flags;
             }
         }
         let effect = &effects[index];

@@ -30,6 +30,7 @@ mod register_countdown;
 mod register_dead;
 mod register_distance;
 mod register_flow;
+mod register_forward;
 mod register_globals;
 mod register_liveness;
 mod register_loops;
@@ -54,7 +55,6 @@ use symbols::{global_symbol, local_symbol, scratch_byte};
 
 // The 65816 selector runs on the same byte-width stream. Only expose
 // the shared ABI, expression parser, size model and live-out facts.
-pub(in crate::targets) use abi::return_live;
 pub(in crate::targets) use outline::expression as parse_operand;
 pub(in crate::targets) use register_flow::exposed_locals;
 pub(in crate::targets) use register_liveness::long_access_bytes;
@@ -70,6 +70,25 @@ pub(in crate::targets) struct CallEffects {
 }
 
 impl CallEffects {
+    /// The 65816 selection pass runs after callers may have consumed a
+    /// callee's N/Z postcondition. Keep that contract live at its returns.
+    pub(in crate::targets) fn return_live(
+        &self,
+        program: &Program,
+        function: &Function,
+    ) -> crate::machine::StateSet {
+        use crate::machine::StateSet;
+        let mut live = abi::return_live(program, function);
+        if self
+            .summaries
+            .get(&format!("__eb_fn_{}", function.name))
+            .is_some_and(|summary| summary.accumulator_flags)
+        {
+            live |= StateSet::N | StateSet::Z;
+        }
+        live
+    }
+
     pub(in crate::targets) fn live_after(
         &self,
         lines: &[String],

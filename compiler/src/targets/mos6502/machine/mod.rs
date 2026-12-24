@@ -5,7 +5,7 @@
 //! stop at control-flow boundaries; a separate bounded carry analysis follows
 //! proven branch edges. Neither pass removes volatile accesses or guesses flags.
 use std::fmt::Write;
-use std::ops::{BitOr, BitOrAssign, RangeInclusive};
+use std::ops::{BitAnd, BitOr, BitOrAssign, RangeInclusive};
 
 mod carry;
 
@@ -266,6 +266,12 @@ impl StateSet {
     }
     pub fn is_empty(self) -> bool {
         self.0 == 0
+    }
+}
+impl BitAnd for StateSet {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
     }
 }
 impl BitOr for StateSet {

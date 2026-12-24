@@ -58,16 +58,26 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
         return output;
     }
     output.lines.clear();
+    let binary = analysis.binary_arithmetic();
+    let mut flags = StateSet::EMPTY;
     for (at, line) in lines.iter().enumerate() {
         let effect = &analysis.effects[at];
-        // A neutral mask may have been kept to refresh N/Z after an
-        // index load. The accumulator itself is unchanged.
-        let changed = match (effect.opcode, immediate(&effect.operand)) {
-            (Some(Opcode::Ora | Opcode::Eor), Some(0)) | (Some(Opcode::And), Some(255)) => {
-                effect.writes.without(StateSet::A)
+        // A neutral mask leaves A intact. A transfer still writes its
+        // destination, but neither operation changes N/Z if those flags
+        // already describe the source. Use only retained producers.
+        use Opcode::*;
+        let (mut changed, source) = match (effect.opcode, immediate(&effect.operand)) {
+            (Some(Ora | Eor), Some(0)) | (Some(And), Some(255)) => {
+                (effect.writes.without(StateSet::A), StateSet::A)
             }
-            _ => effect.writes,
+            (Some(Tax | Tay), _) => (effect.writes, StateSet::A),
+            (Some(Txa), _) => (effect.writes, StateSet::X),
+            (Some(Tya), _) => (effect.writes, StateSet::Y),
+            _ => (effect.writes, StateSet::EMPTY),
         };
+        if flags.intersects(source) {
+            changed = changed.without(StateSet::N | StateSet::Z);
+        }
         let removable = effect.known
             && effect.flow == Flow::Next
             && effect.memory == MemoryEffect::None
@@ -82,6 +92,7 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
             output.stats.bytes_saved += cost.bytes as usize;
             output.stats.cycles_saved += cost.cycles.unwrap_or(0) as usize;
         } else {
+            flags = effect.fallthrough_flags(flags, binary);
             output.lines.push(line.clone());
         }
     }
@@ -98,6 +109,38 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
         optimize(&lines, &analysis)
+    }
+
+    #[test]
+    fn redundant_flag_refresh_requires_dead_destination_and_matching_status() {
+        let status = StateSet::N | StateSet::Z;
+        for (load, transfer, dest) in [
+            ("lda $9000", "tax", StateSet::X),
+            ("lda $9000", "tay", StateSet::Y),
+            ("ldx $9000", "txa", StateSet::A),
+            ("ldy $9000", "tya", StateSet::A),
+        ] {
+            let source = format!("{load}\nsta $9001\n{transfer}\nrts");
+            let out = run(&source, status);
+            assert_eq!(out.lines, [load, "sta $9001", "rts"]);
+            assert_eq!((out.stats.bytes_saved, out.stats.cycles_saved), (1, 2));
+            assert_eq!(run(&source, status | dest).lines.join("\n"), source);
+            for gap in ["cmp #1", "plp", "entry:", "jsr unknown"] {
+                let source = format!("{load}\n{gap}\n{transfer}\nrts");
+                let out = run(&source, status | StateSet::C);
+                assert!(out.lines.iter().any(|line| line == transfer), "{source}");
+            }
+        }
+        assert_eq!(
+            run("sed\nadc #1\ntax\nrts", status)
+                .stats
+                .instructions_removed,
+            0
+        );
+        assert_eq!(
+            run("lda $9000\nora #0\ntay\nrts", status).lines,
+            ["lda $9000", "rts"]
+        );
     }
 
     #[test]
