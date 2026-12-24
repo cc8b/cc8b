@@ -1173,6 +1173,41 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/step_observer.rs"]
+mod step_observer;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn step_observer_uses_updated_flags_without_touching_neighbors() {
+    let mut image = Image::compile_source("-O1", &step_observer::ENTRIES, step_observer::SOURCE);
+    let base = image.symbols["cells"];
+    let port = image.symbols["device"];
+    image.trace = port..port + 1;
+    step_observer::exercise(|name, before, volatile| {
+        image.memory[base..base + 4].copy_from_slice(&[11, before, 22, 33]);
+        image.memory[port] = before;
+        image.execute(image.symbols[name] as u16, before, |cpu, bus| cpu.step(bus));
+        if volatile {
+            let address = port as u32;
+            assert_eq!(
+                image.accesses,
+                [
+                    ('R', address, before),
+                    ('W', address, before.wrapping_sub(1))
+                ]
+            );
+        } else {
+            assert!(image.accesses.is_empty());
+        }
+        (
+            image.memory[image.symbols[&format!("{name}__result")]],
+            image.memory[base..base + 4].try_into().unwrap(),
+            image.memory[port],
+        )
+    });
+    assert!(image.code.len() <= 70);
+}
+
 #[path = "../../../../compiler/tests/support/wrap_flags.rs"]
 mod wrap_flags;
 

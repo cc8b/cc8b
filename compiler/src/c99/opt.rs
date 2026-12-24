@@ -592,6 +592,7 @@ fn fold_block_locals(function: &mut Function) {
     let escaped = escaped_values(function);
     let mut constants = vec![None; function.values.len()];
     let mut expressions: Vec<(Expression, ValueId)> = vec![];
+    let mut test = None;
     function.instructions.retain_mut(|inst| {
         if matches!(inst, Inst::Label(_)) {
             constants.fill(None);
@@ -693,8 +694,43 @@ fn fold_block_locals(function: &mut Function) {
                 *inst = Inst::Jump(yes);
             } else if let Some(value) = constants[condition] {
                 *inst = Inst::Jump(if value != 0 { yes } else { no });
+            } else if let Some((dst, source, invert)) = test {
+                if dst == condition && dst != source && !escaped.contains(&source) {
+                    let (yes, no) = if invert { (no, yes) } else { (yes, no) };
+                    *inst = Inst::Branch {
+                        condition: source,
+                        yes,
+                        no,
+                    };
+                }
             }
         }
+        // Forward only to the immediately following branch. Other uses
+        // still observe the original boolean. No label, write, or mutable
+        // redefinition can intervene between these two instructions.
+        test = match *inst {
+            Inst::Unary {
+                op: Unary::LogicalNot,
+                dst,
+                src,
+            } => Some((dst, src, true)),
+            Inst::Binary {
+                op: op @ (Binary::Eq | Binary::Ne),
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let source = if constants[rhs] == Some(0) {
+                    Some(lhs)
+                } else if constants[lhs] == Some(0) {
+                    Some(rhs)
+                } else {
+                    None
+                };
+                source.map(|id| (dst, id, op == Binary::Eq))
+            }
+            _ => None,
+        };
         // Specializing a leaf after contract resolution can make a runtime
         // guard constant. Keep failing and unknown guards at their original
         // sites. Unresolved contracts still belong to the range analysis.
@@ -1466,6 +1502,67 @@ mod tests {
             result.instructions[0],
             Inst::Const { value: 7, .. }
         ));
+    }
+
+    #[test]
+    fn zero_tests_forward_only_the_adjacent_branch_and_preserve_numeric_uses() {
+        let branch = Inst::Branch {
+            condition: 2,
+            yes: 10,
+            no: 20,
+        };
+        let forwarded = |op, lhs, rhs, zero, gap: Vec<Inst>| {
+            let mut code = vec![
+                Inst::Const {
+                    dst: 1,
+                    value: zero,
+                },
+                Inst::Binary {
+                    op,
+                    dst: 2,
+                    lhs,
+                    rhs,
+                },
+            ];
+            code.extend(gap);
+            code.push(branch.clone());
+            code.push(Inst::Label(10));
+            code.push(Inst::Return(Some(2)));
+            let mut f = function(vec![ValueType::WORD; 3], code);
+            fold_block_locals(&mut f);
+            assert_eq!(f.instructions.last(), Some(&Inst::Return(Some(2))));
+            f.instructions[f.instructions.len() - 3].clone()
+        };
+        for (left, right) in [(0, 1), (1, 0)] {
+            assert_eq!(
+                forwarded(Binary::Eq, left, right, 0, vec![]),
+                Inst::Branch {
+                    condition: 0,
+                    yes: 20,
+                    no: 10
+                }
+            );
+            assert_eq!(
+                forwarded(Binary::Ne, left, right, 0, vec![]),
+                Inst::Branch {
+                    condition: 0,
+                    yes: 10,
+                    no: 20
+                }
+            );
+            assert_eq!(forwarded(Binary::Eq, left, right, 1, vec![]), branch);
+            assert_eq!(
+                forwarded(
+                    Binary::Eq,
+                    left,
+                    right,
+                    0,
+                    vec![Inst::Const { dst: 0, value: 1 }]
+                ),
+                branch
+            );
+        }
+        assert_eq!(forwarded(Binary::Eq, 2, 1, 0, vec![]), branch);
     }
 
     #[test]

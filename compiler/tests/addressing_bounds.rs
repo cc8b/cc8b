@@ -1833,6 +1833,56 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/step_observer.rs"]
+mod step_observer;
+
+#[test]
+fn step_observer_uses_updated_flags_without_touching_neighbors() {
+    let roots = step_observer::ENTRIES.map(String::from);
+    let p = c99::compile(step_observer::SOURCE, &[], &roots, true).unwrap();
+    let mut image = indirect_image(&p, true);
+    let base = usize::from(image.symbols["cells"]);
+    let port = image.symbols["device"];
+    step_observer::exercise(|name, before, volatile| {
+        image.cpu.memory[base..base + 4].copy_from_slice(&[11, before, 22, 33]);
+        image.cpu.memory[usize::from(port)] = before;
+        image.cpu.trace_user_memory(volatile);
+        let value = image.call(name, name, &[]) as u8;
+        if volatile {
+            let accesses: Vec<_> = image
+                .cpu
+                .memory_accesses()
+                .iter()
+                .copied()
+                .filter(|access| match *access {
+                    MemoryAccess::Read { address, .. } | MemoryAccess::Write { address, .. } => {
+                        address == port
+                    }
+                })
+                .collect();
+            assert_eq!(
+                accesses,
+                [
+                    MemoryAccess::Read {
+                        address: port,
+                        value: before
+                    },
+                    MemoryAccess::Write {
+                        address: port,
+                        value: before.wrapping_sub(1)
+                    },
+                ]
+            );
+        }
+        (
+            value,
+            image.cpu.memory[base..base + 4].try_into().unwrap(),
+            image.cpu.memory[usize::from(port)],
+        )
+    });
+    assert!(image.code <= 70);
+}
+
 #[path = "support/wrap_flags.rs"]
 mod wrap_flags;
 

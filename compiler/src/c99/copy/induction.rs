@@ -132,19 +132,22 @@ impl Loop<'_> {
 
     fn countdown(&self, condition: ValueId, ranges: &[Option<(u32, u32)>]) -> Option<Counter> {
         let code = &self.f.instructions;
-        let test = self.definitions[condition]?;
-        let Inst::Binary {
-            op: Binary::Ne,
-            lhs,
-            rhs,
-            ..
-        } = code[test]
-        else {
-            return None;
+        // The branch can consume --count directly or through a comparison
+        // with zero. In either form the recurrence below must define the
+        // tested value, and only the true edge may repeat the body.
+        let definition = self.definitions[condition]?;
+        let (lhs, test) = match code[definition] {
+            Inst::Binary {
+                op: Binary::Ne,
+                lhs,
+                rhs,
+                ..
+            } if definition < self.latch && self.constant(rhs)? == 0 => (lhs, definition),
+            Inst::Binary {
+                op: Binary::Sub, ..
+            } => (condition, self.latch),
+            _ => return None,
         };
-        if self.constant(rhs)? != 0 || test >= self.latch {
-            return None;
-        }
         let Inst::Binary { lhs: old, .. } = code[self.definitions[lhs]?] else {
             return None;
         };

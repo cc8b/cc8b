@@ -168,6 +168,21 @@ impl Proof<'_> {
             value = next;
             at = self.next(at)?;
         }
+        // A direct truth test on the isolated bit is equivalent to != 0.
+        if let Inst::Branch { condition, yes, no } = self.function.instructions[at] {
+            if condition != value {
+                return None;
+            }
+            skip.insert(at);
+            return Some((
+                CarryBranch {
+                    yes,
+                    no,
+                    when_set: true,
+                },
+                skip,
+            ));
+        }
         let Inst::Binary {
             dst: condition,
             op,

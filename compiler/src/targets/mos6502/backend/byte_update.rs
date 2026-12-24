@@ -72,8 +72,11 @@ impl Emitter<'_> {
         // Known::Storage exists only for a nonvolatile load whose snapshot
         // remains unchanged through this store. Requiring the same exact
         // object/addend also excludes a saved postfix value and alias writes.
+        // A branch consumes the RMW flags without reading the object again.
+        // A low-byte projection still needs a reload, restricted to a
+        // private frame slot to preserve the number of user reads.
         if self.frame.known[source] != Some(Known::Storage(storage.clone()))
-            || (uses[*dst] == 2 && self.frame_byte(&storage).is_none())
+            || (uses[*dst] == 2 && observer.is_none() && self.frame_byte(&storage).is_none())
         {
             return None;
         }
