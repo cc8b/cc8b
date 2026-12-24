@@ -2042,6 +2042,25 @@ fn infer_repeated_branch_calls_without_profile_hints() {
     }
 }
 
+#[test]
+fn profiled_loop_calls_preserve_live_values_across_expansion() {
+    let source = loop_fold::PROFILED;
+    let program = c99::compile(source, &[], &["entry".into()], true).unwrap();
+    let profile = eightbit_c::profile::Profile::from_source(source, "6502", &program).unwrap();
+    let options = EmitOptions {
+        outline: true,
+        ..Default::default()
+    };
+    let asm = c99::backend::emit_flat_with_profile(&program, options, &profile).unwrap();
+    let mut image = Native::link(&program, asm, "");
+    let clocks = loop_fold::exercise_profiled(|n, x| {
+        let result = image.call("entry", "entry", &[n.into(), x.into()]);
+        (result, image.cpu.last_cycles())
+    });
+    println!("NMOS profiled loop, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 70 && clocks < 6_500_000);
+}
+
 #[path = "support/register_copies.rs"]
 mod register_copies;
 

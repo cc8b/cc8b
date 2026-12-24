@@ -1371,6 +1371,22 @@ fn infer_repeated_branch_calls_without_profile_hints() {
     assert!(image.code.len() <= 33 && clocks <= 3_200_000);
 }
 
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn profiled_loop_calls_preserve_live_values_across_expansion() {
+    let mut image = Image::compile_source("-O1", &["entry"], loop_fold::PROFILED);
+    let routine = image.routine("entry", 1, 1);
+    let clocks = loop_fold::exercise_profiled(|n, x| {
+        let result = routine.run(&mut image, n.into(), x.into());
+        (result, image.cost.1)
+    });
+    println!(
+        "W65C816 profiled loop, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 66 && clocks < 6_500_000);
+}
+
 #[path = "../../../../compiler/tests/support/register_copies.rs"]
 mod register_copies;
 
