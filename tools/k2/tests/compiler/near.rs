@@ -1,6 +1,35 @@
 //! Exercise the same private helpers with and without a bounded set of callers.
 use super::Image;
 
+#[path = "../../../../compiler/tests/support/packed_decimal.rs"]
+mod packed_decimal;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn decimal_adjustment_preserves_the_incoming_and_outgoing_carries() {
+    // Use the middle byte for every pair, including malformed digits.
+    // The low byte supplies either carry. The top byte exposes the
+    // outgoing carry independently of the middle result.
+    let mut bus = Image::compile("-O1", &["decimal24"]);
+    let add = bus.routine("decimal24", 4, 4);
+    let mut clocks = 0;
+    for left in 0..=255u32 {
+        for right in 0..=255u32 {
+            for (low_a, low_b) in [(0, 0), (0x99, 1)] {
+                let a = (left << 8) | low_a;
+                let b = (right << 8) | low_b;
+                let expected = packed_decimal::raw_add(3, a, b);
+                assert_eq!(add.run(&mut bus, a, b), expected, "{a:#08x} + {b:#08x}");
+                clocks += bus.cost.1;
+            }
+        }
+    }
+    println!(
+        "W65C816 decimal adjustment, {} bytes, {clocks} clocks",
+        bus.code.len()
+    );
+}
+
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn packed_decimal_increment_propagates_only_the_low_byte_carry() {

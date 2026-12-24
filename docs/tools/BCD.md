@@ -45,9 +45,11 @@ the previous byte’s decimal carry. A constant such as `0x3501` still adds
 The allocator checks the emitted instructions before retaining an index in Y
 across these calls. A result byte goes straight to its destination only when
 that write cannot overwrite any remaining input byte. Otherwise the compiler
-stages the result. The routine reconstructs half carry and applies the same
-adjustment even for malformed digits. Using `SED` would require a separate
-proof of equivalence for the input domain.
+stages the result. The routine keeps the original sum in X and saves its decimal carry
+once. A carry from the low nibble forces a low correction. Otherwise
+the low digit determines whether to add six. Restoring the saved carry
+keeps both corrections independent, including for malformed digits.
+Using `SED` would require a separate proof of equivalence for the input domain.
 
 The Z80 backend directly emits ADD/ADC followed by DAA for each requested byte.
 Loads and stores between bytes preserve carry. Arguments remain independent
@@ -61,3 +63,8 @@ independent decimal-number calculations and the separately sourced DAA table.
 It also checks all 65,536 high-byte pairs with an incoming decimal carry,
 constant folding, mutable/overlapping values, volatile argument evaluation,
 reserved declarations and independent handwritten assembly costs.
+
+The [native 65816 tests](../../tools/k2/tests/compiler/near.rs) use the
+same independent reference table. They exercise every pair of middle bytes
+with and without an incoming carry, then check the outgoing carry in the
+next byte.

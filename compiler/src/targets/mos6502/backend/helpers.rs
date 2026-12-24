@@ -63,7 +63,7 @@ pub(super) fn emit(
 /// The increment and low-byte entries fall through to the carry entry.
 /// The half carry is reconstructed from the operand/result XOR. Both decimal
 /// corrections test the original sum, so malformed digits match Z80 DAA too.
-/// Status saves are balanced and never nest; no decimal-mode transition occurs.
+/// One balanced status save preserves carry throughout binary arithmetic.
 pub(super) fn bcd_add_byte(out: &mut String, increment: bool) {
     if increment {
         label(out, "__eb_bcd_increment");
@@ -75,34 +75,38 @@ pub(super) fn bcd_add_byte(out: &mut String, increment: bool) {
     line(out, "stx", "__eb_b");
     line(out, "sta", "__eb_tmp");
     line(out, "adc", "__eb_b");
-    line(out, "sta", "__eb_sign");
+    line(out, "tax", "");
+
+    // Save the decimal carry once. The unadjusted sum is above $99
+    // if the addition overflowed or the byte in X is at least $9a.
+    line(out, "bcs", "__eb_bcd_save");
+    line(out, "cmp", "#$9a");
+    label(out, "__eb_bcd_save");
     line(out, "php", "");
+
+    // Bit 4 of lhs ^ rhs ^ sum is the carry out of the low nibble.
+    // Compare either that $10 marker or the raw low digit against ten.
     line(out, "eor", "__eb_tmp");
     line(out, "eor", "__eb_b");
-    line(out, "ldx", "#6");
     line(out, "and", "#$10");
-    line(out, "bne", "__eb_bcd_high_test");
-    line(out, "lda", "__eb_sign");
+    line(out, "bne", "__eb_bcd_digit");
+    line(out, "txa", "");
     line(out, "and", "#$0f");
+    label(out, "__eb_bcd_digit");
     line(out, "cmp", "#10");
-    line(out, "bcs", "__eb_bcd_high_test");
-    line(out, "ldx", "#0");
-    label(out, "__eb_bcd_high_test");
-    line(out, "plp", "");
-    line(out, "bcs", "__eb_bcd_high");
-    line(out, "lda", "__eb_sign");
-    line(out, "cmp", "#$9a");
-    line(out, "bcc", "__eb_bcd_result");
+    line(out, "txa", "");
+
+    // Both ADCs include a set carry, so #5 adds 6 and #$5f adds $60.
+    // Low correction can wrap. Only the saved comparison decides whether
+    // to apply the high correction and propagate a carry to the next byte.
+    line(out, "bcc", "__eb_bcd_high");
+    line(out, "adc", "#5");
     label(out, "__eb_bcd_high");
-    line(out, "txa", "");
-    line(out, "ora", "#$60");
-    line(out, "tax", "");
-    label(out, "__eb_bcd_result");
-    line(out, "php", "");
-    line(out, "txa", "");
-    line(out, "clc", "");
-    line(out, "adc", "__eb_sign");
     line(out, "plp", "");
+    line(out, "bcc", "__eb_bcd_done");
+    line(out, "adc", "#$5f");
+    line(out, "sec", "");
+    label(out, "__eb_bcd_done");
     line(out, "rts", "");
 }
 /// Keep the fill byte in A. X counts the first partial page, then
