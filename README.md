@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–314 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–315 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -648,6 +648,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 312 | [Step a private counter in memory](compiler/src/targets/mos6502/backend/register_transfers.rs) | Select INC or DEC for binary updates of a private MOS byte when A, carry and overflow are dead. |
 | 313 | [Strided loop bounds](compiler/src/c99/range.rs) | Track the spacing between possible values through joins, arithmetic and loop widening. A loop that starts at zero, adds five and stops before 255 can safely address field four at index 250. |
 | 314 | [Keep a descending index on paths that repeat](compiler/src/targets/mos6502/backend/register_countdown.rs) | For 6502 and 65816, trace every edge back to the guard. A call on an exit path may overwrite the index. Successful iterations still publish its current value in the private slot. |
+| 315 | [Bitwise identities in the accumulator](compiler/src/targets/mos6502/backend/peephole.rs) | When widening leaves zero in A for OR or XOR, or all ones for AND, load the other operand directly on 6502 and 65816. Preserve the memory read and all status flags. |
 
 </details>
 

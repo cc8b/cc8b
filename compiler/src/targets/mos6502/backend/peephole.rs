@@ -113,6 +113,13 @@ fn forward(lines: &[String], private: &BTreeSet<usize>) -> Vec<String> {
             out.push(original.clone());
             continue;
         }
+        // Widening can leave the *left* operand equal to the identity.
+        // LDA has the same addressing modes, memory read and N/Z result as
+        // these byte operations. All preserve C/V, even in decimal mode.
+        let op = match (op, a) {
+            ("ora" | "eor", Some(0)) | ("and", Some(255)) => "lda",
+            _ => op,
+        };
         let mut operand = operand.to_owned();
         if matches!(op, "lda" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp") {
             if let Some(value) = key(&operand, private)
@@ -265,7 +272,7 @@ fn forward(lines: &[String], private: &BTreeSet<usize>) -> Vec<String> {
                 y = None;
             }
         }
-        if operand == parsed(original).1 {
+        if (op, operand.as_str()) == parsed(original) {
             out.push(original.clone());
         } else {
             out.push(format!("    {op} {operand}"));
@@ -631,6 +638,35 @@ mod cleanup_tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn bitwise_left_identity_loads_once_and_defines_flags() {
+        let private = BTreeSet::new();
+        for (op, identity) in [("ora", 0), ("eor", 0), ("and", 255)] {
+            for value in 0..=255 {
+                let input = lines(&format!("lda #${value:02x}\n{op} port,x\nbne next"));
+                let result = dead_loads(&forward(&input, &private), &private);
+                if value == identity {
+                    assert_eq!(result, lines("    lda port,x\nbne next"));
+                } else {
+                    assert_eq!(result, input);
+                }
+            }
+            let input = lines(&format!(
+                "lda #{identity}\nsta dst\nldx index\n{op} (ptr),y\nphp"
+            ));
+            assert_eq!(
+                forward(&input, &private),
+                lines(&format!(
+                    "lda #{identity}\nsta dst\nldx index\n    lda (ptr),y\nphp"
+                ))
+            );
+            for barrier in ["jsr other", "entry:", "lda port", "txa"] {
+                let input = lines(&format!("lda #{identity}\n{barrier}\n{op} port\nphp"));
+                assert_eq!(forward(&input, &private), input);
+            }
+        }
     }
 
     #[test]

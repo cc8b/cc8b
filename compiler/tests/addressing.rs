@@ -491,10 +491,12 @@ fn indexed_word_and_long_accesses_keep_full_carry_and_mutable_snapshot_semantics
                     }
                     let mut native = Native::program(program, "");
                     let base = usize::from(native.symbols["window"]);
-                    if mutation == 0 {
+                    // Case 2 inserts only a fallthrough label. It has no
+                    // other predecessor and cannot change the saved index.
+                    if matches!(mutation, 0 | 2) {
                         assert!(native.assembly.contains("__eb_obj_window+0+0,y"));
                     }
-                    if !optimized && matches!(mutation, 1..=3) {
+                    if !optimized && matches!(mutation, 1 | 3) {
                         assert!(!native.assembly.contains("__eb_obj_window+0+0,y"));
                     }
                     for index in 0..=255u32 {
