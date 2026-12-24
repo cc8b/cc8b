@@ -39,17 +39,50 @@ pub fn guarded(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u
     clocks
 }
 
-pub fn match_row(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+pub const OBSERVED_SEARCH: &str = concat!(
+    "#define OBSERVED_SEARCH 1\n",
+    include_str!("../fixtures/scaled_access.c")
+);
+
+/// An ordinary search loads its key on entry and again on rejection of
+/// a matching candidate, before the next decrement tests for exhaustion.
+/// Mismatches keep the key in A. Volatile searches instead read the item
+/// and then the key on every iteration, including the final comparison.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    Cached,
+    Volatile,
+}
+
+pub fn observed_searches(mut run: impl FnMut(&str, u8, &[u8], &[(char, u16, u8)], u8) -> u64) {
+    match_row(Search::Volatile, |i, data, reads, expected| {
+        run("match_row", i, data, reads, expected)
+    });
+    last_match(Search::Volatile, |i, data, reads, expected| {
+        run("last_match", i, data, reads, expected)
+    });
+}
+
+pub fn match_row(
+    search: Search,
+    mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64,
+) -> u64 {
     let mut clocks = 0;
     for period in [19, 256] {
         let data: [u8; 256] = std::array::from_fn(|i| (i % period) as u8);
         for key in 0..=u8::MAX {
             let target = data[usize::from(key)];
             let mut events = Vec::new();
+            let key_read = ('R', u16::from(key), target);
+            if search == Search::Cached {
+                events.push(key_read);
+            }
             let found = (0..64u8).rev().find(|&i| {
                 let value = data[usize::from(i)];
                 events.push(('R', u16::from(i), value));
-                events.push(('R', u16::from(key), target));
+                if search == Search::Volatile || i == key {
+                    events.push(key_read);
+                }
                 i != key && value == target
             });
             clocks += run(key, &data, &events, found.unwrap_or(255));
@@ -91,7 +124,10 @@ pub fn capture(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) ->
     clocks
 }
 
-pub fn last_match(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64) -> u64 {
+pub fn last_match(
+    search: Search,
+    mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64,
+) -> u64 {
     let mut clocks = 0;
     for sample in 0..=u8::MAX {
         let key = usize::from(sample & 31);
@@ -101,15 +137,24 @@ pub fn last_match(mut run: impl FnMut(u8, &[u8], &[(char, u16, u8)], u8) -> u64)
             data[64 + n] = sample >> (n % 8) & 1;
         }
         let mut reads = Vec::new();
+        let key_read = ('R', key as u16, data[key]);
+        if search == Search::Cached {
+            reads.push(key_read);
+        }
         let mut result = 0;
         for n in (0..32).rev() {
             reads.push(('R', n as u16, data[n]));
-            reads.push(('R', key as u16, data[key]));
+            if search == Search::Volatile {
+                reads.push(key_read);
+            }
             if data[n] == data[key] {
                 reads.push(('R', (64 + n) as u16, data[64 + n]));
                 if data[64 + n] != 0 {
                     result = n as u8 + 1;
                     break;
+                }
+                if search == Search::Cached {
+                    reads.push(key_read);
                 }
             }
         }

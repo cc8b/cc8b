@@ -64,12 +64,19 @@ uint8_t cap_rows(uint8_t limit) {
     return 0;
 }
 
+/* The observed build sequences both reads in separate statements. */
+#ifdef OBSERVED_SEARCH
+#define SEARCH_ROWS ((volatile uint8_t *)rows)
+#else
+#define SEARCH_ROWS rows
+#endif
+
 uint8_t match_row(uint8_t key) {
     uint8_t n = 64;
     while (n) {
         --n;
-        uint8_t value = rows[n];
-        if (value != rows[key]) continue;
+        uint8_t value = SEARCH_ROWS[n];
+        if (value != SEARCH_ROWS[key]) continue;
         if (n != key) return n;
     }
     return 255;
@@ -91,11 +98,14 @@ uint8_t last_match(uint8_t sample) {
     uint8_t n = 32;
     while (n) {
         --n;
-        if (rows[n] != rows[key]) continue;
-        if (rows[64u + n]) return n + 1u;
+        uint8_t value = SEARCH_ROWS[n];
+        if (value != SEARCH_ROWS[key]) continue;
+        if (SEARCH_ROWS[64u + n]) return n + 1u;
     }
     return 0;
 }
+
+#undef SEARCH_ROWS
 
 uint8_t replace(uint8_t i) {
     uint8_t *p = &rows[(uint16_t)(i & 127u) * 4u];
