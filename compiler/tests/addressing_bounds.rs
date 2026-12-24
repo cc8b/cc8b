@@ -1903,6 +1903,29 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code <= 378);
 }
 
+#[path = "support/search_key.rs"]
+mod search_key;
+
+#[test]
+fn descending_search_reuses_the_key_only_on_the_direct_retry() {
+    let program = c99::compile(search_key::SOURCE, &[], &["lookup".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&program, flat);
+        let tags = usize::from(image.symbols["tags"]);
+        let ranks = usize::from(image.symbols["ranks"]);
+        let clocks = search_key::exercise(|keys, values, key, limit| {
+            image.cpu.memory[tags..tags + keys.len()].copy_from_slice(keys);
+            image.cpu.memory[ranks..ranks + values.len()].copy_from_slice(values);
+            let found = image.call("lookup", "lookup", &[key.into(), limit.into()]);
+            (found, image.cpu.last_cycles())
+        });
+        println!("NMOS search, {} bytes, {clocks} clocks", image.code);
+        if flat {
+            assert!(image.code <= 27 && clocks <= 1_600_000);
+        }
+    }
+}
+
 #[path = "support/loop_fold.rs"]
 mod loop_fold;
 

@@ -188,6 +188,53 @@ fn unchanged<'a>(
     Some(())
 }
 
+enum LoopShape {
+    Guarded,
+    Rotate(usize),
+    Search(Search),
+}
+
+struct Search {
+    key: usize,
+    item: usize,
+    branch: usize,
+    retry: usize,
+}
+
+impl Search {
+    fn emit(
+        &self,
+        plan: &Countdown,
+        lines: &[String],
+        live: &Analysis,
+        out: &mut Vec<String>,
+    ) -> Option<usize> {
+        let Guard { head, step, .. } = plan.guard;
+        // Guard::find proved the old body label has no other entries.
+        let label = lines[step - 1].trim().strip_suffix(':')?;
+        let op = lines[self.retry].split_whitespace().next()?;
+        // LDA and CMP have the same addressing modes. Keep the operand
+        // and its emitter bounds annotation together when exchanging them.
+        let operand = |at: usize| {
+            lines[at]
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map(|(_, arg)| arg)
+        };
+        let (key, item) = (operand(self.key)?, operand(self.item)?);
+        out.push(format!("    ld{} #${:02x}", plan.reg, plan.count));
+        out.push(lines[head].clone());
+        out.push(format!("    lda {key}"));
+        out.push(lines[step - 1].clone());
+        out.push(lines[step].clone());
+        out.push(format!("    bmi {}", live.effects[head + 2].operand));
+        out.push(format!("    cmp {item}"));
+        out.extend_from_slice(&lines[self.branch..self.retry]);
+        out.push(format!("    {op} {label}"));
+        Some(self.retry + 1)
+    }
+}
+
 struct Countdown {
     guard: Guard,
     seed: usize,
@@ -285,6 +332,89 @@ impl Countdown {
         Some(at)
     }
 
+    /// Keep the search key in A across a direct retry. Other continues
+    /// still reload the key, so a slow path may change A or the key itself.
+    ///
+    ///     top: DEX / BMI done / LDA items,X / CMP key / BNE top
+    ///     top: LDA key / body: DEX / BMI done / CMP items,X / BNE body
+    ///
+    /// The first trip is guaranteed. A final slow retry can read the key
+    /// on exhaustion, so require ordinary storage and a stable address.
+    fn search(
+        &self,
+        live: &Analysis,
+        incoming: &[usize],
+        jump: usize,
+        invariant: Option<usize>,
+        private: &BTreeSet<usize>,
+        access: &impl Fn(&LineEffects) -> Option<Location>,
+    ) -> Option<Search> {
+        use Opcode::*;
+        let Guard { head, step, exit } = self.guard;
+        if self.count < 2 || exit < jump {
+            return None;
+        }
+        let e = &live.effects;
+        let mut body = (step + 1..jump).filter(|&at| Some(at) != invariant);
+        let (load, cmp, branch) = (body.next()?, body.next()?, body.next()?);
+        if e[load].opcode != Some(Lda)
+            || e[cmp].opcode != Some(Cmp)
+            || !matches!(e[branch].opcode, Some(Beq | Bne))
+            || invariant.is_some_and(|at| at >= branch)
+        {
+            return None;
+        }
+
+        // A long branch skips a JMP through one or more labels. Do not
+        // retarget a jump shared with a predecessor that may have changed A.
+        let mut retry = branch;
+        if !live.successors[branch].contains(&head) {
+            retry = (branch + 1..=jump).find(|&at| e[at].opcode.is_some())?;
+            if e[retry].opcode != Some(Jmp)
+                || live.successors[retry] != [head]
+                || incoming[branch + 1..=retry].iter().any(|&n| n != 1)
+            {
+                return None;
+            }
+        }
+
+        let counter = if self.reg == 'x' {
+            StateSet::X
+        } else {
+            StateSet::Y
+        };
+        let (key, item) = if e[load].reads.intersects(counter) {
+            // Reversing CMP preserves Z and V, but changes A, N and C.
+            if live.live_out[cmp].intersects(StateSet::A | StateSet::N | StateSet::C) {
+                return None;
+            }
+            (cmp, load)
+        } else {
+            (load, cmp)
+        };
+        let index = e[key].reads & (StateSet::X | StateSet::Y);
+        if !e[item].reads.intersects(counter)
+            || index.intersects(counter)
+            || (step + 1..jump).any(|at| Some(at) != invariant && e[at].writes.intersects(index))
+            || access(&e[item]) != Some(Location::Other)
+        {
+            return None;
+        }
+        if immediate(&e[key].operand).is_none() {
+            if let Location::Frame(byte) = access(&e[key])? {
+                if !private.contains(&byte) {
+                    return None;
+                }
+            }
+        }
+        Some(Search {
+            key,
+            item,
+            branch,
+            retry,
+        })
+    }
+
     /// With only a fallthrough and one backedge, put the step at the end
     /// of the body and replace the jump with BPL. The entry load produces
     /// the same index and N/Z as the first decrement, including count = 1.
@@ -328,27 +458,30 @@ impl Countdown {
         lines: &[String],
         live: &Analysis,
         invariant: Option<usize>,
-        backedge: Option<usize>,
+        shape: LoopShape,
         out: &mut Vec<String>,
     ) -> usize {
         if let Some(at) = invariant {
             out.push(lines[at].clone());
         }
         let reg = self.reg;
-        let next = backedge
-            .and_then(|jump| self.rotate(lines, jump, invariant, out))
-            .unwrap_or_else(|| {
-                out.push(format!("    ld{reg} #${:02x}", self.count));
-                out.push(lines[self.guard.head].clone());
-                out.push(lines[self.guard.step].clone());
-                self.guard.emit_branch(lines, live, out);
-                let mut next = self.guard.step + 1;
-                if let Some(at) = invariant {
-                    out.extend_from_slice(&lines[next..at]);
-                    next = at + 1;
-                }
-                next
-            });
+        let next = match shape {
+            LoopShape::Rotate(jump) => self.rotate(lines, jump, invariant, out),
+            LoopShape::Search(search) => search.emit(self, lines, live, out),
+            LoopShape::Guarded => None,
+        }
+        .unwrap_or_else(|| {
+            out.push(format!("    ld{reg} #${:02x}", self.count));
+            out.push(lines[self.guard.head].clone());
+            out.push(lines[self.guard.step].clone());
+            self.guard.emit_branch(lines, live, out);
+            let mut next = self.guard.step + 1;
+            if let Some(at) = invariant {
+                out.extend_from_slice(&lines[next..at]);
+                next = at + 1;
+            }
+            next
+        });
         if !self.restore_index && !self.restore_a {
             return next;
         }
@@ -373,6 +506,7 @@ pub(super) fn optimize(
     live: &Analysis,
     private: &BTreeSet<usize>,
     access: &impl Fn(&LineEffects) -> Option<Location>,
+    ordinary_loads: bool,
 ) -> Option<Vec<String>> {
     if live.effects.iter().any(|effect| !effect.known) {
         return None;
@@ -392,8 +526,15 @@ pub(super) fn optimize(
             if plan.seed >= next {
                 out.extend_from_slice(&lines[next..plan.seed]);
                 let invariant = plan.invariant_index(live, jump, private, access);
-                let backedge = (counts[guard.head] == 2).then_some(jump);
-                next = plan.emit(lines, live, invariant, backedge, &mut out);
+                let shape = if counts[guard.head] == 2 {
+                    LoopShape::Rotate(jump)
+                } else if ordinary_loads {
+                    plan.search(live, counts, jump, invariant, private, access)
+                        .map_or(LoopShape::Guarded, LoopShape::Search)
+                } else {
+                    LoopShape::Guarded
+                };
+                next = plan.emit(lines, live, invariant, shape, &mut out);
             }
         } else if guard.head >= next + 2 {
             if let Some(FrameIndex { reg, carried }) =
@@ -457,6 +598,15 @@ body:
     jmp top";
 
     fn fold(source: &str, result: StateSet, preserved: StateSet) -> Option<String> {
+        fold_with_loads(source, result, preserved, true)
+    }
+
+    fn fold_with_loads(
+        source: &str,
+        result: StateSet,
+        preserved: StateSet,
+        ordinary: bool,
+    ) -> Option<String> {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let summary = CallSummary {
             preserved,
@@ -472,10 +622,95 @@ body:
         let access = |effect: &LineEffects| match effect.operand.as_str() {
             "slot" | "alias" => Some(Location::Frame(0)),
             "result" => Some(Location::Frame(1)),
-            "port" => Some(Location::Other),
+            "port" | "table,x" | "table,y" | "keys,y" => Some(Location::Other),
             _ => None,
         };
-        optimize(&lines, &live, &BTreeSet::from([0]), &access).map(|v| v.join("\n"))
+        optimize(&lines, &live, &BTreeSet::from([0]), &access, ordinary).map(|v| v.join("\n"))
+    }
+
+    const FIND: &str = "    ldx #16
+top:
+    txa
+    beq done
+body:
+    dex
+    lda table,x
+    ldy slot
+    cmp keys,y
+    bne top
+    lda flags,x
+    beq top
+    cmp #9
+    bcs more
+    lda #1
+    rts
+more:
+    jmp top
+done:
+    lda #0
+    rts";
+
+    #[test]
+    fn retain_a_key_only_on_the_direct_retry() {
+        use StateSet as S;
+        let run = |text: &str| fold(text, S::A, S::EMPTY).unwrap();
+        let saved = run(FIND);
+        assert!(saved.contains(
+            "ldy slot\n    ldx #$10\ntop:\n    lda keys,y\nbody:\n    dex\n    bmi done\n    cmp table,x\n    bne body\n    lda flags,x\n    beq top"
+        ), "{saved}");
+        let key_first = FIND.replace(
+            "lda table,x\n    ldy slot\n    cmp keys,y",
+            "lda #8\n    cmp table,x",
+        );
+        let jump = key_first.replace("bne top", "beq hit\nretry:\n    jmp top\nhit:");
+        let retry = run(&jump);
+        assert!(retry.contains("top:\n    lda #8\nbody:"), "{retry}");
+        assert!(
+            retry.contains("cmp table,x\n    beq hit\nretry:\n    jmp body"),
+            "{retry}"
+        );
+        let shared = jump.replace("bcs more", "bcs retry");
+        assert!(!run(&shared).contains("jmp body"));
+        let zero_exit = jump.replace("done:\n    lda #0", "done:");
+        let saved = run(&zero_exit);
+        assert!(
+            saved.contains("jmp body") && saved.contains("done:\n    lda #$00\n    rts"),
+            "{saved}"
+        );
+        let reverse = key_first
+            .replace("ldx", "ldy")
+            .replace("txa", "tya")
+            .replace("dex", "dey")
+            .replace(",x", ",y");
+        let saved = run(&reverse);
+        assert!(
+            saved.contains("body:\n    dey\n    bmi done\n    cmp table,y\n    bne body"),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn reject_unproven_or_observable_search_changes() {
+        use StateSet as S;
+        let keeps_original =
+            |s: &str| !fold(s, S::A, S::EMPTY).is_some_and(|text| text.contains("bne body"));
+        let volatile = fold_with_loads(FIND, S::A, S::EMPTY, false).unwrap();
+        assert!(volatile.contains("cmp keys,y") && !volatile.contains("bne body"));
+        for changed in [
+            FIND.replace("cmp keys,y", "cmp result"),
+            FIND.replace("lda flags,x", "bcc done\n    lda flags,x"),
+            FIND.replace("lda flags,x", "sta result\n    lda flags,x"),
+            FIND.replace("lda flags,x", "adc #0"),
+            FIND.replace("lda flags,x", "bmi done\n    lda flags,x"),
+            FIND.replace("cmp keys,y", "cmp table,x"),
+            FIND.replace("cmp keys,y", "cmp (ptr),y"),
+            FIND.replace("lda table,x", "lda (ptr),y"),
+            FIND.replace("lda flags,x", "iny\n    lda flags,x"),
+            FIND.replace("ldx #16", "ldx #1"),
+            FIND.replace("bne top", "bcs top"),
+        ] {
+            assert!(keeps_original(&changed), "{changed}");
+        }
     }
 
     #[test]

@@ -341,9 +341,13 @@ fn emit(
             text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
             (lines, live) = listing(&text);
         }
-        if let Some(folded) =
-            register_countdown::optimize(&lines, &live, &private, &|e| facts().access(e))
-        {
+        if let Some(folded) = register_countdown::optimize(
+            &lines,
+            &live,
+            &private,
+            &|e| facts().access(e),
+            register_globals::ordinary_loads(f),
+        ) {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;

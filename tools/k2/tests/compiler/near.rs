@@ -1230,6 +1230,29 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code.len() <= 372);
 }
 
+#[path = "../../../../compiler/tests/support/search_key.rs"]
+mod search_key;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn descending_search_reuses_the_key_only_on_the_direct_retry() {
+    let mut image = Image::compile_source("-O1", &["lookup"], search_key::SOURCE);
+    let lookup = image.routine("lookup", 1, 1);
+    let tags = image.symbols["tags"];
+    let ranks = image.symbols["ranks"];
+    let clocks = search_key::exercise(|keys, values, key, limit| {
+        image.memory[tags..tags + keys.len()].copy_from_slice(keys);
+        image.memory[ranks..ranks + values.len()].copy_from_slice(values);
+        let found = lookup.run(&mut image, key.into(), limit.into());
+        (found, image.cost.1)
+    });
+    println!(
+        "W65C816 search, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 27 && clocks <= 1_600_000);
+}
+
 #[path = "../../../../compiler/tests/support/loop_fold.rs"]
 mod loop_fold;
 

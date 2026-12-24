@@ -213,9 +213,13 @@ fn optimize_body(
                 update,
             );
         }
-        if let Some(folded) =
-            register_countdown::optimize(&lines, &live, &private, &|e| facts.access(e))
-        {
+        if let Some(folded) = register_countdown::optimize(
+            &lines,
+            &live,
+            &private,
+            &|e| facts.access(e),
+            register_globals::ordinary_loads(f),
+        ) {
             update(folded, &mut live, &mut lines);
         }
         if lines != original {
