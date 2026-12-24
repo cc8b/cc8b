@@ -41,6 +41,12 @@ pub(super) struct LineEffects {
 }
 
 impl LineEffects {
+    /// These operands have the same addressing syntax on A, X and Y.
+    /// Indexed and indirect operands require a separate mode proof.
+    pub(super) fn plain_operand(&self) -> bool {
+        !self.barrier && !self.operand.contains(',') && !self.operand.starts_with('(')
+    }
+
     /// Registers whose result is described by both N and Z. A transfer
     /// describes the source as well as the destination. On an NMOS part,
     /// decimal ADC and SBC need not describe the final accumulator.

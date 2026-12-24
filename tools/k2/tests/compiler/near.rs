@@ -1230,6 +1230,28 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code.len() <= 372);
 }
 
+#[path = "../../../../compiler/tests/support/register_copies.rs"]
+mod register_copies;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn merged_bytes_and_shared_indices_survive_all_branch_outcomes() {
+    let mut image =
+        Image::compile_source("-O1", &register_copies::ENTRIES, register_copies::SOURCE);
+    for (name, data) in [
+        ("slots", register_copies::slots()),
+        ("marks", register_copies::marks()),
+    ] {
+        let start = image.symbols[name];
+        image.memory[start..start + data.len()].copy_from_slice(&data);
+    }
+    register_copies::exercise(|entry, tag, value| {
+        let routine = image.routine(entry, 1, 1);
+        routine.run(&mut image, tag.into(), value.into())
+    });
+    assert!(image.code.len() <= 59, "{} bytes", image.code.len());
+}
+
 #[path = "../../../../compiler/tests/support/index_placement.rs"]
 mod index_placement;
 

@@ -7,11 +7,6 @@ use crate::machine::{Opcode, StateSet};
 use std::cell::OnceCell;
 use std::ops::Range;
 
-fn direct(effect: &LineEffects) -> bool {
-    // LDX/Y and STX/Y cannot use the same indexed or indirect modes as A.
-    !effect.barrier && !effect.operand.contains(',') && !effect.operand.starts_with('(')
-}
-
 fn round_trip(first: &LineEffects, last: &LineEffects) -> bool {
     use Opcode::*;
     matches!(
@@ -242,9 +237,9 @@ fn reload(
         if e.get(end)?.opcode == Some(Ldx)
             && !analysis.live_out[end].intersects(nz | StateSet::Y)
             && e[i + 1].opcode == Some(Lda)
-            && direct(&e[i + 1])
+            && e[i + 1].plain_operand()
             && matches!(e[i + 2].opcode, Some(Adc | Sbc | And | Ora | Eor))
-            && direct(&e[i + 2])
+            && e[i + 2].plain_operand()
             && e[i + 3].opcode == Some(Sta)
             && e[i + 4].opcode == Some(Txa)
             && stored(i + 3, end)
@@ -408,13 +403,13 @@ pub(super) fn optimize(
                 extra = Some(lines[i + 1].clone());
                 lines[i].clone()
             }
-            (Some(Ldx), Some(Txa)) if direct(a) && !live.intersects(StateSet::X) => {
+            (Some(Ldx), Some(Txa)) if a.plain_operand() && !live.intersects(StateSet::X) => {
                 operation(Lda, a)
             }
-            (Some(Ldy), Some(Tya)) if direct(a) && !live.intersects(StateSet::Y) => {
+            (Some(Ldy), Some(Tya)) if a.plain_operand() && !live.intersects(StateSet::Y) => {
                 operation(Lda, a)
             }
-            (Some(Lda), Some(Tax | Tay)) if direct(a) && !live.intersects(StateSet::A) => {
+            (Some(Lda), Some(Tax | Tay)) if a.plain_operand() && !live.intersects(StateSet::A) => {
                 operation(if b.opcode == Some(Tax) { Ldx } else { Ldy }, a)
             }
             // Only the opposite index has a native load. The bounded access
@@ -431,7 +426,7 @@ pub(super) fn optimize(
                 format!("{} ; cc8b:global-load", operation(op, a))
             }
             (Some(Txa | Tya), Some(Sta | Cmp))
-                if direct(b)
+                if b.plain_operand()
                     && !live.intersects(StateSet::A)
                     && (b.opcode == Some(Cmp) || !live.intersects(StateSet::N | StateSet::Z)) =>
             {
@@ -448,8 +443,8 @@ pub(super) fn optimize(
             // Keep a store between the load and transfer, using the same
             // index register for both. No store can change status flags.
             (Some(Lda), Some(Sta))
-                if direct(a)
-                    && direct(b)
+                if a.plain_operand()
+                    && b.plain_operand()
                     && effects
                         .get(i + 2)
                         .is_some_and(|c| c.known && matches!(c.opcode, Some(Tax | Tay)))

@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–344 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–345 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -678,6 +678,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 342 | [Switch cost after calls](compiler/src/targets/mos6502/backend/call_preservation.rs) | On 6502 and 65816, compare a jump table and its linear chain again after register allocation across calls. Propagate the selected function’s register and flag guarantees. |
 | 343 | [Automatic zero-page placement](compiler/src/targets/mos6502/backend/auto_page.rs) | For 6502 and 65816 flat links, `--auto-zp` uses the cost of emitted operands to fit whole globals into spare space. Preserve explicit placements and frame capacity, then recompile to check the image cost. |
 | 344 | [Shared conditional exits](compiler/src/targets/mos6502/backend/finish.rs) | On 6502 and 65816, branch directly to a nearby identical sequence ending in a return or a direct jump. Check the relative range and retain any entry used by other branches or tables. |
+| 345 | [Register copies across branches](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, keep a byte in A or reuse an index already in X through branches and loops. Check every incoming definition, register use and live flag before removing a transfer. |
 
 </details>
 

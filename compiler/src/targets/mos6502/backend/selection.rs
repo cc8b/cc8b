@@ -100,6 +100,10 @@ pub(super) fn cleanup_registers(
             stats.transfer_bytes += folded.bytes;
             stats.transfer_cycles += folded.cycles;
             update(folded.lines, live, lines);
+        } else if let Some((next, bytes)) = register_indices::coalesce(lines, live) {
+            stats.transfer_bytes += bytes;
+            stats.transfer_cycles += 2 * bytes;
+            update(next, live, lines);
         } else {
             break;
         }
@@ -303,28 +307,34 @@ fn emit(
         // Resolve all of them against the same physical exclusion set.
         let private_byte = |arg: &str| facts().private_byte(arg, &private);
         let (mut lines, mut live) = listing(&text);
-        let cleanup =
-            cleanup_registers(&mut lines, &mut live, &private_byte, |next, live, lines| {
-                text = peephole::optimize(&next.join("\n"), f, frame, &switches.edges);
-                (*lines, *live) = listing(&text);
-            });
-        if cleanup.dead.instructions_removed != 0 {
-            writeln!(out,
-                "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
-                f.name, cleanup.dead.instructions_removed,
-                cleanup.dead.bytes_saved, cleanup.dead.cycles_saved,
-            ).unwrap();
-        }
-        // Folding a transfer into STX/STY can leave A intact across a
-        // store. Recheck the physical slots and flags once on this CFG
-        // before committing any remaining spills to the output.
-        if cleanup.transfer_bytes != 0 {
-            writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
-                f.name, cleanup.transfer_bytes, cleanup.transfer_cycles).unwrap();
-            if let Some(retained) = forward(&mut out, &lines, &live) {
-                text = retained;
-                (lines, live) = listing(&text);
+        // A transfer folded into STX/STY can leave A intact across a
+        // store. Forward those values once, then clean up any copies
+        // exposed by that last change to the physical slots.
+        for round in 0..2 {
+            let cleanup =
+                cleanup_registers(&mut lines, &mut live, &private_byte, |next, live, lines| {
+                    text = peephole::optimize(&next.join("\n"), f, frame, &switches.edges);
+                    (*lines, *live) = listing(&text);
+                });
+            if cleanup.dead.instructions_removed != 0 {
+                writeln!(out,
+                    "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                    f.name, cleanup.dead.instructions_removed,
+                    cleanup.dead.bytes_saved, cleanup.dead.cycles_saved,
+                ).unwrap();
             }
+            if cleanup.transfer_bytes != 0 {
+                writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
+                    f.name, cleanup.transfer_bytes, cleanup.transfer_cycles).unwrap();
+            }
+            if round == 1 || cleanup.transfer_bytes == 0 {
+                break;
+            }
+            let Some(retained) = forward(&mut out, &lines, &live) else {
+                break;
+            };
+            text = retained;
+            (lines, live) = listing(&text);
         }
         if let Some(folded) = super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot)
         {

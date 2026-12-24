@@ -1903,6 +1903,31 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code <= 378);
 }
 
+#[path = "support/register_copies.rs"]
+mod register_copies;
+
+#[test]
+fn merged_bytes_and_shared_indices_survive_all_branch_outcomes() {
+    let roots = register_copies::ENTRIES.map(String::from);
+    let p = c99::compile(register_copies::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        for (name, data) in [
+            ("slots", register_copies::slots()),
+            ("marks", register_copies::marks()),
+        ] {
+            let start = usize::from(image.symbols[name]);
+            image.cpu.memory[start..start + data.len()].copy_from_slice(&data);
+        }
+        register_copies::exercise(|entry, tag, value| {
+            image.call(entry, entry, &[tag.into(), value.into()])
+        });
+        if flat {
+            assert!(image.code <= 59, "{} bytes", image.code);
+        }
+    }
+}
+
 #[path = "support/index_placement.rs"]
 mod index_placement;
 
