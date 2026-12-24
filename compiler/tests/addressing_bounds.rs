@@ -1361,20 +1361,39 @@ fn computed_row_base_survives_indexed_loads_and_stores() {
 }
 
 #[test]
-fn invariant_index_keeps_read_order_and_early_exits() {
+fn invariant_index_reuses_the_key_and_keeps_early_exits() {
     let roots = ["match_row".to_owned(), "keep".to_owned()];
     let p = c99::compile(scaled_access::SOURCE, &[], &roots, true).unwrap();
     for flat in [true, false] {
         let mut image = indirect_image(&p, flat);
-        let clocks = scaled_access::match_row(|i, data, accesses, expected| {
-            check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
-        });
+        let clocks = scaled_access::match_row(
+            scaled_access::Search::Cached,
+            |i, data, accesses, expected| {
+                check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
+            },
+        );
         println!(
             "6502 invariant index flat {flat}, {} bytes, {clocks} clocks",
             image.code
         );
         let (bytes, cycles) = if flat { (34, 340_000) } else { (39, 342_000) };
         assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn volatile_search_reads_each_candidate_and_key_in_order() {
+    let roots = [
+        "match_row".to_owned(),
+        "last_match".to_owned(),
+        "keep".to_owned(),
+    ];
+    let p = c99::compile(scaled_access::OBSERVED_SEARCH, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        scaled_access::observed_searches(|name, i, data, reads, expected| {
+            check_indirect_call(&mut image, name, "rows", i, data, reads, expected)
+        });
     }
 }
 
@@ -1422,9 +1441,10 @@ fn competing_indices_preserve_every_iteration_and_exit() {
     for flat in [true, false] {
         let mut image = indirect_image(&p, flat);
         assert_eq!(image.symbols["rows"] & 255, 253);
-        let clocks = scaled_access::last_match(|i, data, reads, expected| {
-            check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
-        });
+        let clocks =
+            scaled_access::last_match(scaled_access::Search::Cached, |i, data, reads, expected| {
+                check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
+            });
         println!(
             "6502 competing indices flat {flat}, {} bytes, {clocks} clocks",
             image.code

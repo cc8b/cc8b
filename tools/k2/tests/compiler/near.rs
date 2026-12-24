@@ -838,16 +838,32 @@ fn computed_row_base_survives_indexed_loads_and_stores() {
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
-fn invariant_index_keeps_read_order_and_early_exits() {
+fn invariant_index_reuses_the_key_and_keeps_early_exits() {
     let mut image = Image::compile_source("-O1", &["match_row", "keep"], scaled_access::SOURCE);
-    let clocks = scaled_access::match_row(|i, data, accesses, expected| {
-        check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
-    });
+    let clocks = scaled_access::match_row(
+        scaled_access::Search::Cached,
+        |i, data, accesses, expected| {
+            check_indirect_call(&mut image, "match_row", "rows", i, data, accesses, expected)
+        },
+    );
     println!(
         "W65C816 invariant index, {} bytes, {clocks} clocks",
         image.code.len()
     );
     assert!(image.code.len() <= 34 && clocks <= 340_000);
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn volatile_search_reads_each_candidate_and_key_in_order() {
+    let mut image = Image::compile_source(
+        "-O1",
+        &["match_row", "last_match", "keep"],
+        scaled_access::OBSERVED_SEARCH,
+    );
+    scaled_access::observed_searches(|name, i, data, reads, expected| {
+        check_indirect_call(&mut image, name, "rows", i, data, reads, expected)
+    });
 }
 
 #[test]
@@ -881,9 +897,10 @@ fn volatile_latch_preserves_loop_bounds_and_read_order() {
 fn competing_indices_preserve_every_iteration_and_exit() {
     let mut image = Image::compile_source("-O1", &["last_match", "keep"], scaled_access::SOURCE);
     assert_eq!(image.symbols["rows"] & 255, 253);
-    let clocks = scaled_access::last_match(|i, data, reads, expected| {
-        check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
-    });
+    let clocks =
+        scaled_access::last_match(scaled_access::Search::Cached, |i, data, reads, expected| {
+            check_indirect_call(&mut image, "last_match", "rows", i, data, reads, expected)
+        });
     println!(
         "W65C816 competing indices, {} bytes, {clocks} clocks",
         image.code.len()
