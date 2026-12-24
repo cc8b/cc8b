@@ -15,6 +15,22 @@ pub(super) fn solve<T: Clone + PartialEq>(
     meet: impl Fn(&T, &T) -> T,
     transfer: impl Fn(usize, &T) -> T,
 ) -> Option<Vec<Option<T>>> {
+    solve_edges(
+        analysis,
+        entry,
+        |_, _, prior, value| prior.map_or_else(|| value.clone(), |p| meet(p, value)),
+        transfer,
+    )
+}
+
+/// Merge each predecessor's output on the specific edge into this node.
+/// A branch may establish a different fact on each successor.
+fn solve_edges<T: Clone + PartialEq>(
+    analysis: &Analysis,
+    entry: T,
+    merge: impl Fn(usize, usize, Option<&T>, &T) -> T,
+    transfer: impl Fn(usize, &T) -> T,
+) -> Option<Vec<Option<T>>> {
     let n = analysis.effects.len();
     if analysis.successors.len() != n || !analysis.complete_control_flow() {
         return None;
@@ -39,7 +55,7 @@ pub(super) fn solve<T: Clone + PartialEq>(
         let mut state = (at == 0).then(|| entry.clone());
         for &previous in &predecessors[at] {
             if let Some(value) = &outgoing[previous] {
-                state = Some(state.map_or_else(|| value.clone(), |prior| meet(&prior, value)));
+                state = Some(merge(previous, at, state.as_ref(), value));
             }
         }
         let Some(state) = state else { continue };
@@ -56,6 +72,59 @@ pub(super) fn solve<T: Clone + PartialEq>(
         }
     }
     Some(incoming)
+}
+
+/// An unsigned branch fixes C until the next writer. Never use an
+/// instruction that dead-result elimination might itself remove as a
+/// source of proof. The branches survive this pass and already read C.
+pub(super) fn redundant_carry(analysis: &Analysis) -> Option<Vec<bool>> {
+    use Opcode::*;
+    let needs = |op| matches!(op, Some(Clc | Sec));
+    if !analysis.effects.iter().any(|e| needs(e.opcode))
+        || !analysis
+            .effects
+            .iter()
+            .any(|e| matches!(e.opcode, Some(Bcc | Bcs)))
+    {
+        return None;
+    }
+    let incoming = solve_edges(
+        analysis,
+        None::<bool>,
+        |from, to, prior, output| {
+            // If the target is the next line, both outcomes reach it.
+            // The graph deduplicates edges in that case.
+            let edge = match analysis.effects[from].opcode {
+                Some(op @ (Bcc | Bcs)) if analysis.successors[from].len() == 2 => {
+                    Some((op == Bcs) == (to != from + 1))
+                }
+                _ => *output,
+            };
+            if prior.is_some_and(|other| *other != edge) {
+                None
+            } else {
+                edge
+            }
+        },
+        |at, input| {
+            let effect = &analysis.effects[at];
+            if effect.flow == Flow::Call || effect.writes.intersects(StateSet::C) {
+                None
+            } else {
+                *input
+            }
+        },
+    )?;
+    Some(
+        analysis
+            .effects
+            .iter()
+            .zip(incoming)
+            .map(|(effect, value)| {
+                needs(effect.opcode) && value.flatten() == Some(effect.opcode == Some(Sec))
+            })
+            .collect(),
+    )
 }
 
 /// Intersect the sets of registers described by N/Z after applying

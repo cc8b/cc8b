@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–337 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–338 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -671,6 +671,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 335 | [Choose X for zero-page arrays](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, exchange X and Y across a loop or branch join when the whole live range permits it. Price the placed instructions before extending caller values across calls. |
 | 336 | [Private word and long argument bounds](compiler/src/c99/range.rs) | On 6502 and 65816, combine unsigned argument bounds from every caller, including values passed through private functions. A public entry or an unknown input restores the full range. |
 | 337 | [Branch on unsigned wrap](compiler/src/targets/mos6502/backend/wrap.rs) | On 6502 and 65816, reuse carry for an unsigned sum below either input or a difference above its minuend. Allow packed decimal sums only with a proven bound on the other addend. Require unchanged inputs and preserved carry. |
+| 338 | [Carry on conditional paths](compiler/src/targets/mos6502/backend/register_forward.rs) | On 6502 and 65816, propagate the distinct carry values on the taken and fallthrough paths of `BCC` and `BCS`. Drop redundant `CLC` or `SEC` only after selecting index and memory steps. |
 
 </details>
 

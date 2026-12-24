@@ -90,6 +90,9 @@ pub(super) fn cleanup_registers(
             break;
         }
     }
+    if let Some(kept) = register_dead::remove_carry(lines, live, &mut stats.dead) {
+        update(kept, live, lines);
+    }
     stats
 }
 
@@ -615,6 +618,26 @@ mod tests {
     use super::instruction_bytes;
     use super::placed_bytes;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn whole_index_step_wins_before_branch_carry_cleanup() {
+        use super::register_liveness::analyze;
+        use crate::machine::StateSet;
+
+        let mut lines: Vec<_> = ["bcs done", "txa", "clc", "adc #1", "tax", "done:", "rts"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let graph =
+            |body: &[String]| analyze(body, &Default::default(), &Default::default(), StateSet::X);
+        let mut live = graph(&lines);
+        super::cleanup_registers(&mut lines, &mut live, &|_| false, |next, live, lines| {
+            *live = graph(&next);
+            *lines = next;
+        });
+        let body: Vec<_> = lines.iter().map(|s| s.trim()).collect();
+        assert_eq!(body, ["bcs done", "inx", "done:", "rts"]);
+    }
 
     #[test]
     fn final_price_distinguishes_placed_objects_aliases_and_index_modes() {

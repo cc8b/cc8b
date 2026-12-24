@@ -22,6 +22,36 @@ pub(super) struct Output {
     pub stats: Stats,
 }
 
+impl Stats {
+    fn removed(&mut self, cost: Cost) {
+        self.instructions_removed += 1;
+        self.bytes_saved += cost.bytes as usize;
+        self.cycles_saved += cost.cycles.unwrap_or(0) as usize;
+    }
+}
+
+/// Keep explicit carry setup until the step selectors have seen it.
+/// Folding the entire step to INX or DEC can save more than removing CLC.
+pub(super) fn remove_carry(
+    lines: &[String],
+    analysis: &Analysis,
+    stats: &mut Stats,
+) -> Option<Vec<String>> {
+    let omit = super::register_forward::redundant_carry(analysis)?;
+    if omit.len() != lines.len() || !omit.iter().any(|&skip| skip) {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(lines.len());
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(cost) = omit[at].then(|| cost(&analysis.effects[at])).flatten() {
+            stats.removed(cost);
+        } else {
+            kept.push(line.clone());
+        }
+    }
+    Some(kept)
+}
+
 /// Recover only the non-memory addressing forms accepted by this pass, and
 /// obtain their size/timing from the shared instruction model. No cost table
 /// or assumption about linker-selected addressing widths is needed here.
@@ -88,9 +118,7 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
             && !effect.writes.intersects(StateSet::I | StateSet::SP)
             && !changed.intersects(analysis.live_out[at]);
         if let Some(cost) = removable.then(|| cost(effect)).flatten() {
-            output.stats.instructions_removed += 1;
-            output.stats.bytes_saved += cost.bytes as usize;
-            output.stats.cycles_saved += cost.cycles.unwrap_or(0) as usize;
+            output.stats.removed(cost);
         } else {
             flags = effect.fallthrough_flags(flags, binary);
             output.lines.push(line.clone());
@@ -141,6 +169,60 @@ mod tests {
             run("lda $9000\nora #0\ntay\nrts", status).lines,
             ["lda $9000", "rts"]
         );
+    }
+
+    fn carry(source: &str, returns: StateSet) -> Output {
+        let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+        let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
+        let mut stats = Stats::default();
+        let lines = remove_carry(&lines, &analysis, &mut stats).unwrap_or(lines);
+        Output { lines, stats }
+    }
+
+    #[test]
+    fn unsigned_branch_proves_both_carry_outcomes_through_flag_neutral_work() {
+        for (branch, fall, taken) in [("bcc", "sec", "clc"), ("bcs", "clc", "sec")] {
+            let source =
+                format!("{branch} skip\nlda #2\n{fall}\nrts\nskip:\nsta $8000\n{taken}\nrts");
+            let result = carry(&source, StateSet::A | StateSet::C);
+            assert_eq!(result.stats.bytes_saved, 2, "{source}");
+            assert_eq!(result.stats.cycles_saved, 4);
+            assert!(result.lines.iter().all(|s| s != fall && s != taken));
+            let opposite = format!("{branch} skip\n{taken}\nrts\nskip:\n{fall}\nrts");
+            assert_eq!(carry(&opposite, StateSet::C).stats.bytes_saved, 0);
+        }
+    }
+
+    #[test]
+    fn carry_at_a_join_requires_agreement_on_every_path() {
+        let diamond = "bcc left\ncmp #4\nbcs exit\njmp join\nleft:\nlda #7\njoin:\nclc\nexit:\nrts";
+        assert_eq!(
+            carry(diamond, StateSet::A | StateSet::C).stats.bytes_saved,
+            1
+        );
+        for source in [
+            &diamond.replace("bcs exit\n", ""),
+            "bcc next\nnext:\nclc\nrts",
+            "top:\nclc\nadc #1\nbcc top\nrts",
+            "bcc exit\nsec\nexit:\njmp missing",
+        ] {
+            assert_eq!(
+                carry(source, StateSet::ALL).stats.bytes_saved,
+                0,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn carry_proof_stops_at_a_writer_even_if_that_writer_is_also_dead() {
+        for gap in ["adc #1", "cmp #128", "rol a", "plp", "jsr unknown"] {
+            let text = format!("bcs exit\n{gap}\nclc\nexit:\nrts");
+            assert!(
+                carry(&text, StateSet::C).lines.iter().any(|s| s == "clc"),
+                "{gap}"
+            );
+        }
     }
 
     #[test]
