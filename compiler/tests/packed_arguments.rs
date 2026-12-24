@@ -507,18 +507,23 @@ fn four_site_byte_pair_matches_handwritten_results_and_reports_exact_costs() {
     assert_eq!(hand_size, 74);
     // Cross-edge promotion keeps the first argument in Y, eliminating its
     // canonical store and reloads. A short branch saves three more bytes
-    // and LSR A tests the low bit in one byte instead of two.
-    assert_eq!(n.code, hand_size - 7);
-    assert_eq!((min, max), (170, 174));
+    // and LSR A tests the low bit in one byte instead of two. The callee
+    // preserves X, so each of the three swapped argument lists can use
+    // TXA in place of an absolute reload (two bytes and two cycles each).
+    assert_eq!(n.code, hand_size - 13);
+    assert_eq!((min, max), (164, 168));
     assert_eq!((hand_min, hand_max), (186, 190));
     if let Some(old) = &old {
         assert!(n.code < old.code);
         assert!(min < old_min && max < old_max);
+        println!(
+            "four-site pair baseline {}B/{old_min}..{old_max}cycles",
+            old.code
+        );
     }
     println!(
-        "four-site pair: current{}B/{min}..{max}cycles hand{hand_size}B/{hand_min}..{hand_max}cycles baseline{:?}B/{old_min}..{old_max}cycles; {}",
+        "four-site pair: current{}B/{min}..{max}cycles hand{hand_size}B/{hand_min}..{hand_max}cycles; {}",
         n.code,
-        old.as_ref().map(|n| n.code),
         n.directory.display()
     );
 }
