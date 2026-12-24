@@ -1833,6 +1833,33 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/memory_operands.rs"]
+mod memory_operands;
+
+#[test]
+fn direct_operands_preserve_conditional_reads_and_captured_values() {
+    let roots = memory_operands::ENTRIES.map(String::from);
+    let p = c99::compile(memory_operands::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = memory_operands::exercise(|entry, tag, data, events, result| {
+            check_indirect_call(&mut image, entry, "inputs", tag, data, events, result)
+        });
+        println!(
+            "NMOS direct operands flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        for op in ["sbc", "eor", "adc", "cmp"] {
+            assert!(
+                image
+                    .assembly
+                    .contains(&format!("    {op} __eb_obj_inputs+")),
+                "{op}"
+            );
+        }
+    }
+}
+
 #[path = "support/result_flags.rs"]
 mod result_flags;
 

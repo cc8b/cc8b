@@ -244,10 +244,8 @@ fn emit(
             text = peephole::optimize(&pairs.lines.join("\n"), f, frame, &switches.edges);
             (lines, live) = listing(&text);
         }
-        if let Some(promoted) = promote("promotion", &mut out, &lines, &live, &private) {
-            text = promoted;
-            (lines, live) = listing(&text);
-        }
+        // Orient ALU operands before choosing a register for a scalar. A
+        // memory-only use can otherwise prevent promotion of every access.
         let selected = register_select::optimize(&lines, &private, &live, program, f, frame);
         if selected.stats.commuted_operations != 0 {
             let stats = selected.stats;
@@ -257,6 +255,10 @@ fn emit(
                 stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&selected.lines.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
+        }
+        if let Some(promoted) = promote("promotion", &mut out, &lines, &live, &private) {
+            text = promoted;
             (lines, live) = listing(&text);
         }
         let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);

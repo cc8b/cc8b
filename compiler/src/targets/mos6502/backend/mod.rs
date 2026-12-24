@@ -2236,7 +2236,7 @@ impl Emitter<'_> {
                 && !switches.contains_key(&(position + 1))
                 && !omitted.contains(&(position + 1))
             {
-                if let Some(end) = self.indexed_operand(position, &uses) {
+                if let Some(end) = self.memory_operand(position, &uses) {
                     skip_until = end;
                     continue;
                 }

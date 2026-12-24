@@ -1173,6 +1173,24 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/memory_operands.rs"]
+mod memory_operands;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn direct_operands_preserve_conditional_reads_and_captured_values() {
+    let mut image =
+        Image::compile_source("-O1", &memory_operands::ENTRIES, memory_operands::SOURCE);
+    let clocks = memory_operands::exercise(|entry, tag, data, events, result| {
+        check_indirect_call(&mut image, entry, "inputs", tag, data, events, result)
+    });
+    println!(
+        "W65C816 direct operands, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 76 && clocks <= 145_000);
+}
+
 #[path = "../../../../compiler/tests/support/result_flags.rs"]
 mod result_flags;
 

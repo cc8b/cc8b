@@ -123,7 +123,7 @@ impl Values {
                     let value = self.accumulator.unwrap_or_else(|| self.fresh());
                     self.accumulator = Some(value);
                     self.memory.insert(byte, value);
-                } else if !effect.global_access {
+                } else if !effect.global_access && !matches!(source, Some(Source::Global)) {
                     self.memory.clear();
                 }
             }
@@ -166,7 +166,7 @@ impl Values {
 
 fn source(effect: &LineEffects, private: &BTreeSet<usize>, facts: &Facts) -> Option<Source> {
     let operand = &effect.operand;
-    if effect.opcode == Some(Opcode::Lda)
+    if matches!(effect.opcode, Some(Opcode::Lda | Opcode::Sta))
         && operand.starts_with("__eb_obj_")
         && facts.access(effect) == Some(Location::Other)
     {
@@ -434,18 +434,25 @@ mod tests {
     #[test]
     fn trusted_global_store_preserves_private_capture_identities_only() {
         for opcode in ["adc", "and", "ora", "eor"] {
-            let input = format!("{CAPTURES}sta (__eb_dst),y ; cc8b:global-store\nclc\nlda __eb_frames+8\n{opcode} __eb_frames+9\nrts");
-            let output = run(&input);
-            assert_eq!(output.stats.commuted_operations, 1);
-            assert!(output
-                .lines
-                .iter()
-                .any(|line| line == "sta (__eb_dst),y ; cc8b:global-store"));
-            assert!(output
-                .lines
-                .contains(&format!("    {opcode} __eb_frames+8")));
+            for store in [
+                "sta __eb_obj_data+31",
+                "sta (__eb_dst),y ; cc8b:global-store",
+            ] {
+                let input = format!(
+                    "{CAPTURES}{store}\nclc\nlda __eb_frames+8\n{opcode} __eb_frames+9\nrts"
+                );
+                let output = run(&input);
+                assert_eq!(output.stats.commuted_operations, 1);
+                assert!(output.lines.iter().any(|line| line == store));
+                assert!(output
+                    .lines
+                    .contains(&format!("    {opcode} __eb_frames+8")));
+            }
         }
         for instruction in [
+            "sta __eb_obj_data+32",
+            "sta __eb_obj_data,y",
+            "sta __eb_obj_unknown",
             "sta (__eb_dst),y",
             "sta (__eb_dst),y ; cc8b:global-store extra",
             "sta ($40),y ; cc8b:global-store",

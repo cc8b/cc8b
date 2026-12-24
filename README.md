@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–332 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–334 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -666,6 +666,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 330 | [Retain global bytes across branches](compiler/src/targets/mos6502/backend/register_globals.rs) | Reuse A at a join only when every incoming path agrees on the same ordinary byte. For indexed accesses, require proven bounds and the same index register with no intervening change. |
 | 331 | [Reuse a callee’s result flags](compiler/src/targets/mos6502/backend/call_preservation.rs) | Branch directly on a private byte result when every return path leaves N and Z describing A. Preserve those flags through final 65816 instruction selection. |
 | 332 | [Remove redundant flag refreshes](compiler/src/targets/mos6502/backend/register_dead.rs) | Drop an identity mask or a transfer to an unused register when retained instructions already set N and Z for the source byte. Keep the operation when a flag or the destination is still needed. |
+| 333 | [Direct byte operands](compiler/src/targets/mos6502/backend/arithmetic.rs) | Use a single memory operand for an adjacent byte calculation or branch comparison when the other input is a captured frame byte. Preserve the count and order of volatile reads. |
+| 334 | [Select operands before promotion](compiler/src/targets/mos6502/backend/register_select.rs) | On 6502 and 65816, retain private byte identities across disjoint stores and commute an operation before deciding which locals fit in X and Y. |
 
 </details>
 

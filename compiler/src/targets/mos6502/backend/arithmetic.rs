@@ -546,14 +546,15 @@ impl Emitter<'_> {
     }
 
     /// An adjacent, single-use byte read can be the ALU memory operand.
-    /// Keep the same absolute,Y read (including page carries) and issue it
-    /// once. The other operand is an already evaluated scalar snapshot.
-    pub(super) fn indexed_operand(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+    /// Keep the addressing mode and issue exactly one read. For a direct
+    /// operand (possibly volatile), only move a frame read ahead of it.
+    pub(super) fn memory_operand(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+        use super::result_placement::PlacementByte;
         let code = &self.function.instructions;
         let Inst::Load {
             dst: value,
             address,
-            volatile: false,
+            volatile,
         } = code[at]
         else {
             return None;
@@ -571,20 +572,32 @@ impl Emitter<'_> {
         {
             return None;
         }
-        let (base, index) = self.absolute_index(address)?;
-        if !self.indexed_global(&base) {
-            return None;
-        }
-        let operand = format!("{base}+0,y ; cc8b:global-load");
+        let left = self.byte(lhs, 0);
+        let (operand, index) = if let Some((base, index)) = self.absolute_index(address) {
+            if volatile || !self.indexed_global(&base) {
+                return None;
+            }
+            (format!("{base}+0,y ; cc8b:global-load"), Some(index))
+        } else {
+            let base = self.direct_address(address)?;
+            if !matches!(self.placement_byte(&base), Some(PlacementByte::Object(..)))
+                || !matches!(self.placement_byte(&left), Some(PlacementByte::Frame(_)))
+            {
+                return None;
+            }
+            (Self::direct_byte(&base, 0), None)
+        };
         if let Some((opcode, carry)) = accumulator_op(op) {
             if self.ty(dst).size != 1 {
                 return None;
             }
-            self.line("ldy", self.byte(index, 0));
+            if let Some(index) = index {
+                self.line("ldy", self.byte(index, 0));
+            }
             if let Some(set) = carry {
                 self.line(set, "");
             }
-            self.line("lda", self.byte(lhs, 0));
+            self.line("lda", left);
             self.line(opcode, operand);
             self.line("sta", self.slot(dst, 0));
             return Some(at + 2);
@@ -602,8 +615,10 @@ impl Emitter<'_> {
             Binary::Ge if !self.ty(lhs).signed => "bcc",
             _ => return None,
         };
-        self.line("ldy", self.byte(index, 0));
-        self.line("lda", self.byte(lhs, 0));
+        if let Some(index) = index {
+            self.line("ldy", self.byte(index, 0));
+        }
+        self.line("lda", left);
         self.line("cmp", operand);
         self.branch_flags(when_false, &self.block(yes), &self.block(no));
         Some(at + 3)
