@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–347 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–348 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -681,6 +681,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 345 | [Register copies across branches](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, keep a byte in A or reuse an index already in X through branches and loops. Check every incoming definition, register use and live flag before removing a transfer. |
 | 346 | [Branch distances after placement](compiler/src/targets/mos6502/backend/finish.rs) | On 6502 and 65816, use the actual width of each placed direct-page operand to shorten branches. Recheck jumps after sharing exits and arranging routines. |
 | 347 | [Infer repeated calls in loops](compiler/src/targets/mos6502/backend/inline.rs) | Without a profile, try expanding a small private byte helper used at several sites when a loop calls it. On 6502 and 65816 keep the trial only if both code and linked size shrink without introducing a frame spill. |
+| 348 | [Calls reached through loops](compiler/src/targets/call_weights.rs) | When weighing code sharing on 6502, 65816 and Z80, follow calls and tail jumps from loops into helpers. Charge the loop premium once, even across nested loops and cycles. |
 
 </details>
 

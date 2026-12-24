@@ -961,6 +961,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_call_cost_reaches_a_leaf_through_a_tail_jump() {
+        let lines = [
+            "__eb_fn_leaf:",
+            " lda item",
+            " rts",
+            "__eb_fn_outer:",
+            "again:",
+            " jsr __eb_fn_wrapper",
+            " bne again",
+            " jsr __eb_fn_once",
+            " rts",
+            "__eb_fn_wrapper:",
+            " jmp __eb_fn_leaf",
+            "__eb_fn_once:",
+            " jsr __eb_fn_leaf",
+            " rts",
+        ];
+        // Both direct sites contribute to the leaf, but the cold caller
+        // does not inherit the weight of its callee.
+        assert_eq!(
+            call_weights(&lines),
+            [4, 4, 4, 1, 2, 2, 1, 1, 1, 2, 2, 1, 1, 1]
+        );
+    }
+
+    #[test]
     fn keep_short_predicates_with_the_branch_but_share_larger_runs() {
         let run = |extra: &str| {
             let mut text = String::from(".segment \"CODE\"\n__eb_fn_entry:\n");

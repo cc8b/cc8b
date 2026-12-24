@@ -11,17 +11,17 @@ pub(super) enum Site<'a> {
     Other,
 }
 
-/// Count direct callers without recursively expanding the call graph.
-/// Charge one extra visit inside a loop, even for overlapping backedges.
-/// A single prefix maximum covers all the intervals in linear time.
+/// Count direct sites and charge an extra visit when a site or a caller
+/// is inside a loop. A wrapper must not hide the cost of a new helper call.
+/// Propagate loop membership once per routine, never a product of trip counts.
 pub(super) fn estimate<'a>(
     lines: &[&'a str],
     classify: impl Fn(&'a str) -> Site<'a>,
 ) -> Vec<usize> {
     let mut labels = HashMap::new();
-    let mut incoming = HashMap::new();
-    let mut ends = vec![0; lines.len()];
     let mut entries = Vec::new();
+    let mut calls = Vec::new();
+    let mut weights = vec![0; lines.len()];
     for (at, &line) in lines.iter().enumerate() {
         match classify(line) {
             Site::Entry(name) => {
@@ -31,24 +31,60 @@ pub(super) fn estimate<'a>(
             Site::Label(name) => {
                 labels.insert(name, at);
             }
-            Site::Transfer(name) => *incoming.entry(name).or_insert(0) += 1,
+            Site::Transfer(name) => calls.push((at, entries.last().map(|&(_, f)| f), name)),
             Site::Branch(name) => {
                 if let Some(&start) = labels.get(name) {
-                    ends[start] = at;
+                    weights[start] = at;
                 }
             }
             Site::Other => {}
         }
     }
-    let mut entries = entries.into_iter().peekable();
+    // The prefix maximum merges overlapping and nested backedges.
     let mut end = 0;
-    let mut weight = 1;
-    for (at, last) in ends.iter_mut().enumerate() {
-        if let Some((_, label)) = entries.next_if(|(start, _)| *start == at) {
-            weight = incoming.get(label).copied().unwrap_or(1);
-        }
-        end = end.max(*last);
-        *last = weight * (1 + usize::from(at < end));
+    for (at, weight) in weights.iter_mut().enumerate() {
+        end = end.max(*weight);
+        *weight = 1 + usize::from(at < end);
     }
-    ends
+
+    #[derive(Default)]
+    struct Routine<'a> {
+        incoming: usize,
+        callees: Vec<&'a str>,
+        repeated: bool,
+    }
+    let mut routines = HashMap::<_, Routine>::new();
+    let mut pending = Vec::new();
+    for (at, caller, callee) in calls {
+        routines.entry(callee).or_default().incoming += 1;
+        if weights[at] > 1 {
+            pending.push(callee);
+        } else if let Some(name) = caller {
+            routines.entry(name).or_default().callees.push(callee);
+        }
+    }
+    while let Some(name) = pending.pop() {
+        let routine = routines
+            .get_mut(name)
+            .expect("every call has an incoming count");
+        if !routine.repeated {
+            routine.repeated = true;
+            pending.append(&mut routine.callees);
+        }
+    }
+
+    let mut entries = entries.into_iter().peekable();
+    while let Some((start, name)) = entries.next() {
+        let Some(routine) = routines.get(name) else {
+            continue;
+        };
+        let end = entries.peek().map_or(lines.len(), |&(at, _)| at);
+        for weight in &mut weights[start..end] {
+            // A loop inside an already repeated callee gets no second
+            // multiplier. Keep the old direct-site count for uncapped fan-in.
+            let visits = if routine.repeated { 2 } else { *weight };
+            *weight = routine.incoming.max(1) * visits;
+        }
+    }
+    weights
 }

@@ -539,6 +539,31 @@ mod tests {
     }
 
     #[test]
+    fn repeated_entries_do_not_multiply_across_loops_or_cycles() {
+        let body = [
+            "__eb_fn_main:",
+            "__eb_label_again:",
+            "    call __eb_fn_worker",
+            "    djnz __eb_label_again",
+            "    ret",
+            "__eb_fn_worker:",
+            "__eb_label_inner:",
+            "    call __eb_z80_outline_0",
+            "    djnz __eb_label_inner",
+            "    ret",
+            "__eb_z80_outline_0:",
+            "    jp nz,__eb_fn_worker",
+            "    ret",
+            "__eb_fn_unused:",
+            "    ret",
+        ];
+        assert_eq!(
+            call_weights(&body),
+            [1, 2, 2, 1, 1, 4, 4, 4, 4, 4, 2, 2, 2, 1, 1]
+        );
+    }
+
+    #[test]
     fn nested_calls_are_charged_at_each_entry_to_the_helper() {
         let body = [
             "__eb_fn_start:",
