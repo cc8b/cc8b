@@ -39,15 +39,27 @@ fn numeric(bits: u32, ty: ValueType) -> i64 {
 struct Fact {
     lo: i64,
     hi: i64,
+    /// The endpoints and every possible value agree modulo this positive
+    /// stride. A stride of one gives an ordinary inclusive interval.
+    stride: i64,
     zero: u32,
     one: u32,
 }
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 impl Fact {
     fn full(ty: ValueType) -> Self {
         let (lo, hi) = limits(ty);
         Self {
             lo,
             hi,
+            stride: 1,
             zero: 0,
             one: 0,
         }
@@ -60,6 +72,7 @@ impl Fact {
         let mut result = Self {
             lo,
             hi,
+            stride: 1,
             zero: 0,
             one: 0,
         };
@@ -80,6 +93,37 @@ impl Fact {
     }
     fn constant(self) -> Option<i64> {
         (self.lo == self.hi).then_some(self.lo)
+    }
+    /// A constant imposes no restriction on the common spacing. For
+    /// example, joining 0 with 3 starts a stride-three induction variable.
+    fn spacing(self) -> i64 {
+        if self.lo == self.hi {
+            0
+        } else {
+            self.stride
+        }
+    }
+
+    fn common_spacing(self, other: Self) -> i64 {
+        let a = self.spacing();
+        let b = other.spacing();
+        if a == 1 || b == 1 {
+            1
+        } else {
+            gcd(a, b)
+        }
+    }
+
+    /// Clip to members of the progression, including when the interval
+    /// extends below the starting point during descending-loop widening.
+    fn align(lo: i64, hi: i64, origin: i64, stride: i64) -> (i64, i64) {
+        if stride == 1 {
+            return (lo, hi);
+        }
+        (
+            lo + (origin - lo).rem_euclid(stride),
+            hi - (hi - origin).rem_euclid(stride),
+        )
     }
     /// For every bit of the operation at least one operand must be zero.
     /// This also holds for noncontiguous masks, in either operand order.
@@ -106,7 +150,13 @@ impl Fact {
         } else {
             limits(ty)
         };
-        Self { lo, hi, zero, one }
+        Self {
+            lo,
+            hi,
+            stride: 1,
+            zero,
+            one,
+        }
     }
     fn intersect(self, other: Self, ty: ValueType) -> Option<Self> {
         let zero = self.zero | other.zero;
@@ -117,6 +167,14 @@ impl Fact {
         let bits = Self::from_bits(zero, one, ty);
         let lo = self.lo.max(other.lo).max(bits.lo);
         let hi = self.hi.min(other.hi).min(bits.hi);
+        // Either progression contains every possible intersection. Keep
+        // just the sparser one when both operands carry nontrivial strides.
+        let source = if self.stride >= other.stride {
+            self
+        } else {
+            other
+        };
+        let (lo, hi) = Self::align(lo, hi, source.lo, source.stride);
         if lo > hi {
             return None;
         }
@@ -124,23 +182,40 @@ impl Fact {
         Some(Self {
             lo,
             hi,
+            stride: if lo == hi { 1 } else { source.stride },
             zero: zero | bounds.zero,
             one: one | bounds.one,
         })
     }
     fn join(self, other: Self, ty: ValueType, widen: bool) -> Self {
+        if self == other {
+            return self;
+        }
         let (min, max) = limits(ty);
+        // The union may have a finer spacing than either incoming edge.
+        // Include the distance between origins so a second starting residue
+        // or a wraparound can weaken the proof on any backedge.
+        let spacing = self.common_spacing(other);
+        let stride = if spacing == 1 {
+            1
+        } else {
+            gcd(spacing, (self.lo - other.lo).abs()).max(1)
+        };
+        let lo = if widen && other.lo < self.lo {
+            min
+        } else {
+            self.lo.min(other.lo)
+        };
+        let hi = if widen && other.hi > self.hi {
+            max
+        } else {
+            self.hi.max(other.hi)
+        };
+        let (lo, hi) = Self::align(lo, hi, self.lo, stride);
         Self {
-            lo: if widen && other.lo < self.lo {
-                min
-            } else {
-                self.lo.min(other.lo)
-            },
-            hi: if widen && other.hi > self.hi {
-                max
-            } else {
-                self.hi.max(other.hi)
-            },
+            lo,
+            hi,
+            stride,
             zero: self.zero & other.zero,
             one: self.one & other.one,
         }
@@ -163,6 +238,7 @@ fn cast(value: Fact, from: ValueType, to: ValueType, boolean: bool) -> Fact {
     let (min, max) = limits(to);
     if value.lo >= min && value.hi <= max {
         result = Fact::bounded(value.lo, value.hi, to);
+        result.stride = value.stride;
     } else if value.lo.div_euclid(modulus) == value.hi.div_euclid(modulus) {
         let lo = numeric(value.lo as u32, to);
         let hi = numeric(value.hi as u32, to);
@@ -245,18 +321,22 @@ fn binary(op: Binary, a: Fact, b: Fact, ty: ValueType, result: ValueType) -> Fac
         }
     };
     let modular_bounded = |lo: i128, hi: i128| {
+        // Sums, differences and products of congruent inputs stay
+        // congruent. Subtracting the same modulus from every result also
+        // preserves the spacing. A split at a wrap loses that guarantee.
+        let segment = |lo: i64, hi: i64| {
+            let mut base = Fact::bounded(lo, hi, ty);
+            base.stride = a.common_spacing(b).max(1);
+            base
+        };
         let (min, max) = limits(ty);
         if lo >= i128::from(min) && hi <= i128::from(max) {
-            return Fact::bounded(lo as i64, hi as i64, ty);
+            return segment(lo as i64, hi as i64);
         }
         if !ty.signed && scalar(ty) && lo <= hi {
             let modulus = 1i128 << (u32::from(ty.size) * 8);
             if lo.div_euclid(modulus) == hi.div_euclid(modulus) {
-                return Fact::bounded(
-                    lo.rem_euclid(modulus) as i64,
-                    hi.rem_euclid(modulus) as i64,
-                    ty,
-                );
+                return segment(lo.rem_euclid(modulus) as i64, hi.rem_euclid(modulus) as i64);
             }
         }
         Fact::full(ty)
@@ -1799,6 +1879,7 @@ mod tests {
         assert!(
             fact.lo <= value
                 && value <= fact.hi
+                && (value - fact.lo) % fact.stride == 0
                 && bits & fact.zero == 0
                 && bits & fact.one == fact.one,
             "{value} ({bits:#x}) absent from {fact:?}, type={ty:?}"
@@ -1882,6 +1963,48 @@ mod tests {
                     let fact = Fact::bounded(lo, hi, ty);
                     for value in lo..=hi {
                         contains(fact, value, ty);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_facts_cover_byte_joins_clipping_casts_and_wrapping_arithmetic() {
+        for signed in [false, true] {
+            let ty = ValueType { size: 1, signed };
+            let (min, max) = limits(ty);
+            for start in min..=max {
+                let first = Fact::exact(start as u32, ty);
+                for end in min..=max {
+                    let last = Fact::exact(end as u32, ty);
+                    let pair = first.join(last, ty, false);
+                    let widened = first.join(last, ty, true);
+                    let low = Fact::bounded(min, start, ty);
+                    let high = Fact::bounded(start, max, ty);
+                    let middle = Fact::exact(((start + end) / 2) as u32, ty);
+                    let three = pair.join(middle, ty, false);
+                    contains(three, middle.lo, ty);
+                    for member in [start, end] {
+                        contains(pair, member, ty);
+                        contains(widened, member, ty);
+                        contains(three, member, ty);
+                        let clip = if member <= start { low } else { high };
+                        contains(widened.intersect(clip, ty).unwrap(), member, ty);
+                        let other = ValueType {
+                            size: 1,
+                            signed: !signed,
+                        };
+                        contains(
+                            cast(pair, ty, other, false),
+                            numeric(member as u32, other),
+                            other,
+                        );
+                        for op in [Binary::Add, Binary::Sub, Binary::Mul] {
+                            if let Some(value) = oracle(op, member, start, ty) {
+                                contains(binary(op, pair, first, ty, ty), value, ty);
+                            }
+                        }
                     }
                 }
             }
@@ -1981,6 +2104,54 @@ mod tests {
     fn parse(source: &str) -> Program {
         let source = super::super::preprocess::preprocess(source, &[]).unwrap();
         super::super::frontend::parse(&source, &[]).unwrap()
+    }
+
+    #[test]
+    fn strided_loop_bounds_survive_widening_in_both_directions() {
+        let mut program = parse(
+            r#"
+#include <stdint.h>
+uint8_t sample(uint8_t data[128]) {
+    uint8_t i, total = 0;
+    for (i = 0; i < 120; i += 3) {
+        /*@ prove(i <= 117u); @*/
+        total += data[i + 2u];
+    }
+    for (i = 122; i > 4; i -= 5) {
+        /*@ prove(i >= 7u); @*/
+        total += data[i - 5u];
+    }
+    return total;
+}
+"#,
+        );
+        resolve(&mut program, false).unwrap();
+    }
+
+    #[test]
+    fn stride_proof_rejects_alternate_origins_steps_and_wraparound() {
+        for (start, limit, step, maximum) in [
+            ("other ? 1 : 0", 24, "3", 21),
+            ("0", 24, "other ? 3 : 11", 21),
+            // 249 + 7 wraps to zero. The next lap reaches 252.
+            ("4", 255, "7", 249),
+        ] {
+            let mut program = parse(&format!(
+                r#"
+#include <stdint.h>
+uint8_t scan(uint8_t other) {{
+    uint8_t i;
+    for (i = {start}; i < {limit}; i += {step}) {{
+        /*@ prove(i <= {maximum}u); @*/
+    }}
+    return i;
+}}
+"#,
+            ));
+            assert!(resolve(&mut program, false)
+                .unwrap_err()
+                .contains("could not prove"));
+        }
     }
 
     #[test]

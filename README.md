@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–307 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–313 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -641,6 +641,12 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 305 | [Round a widened byte with carry](compiler/src/c99/extract.rs) | Recognize a half-unit bias followed by a right shift of one to eight places and a byte conversion. The MOS targets use the last discarded bit to round. Z80 keeps the carry from the sum. Require a wide addition and retain all volatile reads. |
 | 306 | [Zero-extended operands in bitwise expressions](compiler/src/targets/mos6502/backend/addressing.rs) | Keep the source byte live until its only word AND, OR or XOR. Supply the high zero directly. Require an unsigned input with a stable value and preserve captures across calls, writes, volatile reads and control flow. |
 | 307 | [Clamp an unsigned difference to zero](compiler/src/targets/mos6502/backend/register_distance.rs) | Use the borrow from a byte subtraction to select zero or the result. Accept either branch order and both ways to compare against an immediate threshold. Require binary mode, ordinary reads, one destination, and dead carry and overflow at the join. |
+| 308 | [Shift once before a conditional adjustment](compiler/src/targets/mos6502/backend/shift_branch.rs) | On 6502 and 65816, branch on the outgoing carry when both arms shift the same private byte and one adjusts the result. |
+| 309 | [Consume the shifted bit directly](compiler/src/targets/mos6502/backend/shift_branch.rs) | Use carry instead of saving a bit in X or Y and retesting it. Move independent private shifts first when their order is immaterial. |
+| 310 | [Inline a single byte product](compiler/src/targets/z80/backend/mod.rs) | Emit the Z80 byte multiply loop in place when there is only one product site. Multiple sites can share the helper. |
+| 311 | [Indexed short copies within a page](compiler/src/targets/mos6502/backend/helpers.rs) | For short NMOS 6502 copies, use Y when both spans stay within their starting pages. Keep the forward order and the pointer loop for page crossings. |
+| 312 | [Step a private counter in memory](compiler/src/targets/mos6502/backend/register_transfers.rs) | Select INC or DEC for binary updates of a private MOS byte when A, carry and overflow are dead. |
+| 313 | [Strided loop bounds](compiler/src/c99/range.rs) | Track the spacing between possible values through joins, arithmetic and loop widening. A loop that starts at zero, adds five and stops before 255 can safely address field four at index 250. |
 
 </details>
 

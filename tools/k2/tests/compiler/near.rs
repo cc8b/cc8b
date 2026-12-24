@@ -601,6 +601,23 @@ fn conditional_destination_retains_bounded_index_across_the_join() {
     assert!(image.code.len() <= 42 && clocks <= 660_000);
 }
 
+#[path = "../../../../compiler/tests/support/strided_lookup.rs"]
+mod strided_lookup;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn strided_lookup_preserves_each_record_access_and_the_exit_value() {
+    let mut image = Image::compile_source("-O1", &["lookup"], strided_lookup::SOURCE);
+    let clocks = strided_lookup::exercise(|key, data, accesses, result| {
+        check_indirect_call(&mut image, "lookup", "records", key, data, accesses, result)
+    });
+    println!(
+        "W65C816 strided lookup, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 35 && clocks <= 285_000);
+}
+
 #[path = "../../../../compiler/tests/support/rounding.rs"]
 mod rounding;
 

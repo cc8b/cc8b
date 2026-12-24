@@ -1173,6 +1173,26 @@ fn conditional_destination_retains_bounded_index_across_the_join() {
     }
 }
 
+#[path = "support/strided_lookup.rs"]
+mod strided_lookup;
+
+#[test]
+fn strided_lookup_preserves_each_record_access_and_the_exit_value() {
+    let p = c99::compile(strided_lookup::SOURCE, &[], &["lookup".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let clocks = strided_lookup::exercise(|key, data, accesses, result| {
+            check_indirect_call(&mut image, "lookup", "records", key, data, accesses, result)
+        });
+        println!(
+            "6502 strided lookup flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        let (bytes, cycles) = if flat { (35, 285_000) } else { (40, 300_000) };
+        assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
 #[path = "support/rounding.rs"]
 mod rounding;
 
