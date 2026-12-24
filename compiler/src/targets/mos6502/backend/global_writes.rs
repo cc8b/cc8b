@@ -286,7 +286,12 @@ impl Context<'_> {
             Some(Known::Relocated(..)) => (address, 0),
             // A word at Y=0 needs a proof for Y=1. Even a single-byte
             // read can otherwise observe the active caller's private frame.
-            None | Some(Known::Storage(_)) if width > 1 || matches!(inst, Inst::Load { .. }) => {
+            // After exact cancellation a byte load can use the final
+            // address window without displacing the pointer. Byte stores
+            // at Y=0 already have a separate per-instruction store proof.
+            None | Some(Known::Storage(_) | Known::Offset(_, 0))
+                if width > 1 || matches!(inst, Inst::Load { .. }) =>
+            {
                 (address, 0)
             }
             _ => return None,

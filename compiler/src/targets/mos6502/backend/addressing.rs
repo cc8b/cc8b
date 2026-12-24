@@ -625,9 +625,18 @@ pub(super) fn relocate_words(
         let mut adjustment = offset as u16;
         let mut source = index;
         let mut consumer = at;
+        let mut absolute = false;
         for _ in 0..8 {
             let Some(start) = defs[source] else { break };
-            if uses[source] != [consumer]
+            // Refine records a fact, without a run-time read. A checked
+            // contract has real users and still terminates the walk.
+            let Some((&last, earlier)) = uses[source].split_last() else {
+                break;
+            };
+            if last != consumer
+                || earlier
+                    .iter()
+                    .any(|&pos| pos <= start || !matches!(f.instructions[pos], Inst::Refine { .. }))
                 || known[source].is_some()
                 || start >= consumer
                 || f.instructions[start + 1..consumer].iter().any(barrier)
@@ -637,6 +646,22 @@ pub(super) fn relocate_words(
             let Inst::Binary { op, lhs, rhs, .. } = f.instructions[start] else {
                 break;
             };
+            // For a byte subscript expressed relative to a known base,
+            // table + (address - table) is address modulo 65536. Keep
+            // the proof of the original array window in the IR.
+            if let (Binary::Sub, Some(Known::Address(origin, bias))) = (op, &known[rhs]) {
+                if name == *origin
+                    && word(lhs)
+                    && word(rhs)
+                    && matches!(known[lhs], None | Some(Known::Storage(_)))
+                    && adjustment == *bias as u16
+                {
+                    absolute = true;
+                    known[source] = Some(Known::CancelledDifference(lhs));
+                    source = lhs;
+                }
+                break;
+            }
             let (base, bias) = match (op, &known[lhs], &known[rhs]) {
                 (Binary::Mul, _, Some(Known::Constant(1))) => (lhs, 0),
                 (Binary::Mul, Some(Known::Constant(1)), _) => (rhs, 0),
@@ -655,7 +680,11 @@ pub(super) fn relocate_words(
         }
         // Word arithmetic wraps modulo 2^16. A signed relocation keeps
         // linker expressions small even for a negative array bias.
-        known[dst] = Some(Known::Relocated(name, i32::from(adjustment as i16), source));
+        known[dst] = Some(if absolute {
+            Known::Offset(source, 0)
+        } else {
+            Known::Relocated(name, i32::from(adjustment as i16), source)
+        });
     }
 }
 

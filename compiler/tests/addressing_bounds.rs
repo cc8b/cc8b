@@ -1869,3 +1869,93 @@ fn repeated_local_tests_preserve_conditional_reads() {
         assert!(image.code <= bytes && cycles <= budget);
     }
 }
+
+#[path = "support/cursor_address.rs"]
+mod cursor_address;
+
+#[test]
+fn cursor_address_keeps_checked_offsets_before_the_memory_access() {
+    let roots = ["deposit".to_owned()];
+    let p =
+        c99::compile_with_options(cursor_address::SOURCE, &[], Some(&roots), true, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let ptr = usize::from(image.symbols["cursor"]);
+        let end = image.symbols["buffer"] + 640;
+        image.cpu.memory[ptr..ptr + 2].copy_from_slice(&(end - 1).to_le_bytes());
+        assert_eq!(image.call("deposit", "deposit", &[0xa6]), 0xa6);
+        assert_eq!(image.cpu.memory[usize::from(end - 1)], 0xa6);
+        image.cpu.memory[ptr..ptr + 2].copy_from_slice(&end.to_le_bytes());
+        // BRK is the checked-contract trap. Confirm the invalid address
+        // never reached either the store or the subsequent cursor update.
+        let error = image.cpu.call(image.symbols["deposit"], &[]).unwrap_err();
+        assert!(error.contains("opcode $00"), "{error}");
+        assert_eq!(image.cpu.memory[ptr..ptr + 2], end.to_le_bytes());
+        assert!(!image
+            .cpu
+            .memory_accesses()
+            .iter()
+            .any(|op| { matches!(*op, MemoryAccess::Write { address, .. } if address == end) }));
+    }
+}
+
+#[test]
+fn cursor_address_preserves_each_byte_and_the_pointer_snapshot() {
+    let roots = cursor_address::ENTRIES.map(str::to_owned);
+    let p = c99::compile(cursor_address::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let ptr = usize::from(image.symbols["cursor"]);
+        let base = image.symbols["buffer"];
+        assert_eq!(image.assembly.contains("sta (__eb_obj_cursor),y"), flat);
+        assert_eq!(image.assembly.contains("lda (__eb_obj_cursor),y"), flat);
+        let clocks = cursor_address::exercise(|case| {
+            image.cpu.memory[ptr..ptr + 2].copy_from_slice(&(base + case.offset).to_le_bytes());
+            let cost = check_indirect_call(
+                &mut image,
+                case.entry,
+                "buffer",
+                case.argument,
+                case.data,
+                &[case.access],
+                case.result,
+            );
+            assert_eq!(
+                image.cpu.memory[ptr..ptr + 2],
+                (base + case.next).to_le_bytes()
+            );
+            cost
+        });
+        println!(
+            "NMOS cursor flat {flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+
+        // The low byte overwrites the pointer itself. The high byte
+        // must still be stored using the original two-byte address.
+        image.cpu.memory[ptr..ptr + 2].copy_from_slice(&(ptr as u16).to_le_bytes());
+        image.call("replace", "replace", &[]);
+        assert_eq!(image.cpu.memory[ptr..ptr + 2], [0x7e, 0xa5]);
+    }
+}
+
+#[test]
+fn cursor_address_requires_actual_placement_of_a_complete_pointer() {
+    // The first object leaves a single byte available. A request for the
+    // cursor to be hot still places both bytes together in ordinary BSS.
+    let source = r#"
+#include <cc8b.h>
+CC8B_HOT uint8_t scratch[154];
+CC8B_HOT uintptr_t ptr;
+uint8_t read_byte(void) { return *(uint8_t *)ptr ^ scratch[0]; }
+"#;
+    let p = c99::compile(source, &[], &["read_byte".into()], true).unwrap();
+    let mut image = indirect_image(&p, true);
+    assert!(image.symbols["scratch"] < 256 && image.symbols["ptr"] >= 512);
+    assert!(!image.assembly.contains("(__eb_obj_ptr),y"));
+    let ptr = usize::from(image.symbols["ptr"]);
+    image.cpu.memory[ptr..ptr + 2].copy_from_slice(&(BASE as u16).to_le_bytes());
+    image.cpu.memory[BASE] = 0xd4;
+    image.cpu.memory[usize::from(image.symbols["scratch"])] = 0x22;
+    assert_eq!(image.call("read_byte", "read_byte", &[]), 0xf6);
+}

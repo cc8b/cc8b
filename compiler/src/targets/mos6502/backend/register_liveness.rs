@@ -372,10 +372,16 @@ fn operand(op: Opcode, text: &str) -> Option<(Operand, StateSet, bool)> {
     })
 }
 
+fn global_pointer(text: &str) -> bool {
+    text.strip_prefix("(__eb_obj_")
+        .and_then(|arg| arg.strip_suffix("),y"))
+        .is_some_and(symbol)
+}
+
 /// Only compiler-produced pointer cells and indexed global operands can
 /// carry these markers. Numeric addresses never imply a memory map.
 fn global_access_operand(text: &str) -> bool {
-    if matches!(text, "(__eb_src),y" | "(__eb_dst),y") {
+    if matches!(text, "(__eb_src),y" | "(__eb_dst),y") || global_pointer(text) {
         return true;
     }
     let Some(base) = text.strip_suffix(",x").or_else(|| text.strip_suffix(",y")) else {
@@ -426,7 +432,11 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
     let marker = line.split_once(';').map(|(_, comment)| comment.trim());
     let global_access = match (opcode, marker) {
         (Opcode::Sta, Some("cc8b:global-store")) => global_access_operand(&argument),
-        (Opcode::Lda, Some("cc8b:global-load")) if argument == "(__eb_src),y" => true,
+        (Opcode::Lda, Some("cc8b:global-load"))
+            if argument == "(__eb_src),y" || global_pointer(&argument) =>
+        {
+            true
+        }
         (Opcode::Ldx | Opcode::Ldy, Some("cc8b:global-load")) => {
             argument.ends_with(if opcode == Opcode::Ldx { ",y" } else { ",x" })
                 && argument.starts_with("__eb_obj_")
@@ -678,9 +688,14 @@ mod tests {
             assert!(read.effects[0].reads.contains(State::Y));
             assert_eq!(read.effects[0].reads.contains(State::A), op != "lda");
         }
+        let read = run("lda (__eb_obj_ptr),y ; cc8b:global-load", StateSet::EMPTY);
+        assert!(read.effects[0].global_access && !read.effects[0].barrier);
+        assert!(read.effects[0].reads.contains(State::Y));
+        assert!(read.effects[0].writes.contains(State::A));
         for target in [
             "(__eb_src),y",
             "(__eb_dst),y",
+            "(__eb_obj_ptr),y",
             "__eb_obj_data+2,y",
             "__eb_obj_data-1+2,x",
         ] {
@@ -701,6 +716,13 @@ mod tests {
         }
         for source in [
             "sta (__eb_dst),y",
+            "sta (__eb_obj_ptr),y",
+            "lda (__eb_obj_ptr),y",
+            "lda (__eb_obj_ptr),x ; cc8b:global-load",
+            "sta (__eb_obj_),y ; cc8b:global-store",
+            "sta (__eb_obj_ptr+1),y ; cc8b:global-store",
+            "sta (__eb_obj_ptr),y ; cc8b:global-load",
+            "lda (__eb_obj_ptr),y ; cc8b:global-store",
             "lda (__eb_src),y",
             "lda (__eb_src),y ; cc8b:global-load extra",
             "lda (__eb_frames+2),y ; cc8b:global-load",

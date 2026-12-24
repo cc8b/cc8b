@@ -116,6 +116,9 @@ enum Known {
     Address(String, i32),
     Storage(String),
     Offset(ValueId, u16),
+    /// A word difference consumed only by adding back the same relocation.
+    /// The final address retains the original pointer as its operand.
+    CancelledDifference(ValueId),
     /// A relocatable symbol plus an unrestricted word index, used once.
     Relocated(String, i32, ValueId),
     /// A bounded allocated-object address with a captured byte-valued index.
@@ -154,6 +157,8 @@ struct Frame {
     /// Non-escaping, ordinary physical bytes in the flat zero-page overlay.
     /// Empty for custom adapters and overlays that must stay in main RAM.
     indirect_bytes: BTreeSet<usize>,
+    /// Unmodified global word snapshots whose actual allocation fits in zero page.
+    indirect_globals: BTreeSet<ValueId>,
     result: usize,
     /// End of the named locals and return slot, before temporary storage.
     fixed_size: usize,
@@ -186,7 +191,7 @@ fn effective_operands(inst: &Inst, known: &[Option<Known>]) -> Vec<ValueId> {
         let mut value = values[i];
         loop {
             value = match &known[value] {
-                Some(Known::Offset(base, _)) => *base,
+                Some(Known::Offset(base, _) | Known::CancelledDifference(base)) => *base,
                 Some(Known::IndirectIndex { base, index }) => {
                     values.push(*base);
                     *index
@@ -1064,11 +1069,22 @@ fn emit_selected(
         MosCpu::W65C816 => "; Native W65C816. E=0, M=X=1, direct page and banks zero, binary mode.\n.setcpu \"65816\"\n.a8\n.i8\n",
     });
     out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
-    out.push_str(
-        ".ifdef CC8B_ZP_GLOBALS\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n",
-    );
-    let mut direct = BTreeSet::new();
-    let zp_used = emit_objects(&mut out, program, flat.then_some(&mut direct))?;
+    let mut globals = BTreeMap::new();
+    let zp_used = emit_objects(&mut out, program, flat.then_some(&mut globals))?;
+    // Use the actual placement, including alignment, skipped objects and
+    // the page budget. A hot declaration alone cannot justify (zp),Y.
+    if options.register_allocation && !globals.is_empty() {
+        for frame in &mut frames {
+            for (id, value) in frame.known.iter().enumerate() {
+                if let Some(Known::Storage(name)) = value {
+                    if globals.get(name).is_some_and(|&len| len >= 2) {
+                        frame.indirect_globals.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut direct: BTreeSet<_> = globals.into_keys().collect();
     let alignment = frames
         .iter()
         .map(|f| f.alignment)
@@ -1288,7 +1304,7 @@ fn object_segment(object: &Object) -> &'static str {
 fn emit_objects(
     out: &mut String,
     program: &Program,
-    mut direct: Option<&mut BTreeSet<String>>,
+    mut direct: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<usize, String> {
     let mut zp_used = 21; // private registers through __eb_sign
     for object in &program.objects {
@@ -1299,9 +1315,18 @@ fn emit_objects(
             let alignment = usize::from(object.alignment).max(1);
             let next = align(zp_used, alignment) + object.data.len();
             if alignment <= 0x40 && next <= super::link::ZP_BYTES {
-                out.push_str(".ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.endif\n");
+                if zp_used == 21 {
+                    // The flat emitter may address a placed pointer directly.
+                    // Its assembly must also work without the link preamble.
+                    if direct.is_some() {
+                        out.push_str(".ifndef CC8B_ZP_GLOBALS\nCC8B_ZP_GLOBALS = 1\n.endif\n");
+                    }
+                    out.push_str(".ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n");
+                } else {
+                    out.push_str(".ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.endif\n");
+                }
                 if let Some(direct) = &mut direct {
-                    direct.insert(format!("__eb_obj_{}", object.name));
+                    direct.insert(format!("__eb_obj_{}", object.name), object.data.len());
                 }
                 zp_used = next;
             }
@@ -1594,6 +1619,7 @@ impl Emitter<'_> {
             }
             Some(
                 Known::Offset(..)
+                | Known::CancelledDifference(..)
                 | Known::Indexed(..)
                 | Known::IndirectIndex { .. }
                 | Known::Relocated(..),
@@ -1617,6 +1643,7 @@ impl Emitter<'_> {
             | Some(
                 Known::Storage(_)
                 | Known::Offset(_, _)
+                | Known::CancelledDifference(..)
                 | Known::Indexed(..)
                 | Known::IndirectIndex { .. }
                 | Known::Relocated(..)
@@ -1844,10 +1871,10 @@ impl Emitter<'_> {
             }
         } else {
             let pointer = self.prepare_indirect(address, size, "__eb_src", Some(dst));
-            // The window covers every byte at every use. Only the fixed
-            // scratch pair is disjoint from the activation arena by layout.
+            // Both scratch and allocated globals are outside the frame.
             // An indirect frame operand must still expose its two reads.
-            let marker = if pointer == "__eb_src" && self.frame.bounded_accesses.contains(&address)
+            let marker = if (pointer == "__eb_src" || pointer.starts_with("__eb_obj_"))
+                && self.frame.bounded_accesses.contains(&address)
             {
                 " ; cc8b:global-load"
             } else {
@@ -1940,7 +1967,18 @@ impl Emitter<'_> {
             }
             _ => (address, "#0".to_owned()),
         };
-        let pointer = self.indirect_pointer(base, scratch, result);
+        // A single access cannot overwrite a pointer needed by a later
+        // byte of this operation. A word store still needs a snapshot.
+        let pointer = match &self.frame.known[base] {
+            Some(Known::Storage(name))
+                if size == 1
+                    && self.ty(base).size == 2
+                    && self.frame.indirect_globals.contains(&base) =>
+            {
+                name.clone()
+            }
+            _ => self.indirect_pointer(base, scratch, result),
+        };
         self.line("ldy", y);
         pointer
     }

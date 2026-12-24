@@ -1202,3 +1202,38 @@ fn repeated_local_tests_preserve_conditional_reads() {
     );
     assert!(image.code.len() <= 56 && cycles <= 94_000);
 }
+
+#[path = "../../../../compiler/tests/support/cursor_address.rs"]
+mod cursor_address;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn cursor_address_preserves_each_byte_and_the_pointer_snapshot() {
+    for level in ["-O0", "-O1"] {
+        let mut image =
+            Image::compile_source(level, &cursor_address::ENTRIES, cursor_address::SOURCE);
+        let ptr = image.symbols["cursor"];
+        let base = image.symbols["buffer"] as u16;
+        let clocks = cursor_address::exercise(|case| {
+            image.memory[ptr..ptr + 2].copy_from_slice(&(base + case.offset).to_le_bytes());
+            let cost = check_indirect_call(
+                &mut image,
+                case.entry,
+                "buffer",
+                case.argument,
+                case.data,
+                &[case.access],
+                case.result,
+            );
+            assert_eq!(image.memory[ptr..ptr + 2], (base + case.next).to_le_bytes());
+            cost
+        });
+        println!(
+            "W65C816 cursor {level}, {} bytes, {clocks} clocks",
+            image.code.len()
+        );
+        image.memory[ptr..ptr + 2].copy_from_slice(&(ptr as u16).to_le_bytes());
+        image.execute(image.symbols["replace"] as u16, 0, |cpu, bus| cpu.step(bus));
+        assert_eq!(image.memory[ptr..ptr + 2], [0x7e, 0xa5]);
+    }
+}
