@@ -4,7 +4,7 @@
 use super::*;
 use crate::c99::switch_plan::{self, Plan};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Output {
     pub tables: String,
     pub edges: BTreeMap<String, Vec<String>>,

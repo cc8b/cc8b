@@ -417,6 +417,20 @@ pub(crate) struct Plan {
     pub source: ValueId,
     pub output: ValueId,
     pub size: u16,
+    fixed: Option<[(usize, u16); 2]>,
+}
+
+impl Plan {
+    /// Interleave equal-sized copies only for fixed spans. Two reads may
+    /// overlap, but no destination may reach any other source or destination.
+    pub(crate) fn independent(&self, other: &Self) -> bool {
+        let (Some([a, b]), Some([x, y])) = (self.fixed, other.fixed) else {
+            return false;
+        };
+        let apart =
+            |(i, lo): (usize, u16), (j, hi): (usize, u16)| i != j || lo.abs_diff(hi) >= self.size;
+        self.size == other.size && apart(b, x) && apart(a, y) && apart(b, y)
+    }
 }
 
 pub(crate) fn plans(
@@ -561,6 +575,10 @@ pub(crate) fn plans(
                 source,
                 output: address,
                 size,
+                fixed: match (offsets.as_slice(), target.as_slice()) {
+                    (&[src], &[dst]) => Some([(input, src), (output, dst)]),
+                    _ => None,
+                },
             },
         );
     }

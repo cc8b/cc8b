@@ -109,6 +109,73 @@ impl Native {
         u32::from_le_bytes(result)
     }
 }
+#[test]
+fn private_fields_follow_only_an_unchanged_by_value_copy() {
+    let source = r#"
+#include <stdint.h>
+typedef struct {uint8_t x,y;} Pair;
+uint8_t same(Pair p) {
+    Pair q = p;
+    return (uint8_t)(q.x ^ q.y);
+}
+uint8_t changed(Pair p) {
+    Pair q = p;
+    p.y = (uint8_t)(p.y + 1u);
+    return (uint8_t)(q.x ^ q.y ^ p.y);
+}
+uint8_t other(Pair p) {
+    Pair q = p;
+    q.x = (uint8_t)(q.x - 1u);
+    return (uint8_t)(p.x ^ q.x ^ q.y);
+}
+uint8_t through_pointer(Pair p) {
+    Pair q = p;
+    Pair *a = (p.x & 1u) ? &p : &q;
+    a->y = 73;
+    return (uint8_t)(q.x ^ q.y);
+}
+uint8_t joined(Pair p) {
+    Pair q = p;
+    if (p.y & 1u) p.x = 32;
+    return (uint8_t)(q.x ^ q.y ^ p.x);
+}
+"#;
+    for optimized in [false, true] {
+        let mut native = Native::source(source, optimized, "");
+        if optimized {
+            let same = native
+                .program
+                .functions
+                .iter()
+                .find(|f| f.name == "same")
+                .unwrap();
+            assert_eq!(same.locals.len(), 1, "{same:?}");
+            assert!(!same
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Inst::Store { .. })));
+        }
+        for x in 0..=255u8 {
+            for y in [0u8, 1, 73, 127, 128, 254, 255, x, x.wrapping_mul(97)] {
+                let pair = u32::from(u16::from_le_bytes([x, y]));
+                for (name, expected) in [
+                    ("same", x ^ y),
+                    ("changed", x ^ y ^ y.wrapping_add(1)),
+                    ("other", x ^ x.wrapping_sub(1) ^ y),
+                    ("through_pointer", x ^ if x & 1 != 0 { y } else { 73 }),
+                    ("joined", x ^ y ^ if y & 1 != 0 { 32 } else { x }),
+                ] {
+                    assert_eq!(
+                        native.call(name, name, &[pair]),
+                        u32::from(expected),
+                        "{name} {x} {y} optimized {optimized}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 const SOURCE: &str = r#"
 #include <stdint.h>
 typedef struct {uint32_t wide;uint16_t a,b;uint8_t bytes[8];} State;

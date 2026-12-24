@@ -204,9 +204,7 @@ pub(in super::super) fn optimize(
     lines: &[String],
     eligible: &BTreeSet<usize>,
     analysis: &Analysis,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
+    facts: &Facts,
 ) -> Option<Output> {
     // The last original LDA set N/Z from the result. Binary ADC/SBC do
     // likewise, but NMOS decimal arithmetic doesn't guarantee that relation.
@@ -217,10 +215,7 @@ pub(in super::super) fn optimize(
         || analysis.effects.len() != n
         || analysis.successors.len() != n
         || analysis.live_out.len() != n
-        || analysis
-            .effects
-            .iter()
-            .any(|e| !e.known || matches!(e.opcode, Some(Opcode::Sed | Opcode::Plp)))
+        || !analysis.binary_arithmetic()
         || !(lines.iter().any(|line| line.ends_with(STORE_MARKER))
             || analysis
                 .effects
@@ -229,12 +224,11 @@ pub(in super::super) fn optimize(
     {
         return None;
     }
-    let facts = Facts::new(program, function, frame);
-    let (sources, bounded) = address_info(eligible, analysis, &facts);
+    let (sources, bounded) = address_info(eligible, analysis, facts);
     let code = Code {
         lines,
         analysis,
-        facts: &facts,
+        facts,
         sources: &sources,
         bounded: &bounded,
     };
@@ -262,7 +256,7 @@ pub(in super::super) fn optimize(
                 && analysis.effects[at].opcode != Some(Opcode::Sta);
         }
     }
-    let dead = dead_stores(analysis, &sources, &bounded, eligible, &removed)?;
+    let dead = dead_stores(analysis, facts, &sources, &bounded, eligible, &removed)?;
     let mut output = Output {
         lines: Vec::with_capacity(n),
         stats: Stats::default(),
@@ -349,12 +343,14 @@ sta __eb_obj_data+3";
             &lines,
             &(0..eligible).collect(),
             &analysis,
-            &program,
-            &function,
-            &Frame {
-                size: 6,
-                ..Frame::default()
-            },
+            &Facts::new(
+                &program,
+                &function,
+                &Frame {
+                    size: 6,
+                    ..Frame::default()
+                },
+            ),
         )
     }
 

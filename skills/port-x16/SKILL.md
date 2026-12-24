@@ -8,7 +8,8 @@ description: Assess whether a program will run well on Commander X16, then plan,
 Start with the user's intended fidelity, source and target. For a feasibility
 question, give a recommendation and the evidence for it. For implementation,
 continue into a working, tested slice where the available sources permit it.
-An existing project's conventions take priority over this example layout.
+Use the [standard port folder](../cc8b-c/SKILL.md#one-c-file-per-port) and
+[optional switches](../cc8b-c/SKILL.md#optional-fixes-mods-and-test-controls).
 
 Follow the [clean-room boundary](../cc8b-c/SKILL.md#keep-original-program-evidence-local)
 for every agent and checkpoint. Commit only clean-room tests and information.
@@ -33,6 +34,23 @@ Suggest the smallest useful benchmark, a better target, or a concrete compromise
 and its visible cost. Respect an informed choice to proceed. Keep the original
 requirements intact until the user selects a tradeoff. Continue work that is
 useful under either choice. A missing measurement is a reason to measure.
+
+## Port folder
+
+Keep **one portable `.c` file** at `<source>/<title>/<title>_<source>.c`.
+Put the title README, optional `.clean` notes, `tests/` and `x16/` next
+to it. The `x16/` folder owns VERA bindings, startup, interrupt handling,
+memory layout and packaging. Compile the same file for every target.
+
+Aim for **zero platform-specific conditionals** in the port file.
+Bind `EB_HW_*` outside it and select `-DCC8B_VIDEO_X16` in the build.
+[Scale presentation by capability](../cc8b-c/SKILL.md#scale-presentation-by-capability)
+with settings such as `SPARK_LIMIT` and `DRAW_SHADOWS`. Keep the same
+tick rate, collisions and random sequence at every detail level.
+
+Keep `FIX_*`, `MOD_*` and `CC8B_TEST_KEYS` independent
+and undefined in ordinary builds. Map each test key to the same action
+as its agent command and keep cheats out of the packaged PRG.
 
 ## Translate and verify the shared C
 
@@ -133,9 +151,8 @@ For binary analysis, see [da8b and as8b](../../docs/tools/DA8B.md).
 
 Find the application in its own project or, if present, the
 [independent ports checkout](../../docs/README.md#optional-ports). Inspect its
-build scripts, symbols and tests before choosing commands. For a new project,
-keep the portable C core next to its tests and place the X16 adapter under
-`x16/`. Build the core with host compilers and cc8b when available. Derive
+build scripts, symbols and tests before choosing commands. Use the [port folder](#port-folder)
+above. Build the core with host compilers and cc8b when available. Derive
 assembly offsets from the target layout. A flat compiler image still needs
 X16 startup, hardware integration and packaging to boot as a PRG.
 

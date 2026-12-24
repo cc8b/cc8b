@@ -45,65 +45,88 @@ pub(crate) fn shifted_byte(
     })
 }
 
-pub(crate) struct RoundedByte {
-    pub src: ValueId,
+/// The low byte of a wide sum and carry contain all nine bits needed
+/// for a right shift of two nonnegative byte operands.
+pub(crate) enum Addition {
+    Rounded(ValueId),
+    Bytes(ValueId, ValueId),
+}
+
+pub(crate) struct ShiftedSum {
+    pub input: Addition,
     pub dst: ValueId,
     pub bits: u8,
     pub end: usize,
 }
 
-/// Recognize (byte + 2^(k-1)) >> k with a wide intermediate. The largest
-/// possible sum is 383, so even a signed word stays nonnegative and the
-/// rounded quotient always fits a byte. Do not accept a wrapping byte add.
-pub(crate) fn rounded_byte(
+/// Take only an adjacent add, shift and truncation with private intermediates.
+/// A zero-extended byte plus 2^(k-1) can also drop the widening conversion.
+/// A wrapping byte add or an operand with a live high byte needs normal code.
+pub(crate) fn shifted_sum(
     f: &Function,
     at: usize,
+    maxima: &[[Option<u32>; 2]],
     private_once: impl Fn(ValueId) -> bool,
     constant: impl Fn(ValueId) -> Option<u32>,
-) -> Option<RoundedByte> {
-    let [Inst::Cast {
-        dst: wide,
-        src,
-        boolean: false,
-    }, Inst::Binary {
+) -> Option<ShiftedSum> {
+    let (add, cast) = match f.instructions[at] {
+        Inst::Cast {
+            dst,
+            src,
+            boolean: false,
+        } if f.values[src] == ValueType::BYTE => (at + 1, Some((dst, src))),
+        Inst::Binary {
+            op: Binary::Add, ..
+        } => (at, None),
+        _ => return None,
+    };
+    let &Inst::Binary {
         dst: sum,
         op: Binary::Add,
         lhs,
         rhs,
-    }, ..] = f.instructions.get(at..)?
+    } = f.instructions.get(add)?
     else {
         return None;
     };
-    let ty = f.values[*wide];
-    let bias = if lhs == wide {
-        *rhs
-    } else if rhs == wide {
-        *lhs
-    } else {
-        return None;
-    };
-    if f.values[*src] != ValueType::BYTE
-        || !matches!(ty.size, 2 | 4)
-        || f.values[*sum] != ty
-        || f.values[bias].size != ty.size
-        || !private_once(*wide)
-        || !private_once(*sum)
+    let ty = f.values[sum];
+    if !matches!(ty.size, 2 | 4)
+        || f.values[lhs].size != ty.size
+        || f.values[rhs].size != ty.size
+        || !private_once(sum)
     {
         return None;
     }
-    let mut shift = at + 2;
-    // Only a rematerialized constant can be skipped without emitting code.
+    let mut shift = add + 1;
     if let Some(&Inst::Const { dst, .. }) = f.instructions.get(shift) {
         constant(dst)?;
         shift += 1;
     }
-    let window = shifted_byte(f, shift, private_once, &constant)?;
+    let window = shifted_byte(f, shift, &private_once, &constant)?;
     let bits = window.byte * 8 + usize::from(window.bits);
-    if window.src != *sum || !(1..=8).contains(&bits) || constant(bias)? != 1 << (bits - 1) {
+    if window.src != sum || !(1..=8).contains(&bits) {
         return None;
     }
-    Some(RoundedByte {
-        src: *src,
+    let input = if let Some((wide, src)) = cast {
+        let bias = if lhs == wide {
+            rhs
+        } else if rhs == wide {
+            lhs
+        } else {
+            return None;
+        };
+        if !private_once(wide) || constant(bias)? != 1 << (bits - 1) {
+            return None;
+        }
+        Addition::Rounded(src)
+    } else {
+        if !matches!(maxima.get(add), Some([Some(0..=255), Some(0..=255)])) {
+            return None;
+        }
+        Addition::Bytes(lhs, rhs)
+    };
+    Some(ShiftedSum {
+        input,
         dst: window.dst,
         bits: bits as u8,
         end: shift + 2,

@@ -68,8 +68,27 @@ pub(crate) fn escaped_values(function: &Function) -> HashSet<ValueId> {
 /// (Definitions, uses) of each private value. An exposed address excludes
 /// the slot from every exact positive count, including multi-way definitions.
 pub(super) fn private_value_counts(function: &Function) -> Vec<(usize, usize)> {
+    count_private_values(function, &function.instructions)
+}
+
+/// Instruction selection can disregard range metadata. IR rewrites still
+/// need to account for references in Refine, including ones they might move.
+pub(super) fn emitted_value_counts(function: &Function) -> Vec<(usize, usize)> {
+    count_private_values(
+        function,
+        function
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i, Inst::Refine { .. })),
+    )
+}
+
+fn count_private_values<'a>(
+    function: &Function,
+    instructions: impl IntoIterator<Item = &'a Inst>,
+) -> Vec<(usize, usize)> {
     let mut counts = vec![(0usize, 0usize); function.values.len()];
-    for inst in &function.instructions {
+    for inst in instructions {
         if let Some(v) = destination(inst) {
             counts[v].0 += 1;
         }

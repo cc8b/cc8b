@@ -7,9 +7,99 @@ description: Translate 8-bit assembly into a readable, portable cc8b C file, opt
 
 Preserve the source program's observable behavior in one ordinary, commented
 `.c` file. Keep device access, clocks, startup and presentation in adapters.
-Work from the source listing and observed state transitions. A desktop
-implementation can help test the translation. Verify its differences with the
-original before borrowing its abstractions.
+For binary input, [run `da8b` and `as8b`](../../docs/PORTING.md#porting-with-an-agent)
+in a private workspace. Give `da8b` the correct CPU and load address.
+Reassemble its listing with `as8b` and compare every byte with the input.
+Resolve differences before translating. Then verify the C separately against
+observed behavior. A byte match cannot establish that a routine was understood.
+
+## One C file per port
+
+Use the source machine and title for the directory and file names. For
+example, a port of a program called Orbit from an arcade board uses this
+layout in the independent ports checkout.
+
+```text
+arcade/orbit/
+  orbit_arcade.c       Only C source for every build
+  README.md            Build, run, controls, switches and status
+  orbit.clean          Reviewed behavioral notes, when available
+  UNFINISHED.md        Known gaps and the next reproducible check, while needed
+  tests/               Independent tests, inputs and expected results
+    original/          Ignored private checks against the original
+  x16/                 X16 bindings, startup, memory map and packaging
+  k2/                  K2 bindings and packaging
+  preview/             Desktop bindings and launch instructions
+```
+
+Use `<source>/<title>/<title>_<source>.c`. Add only the target folders
+the port uses. Keep all state, constants, rules, reset and tick functions
+in that file. Organize large ports into named sections. Never split the
+implementation into extra `.c` files, implementation headers or per-target
+copies. Host checks and packaging must use that same file. Keep generated
+listings, temporary builds and captures under `work/` and packages under
+`build/` in the enclosing workspace.
+
+**Aim for zero platform-specific `#ifdef`s in the port file.** Use the
+[same hardware operations](#select-device-operations-at-build-time) everywhere.
+The build selects the adapter. A new target should need no edits to the
+shared C. If a hardware difference truly cannot be isolated, explain it
+at the binding boundary, keep the exception local and test both paths.
+
+Before handoff, count C files throughout the title directory and check the
+shared file for machine names, CPU checks, device registers and SDK calls.
+Build every target from the same source. Keep changes to older layouts
+separate from unrelated edits.
+
+## Scale presentation by capability
+
+Keep full detail by default. A slower machine might draw fewer particles
+or omit shadows. First try doing that entirely in the adapter. If the
+shared file needs a limit to save RAM or cycles, name the feature or
+budget. For example, two builds on the same machine can select different
+levels of detail.
+
+| Setting | Full detail | Reduced detail |
+| --- | --- | --- |
+| Decorative sparks drawn per tick | `-DSPARK_LIMIT=16` | `-DSPARK_LIMIT=4` |
+| Shadow layer | `-DDRAW_SHADOWS=1` | `-DDRAW_SHADOWS=0` |
+
+Use a constant loop bound for a budget. Use `#if DRAW_SHADOWS` when a
+feature and its storage must disappear together. Supply numeric defaults
+when the build omits these flags. Never name a quality setting after a
+machine or infer it from the CPU.
+
+Replay the same inputs at full and reduced detail. Check the tick rate,
+state, collision results and random sequence. Skipping an effect must preserve
+random number consumption and observable reads. Document the visual difference
+and measure the busiest tick and memory use at both settings.
+
+## Optional fixes, mods and test controls
+
+Preserve the original behavior by default, including confirmed quirks.
+Use independent, compile-time presence guards. Leave them **undefined**
+in a normal build. With `#ifdef`, defining a switch as zero still enables it.
+
+| Switch | Purpose | Example |
+| --- | --- | --- |
+| `FIX_<NAME>` | Correct one reproduced original bug. Always fix translation mistakes in the default code. | `FIX_SCORE_ROLLOVER` |
+| `MOD_<NAME>` | Opt into a deliberate behavior or presentation change. | `MOD_HIGH_CONTRAST` |
+| `CC8B_TEST_KEYS` | Enable test cheats, keys and equivalent agent actions only in a test build. | Advance a stage or step one tick |
+
+Give every fix and mod its own switch. Keep the conditional around the
+smallest affected decision. Put test-only actions, state, strings, key
+bindings and dispatch sites behind `CC8B_TEST_KEYS`. Map a physical key
+in the adapter and an agent command to the same named action at the same
+tick boundary. Use the normal transition where possible. Label any
+injected state. Enabling a cheat must never enable a fix or mod.
+
+In the title README, record each flag, the starting state, trigger, expected
+change and one unaffected case. For each cheat, give its key and agent
+action. Compare the default replay with controls enabled but idle, then
+compare the key with its agent action. Test each option alone. Inspect the
+release listing and map for leftover test code, storage and strings.
+Keep original evidence local and follow the [notes format](../port-to-clean/references/format.md#optional-test-controls-and-rom-fixes)
+for a clean-room handoff.
 
 ## Keep original-program evidence local
 
@@ -149,12 +239,22 @@ RAM. Treat any fast memory as a target-specific opportunity.
 
 ## Select device operations at build time
 
-Start with [the shared hardware operations](../../docs/tools/CC8B.md#compile-time-hardware-bindings)
-from `<cc8b_hw.h>`. Bind only the operations the rules use. Put short `static inline`
-functions in the adapter section of the same file or supply them from the
-platform build. Select one implementation at preprocessing time. The CPU
-and device layout are separate choices. Two machines with the same CPU
-can use completely different displays.
+Use the same [hardware operations](../../docs/tools/CC8B.md#compile-time-hardware-bindings)
+from `<cc8b_hw.h>` on every machine. For example, sample
+`EB_HW_ACTIONS(0u)` once, test `EB_ACTION_PRIMARY` and emit a logical
+`EB_HW_TILE_WRITE(cell, tile)`. The target owns the key, address and encoding.
+
+Use the build script to choose a binding for each operation. The X16
+build can set `-DCC8B_VIDEO_X16` for VERA pitch and transfers. The C64
+build can set `-DCC8B_VIDEO_C64` for a 40-cell pitch. These are header
+options. Keep them out of the shared logic. K2 can map the same calls
+to its selected display mode and the host can record them for a test.
+
+A target can supply a small binding prefix before the port text at build
+time. Keep this generated input in `work/`. The cc8b preprocessor reads
+its bundled headers. Avoid relying on a custom include search path.
+Use only the operations the program needs. Keep gameplay and mutable
+application state out of binding files.
 
 | Concern | Shared code owns | Platform adapter owns |
 | --- | --- | --- |
@@ -211,8 +311,9 @@ can use completely different displays.
   its own layout. Inspect the linked symbols and assembly for unused device
   storage, extra calls, copies and runtime target checks. Time setup plus I/O.
 
-The [single-file adapter example](../../compiler/tests/fixtures/portable_io.c)
-uses two synthetic layouts. The default maps active-high keys to actions and
+The [compiler test fixture](../../compiler/tests/fixtures/portable_io.c)
+combines two synthetic layouts to test the same operations. In a port,
+keep these bindings in the target build. The default maps active-high keys to actions and
 writes a tone gate twice. `-DPACKED_DISPLAY=1` selects an active-low pad,
 interleaved sprite records and a sound command. The same update compiles for
 both CPUs. The [native test](../../compiler/tests/platform_adapters.rs)

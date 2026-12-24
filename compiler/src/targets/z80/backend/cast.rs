@@ -1,20 +1,33 @@
 //! Construct conversions in registers before publishing the result.
 use super::{Emitter, Known};
-use crate::c99::extract::{RoundedByte, ShiftedByte};
+use crate::c99::extract::{Addition, ShiftedByte, ShiftedSum};
 
 impl Emitter<'_> {
-    pub(super) fn rounded_byte(&mut self, plan: &RoundedByte) {
-        self.load_a(plan.src, 0);
-        if plan.bits == 8 {
-            self.line("rlca", "");
-            self.line("and", "1");
-        } else {
-            // Keep the ninth bit of the biased sum in carry and rotate
-            // it back in. The remaining quotient fits the accumulator.
-            self.line("add", format!("a,{}", 1 << (plan.bits - 1)));
-            self.line("rra", "");
-            self.shift_accumulator_right(usize::from(plan.bits - 1));
+    pub(super) fn shifted_sum(&mut self, plan: &ShiftedSum) {
+        match plan.input {
+            Addition::Rounded(src) => {
+                self.load_a(src, 0);
+                if plan.bits == 8 {
+                    self.line("rlca", "");
+                    self.line("and", "1");
+                    self.store_a(plan.dst, 0);
+                    return;
+                }
+                self.line("add", format!("a,{}", 1 << (plan.bits - 1)));
+            }
+            Addition::Bytes(a, b) => {
+                self.load_a(a, 0);
+                if let Some(n) = self.immediate(b, 0) {
+                    self.line("add", format!("a,{n}"));
+                } else {
+                    self.line("ld", "b,a");
+                    self.load_a(b, 0);
+                    self.line("add", "a,b");
+                }
+            }
         }
+        self.line("rra", "");
+        self.shift_accumulator_right(usize::from(plan.bits - 1));
         self.store_a(plan.dst, 0);
     }
 

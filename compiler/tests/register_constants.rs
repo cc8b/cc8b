@@ -5,6 +5,8 @@
 pub use eightbit_c::machine;
 #[path = "../src/targets/mos6502/backend/register_constants.rs"]
 mod register_constants;
+#[path = "../src/targets/mos6502/backend/register_forward.rs"]
+mod register_forward;
 #[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
@@ -29,6 +31,7 @@ const CASES: &[(&str, &str)] = &[
     ("flags", "ldx #0\nlda data\nldx #0\nldy #0\nphp\npla\nsta data+4\ntxa"),
     ("changing", "lda data\nand #15\nora #1\ntax\nldy #7\n@loop:\nldy #7\nlda data+1\nsta data+4\niny\ndex\nbne @loop\ntya"),
     ("edges", "lda data\nbeq @zero\ncmp #165\nbne @join\nlda #165\nsta data+4\njmp @join\n@zero:\nlda #0\nsta data+5\n@join:\nldx data+1\ncpx #254\nbne @done\nldx #254\nstx data+6\n@done:\neor data+1"),
+    ("carry", "lda data\ncmp data+1\nbcc @below\nsec\nsbc data+1\njmp @done\n@below:\nsta data+4\nclc\nadc data+1\n@done:"),
 ];
 
 fn command(program: &str, args: &[&Path]) {
@@ -59,6 +62,7 @@ fn exhaustive_native_flags_control_flow_and_memory_match_original_and_hand_code(
         );
         let output = register_constants::optimize(&lines, &analysis);
         totals.loads_removed += output.stats.loads_removed;
+        totals.carry_setups_removed += output.stats.carry_setups_removed;
         totals.transfers += output.stats.transfers;
         totals.steps += output.stats.steps;
         totals.bytes_saved += output.stats.bytes_saved;
@@ -73,6 +77,7 @@ fn exhaustive_native_flags_control_flow_and_memory_match_original_and_hand_code(
         totals.loads_removed >= 3 && totals.transfers >= 2 && totals.steps >= 2,
         "{totals:?}"
     );
+    assert_eq!(totals.carry_setups_removed, 2);
     assembly.push_str(HAND);
     let source = dir.join("cases.s");
     let object = dir.join("cases.o");

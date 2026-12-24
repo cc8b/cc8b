@@ -581,31 +581,10 @@ fn select_dispatch(
     options: EmitOptions,
     cache: &mut TrialCache,
 ) -> Result<Lowering, String> {
+    // Switch tables and their fallbacks are priced per function, including
+    // table storage and helper requirements. A whole-program switch toggle
+    // would repeat every ABI, frame and IR choice even without a table.
     verify::verify(program)?;
-    if options.switch_tables
-        && program.functions.iter().any(|function| {
-            function
-                .instructions
-                .iter()
-                .filter(|inst| matches!(inst, Inst::Binary { op: Binary::Eq, .. }))
-                .count()
-                >= 8
-        })
-    {
-        let mut baseline_options = options;
-        baseline_options.switch_tables = false;
-        let baseline = emit_abi_selected(program, baseline_options, cache)?;
-        let candidate = emit_abi_selected(program, options, cache)?;
-        return Ok(baseline.prefer(candidate));
-    }
-    emit_abi_selected(program, options, cache)
-}
-
-fn emit_abi_selected(
-    program: &Program,
-    options: EmitOptions,
-    cache: &mut TrialCache,
-) -> Result<Lowering, String> {
     if options.aggregate_returns
         && options.register_abi
         && program.functions.iter().any(|function| {
@@ -1486,6 +1465,7 @@ fn emit_placed(
                 cfg_registers: options.cfg_registers,
                 register_arithmetic: options.register_arithmetic,
                 inline_byte_product,
+                compact_product: options.outline,
                 spill_webs: options.spill_webs,
                 rotate_fusion: options.rotate_fusion,
                 variable_shifts: options.variable_shifts,
@@ -1632,7 +1612,7 @@ fn emit_placed(
         out.push_str(&body);
         dispatch_tables.push_str(&tables);
     }
-    emit_helpers(&mut out, &needed, options.register_arithmetic);
+    emit_helpers(&mut out, &needed, options);
     if traps {
         out.push_str("__eb_contract_fail:\n    halt\n    jp __eb_contract_fail\n");
     }
@@ -1683,6 +1663,7 @@ struct Emitter<'a> {
     cfg_registers: bool,
     register_arithmetic: bool,
     inline_byte_product: bool,
+    compact_product: bool,
     spill_webs: bool,
     rotate_fusion: bool,
     variable_shifts: bool,
@@ -2990,9 +2971,8 @@ impl Emitter<'_> {
             self.line("ld", "d,0");
             self.load_a(lhs, 0);
             if self.inline_byte_product {
-                let repeat = self.fresh();
-                let skip = self.fresh();
-                emit_byte_product(&mut self.out, &repeat, &skip);
+                let name = self.fresh();
+                emit_byte_product(&mut self.out, &name, self.compact_product);
             } else {
                 self.helpers.insert(('w', 2, false));
                 self.line("call", "__eb_z80_w2u");
@@ -3302,6 +3282,16 @@ impl Emitter<'_> {
         } else {
             rotate::Plan::default()
         };
+        let shifts = if self.rotate_fusion {
+            crate::c99::conditional_shift::plans(
+                self.program,
+                self.function,
+                self.frame,
+                &rotation_plan,
+            )
+        } else {
+            BTreeMap::new()
+        };
         self.label(&format!("__eb_fn_{}", self.function.name));
         self.receive_arguments();
         let escaped = verify::escaped_values(self.function);
@@ -3404,6 +3394,15 @@ impl Emitter<'_> {
             if self.fused_rotation(at, &rotation_plan) {
                 continue;
             }
+            if let Some(plan) = shifts.get(&at) {
+                // A stride action can initialize a hidden cursor at a
+                // label. Never skip a competing lowering in this region.
+                if strides.range(at..plan.end).next().is_none() {
+                    self.conditional_shift(plan);
+                    skip_until = plan.end;
+                    continue;
+                }
+            }
             if let Some(plan) = self.forward_copies {
                 if let Some(update) = plan.updates.get(&at) {
                     self.load_pair(update.address, "hl");
@@ -3455,18 +3454,28 @@ impl Emitter<'_> {
                     }
                 }
             }
-            if self.register_arithmetic && matches!(inst, Inst::Cast { .. }) {
-                let rounded = crate::c99::extract::rounded_byte(
+            if self.register_arithmetic
+                && matches!(
+                    inst,
+                    Inst::Cast { .. }
+                        | Inst::Binary {
+                            op: Binary::Add,
+                            ..
+                        }
+                )
+            {
+                let sum = crate::c99::extract::shifted_sum(
                     self.function,
                     at,
+                    self.operand_maxima,
                     |v| uses[v] == 1 && !escaped.contains(&v) && self.frame.known[v].is_none(),
                     |v| match self.frame.known[v] {
                         Some(Known::Constant(value)) => Some(value),
                         _ => None,
                     },
                 );
-                if let Some(plan) = rounded.filter(|plan| self.frame.known[plan.dst].is_none()) {
-                    self.rounded_byte(&plan);
+                if let Some(plan) = sum.filter(|plan| self.frame.known[plan.dst].is_none()) {
+                    self.shifted_sum(&plan);
                     skip_until = plan.end;
                     continue;
                 }
@@ -3754,13 +3763,29 @@ impl Emitter<'_> {
 
 // A * zero-extended DE -> HL. Each ADD shifts out one multiplier bit
 // while accumulating the product in the remaining bits of HL.
-fn emit_byte_product(out: &mut String, repeat: &str, skip: &str) {
-    writeln!(out, "    ld h,a\n    ld l,0\n    ld b,8\n{repeat}:\n    add hl,hl\n    jr nc,{skip}\n    add hl,de\n{skip}:\n    djnz {repeat}").unwrap();
+fn emit_byte_product(out: &mut String, name: &str, compact: bool) {
+    // DE holds a zero-extended byte, so D is already zero. There is at
+    // most one such body per image. Speed builds can spend 24 bytes once
+    // to free B and remove all eight DJNZs, with no new allocation trial.
+    writeln!(out, "    ld h,a\n    ld l,d").unwrap();
+    if compact {
+        writeln!(out, "    ld b,8\n{name}_repeat:").unwrap();
+    }
+    for i in 0..if compact { 1 } else { 8 } {
+        writeln!(
+            out,
+            "    add hl,hl\n    jr nc,{name}_skip{i}\n    add hl,de\n{name}_skip{i}:"
+        )
+        .unwrap();
+    }
+    if compact {
+        writeln!(out, "    djnz {name}_repeat").unwrap();
+    }
 }
 
 /// Small shared bounded arithmetic routines. Scratch belongs to the compiler;
 /// no C call occurs while these operands are live. All loops have 8/16/32 steps.
-fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register_arithmetic: bool) {
+fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, options: EmitOptions) {
     fn line(out: &mut String, op: &str, arg: impl AsRef<str>) {
         writeln!(out, "    {op} {}", arg.as_ref()).unwrap();
     }
@@ -3784,8 +3809,8 @@ fn emit_helpers(out: &mut String, needed: &BTreeSet<(char, u16, bool)>, register
         let size = usize::from(width);
         let name = format!("__eb_z80_{kind}{size}{}", if signed { "s" } else { "u" });
         label(out, &name);
-        if register_arithmetic && kind == 'w' {
-            emit_byte_product(out, &format!("{name}_repeat"), &format!("{name}_skip"));
+        if options.register_arithmetic && kind == 'w' {
+            emit_byte_product(out, &name, options.outline);
             line(out, "ret", "");
             continue;
         }

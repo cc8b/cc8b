@@ -201,25 +201,16 @@ impl Emitter<'_> {
     /// Each width shares the small exact byte-adjust kernel. Stream into the
     /// destination only when no write can destroy a later input byte. Otherwise
     /// stage the full result: colored slots can overlap at arbitrary offsets.
-    pub(super) fn bcd_add(&mut self, dst: Option<ValueId>, lhs: ValueId, rhs: ValueId, bytes: u8) {
-        let output = dst.map_or_else(
-            || format!("{}__result", self.function.name),
-            |value| self.slot(value, 0),
-        );
-        let direct = (0..usize::from(bytes)).all(|byte| {
-            let Some(address) = self.frame_byte(&format!("{output}+{byte}")) else {
-                return false;
-            };
-            (byte + 1..usize::from(bytes)).all(|later| {
-                [lhs, rhs].iter().all(|&input| {
-                    let operand = self.byte(input, later);
-                    operand.starts_with('#')
-                        || self
-                            .frame_byte(&operand)
-                            .is_some_and(|source| source != address)
-                })
-            })
-        });
+    pub(super) fn bcd_add(&mut self, output: &str, lhs: ValueId, rhs: ValueId, bytes: u8) {
+        let width = usize::from(bytes);
+        // Explicit IR can name storage across adjacent frame slots.
+        // Only bounded object references may stream directly into globals.
+        let direct = if self.frame_byte(output).is_some() {
+            self.ascending_safe(output, width, [lhs, rhs], |op| self.frame_byte(op))
+        } else {
+            self.ascending_safe(output, width, [lhs, rhs], |op| self.placement_byte(op))
+        };
+
         // Only the low byte has a known carry-in. A literal 1 on either
         // side can also share the kernel's immediate operand setup.
         let one = |v| self.scalar_constant(v).is_some_and(|n| n as u8 == 1);
@@ -235,13 +226,37 @@ impl Emitter<'_> {
                 self.line("lda", self.byte(value, 0));
                 self.helper("bcd_increment");
             } else {
-                self.line("lda", self.byte(lhs, byte));
-                self.line("ldx", self.byte(rhs, byte));
-                self.helper(if byte == 0 {
-                    "bcd_start"
+                let left = self.byte(lhs, byte);
+                let right = self.byte(rhs, byte);
+                self.line("lda", &left);
+                // A multi-byte variable addition has already paid for
+                // the low-byte helper. Only stable snapshot operands
+                // can be reread during the decimal correction.
+                if byte > 0
+                    && byte + 1 == width
+                    && increment.is_none()
+                    // Keep the shared decimal kernel in multi-entry images.
+                    // There is no single hot entry, and a local budget in
+                    // every root would duplicate this entire helper.
+                    && self.program.roots.len() == 1
+                    && self.placement_byte(&left).is_some()
+                    && self.placement_byte(&right).is_some()
+                    && self.spend_expansion(40)
+                {
+                    let prefix = self.fresh();
+                    helpers::bcd_adjust(&mut self.text, &prefix, &left, &right);
+                    // Match the helper's decimal carry for an unsigned
+                    // wrap comparison. The final ADC has binary carry.
+                    self.line("cpx", "#$60");
+                    self.pointers = [None, None];
                 } else {
-                    "bcd_add_byte"
-                });
+                    self.line("ldx", right);
+                    self.helper(if byte == 0 {
+                        "bcd_start"
+                    } else {
+                        "bcd_add_byte"
+                    });
+                }
             }
             self.line(
                 "sta",
@@ -298,6 +313,29 @@ impl Emitter<'_> {
         true
     }
 
+    /// In an accumulator-only chain the original frame byte is already
+    /// the snapshot. Keep a single read for external addresses, including
+    /// numeric addresses that might refer to a device.
+    fn load_factor(&mut self, source: ValueId, reused: bool) -> String {
+        let operand = self.byte(source, 0);
+        self.line("lda", &operand);
+        // Materialized temporaries can lose their store entirely after
+        // forwarding. If such a slot would live outside zero page, use
+        // the shorter scratch operand instead of extending its lifetime.
+        if !reused
+            || operand.starts_with('#')
+            || self.frame_byte(&operand).is_some_and(|slot| {
+                slot < self.frame.base + self.frame.fixed_size
+                    || self.frame.indirect_bytes.contains(&slot)
+            })
+        {
+            operand
+        } else {
+            self.line("sta", "__eb_tmp");
+            "__eb_tmp".to_owned()
+        }
+    }
+
     /// For a nine-bit product an even multiplier ends in ASL. Every
     /// earlier prefix is at most half the result, so every ASL feeding
     /// an ADC clears carry. Modular subtraction chains lack that proof.
@@ -318,14 +356,11 @@ impl Emitter<'_> {
                 return !ninth_bit && self.byte_product(source, scale as u8);
             }
         }
-        self.line("lda", self.byte(source, 0));
-        if adds != 0 {
-            self.line("sta", "__eb_tmp");
-        }
+        let factor = self.load_factor(source, adds != 0);
         for bit in (0..shifts).rev() {
             self.line("asl", "a");
             if scale & (1 << bit) != 0 {
-                self.line("adc", "__eb_tmp");
+                self.line("adc", &factor);
             }
         }
         true
@@ -357,20 +392,56 @@ impl Emitter<'_> {
         if self.constant_widening_multiply(dst, lhs, rhs) {
             return;
         }
+        // Match one value, not just two loads from the same address.
+        // For x = r + 128*b the correction to r*r is b*(r+64) << 8.
+        if self.frame.speed && lhs == rhs {
+            self.helpers.insert("square8".into());
+            let lookup = self.fresh();
+            self.line("lda", self.byte(lhs, 0));
+            self.line("tay", "");
+            self.line("lda", "#0");
+            self.line("cpy", "#128");
+            self.line("bcc", &lookup);
+            self.line("tya", "");
+            self.line("and", "#127");
+            self.line("tay", "");
+            // CPY supplied the extra one. The sum is at most 191, so
+            // carry is clear at the lookup along both paths.
+            self.line("adc", "#63");
+            self.label(&lookup);
+            self.line("adc", "__eb_square_hi,y");
+            self.line("sta", high);
+            self.line("lda", "__eb_square_lo,y");
+            self.line("sta", low);
+            return;
+        }
+        // A round costs at most nine bytes. Choose the trip count once
+        // from the remaining allowance. No trial listings are emitted.
+        let rounds = if self.spend_expansion(27) {
+            4
+        } else if self.spend_expansion(9) {
+            2
+        } else {
+            1
+        };
         let repeat = self.fresh();
-        let shift = self.fresh();
         self.line("lda", self.byte(rhs, 0));
+        // Shift before the store. STA, LDA and LDX preserve bit zero
+        // in carry, as do DEX and BNE for every later trip.
+        self.line("lsr", "a");
         self.line("sta", "__eb_r");
         self.line("lda", "#0");
-        self.line("ldx", "#8");
-        self.line("lsr", "__eb_r");
+        self.line("ldx", format!("#{}", 8 / rounds));
         self.label(&repeat);
-        self.line("bcc", &shift);
-        self.line("clc", "");
-        self.line("adc", self.byte(lhs, 0));
-        self.label(&shift);
-        self.line("ror", "a");
-        self.line("ror", "__eb_r");
+        for _ in 0..rounds {
+            let shift = self.fresh();
+            self.line("bcc", &shift);
+            self.line("clc", "");
+            self.line("adc", self.byte(lhs, 0));
+            self.label(&shift);
+            self.line("ror", "a");
+            self.line("ror", "__eb_r");
+        }
         self.line("dex", "");
         self.line("bne", &repeat);
         self.line("sta", high);
@@ -410,15 +481,14 @@ impl Emitter<'_> {
         let high = output(1);
         let doubled = self.fresh();
         let tripled = self.fresh();
-        self.line("lda", self.byte(source, 0));
-        self.line("sta", "__eb_tmp");
+        let factor = self.load_factor(source, true);
         self.line("asl", "a");
         self.line("ldx", "#0");
         self.line("bcc", &doubled);
         self.line("inx", "");
         self.label(&doubled);
         self.line("clc", "");
-        self.line("adc", "__eb_tmp");
+        self.line("adc", &factor);
         self.line("bcc", &tripled);
         self.line("inx", "");
         self.label(&tripled);
@@ -545,20 +615,38 @@ impl Emitter<'_> {
         Some(())
     }
 
+    /// A variable left shift of a single set bit is a byte lookup only
+    /// while every possible index remains in the table at this operation.
+    fn mask_operand(&mut self, at: usize) -> Option<(String, ValueId)> {
+        let Inst::Binary {
+            dst,
+            op: Binary::Shl,
+            lhs,
+            rhs,
+        } = self.function.instructions[at]
+        else {
+            return None;
+        };
+        if !self.frame.speed || self.ty(dst).size != 1 || self.scalar_constant(rhs).is_some() {
+            return None;
+        }
+        let mask = self.scalar_constant(lhs)?;
+        let bit = mask.trailing_zeros();
+        let limit = self.frame.operand_maxima.get(at)?[1]?;
+        if !mask.is_power_of_two() || bit >= 8 || limit >= 8 - bit {
+            return None;
+        }
+        self.helpers.insert("bit_masks".into());
+        Some((format!("__eb_bit_masks+{bit},y"), rhs))
+    }
+
     /// An adjacent, single-use byte read can be the ALU memory operand.
     /// Keep the addressing mode and issue exactly one read. For a direct
     /// operand (possibly volatile), only move a frame read ahead of it.
     pub(super) fn memory_operand(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
         use super::result_placement::PlacementByte;
         let code = &self.function.instructions;
-        let Inst::Load {
-            dst: value,
-            address,
-            volatile,
-        } = code[at]
-        else {
-            return None;
-        };
+        let value = destination(&code[at])?;
         let Inst::Binary { dst, op, lhs, rhs } = *code.get(at + 1)? else {
             return None;
         };
@@ -573,19 +661,27 @@ impl Emitter<'_> {
             return None;
         }
         let left = self.byte(lhs, 0);
-        let (operand, index) = if let Some((base, index)) = self.absolute_index(address) {
-            if volatile || !self.indexed_global(&base) {
-                return None;
+        let (operand, index) = if let Inst::Load {
+            address, volatile, ..
+        } = code[at]
+        {
+            if let Some((base, index)) = self.absolute_index(address) {
+                if volatile || !self.indexed_global(&base) {
+                    return None;
+                }
+                (format!("{base}+0,y ; cc8b:global-load"), Some(index))
+            } else {
+                let base = self.direct_address(address)?;
+                if !matches!(self.placement_byte(&base), Some(PlacementByte::Object(..)))
+                    || !matches!(self.placement_byte(&left), Some(PlacementByte::Frame(_)))
+                {
+                    return None;
+                }
+                (Self::direct_byte(&base, 0), None)
             }
-            (format!("{base}+0,y ; cc8b:global-load"), Some(index))
         } else {
-            let base = self.direct_address(address)?;
-            if !matches!(self.placement_byte(&base), Some(PlacementByte::Object(..)))
-                || !matches!(self.placement_byte(&left), Some(PlacementByte::Frame(_)))
-            {
-                return None;
-            }
-            (Self::direct_byte(&base, 0), None)
+            let (operand, index) = self.mask_operand(at)?;
+            (operand, Some(index))
         };
         if let Some((opcode, carry)) = accumulator_op(op) {
             if self.ty(dst).size != 1 {
@@ -733,10 +829,11 @@ impl Emitter<'_> {
     ) {
         // Keep the first byte in A across consecutive shifts. The rotate
         // chain leaves A intact. Signed right shifts then need no per-pass
-        // reload to reproduce the sign in carry. Two word shifts also fit
-        // inline without a counter or backward branch.
-        let double_word_step = width == 2 && count == Some(2);
-        let accumulator = width == 1 || (signed && op == Binary::Shr) || double_word_step;
+        // reload to reproduce the sign in carry. A third word step can
+        // also stay inline when the expansion fits the function budget.
+        let word_steps =
+            width == 2 && (count == Some(2) || count == Some(3) && self.spend_expansion(8));
+        let accumulator = width == 1 || (signed && op == Binary::Shr) || word_steps;
         let edge = if op == Binary::Shl {
             start
         } else {
@@ -745,22 +842,32 @@ impl Emitter<'_> {
         if accumulator {
             self.line("lda", self.slot(dst, edge));
         }
-        // Move the sole surviving bit through carry. LDA leaves C intact.
-        if width == 1 && count == Some(7) && (op == Binary::Shl || !signed) {
-            self.line(if op == Binary::Shl { "lsr" } else { "asl" }, "a");
-            self.line("lda", "#0");
-            self.line(if op == Binary::Shl { "ror" } else { "rol" }, "a");
+        // Rotate one or two surviving bits through carry in the opposite
+        // direction. The first shift discards the incoming carry. A mask
+        // removes the stale bits after the two-bit transfer.
+        if width == 1 && matches!(count, Some(6 | 7)) && (op == Binary::Shl || !signed) {
+            let left = op == Binary::Shl;
+            let rotate = if left { "ror" } else { "rol" };
+            self.line(if left { "lsr" } else { "asl" }, "a");
+            if count == Some(7) {
+                self.line("lda", "#0");
+                self.line(rotate, "a");
+            } else {
+                self.line(rotate, "a");
+                self.line(rotate, "a");
+                self.line("and", if left { "#$c0" } else { "#$03" });
+            }
             self.line("sta", self.slot(dst, start));
             return;
         }
-        // An accumulator ASL/LSR is one byte and two cycles. Four through
-        // six repetitions are no larger than LDX/shift/DEX/BNE, and avoid
+        // An accumulator ASL/LSR is one byte and two cycles. Four or five
+        // repetitions are no larger than LDX/shift/DEX/BNE, and avoid
         // its loop cost. Signed right shifts also need CMP to seed carry;
         // retain their existing threshold rather than growing those bodies.
         if count.is_some_and(|n| {
             n == 1
-                || double_word_step
-                || (width == 1 && (n <= 3 || (n <= 6 && (op == Binary::Shl || !signed))))
+                || word_steps
+                || (width == 1 && (n <= 3 || (n <= 5 && (op == Binary::Shl || !signed))))
         }) {
             for _ in 0..count.unwrap() {
                 self.shift_step(dst, op, signed, start, width, accumulator);
@@ -785,28 +892,47 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn rounded_byte(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
-        let plan = crate::c99::extract::rounded_byte(
+    pub(super) fn shifted_sum(&mut self, at: usize, uses: &[usize]) -> Option<usize> {
+        use crate::c99::extract::Addition;
+        let plan = crate::c99::extract::shifted_sum(
             self.function,
             at,
+            &self.frame.operand_maxima,
             |v| uses[v] == 1 && self.frame.known[v].is_none(),
             |v| self.scalar_constant(v),
         )?;
         if self.frame.known[plan.dst].is_some() {
             return None;
         }
-        self.line("lda", self.byte(plan.src, 0));
-        if plan.bits == 8 {
-            // The quotient is exactly the original high bit.
-            self.line("asl", "a");
-            self.line("lda", "#0");
-            self.line("rol", "a");
-        } else {
-            // The last discarded bit is the rounding increment.
-            for _ in 0..plan.bits {
-                self.line("lsr", "a");
+        match plan.input {
+            Addition::Rounded(src) => {
+                self.line("lda", self.byte(src, 0));
+                if plan.bits == 8 {
+                    self.line("asl", "a");
+                    self.line("lda", "#0");
+                    self.line("rol", "a");
+                } else {
+                    // The last discarded bit is the rounding increment.
+                    for _ in 0..plan.bits {
+                        self.line("lsr", "a");
+                    }
+                    self.line("adc", "#0");
+                }
             }
-            self.line("adc", "#0");
+            Addition::Bytes(a, b) => {
+                self.line("clc", "");
+                self.line("lda", self.byte(a, 0));
+                self.line("adc", self.byte(b, 0));
+                if plan.bits == 8 {
+                    self.line("lda", "#0");
+                    self.line("rol", "a");
+                } else {
+                    self.line("ror", "a");
+                    for _ in 1..plan.bits {
+                        self.line("lsr", "a");
+                    }
+                }
+            }
         }
         self.line("sta", self.slot(plan.dst, 0));
         Some(plan.end)
@@ -925,7 +1051,7 @@ impl Emitter<'_> {
             self.add_carry_to_x(1);
         }
         if returning {
-            if abi::register_result(self.program, self.function).is_none() {
+            if self.register_result().is_none() {
                 self.line("sta", format!("{}__result+0", self.function.name));
                 self.line("stx", format!("{}__result+1", self.function.name));
             }
@@ -1073,9 +1199,13 @@ impl Emitter<'_> {
         }
     }
 
-    fn shift(&mut self, dst: ValueId, op: Binary, lhs: ValueId, rhs: ValueId) {
+    fn shift(&mut self, at: usize, dst: ValueId, op: Binary, lhs: ValueId, rhs: ValueId) {
         if let Some(count) = self.scalar_constant(rhs) {
             self.constant_shift(dst, op, lhs, count as usize, self.ty(lhs).signed);
+        } else if let Some((operand, index)) = self.mask_operand(at) {
+            self.line("ldy", self.byte(index, 0));
+            self.line("lda", operand);
+            self.line("sta", self.slot(dst, 0));
         } else {
             // Capture count before a colored destination can overwrite rhs.
             self.line("ldx", self.byte(rhs, 0));
@@ -1230,18 +1360,17 @@ impl Emitter<'_> {
         let Some(plan) = byte_multiply_plan(coefficient) else {
             return false;
         };
-        self.line("lda", self.byte(source, 0));
-        self.line("sta", "__eb_tmp");
+        let factor = self.load_factor(source, !coefficient.is_power_of_two());
         for step in plan {
             match step {
                 ByteMultiplyStep::Shift => self.line("asl", "a"),
                 ByteMultiplyStep::Add => {
                     self.line("clc", "");
-                    self.line("adc", "__eb_tmp");
+                    self.line("adc", &factor);
                 }
                 ByteMultiplyStep::Subtract => {
                     self.line("sec", "");
-                    self.line("sbc", "__eb_tmp");
+                    self.line("sbc", &factor);
                 }
             }
         }
@@ -1320,9 +1449,20 @@ impl Emitter<'_> {
         } else {
             (lhs, rhs)
         };
+        // A zero low part neither changes the input nor produces a
+        // carry/borrow. LDA and STA preserve the incoming CLC or SEC.
+        // Keep the complete chain once the first nonzero lane is reached.
+        let unchanged = if carry.is_some() {
+            self.scalar_constant(argument)
+                .map_or(0, |n| n.trailing_zeros() as usize / 8)
+        } else {
+            0
+        };
         for byte in 0..usize::from(self.ty(dst).size) {
             self.line("lda", self.byte(load, byte));
-            self.line(opcode, self.byte(argument, byte));
+            if byte >= unchanged {
+                self.line(opcode, self.byte(argument, byte));
+            }
             let output = home.map_or_else(|| self.slot(dst, byte), |name| format!("{name}+{byte}"));
             self.line("sta", output);
         }
@@ -1344,7 +1484,7 @@ impl Emitter<'_> {
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
                 self.compare(position, dst, op, lhs, rhs)
             }
-            Binary::Shl | Binary::Shr => self.shift(dst, op, lhs, rhs),
+            Binary::Shl | Binary::Shr => self.shift(position, dst, op, lhs, rhs),
             Binary::Mul | Binary::Div | Binary::Mod => {
                 if op == Binary::Mul
                     && size == 2

@@ -168,6 +168,95 @@ const MEASURE: &str =
 const HAND: &str = include_str!("fixtures/widening_mul_handwritten_6502.s");
 
 #[test]
+fn private_square_calls_read_each_argument_once_in_both_layouts() {
+    let source = r#"#include <stdint.h>
+        volatile uint8_t port;
+        static uint16_t square(uint8_t a) { return (uint16_t)a*a; }
+        uint16_t sum(uint8_t n) { return square(n) + square(port); }
+    "#;
+    let p = c99::compile(source, &[], &["sum".into()], true).unwrap();
+    for outline in [true, false] {
+        let assembly = c99::backend::emit_with_options(
+            &p,
+            c99::backend::EmitOptions {
+                register_allocation: true,
+                outline,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            assembly.matches("__eb_square_lo:").count(),
+            usize::from(!outline)
+        );
+        let mut native = Native::assembly(p.clone(), assembly, "");
+        let port = native.symbols["port"];
+        for n in 0..=255u32 {
+            let x = (n * 113 + 71) & 255;
+            native.cpu.memory[usize::from(port)] = x as u8;
+            native.cpu.trace_user_memory(true);
+            assert_eq!(native.call("sum", &[n]), (n * n + x * x) & 0xffff);
+            assert_eq!(native.cpu.memory_accesses().iter().filter(|event| matches!(event, MemoryAccess::Read { address, .. } if *address == port)).count(),1);
+            native.cpu.trace_user_memory(false);
+        }
+    }
+}
+
+#[test]
+fn speed_squares_share_read_only_data_and_preserve_distinct_volatile_inputs() {
+    let source = r#"
+        #include <stdint.h>
+        volatile uint8_t port;
+        uint16_t square(uint8_t x) { return (uint16_t)x*x; }
+        uint16_t adjacent(uint8_t x) { ++x; return 1u+(uint16_t)x*x; }
+        uint16_t samples(void) {
+            uint8_t a = port;
+            uint8_t b = port;
+            return (uint16_t)a*b;
+        }
+    "#;
+    let p = compile(source, true, false).unwrap();
+    for (allocate, outline) in [(false, false), (true, true), (true, false)] {
+        let options = c99::backend::EmitOptions {
+            register_allocation: allocate,
+            outline,
+            ..Default::default()
+        };
+        let asm = c99::backend::emit_with_options(&p, options).unwrap();
+        let speed = allocate && !outline;
+        for name in ["__eb_square_lo", "__eb_square_hi"] {
+            assert_eq!(asm.matches(&format!("{name}:")).count(), usize::from(speed));
+            assert_eq!(
+                asm.matches(&format!("{name},y")).count(),
+                if speed { 2 } else { 0 }
+            );
+        }
+        let mut native = Native::assembly(p.clone(), asm, "");
+        let port = native.symbols["port"];
+        for x in 0u32..=255 {
+            let next = (x + 1) & 255;
+            assert_eq!(native.call("square", &[x]), x * x);
+            assert_eq!(native.call("adjacent", &[x]), 1 + next * next);
+            native.cpu.memory[usize::from(port)] = x as u8;
+            native.cpu.trace_user_memory(true);
+            assert_eq!(native.call("samples", &[]), x * x);
+            assert_eq!(
+                native
+                    .cpu
+                    .memory_accesses()
+                    .iter()
+                    .filter(|event| {
+                        matches!(event, MemoryAccess::Read { address, .. } if *address == port)
+                    })
+                    .count(),
+                2
+            );
+            native.cpu.trace_user_memory(false);
+        }
+    }
+}
+
+#[test]
 fn every_unsigned_byte_pair_matches_full_word_and_dword_products_in_both_modes() {
     let source = r#"
         #include <stdint.h>
@@ -733,8 +822,52 @@ fn bounded_shift_add_uses_the_carry_cleared_by_each_shift() {
     );
     let code = &native.assembly;
     assert_eq!(code.matches("asl a").count(), 4, "{code}");
-    assert_eq!(code.matches("adc __eb_tmp").count(), 2, "{code}");
+    assert_eq!(code.matches("adc ").count(), 2, "{code}");
+    assert!(!code.contains("sta __eb_tmp"), "{code}");
     assert!(!code.contains("clc") && !code.contains("ror"), "{code}");
+}
+
+#[test]
+fn multiple_byte_products_share_one_expansion_limit() {
+    for count in [1u32, 4, 16] {
+        let source = format!(
+            "#include <stdint.h>\nuint16_t sum(uint8_t a,uint8_t b){{uint16_t s=0u; {} return s;}}",
+            "s += (uint16_t)a*(uint16_t)b; ++a;".repeat(count as usize)
+        );
+        let program = c99::compile(&source, &[], &["sum".into()], true).unwrap();
+        for allocate in [true, false] {
+            let options = c99::backend::EmitOptions {
+                register_allocation: allocate,
+                outline: false,
+                ..Default::default()
+            };
+            let asm = c99::backend::emit_with_options(&program, options).unwrap();
+            let rounds = asm.matches("ror __eb_r").count() as u32;
+            // One round must remain per product. At most five extra
+            // rounds of nine bytes fit the shared speed allowance.
+            assert_eq!(
+                rounds,
+                count
+                    + if allocate {
+                        if count == 1 {
+                            3
+                        } else {
+                            5
+                        }
+                    } else {
+                        0
+                    },
+                "{asm}"
+            );
+            let mut native = Native::assembly(program.clone(), asm, "");
+            for a in 0..=255 {
+                for b in [0, 1, 127, 128, 255] {
+                    let total = (0..count).map(|i| ((a + i) & 255) * b).sum::<u32>();
+                    assert_eq!(native.call("sum", &[a, b]), total & 0xffff);
+                }
+            }
+        }
+    }
 }
 
 #[test]

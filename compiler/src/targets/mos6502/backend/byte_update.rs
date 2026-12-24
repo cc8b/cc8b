@@ -4,6 +4,140 @@
 use super::*;
 
 impl Emitter<'_> {
+    // A postfix update can need the old scalar after the store. Its
+    // snapshot is already saved. A direct load with only rematerialized
+    // constants in between also proves the current home still matches.
+    fn just_loaded(&self, position: usize, source: ValueId, storage: &str, width: usize) -> bool {
+        for inst in self.function.instructions[..position].iter().rev() {
+            match *inst {
+                Inst::Const { dst, .. }
+                    if matches!(self.frame.known[dst], Some(Known::Constant(_))) => {}
+                Inst::Load {
+                    dst,
+                    address,
+                    volatile: false,
+                } if dst == source => {
+                    return self.placement_store(address, width).as_deref() == Some(storage)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// When only a single byte changes, an ordinary unsigned word needs
+    /// neither a shifted temporary nor a read and write of every other byte.
+    pub(super) fn lane_update(
+        &mut self,
+        at: usize,
+        uses: &[usize],
+        shifts: &BTreeMap<usize, conditional_shift::Shift>,
+    ) -> Option<usize> {
+        let code = &self.function.instructions;
+        let Inst::Cast {
+            dst: wide,
+            src,
+            boolean: false,
+        } = code[at]
+        else {
+            return None;
+        };
+        let ty = self.ty(wide);
+        if self.ty(src) != ValueType::BYTE
+            || ty.signed
+            || !matches!(ty.size, 2 | 4)
+            || uses[wide] != 1
+        {
+            return None;
+        }
+        let mut i = at + 1;
+        while let Some(&Inst::Const { dst, .. }) = code.get(i) {
+            if !matches!(self.frame.known[dst], Some(Known::Constant(_))) {
+                return None;
+            }
+            i += 1;
+        }
+        let mut input = wide;
+        let mut lane = 0;
+        if let Some(&Inst::Binary {
+            op: Binary::Shl,
+            lhs,
+            rhs,
+            dst,
+        }) = code.get(i)
+        {
+            let Some(Known::Constant(bits)) = self.frame.known[rhs] else {
+                return None;
+            };
+            if lhs != wide || uses[dst] != 1 || bits % 8 != 0 || bits / 8 >= u32::from(ty.size) {
+                return None;
+            }
+            input = dst;
+            lane = bits / 8;
+            i += 1;
+        }
+        let Inst::Binary { op, dst, lhs, rhs } = *code.get(i)? else {
+            return None;
+        };
+        let old = if input == rhs {
+            lhs
+        } else if input == lhs && op != Binary::Sub {
+            rhs
+        } else {
+            return None;
+        };
+        let top = lane + 1 == u32::from(ty.size);
+        let mnemonic = match op {
+            Binary::Xor => "eor",
+            Binary::Or => "ora",
+            Binary::Add if top => "adc",
+            Binary::Sub if top => "sbc",
+            _ => return None,
+        };
+        let Inst::Store {
+            address,
+            src: value,
+            volatile: false,
+        } = *code.get(i + 1)?
+        else {
+            return None;
+        };
+        if value != dst || self.ty(old) != ty || self.ty(dst) != ty {
+            return None;
+        }
+        if uses[dst] != 1 {
+            // An immediately following carry-based shift re-reads this
+            // exact object and does not need a separate copy of the word.
+            let next = (i + 2..code.len())
+                .find(|&n| !matches!(code[n], Inst::Const { .. } | Inst::Address { .. }))?;
+            if uses[dst] != 2
+                || !shifts.contains_key(&next)
+                || !matches!(code[next], Inst::Binary { op: Binary::And, lhs, rhs, .. } if lhs == dst || rhs == dst)
+            {
+                return None;
+            }
+        }
+        let home = self.placement_store(address, ty.size.into())?;
+        if !matches!(&self.frame.known[old], Some(Known::Storage(s)) if *s == home) {
+            return None;
+        }
+        let target = format!("{home}+{lane}");
+        let byte = self.byte(src, 0);
+        if op == Binary::Sub {
+            self.line("sec", "");
+            self.line("lda", &target);
+            self.line(mnemonic, byte);
+        } else {
+            if op == Binary::Add {
+                self.line("clc", "");
+            }
+            self.line("lda", byte);
+            self.line(mnemonic, &target);
+        }
+        self.line("sta", target);
+        Some(i + 2)
+    }
+
     pub(super) fn byte_update(&mut self, position: usize, uses: &[usize]) -> Option<usize> {
         let Inst::Binary { dst, op, lhs, rhs } = &self.function.instructions[position] else {
             return None;
@@ -49,13 +183,14 @@ impl Emitter<'_> {
             Binary::Shr if !self.ty(*lhs).signed => (*lhs, *rhs, "lsr"),
             _ => return None,
         };
-        let Some(Known::Constant(amount @ 1..=255)) = self.frame.known[step] else {
+        let Some(Known::Constant(amount)) = self.frame.known[step] else {
             return None;
         };
         if usize::from(self.ty(source).size) != width {
             return None;
         }
         let shift = matches!(op, Binary::Shl | Binary::Shr);
+        let top_step = width > 1 && amount == 1 << ((width - 1) * 8);
         if shift {
             // C promotes shift operands independently. Only the value's
             // representation matters for a single-bit shift.
@@ -64,18 +199,18 @@ impl Emitter<'_> {
             }
         } else if usize::from(self.ty(step).size) != width
             || (width != 1 && (self.ty(source).signed || self.ty(step).signed))
-            || (amount != 1 && width != 2)
+            || !(top_step || amount == 1 || width == 2 && (2..=255).contains(&amount))
         {
             return None;
         }
         let storage = self.placement_store(*address, width)?;
         // Known::Storage exists only for a nonvolatile load whose snapshot
         // remains unchanged through this store. Requiring the same exact
-        // object/addend also excludes a saved postfix value and alias writes.
-        // A branch consumes the RMW flags without reading the object again.
-        // A low-byte projection still needs a reload, restricted to a
-        // private frame slot to preserve the number of user reads.
-        if self.frame.known[source] != Some(Known::Storage(storage.clone()))
+        // object/addend also excludes alias writes. A just-saved postfix
+        // value remains available in its original snapshot.
+        if (self.frame.known[source] != Some(Known::Storage(storage.clone()))
+            && !self.just_loaded(position, source, &storage, width))
+            // Branches consume flags directly. A second data read is private.
             || (uses[*dst] == 2 && observer.is_none() && self.frame_byte(&storage).is_none())
         {
             return None;
@@ -85,6 +220,10 @@ impl Emitter<'_> {
         // memory-result ABI promises neither A nor flags across entries.
         if width == 1 {
             self.line(opcode, &storage);
+        } else if top_step {
+            // A unit in the most significant lane cannot carry into
+            // any lower lane, including on modular overflow.
+            self.line(opcode, format!("{storage}+{}", width - 1));
         } else if shift {
             // Start at the end that supplies zero and propagate carry
             // towards the other end. No temporary or carry setup is needed.
@@ -110,6 +249,35 @@ impl Emitter<'_> {
             self.line(opcode, format!("{storage}+1"));
             self.label(&done);
         } else if opcode == "inc" {
+            // For an immediate *p++ byte read, the old pointer is already
+            // in a private zero-page pair. It cannot be observed by the
+            // read. Carry the byte through INC/BNE in A and save it only
+            // after the pointer update, in case its slot reuses p.
+            let post_read = match self.function.instructions.get(position + 2) {
+                Some(&Inst::Load {
+                    dst: byte,
+                    address: p,
+                    volatile: false,
+                }) if width == 2
+                    && p == source
+                    && uses[source] == 2
+                    && uses[*dst] == 1
+                    && self.ty(byte).size == 1
+                    && self.frame.known[byte].is_none() =>
+                {
+                    self.frame_byte(&storage)
+                        .filter(|low| {
+                            self.frame.indirect_bytes.contains(low)
+                                && self.frame.indirect_bytes.contains(&(low + 1))
+                        })
+                        .map(|low| (low, byte))
+                }
+                _ => None,
+            };
+            if let Some((low, _)) = post_read {
+                self.line("ldy", "#0");
+                self.line("lda", format!("(__eb_frames+{low}),y"));
+            }
             let done = self.fresh();
             for byte in 0..width {
                 self.line("inc", format!("{storage}+{byte}"));
@@ -118,6 +286,10 @@ impl Emitter<'_> {
                 }
             }
             self.label(&done);
+            if let Some((_, byte)) = post_read {
+                self.line("sta", self.slot(byte, 0));
+                return Some(position + 3);
+            }
         } else {
             // Borrow is needed exactly while lower original bytes are zero.
             // Test them before changing them, then decrement the affected

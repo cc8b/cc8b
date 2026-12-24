@@ -246,6 +246,142 @@ fn wide_values() -> Vec<u32> {
     s.extend([0, 1, 0x7fffffff, 0x80000000, u32::MAX]);
     s.into_iter().collect()
 }
+
+#[test]
+fn unknown_word_guard_keeps_zero_trip_wrap_and_device_write_order() {
+    let extra = r#"
+        uint16_t walk(uint16_t start, uint16_t end, uint16_t step) {
+            while (start < end) {
+                *(volatile uint8_t *)0x8000u = (uint8_t)start;
+                start += step;
+            }
+            return start;
+        }
+    "#;
+    let mut native = Native::program(
+        c99::compile(&format!("{SOURCE}{extra}"), &[], &[], true).unwrap(),
+        None,
+    );
+    for (mut pos, stop, step) in [
+        (17u16, 17, 3),
+        (0x100, 0xff, 1),
+        (0xff, 0x100, 1),
+        (0xfe, 0x512, 19),
+        (7, 0x702, 256),
+        (0xfffe, 0xffff, 0xaaab),
+    ] {
+        native.cpu.trace_user_memory(true);
+        let actual = native.call("walk", &[pos.into(), stop.into(), step.into()]);
+        let mut writes = Vec::new();
+        while pos < stop {
+            writes.push(MemoryAccess::Write {
+                address: EXTERNAL as u16,
+                value: pos as u8,
+            });
+            pos = pos.wrapping_add(step);
+        }
+        let accesses = native
+            .cpu
+            .memory_accesses()
+            .iter()
+            .copied()
+            .filter(|op| match op {
+                MemoryAccess::Read { address, .. } | MemoryAccess::Write { address, .. } => {
+                    usize::from(*address) == EXTERNAL
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(accesses, writes);
+        assert_eq!(actual, u32::from(pos));
+        native.cpu.trace_user_memory(false);
+    }
+}
+
+#[test]
+fn aligned_adjustments_copy_low_lanes_and_keep_later_carries() {
+    let extra = r#"
+        uint32_t bank_add(uint32_t v) { return 0x00430000ul + v; }
+        uint32_t bank_sub(uint32_t v) { return v - 0x00430000ul; }
+        uint32_t interior_zero(uint32_t v) { return v + 0x34000100ul; }
+        uint32_t reversed(uint32_t v) { return 0x00430000ul - v; }
+        static uint8_t window(uint16_t v) {
+            if (v < 0x3400u || v >= 0x3810u) return 11u;
+            return (uint8_t)(v ^ (v >> 8));
+        }
+        uint8_t dispatch(uint16_t v) { return window((uint16_t)(v + 0x400u)); }
+    "#;
+    let p = c99::compile(&format!("{SOURCE}{extra}"), &[], &[], true).unwrap();
+    let mut native = Native::program(p, None);
+    for (name, op) in [("bank_add", "adc "), ("bank_sub", "sbc ")] {
+        let body = native.body(name);
+        assert!(body.matches(op).count() <= 2, "{name} {body}");
+    }
+    for v in wide_values() {
+        assert_eq!(native.call("bank_add", &[v]), v.wrapping_add(0x00430000));
+        assert_eq!(native.call("bank_sub", &[v]), v.wrapping_sub(0x00430000));
+        assert_eq!(
+            native.call("interior_zero", &[v]),
+            v.wrapping_add(0x34000100)
+        );
+        assert_eq!(native.call("reversed", &[v]), 0x00430000u32.wrapping_sub(v));
+    }
+    for hi in 0..=255u16 {
+        for lo in [0, 15, 16, 255] {
+            let v = (hi << 8) | lo;
+            let w = v.wrapping_add(0x400);
+            let expected = if (0x3400..0x3810).contains(&w) {
+                (w ^ (w >> 8)) & 255
+            } else {
+                11
+            };
+            assert_eq!(native.call("dispatch", &[v.into()]), u32::from(expected));
+        }
+    }
+}
+
+#[test]
+fn top_lane_steps_wrap_without_touching_the_lower_bytes() {
+    let extra = r#"
+        void up_page(void) { words[1] += 256u; }
+        void down_page(void) { words[1] -= 256u; }
+        void up_bank(void) { longs[1] = 0x01000000ul + longs[1]; }
+        void down_bank(void) { longs[1] -= 0x01000000ul; }
+        void device_page(void) { device16 += 256u; }
+        void device_bank(void) { device32 -= 0x01000000ul; }
+        void not_page(void) { words[1] += 257u; }
+    "#;
+    let p = c99::compile(&format!("{SOURCE}{extra}"), &[], &[], true).unwrap();
+    let mut native = Native::program(p, None);
+    for (name, slot, size, add) in [
+        ("up_page", "test_words", 2, true),
+        ("down_page", "test_words", 2, false),
+        ("up_bank", "test_longs", 4, true),
+        ("down_bank", "test_longs", 4, false),
+    ] {
+        let opcode = if add { "inc " } else { "dec " };
+        assert!(native.body(name).contains(opcode), "{}", native.body(name));
+        let at = native.address(slot) + size;
+        let shift = 8 * (size - 1);
+        for hi in 0u32..=255 {
+            for lo in [0, 1, 0x55, 0xaa, 0xff] {
+                let lower = (lo * 0x010101) & ((1 << shift) - 1);
+                native.write(at, (hi << shift) | lower, size);
+                native.call(name, &[]);
+                let expected = ((hi + if add { 1 } else { 255 }) & 255) << shift;
+                assert_eq!(native.read(at, size), expected | lower, "{name} {hi} {lo}");
+            }
+        }
+    }
+    for name in ["device_page", "device_bank"] {
+        let body = native.body(name);
+        assert!(!body.contains("inc ") && !body.contains("dec "), "{body}");
+    }
+    let at = native.address("test_words") + 2;
+    native.write(at, 0x12ff, 2);
+    native.call("not_page", &[]);
+    assert_eq!(native.read(at, 2), 0x1400);
+}
+
 #[test]
 fn word_and_long_updates_preserve_all_values_snapshots_and_adjacent_arithmetic() {
     let wide = wide_values();

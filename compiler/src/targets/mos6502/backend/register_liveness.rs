@@ -5,6 +5,7 @@
 //! for clients, while address syntax supplies the implicit index-register
 //! reads. Unknown syntax, missing edges and unknown callees fail closed.
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, StateSet};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -175,6 +176,13 @@ pub(super) struct Analysis {
     pub successors: Vec<Vec<usize>>,
     pub live_in: Vec<StateSet>,
     pub live_out: Vec<StateSet>,
+    // The graph is immutable after selection. Rewriting any line builds a
+    // fresh Analysis, so these facts cannot outlive the graph they describe.
+    all_known: bool,
+    binary: bool,
+    complete: bool,
+    incoming: OnceCell<Vec<usize>>,
+    predecessors: OnceCell<Option<Vec<Vec<usize>>>>,
 }
 
 impl Analysis {
@@ -232,42 +240,48 @@ impl Analysis {
     /// block. Analyses that already treat opaque operations as barriers
     /// can still reason about paths that bypass the trap.
     pub(super) fn complete_control_flow(&self) -> bool {
-        self.effects.iter().enumerate().all(|(at, effect)| {
-            effect.known || effect.flow == Flow::Return && self.successors[at].is_empty()
-        })
+        self.complete
+    }
+
+    pub(super) fn all_known(&self) -> bool {
+        self.all_known
     }
 
     /// Reverse the internal control-flow edges without adding a synthetic
     /// entry. A failed lookup invalidates the whole predecessor relation.
-    pub(super) fn predecessors(&self) -> Option<Vec<Vec<usize>>> {
-        let mut predecessors = vec![Vec::new(); self.effects.len()];
-        for (from, successors) in self.successors.iter().enumerate() {
-            for &to in successors {
-                predecessors.get_mut(to)?.push(from);
-            }
-        }
-        Some(predecessors)
+    pub(super) fn predecessors(&self) -> Option<&[Vec<usize>]> {
+        self.predecessors
+            .get_or_init(|| {
+                let mut predecessors = vec![Vec::new(); self.effects.len()];
+                for (from, successors) in self.successors.iter().enumerate() {
+                    for &to in successors {
+                        predecessors.get_mut(to)?.push(from);
+                    }
+                }
+                Some(predecessors)
+            })
+            .as_deref()
     }
 
     /// Include the external function entry as a predecessor. A label with
     /// one incoming branch at the start of a function is still a join.
-    pub(super) fn incoming_counts(&self) -> Vec<usize> {
-        let mut counts = vec![0; self.effects.len()];
-        if let Some(entry) = counts.first_mut() {
-            *entry = 1;
-        }
-        for &to in self.successors.iter().flatten() {
-            counts[to] += 1;
-        }
-        counts
+    pub(super) fn incoming_counts(&self) -> &[usize] {
+        self.incoming.get_or_init(|| {
+            let mut counts = vec![0; self.effects.len()];
+            if let Some(entry) = counts.first_mut() {
+                *entry = 1;
+            }
+            for &to in self.successors.iter().flatten() {
+                counts[to] += 1;
+            }
+            counts
+        })
     }
 
     /// Native calls enter and return in binary mode. Do not infer that ADC
     /// and SBC have binary results if an instruction can change that mode.
     pub(super) fn binary_arithmetic(&self) -> bool {
-        self.effects
-            .iter()
-            .all(|e| e.known && !matches!(e.opcode, Some(Opcode::Sed | Opcode::Plp)))
+        self.all_known && self.binary
     }
 }
 
@@ -605,6 +619,9 @@ pub(super) fn analyze_fragment(
     };
     let mut successors = vec![Vec::new(); n];
     let mut external = vec![StateSet::EMPTY; n];
+    let mut all_known = true;
+    let mut binary = true;
+    let mut complete = true;
     for index in 0..n {
         let effect = &mut effects[index];
         if effect.flow == Flow::Call && call_inputs.contains_key(&effect.operand) {
@@ -678,11 +695,14 @@ pub(super) fn analyze_fragment(
             effects[index].barrier = true;
         }
         if !effects[index].known {
+            all_known = false;
+            complete &= effects[index].flow == Flow::Return && targets.is_empty();
             // An unrecognized line may transfer control outside this graph.
             // Preserve fallthrough when present, but never call another
             // register dead merely because that unknown edge is unlisted.
             external[index] = StateSet::ALL;
         }
+        binary &= !matches!(effects[index].opcode, Some(Opcode::Sed | Opcode::Plp));
         targets.sort_unstable();
         targets.dedup();
         successors[index] = targets;
@@ -712,6 +732,11 @@ pub(super) fn analyze_fragment(
         successors,
         live_in,
         live_out,
+        all_known,
+        binary,
+        complete,
+        incoming: OnceCell::new(),
+        predecessors: OnceCell::new(),
     }
 }
 
@@ -727,6 +752,26 @@ mod tests {
             &BTreeMap::new(),
             returns,
         )
+    }
+
+    #[test]
+    fn listing_facts_are_shared_and_scoped_to_the_current_graph() {
+        let live = run("again:\n    dec n\n    bne again\n    rts", StateSet::EMPTY);
+        assert!(live.all_known() && live.binary_arithmetic());
+        assert!(live.incoming.get().is_none() && live.predecessors.get().is_none());
+        assert_eq!(live.incoming_counts(), &[2, 1, 1, 1]);
+        assert!(live.predecessors.get().is_none());
+        let pred = live.predecessors().unwrap();
+        assert_eq!(pred[0], [2]); // no synthetic entry in the reverse edges
+        assert!(std::ptr::eq(pred, live.predecessors().unwrap()));
+        assert!(std::ptr::eq(live.incoming_counts(), live.incoming_counts()));
+        for op in ["sed", "plp"] {
+            let changed = run(op, StateSet::EMPTY);
+            assert!(changed.all_known() && !changed.binary_arithmetic());
+        }
+        let missing = run("bne missing", StateSet::EMPTY);
+        assert!(!missing.all_known() && !missing.binary_arithmetic());
+        assert!(!missing.complete_control_flow());
     }
 
     #[test]

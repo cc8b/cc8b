@@ -652,6 +652,43 @@ fn counted_record_scan_preserves_skips_reads_and_exit_index() {
 mod record_fields;
 
 #[test]
+fn record_offsets_can_wrap_only_after_the_last_access() {
+    let source = include_str!("fixtures/record_step.c");
+    for count in [2usize, 12, 13, 14, 26] {
+        let source = source.replace("13", &count.to_string());
+        let p = c99::compile(&source, &[], &["place".into()], true).unwrap();
+        let assembly =
+            c99::backend::emit_flat_with_profile(&p, EmitOptions::default(), &Default::default())
+                .unwrap();
+        let mut image = Native::link(&p, assembly, "");
+        let start = usize::from(image.symbols["rows"]);
+        let range = start..start + 21 * count;
+        image.cpu.trace_user_memory(true);
+        for seed in [0u8, 1, 13, 127, 128, 245, 255] {
+            image.cpu.memory[range.clone()].fill(0xa5);
+            let mut expected = vec![0xa5; range.len()];
+            let mut writes = Vec::new();
+            for i in 0..count {
+                for (field, value) in [
+                    (0, seed.wrapping_add(i as u8)),
+                    (20, (i as u8).wrapping_sub(seed)),
+                ] {
+                    let at = 21 * i + field;
+                    expected[at] = value;
+                    writes.push(MemoryAccess::Write {
+                        address: (start + at) as u16,
+                        value,
+                    });
+                }
+            }
+            assert_eq!(image.call("place", "place", &[seed.into()]), count as u32);
+            assert_eq!(&image.cpu.memory[range.clone()], expected);
+            assert_eq!(image.cpu.memory_accesses(), writes.as_slice());
+        }
+    }
+}
+
+#[test]
 fn scaled_subscript_can_serve_two_updates_without_reordering_memory() {
     let p = c99::compile(record_fields::SOURCE, &[], &["bench".into()], true).unwrap();
     let assembly =
@@ -837,6 +874,36 @@ fn indirect_image(program: &Program, flat: bool) -> Native {
     };
     image.cpu.trace_user_memory(true);
     image
+}
+
+#[test]
+fn a_carry_into_the_high_register_preserves_low_bits_wrap_and_zero_exit() {
+    let source = r#"
+#include <stdint.h>
+static uint16_t advance(uint16_t base, uint8_t delta) {
+    return base + (uint16_t)delta;
+}
+uint16_t entry(uint16_t base, uint8_t step) {
+    uint16_t next = advance(base, step);
+    if (!next) return advance(base, 0u);
+    return next;
+}
+"#;
+    let p = c99::compile(source, &[], &["entry".to_owned()], true).unwrap();
+    let mut image = indirect_image(&p, true);
+    assert!(
+        image.assembly.contains("bcc ")
+            && (image.assembly.contains("    iny") || image.assembly.contains("    inx")),
+        "{}",
+        image.assembly
+    );
+    for base in 0..=u16::MAX {
+        for step in [1u8, 255] {
+            let next = base.wrapping_add(u16::from(step));
+            let result = image.call("entry", "entry", &[base.into(), step.into()]);
+            assert_eq!(result, u32::from(if next == 0 { base } else { next }));
+        }
+    }
 }
 
 fn check_indirect_call(
@@ -1045,6 +1112,77 @@ fn descending_scan_preserves_calls_skips_and_early_returns() {
 mod page_index;
 
 #[test]
+fn aligned_numeric_reads_preserve_each_address_and_wrapping_index() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t page(uint16_t base, uint8_t i) {
+            const uint8_t *p = (const uint8_t *)(base & 0xff00u);
+            return p[i];
+        }
+        uint8_t plain(uint16_t base, uint8_t i) {
+            const uint8_t *p = (const uint8_t *)base;
+            return p[i];
+        }
+        uint8_t scan(uint16_t base, uint8_t start) {
+            const uint8_t *p = (const uint8_t *)(base & 0xff00u);
+            uint8_t acc = 0;
+            do { acc = (uint8_t)(acc + p[start]); ++start; } while (start != 0u);
+            return acc;
+        }
+    "#;
+    let p = c99::compile(
+        source,
+        &[],
+        &["page".into(), "plain".into(), "scan".into()],
+        true,
+    )
+    .unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let aligned = body(&image.assembly, "page");
+        let plain = body(&image.assembly, "plain");
+        assert!(!aligned.contains("adc "), "{aligned}");
+        assert!(plain.contains("adc "), "{plain}");
+        for i in 0..EXTENT {
+            image.cpu.memory[BASE + i] = (i * 61 + (i >> 8) * 43 + 7) as u8;
+        }
+        for i in 0..=255u32 {
+            for (entry, offset) in [("page", i), ("plain", 255 + i)] {
+                let expected = image.cpu.memory[BASE + offset as usize];
+                assert_eq!(
+                    image.call(entry, entry, &[BASE as u32 + 255, i]),
+                    u32::from(expected)
+                );
+                let reads = image
+                    .cpu
+                    .memory_accesses()
+                    .iter()
+                    .filter_map(|m| match m {
+                        MemoryAccess::Read { address, .. } if *address >= BASE as u16 => {
+                            Some(*address)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reads, [BASE as u16 + offset as u16]);
+            }
+            let sum = image.cpu.memory[BASE + i as usize..BASE + 256]
+                .iter()
+                .fold(0u8, |s, &b| s.wrapping_add(b));
+            assert_eq!(
+                image.call("scan", "scan", &[BASE as u32 + 7, i]),
+                u32::from(sum)
+            );
+            let reads = image.cpu.memory_accesses().iter().filter_map(|m| match m {
+                MemoryAccess::Read { address, .. } if *address >= BASE as u16 => Some(*address),
+                _ => None,
+            });
+            assert!(reads.eq((BASE as u16 + i as u16)..(BASE as u16 + 256)));
+        }
+    }
+}
+
+#[test]
 fn page_indices_preserve_carries_and_order_at_every_low_byte() {
     let p = c99::compile(page_index::SOURCE, &[], &["move_byte".into()], true).unwrap();
     for flat in [true, false] {
@@ -1197,6 +1335,18 @@ fn strided_lookup_preserves_each_record_access_and_the_exit_value() {
 mod rounding;
 
 #[test]
+fn shifted_sums_observe_the_carry_only_for_zero_extended_inputs() {
+    #[path = "support/shifted_sum.rs"]
+    mod shifted_sum;
+    let entries = shifted_sum::NAMES.map(String::from);
+    let p = c99::compile(shifted_sum::SOURCE, &[], &entries, true).unwrap();
+    let mut image = indirect_image(&p, true);
+    image.cpu.trace_user_memory(false);
+    assert!(image.code <= 90, "{}", image.assembly);
+    shifted_sum::exercise(|name, x, y| image.call(name, name, &[x, y]));
+}
+
+#[test]
 fn rounded_shifts_preserve_ninth_bits_signedness_and_volatile_accesses() {
     let p = c99::compile(rounding::SOURCE, &[], &["rounding".into()], true).unwrap();
     for flat in [true, false] {
@@ -1289,6 +1439,25 @@ fn nested_row_walk_keeps_each_access_and_early_exit_across_pages() {
 
 #[path = "support/bit_updates.rs"]
 mod bit_updates;
+#[path = "support/conditional_shift.rs"]
+mod conditional_shift;
+
+#[path = "support/paired_shift.rs"]
+mod paired_shift;
+
+#[test]
+fn separate_unsigned_bytes_feed_carry_in_both_directions() {
+    let entries = ["push_left".into(), "push_right".into()];
+    let p = c99::compile(paired_shift::SOURCE, &[], &entries, true).unwrap();
+    let mut image = Native::new(&p, "");
+    for sequence in [
+        "asl push_left__local1\n    rol push_left__local0",
+        "lsr push_right__local0\n    ror push_right__local1",
+    ] {
+        assert!(image.assembly.contains(sequence), "{}", image.assembly);
+    }
+    paired_shift::exercise(|name, hi, lo| image.call(name, name, &[hi.into(), lo.into()]));
+}
 
 #[test]
 fn bit_updates_preserve_sample_order_and_carry_across_bytes() {
@@ -1378,6 +1547,88 @@ fn invariant_index_reuses_the_key_and_keeps_early_exits() {
         );
         let (bytes, cycles) = if flat { (34, 340_000) } else { (39, 342_000) };
         assert!(image.code <= bytes && clocks <= cycles);
+    }
+}
+
+#[test]
+fn a_sentinel_at_entry_and_after_a_page_crossing_is_read_exactly_once() {
+    let source = r#"
+#include <stdint.h>
+volatile uint8_t stream[256];
+uint8_t scan(uint8_t start) {
+    uint8_t count = 0;
+    volatile uint8_t *p = &stream[start];
+    while (*p != 0x71u) {
+        ++p;
+        ++count;
+    }
+    return count;
+}
+"#;
+    let p = c99::compile(source, &[], &["scan".to_owned()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        for start in [0u8, 1, 126, 254, 255] {
+            for end in start..=255u8 {
+                let mut data = [0x2c; 256];
+                data[usize::from(end)] = 0x71;
+                let log: Vec<_> = (start..=end)
+                    .map(|i| ('R', u16::from(i), data[usize::from(i)]))
+                    .collect();
+                check_indirect_call(
+                    &mut image,
+                    "scan",
+                    "stream",
+                    start,
+                    &data,
+                    &log,
+                    end - start,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zero_entry_skips_both_directions_and_all_nonzero_counts_wrap_exactly() {
+    let source = r#"
+#include <stdint.h>
+uint8_t sink, step;
+uint8_t walk_down(uint8_t count) {
+    while (count != 0) {
+        sink += step;
+        --count;
+    }
+    return sink;
+}
+uint8_t walk_up(uint8_t count) {
+    while (count != 0) {
+        sink += step;
+        ++count;
+    }
+    return sink;
+}
+"#;
+    let names = ["walk_down", "walk_up"];
+    let program = c99::compile(source, &[], &names.map(String::from), true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&program, flat);
+        image.cpu.trace_user_memory(false);
+        let sink = usize::from(image.symbols["sink"]);
+        image.cpu.memory[usize::from(image.symbols["step"])] = 37;
+        for name in names {
+            for n in 0..=u8::MAX {
+                image.cpu.memory[sink] = 91;
+                let trips = if name == "walk_up" {
+                    n.wrapping_neg()
+                } else {
+                    n
+                };
+                let expected = 91u8.wrapping_add(trips.wrapping_mul(37));
+                assert_eq!(image.call(name, name, &[n.into()]), u32::from(expected));
+                assert_eq!(image.cpu.memory[sink], expected);
+            }
+        }
     }
 }
 
@@ -1533,7 +1784,11 @@ fn scaled_access_preserves_field_order_across_both_pages() {
             });
             // Separate word pointers took at least 150 bytes and 64,772 clocks.
             let (bytes, cycles) = if flat { (110, 48_000) } else { (120, 51_000) };
-            assert!(image.code <= bytes && clocks < cycles);
+            assert!(
+                image.code <= bytes && clocks < cycles,
+                "flat {flat}, padding {padding}, {} bytes, {clocks} clocks",
+                image.code
+            );
             println!(
                 "NMOS scaled fields, flat {flat}, {} bytes, {clocks} clocks",
                 image.code
@@ -1905,6 +2160,106 @@ fn step_observer_uses_updated_flags_without_touching_neighbors() {
 
 #[path = "support/wrap_flags.rs"]
 mod wrap_flags;
+
+#[test]
+fn mixed_width_addition_carries_through_the_whole_value() {
+    let source = r#"
+#include <stdint.h>
+uint8_t bump8(uint8_t a, uint8_t b, uint8_t x, uint8_t delta) {
+    uint8_t loops = 3;
+    do {
+        if ((a += b) < b) ++x;
+        x += delta;
+    } while (--loops);
+    return x;
+}
+uint16_t bump16(uint8_t a, uint8_t b, uint16_t x, uint16_t delta) {
+    uint8_t loops = 3;
+    do {
+        if ((a += b) < b) ++x;
+        x += delta;
+    } while (--loops);
+    return x;
+}
+"#;
+    let p = c99::compile(source, &[], &["bump8".into(), "bump16".into()], true).unwrap();
+    let mut image = indirect_image(&p, true);
+    image.cpu.trace_user_memory(false);
+    assert_eq!(
+        image.assembly.matches("    clc").count(),
+        2,
+        "{}",
+        image.assembly
+    );
+    assert!(!image.assembly.contains("    bcc "), "{}", image.assembly);
+    let edges = [
+        0u32, 1, 2, 126, 127, 128, 129, 254, 255, 256, 257, 0x7fff, 0x8000, 0xfeff, 0xff00, 0xfffe,
+        0xffff,
+    ];
+    for &a in &edges[..9] {
+        for &b in &edges[..9] {
+            let carries = (a + 3 * b) >> 8;
+            for &x in &edges {
+                for &step in &edges {
+                    let expected = x + step * 3 + carries;
+                    assert_eq!(
+                        image.call("bump16", "bump16", &[a, b, x, step]),
+                        expected & 0xffff
+                    );
+                    if x < 256 && step < 256 {
+                        assert_eq!(
+                            image.call("bump8", "bump8", &[a, b, x, step]),
+                            expected & 255
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_local_updates_branch_on_the_last_adder_carry() {
+    let source = r#"
+#include <stdint.h>
+uint8_t bump(uint8_t n, uint8_t step) {
+    if ((n += step) < step) return n ^ 0x53u;
+    return n;
+}
+uint16_t advance(uint16_t n, uint16_t step) {
+    if ((n += step) < step) return n ^ 0x1937u;
+    return n;
+}
+"#;
+    let p = c99::compile(source, &[], &["bump".into(), "advance".into()], true).unwrap();
+    let mut image = indirect_image(&p, true);
+    image.cpu.trace_user_memory(false);
+    assert!(image.code <= 50, "{}", image.assembly);
+    for n in 0..=u8::MAX {
+        for step in 0..=u8::MAX {
+            let (sum, overflow) = n.overflowing_add(step);
+            let expected = if overflow { sum ^ 0x53 } else { sum };
+            assert_eq!(
+                image.call("bump", "bump", &[n.into(), step.into()]),
+                u32::from(expected)
+            );
+        }
+    }
+    for n in [
+        0u16, 1, 254, 255, 256, 511, 0x7fff, 0x8000, 0xfeff, 0xfffe, 0xffff,
+    ] {
+        for step in [
+            0u16, 1, 2, 255, 0x100, 0x101, 0x7fff, 0x8000, 0xff01, 0xffff,
+        ] {
+            let (sum, overflow) = n.overflowing_add(step);
+            let expected = if overflow { sum ^ 0x1937 } else { sum };
+            assert_eq!(
+                image.call("advance", "advance", &[n.into(), step.into()]),
+                u32::from(expected)
+            );
+        }
+    }
+}
 
 #[test]
 fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {

@@ -121,3 +121,15 @@ edges_join:
 edges_done:
     eor data+1
 finish "edges"
+
+entry "carry"
+    lda data
+    cmp data+1
+    bcc carry_below
+    sbc data+1
+    jmp carry_done
+carry_below:
+    sta data+4
+    adc data+1
+carry_done:
+finish "carry"

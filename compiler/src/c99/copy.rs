@@ -127,71 +127,203 @@ impl Value {
     }
 }
 
+struct LocalAccesses {
+    immutable: Vec<bool>,
+    fields: bool,
+    slots: Vec<Option<(LocalId, u16)>>,
+}
+
 /// A parameter's initial value is reliable only if none of its addresses can
 /// escape or be written. Counting definitions also rejects mutable IR aliases.
-fn immutable_parameter(
+/// A neighboring local can overwrite a parameter through a published
+/// pointer or an overwide access. Index every local address once and
+/// check each use once, independently of the number of locals. On success
+/// the bit for a slot says whether all reads use its entire immutable value.
+fn local_accesses(
     f: &Function,
-    local: usize,
     definitions: &[usize],
     escaped: &BTreeSet<usize>,
-) -> bool {
-    if f.locals[local].volatile {
-        return false;
+) -> Option<LocalAccesses> {
+    let mut immutable: Vec<_> = f.locals.iter().map(|local| !local.volatile).collect();
+    let mut fields = false;
+    if f.locals.is_empty() {
+        return Some(LocalAccesses {
+            immutable,
+            fields,
+            slots: Vec::new(),
+        });
     }
-    f.instructions.iter().filter_map(|i| match i {
-        Inst::Address { dst, address: Address::Local(id) } if *id == local => Some(*dst), _ => None,
-    }).all(|address| {
-        definitions[address] == 1 && !escaped.contains(&address) && f.instructions.iter().all(|i| {
-            !verify::uses(i).contains(&address) || matches!(i, Inst::Load { dst, address: a, volatile: false } if *a == address && f.values[*dst].size == f.locals[local].size)
-        })
+    let mut slots = vec![None; f.values.len()];
+    for (at, inst) in f.instructions.iter().enumerate() {
+        if let Inst::Address {
+            dst,
+            address: Address::Local(id),
+        } = *inst
+        {
+            if definitions[dst] != 1 || escaped.contains(&dst) {
+                return None;
+            }
+            slots[dst] = Some((id, f.locals[id].size));
+        } else if let Inst::Binary {
+            op: Binary::Add,
+            dst,
+            lhs,
+            rhs,
+        } = *inst
+        {
+            let Some((id, remaining)) = slots[lhs] else {
+                continue;
+            };
+            // Keep a constant field within its original local. Both the
+            // address and the displacement must be immutable snapshots.
+            // The second walk checks every use of the derived pointer.
+            let Inst::Const { dst: offset, value } = f.instructions[at.checked_sub(1)?] else {
+                return None;
+            };
+            if offset != rhs
+                || [dst, rhs]
+                    .iter()
+                    .any(|&v| definitions[v] != 1 || escaped.contains(&v) || f.values[v].size != 2)
+                || f.values[lhs].size != 2
+            {
+                return None;
+            }
+            let left = remaining.checked_sub(u16::try_from(value).ok()?)?;
+            if left == 0 {
+                return None;
+            }
+            slots[dst] = Some((id, left));
+            immutable[id] = false;
+            fields = true;
+        }
+    }
+    for inst in &f.instructions {
+        match *inst {
+            Inst::Load {
+                dst,
+                address,
+                volatile,
+            } => {
+                if let Some((id, remaining)) = slots[address] {
+                    if f.values[dst].size > remaining {
+                        return None;
+                    }
+                    immutable[id] &= !volatile && f.values[dst].size == f.locals[id].size;
+                }
+            }
+            Inst::Store { address, src, .. } => {
+                if slots[src].is_some() {
+                    return None;
+                }
+                if let Some((id, remaining)) = slots[address] {
+                    if f.values[src].size > remaining {
+                        return None;
+                    }
+                    immutable[id] = false;
+                }
+            }
+            Inst::Binary {
+                op: Binary::Add,
+                dst,
+                ..
+            } if slots[dst].is_some() => {}
+            _ if verify::uses(inst).iter().any(|&v| slots[v].is_some()) => return None,
+            _ => {}
+        }
+    }
+    Some(LocalAccesses {
+        immutable,
+        fields,
+        slots,
     })
 }
 
-/// A neighboring local can reach a parameter through an overwide store or a
-/// published pointer even when the parameter's own address is read-only. This
-/// deliberately narrow proof accepts only immutable direct local addresses and
-/// accesses wholly inside that object. Derived addresses and pointer escapes
-/// lose caller facts for every parameter; ordinary address analysis continues.
-fn bounded_local_accesses(f: &Function, definitions: &[usize], escaped: &BTreeSet<usize>) -> bool {
-    f.instructions
-        .iter()
-        .filter_map(|instruction| match instruction {
-            Inst::Address {
-                dst,
-                address: Address::Local(local),
-            } => Some((*dst, *local)),
-            _ => None,
-        })
-        .all(|(address, local)| {
-            definitions[address] == 1
-                && !escaped.contains(&address)
-                && f.instructions.iter().all(|instruction| {
-                    if !verify::uses(instruction).contains(&address) {
-                        return true;
-                    }
-                    match instruction {
-                        Inst::Load {
-                            dst,
-                            address: pointer,
-                            ..
-                        } if *pointer == address => f.values[*dst].size <= f.locals[local].size,
-                        Inst::Store {
-                            address: pointer,
-                            src,
-                            ..
-                        } if *pointer == address && *src != address => {
-                            f.values[*src].size <= f.locals[local].size
-                        }
-                        _ => false,
-                    }
-                })
-        })
+// Rewriters that match direct addresses cannot substitute an arbitrary
+// field. Keep their original precondition even when isolation is known.
+fn direct_parameters(
+    f: &Function,
+    definitions: &[usize],
+    escaped: &BTreeSet<usize>,
+) -> Option<Vec<bool>> {
+    let access = local_accesses(f, definitions, escaped)?;
+    (!access.fields).then_some(access.immutable)
 }
+
+pub(crate) fn isolated_locals(f: &Function) -> bool {
+    let (definitions, escaped) = metadata(f);
+    escaped.is_empty() && local_accesses(f, &definitions, &escaped).is_some()
+}
+
 /// Only direct in-bounds accesses to locals. An address-taken IR
 /// snapshot could alias another byte of the active frame.
 pub(crate) fn direct_locals(f: &Function) -> bool {
     let (definitions, escaped) = metadata(f);
-    escaped.is_empty() && bounded_local_accesses(f, &definitions, &escaped)
+    escaped.is_empty() && direct_parameters(f, &definitions, &escaped).is_some()
+}
+
+/// A straight-line constructor can write its fields into the assignment
+/// destination. Only ordinary reads of other private locals can separate
+/// the stores. Each write must initialize the next bytes exactly once.
+pub(super) fn constructed_result(f: &Function) -> Option<LocalId> {
+    let [body @ .., Inst::Load {
+        dst,
+        address,
+        volatile: false,
+    }, Inst::Return(Some(result))] = f.instructions.as_slice()
+    else {
+        return None;
+    };
+    if dst != result || f.values[*dst].size < 2 || f.locals.iter().any(|l| l.volatile) {
+        return None;
+    }
+    let (definitions, escaped) = metadata(f);
+    let slots = local_accesses(f, &definitions, &escaped)?.slots;
+    let (local, mut left) = slots.get(*address).copied().flatten()?;
+    if left != f.locals[local].size || left != f.values[*dst].size || f.params.contains(&local) {
+        return None;
+    }
+    for inst in body {
+        match *inst {
+            Inst::Load {
+                address,
+                volatile: false,
+                ..
+            } if slots[address]?.0 != local => {}
+            Inst::Store {
+                address,
+                src,
+                volatile: false,
+            } if slots[address]? == (local, left) => {
+                left = left.checked_sub(f.values[src].size)?;
+            }
+            Inst::Address {
+                address: Address::Local(_),
+                ..
+            }
+            | Inst::Const { .. }
+            | Inst::Cast { .. }
+            | Inst::Copy { .. }
+            | Inst::Binary { .. }
+            | Inst::Unary { .. }
+            | Inst::Rotate { .. } => {}
+            _ => return None,
+        }
+    }
+    (left == 0).then_some(local)
+}
+
+/// Reuse the address index already built to verify the private locals.
+/// Field accesses pin their own slots and cannot stand for whole values.
+pub(super) fn immutable_words(f: &Function) -> Option<impl Fn(ValueId) -> Option<LocalId>> {
+    let (definitions, escaped) = metadata(f);
+    if !escaped.is_empty() {
+        return None;
+    }
+    let facts = local_accesses(f, &definitions, &escaped)?;
+    Some(move |address| {
+        let (local, width) = facts.slots.get(address).copied().flatten()?;
+        (width == 2 && facts.immutable[local]).then_some(local)
+    })
 }
 
 fn metadata(f: &Function) -> (Vec<usize>, BTreeSet<usize>) {
@@ -216,8 +348,8 @@ struct Analysis<'a> {
     values: Vec<Value>,
     parameters: BTreeMap<usize, Fact>,
     escaped_values: bool,
-    stable_values: BTreeSet<usize>,
-    invariant_values: BTreeSet<usize>,
+    stable_values: Vec<bool>,
+    invariant_values: Vec<bool>,
     dominating_facts: BTreeMap<usize, Fact>,
     open_def_block: BTreeSet<usize>,
     defined: verify::DefinedValues,
@@ -225,7 +357,7 @@ struct Analysis<'a> {
 impl<'a> Analysis<'a> {
     fn new(f: &'a Function, parameters: &[Fact]) -> Self {
         let (definitions, escaped) = metadata(f);
-        let locals_bounded = bounded_local_accesses(f, &definitions, &escaped);
+        let immutable = local_accesses(f, &definitions, &escaped);
         Self {
             operand_maxima: &[],
             result_bounds: &[],
@@ -234,14 +366,14 @@ impl<'a> Analysis<'a> {
             pointers: None,
             f,
             escaped_values: !escaped.is_empty(),
-            invariant_values: BTreeSet::new(),
+            invariant_values: vec![false; f.values.len()],
             dominating_facts: BTreeMap::new(),
             open_def_block: BTreeSet::new(),
             defined: verify::DefinedValues::analyze(f),
             stable_values: definitions
                 .iter()
                 .enumerate()
-                .filter_map(|(v, &n)| (n == 1 && !escaped.contains(&v)).then_some(v))
+                .map(|(v, &n)| n == 1 && !escaped.contains(&v))
                 .collect(),
             values: f
                 .values
@@ -255,7 +387,9 @@ impl<'a> Analysis<'a> {
                 .copied()
                 .zip(parameters)
                 .filter(|(l, _)| {
-                    locals_bounded && immutable_parameter(f, *l, &definitions, &escaped)
+                    immutable
+                        .as_ref()
+                        .is_some_and(|access| access.immutable[*l])
                 })
                 .map(|(l, fact)| (l, fact.clone()))
                 .collect(),
@@ -277,7 +411,7 @@ impl<'a> Analysis<'a> {
         analysis
     }
     fn reset(&mut self, at: usize) {
-        self.invariant_values.clear();
+        self.invariant_values.fill(false);
         let count = self.values.len();
         for (n, value) in self.values.iter_mut().enumerate() {
             *value = Value::unknown(self.f.values[n].size, (at + 1) * (count + 1) + n);
@@ -300,46 +434,48 @@ impl<'a> Analysis<'a> {
         }
         let control = matches!(inst, Inst::Label(_) | Inst::Jump(_) | Inst::Branch { .. });
         if control || matches!(inst, Inst::Call { function, .. } if safe_calls.contains(function)) {
-            let saved = self.values.clone();
-            let invariant = self.invariant_values.clone();
-            self.step(at, inst);
+            // Decide what survives in place. Cloning every affine recipe
+            // and then recreating it at each label is expensive, especially
+            // for object windows carrying maps. A call destination still
+            // receives its own new definition below.
             let destination = verify::destination(inst);
             let isolated = safe_calls.contains(&self.f.name);
-            for &value in &self.stable_values {
-                if Some(value) == destination || !self.defined.contains(at, value) {
+            let base = (at + 1) * (self.values.len() + 1);
+            for (id, old) in self.values.iter_mut().enumerate() {
+                let stable = self.stable_values[id]
+                    && Some(id) != destination
+                    && self.defined.contains(at, id);
+                // A bounded call preserves every stable snapshot. Across a
+                // control edge only invariant recipes keep their identity.
+                if stable && (!control || self.invariant_values[id]) {
                     continue;
                 }
-                // A bounded call leaves the caller's snapshots intact.
-                // Only invariant recipes can carry an identity over a
-                // control-flow edge, which may start a different iteration.
-                if !control || invariant.contains(&value) {
-                    self.values[value] = saved[value].clone();
-                    if invariant.contains(&value) {
-                        self.invariant_values.insert(value);
-                    }
-                } else if isolated {
-                    // An unescaped, dominating single definition has one
-                    // domain covering *all* executions of that recipe.
-                    // Keep that converged fact, with a fresh affine token.
-                    if let Some(dom) = self.dominating_facts.get(&value) {
-                        self.values[value].fact = dom.clone();
+                self.invariant_values[id] = false;
+                let size = self.f.values[id].size;
+                let mut fresh = Value::unknown(size, base + id);
+                if stable && isolated {
+                    // A dominating definition can keep its converged domain
+                    // across a loop, but never an iteration-specific token.
+                    if let Some(dom) = self.dominating_facts.get(&id) {
+                        fresh.fact = dom.clone();
                     } else {
-                        self.values[value].fact.bounds = saved[value].fact.bounds.clone();
-                        let z = saved[value].fact.zero & mask(self.f.values[value].size);
+                        fresh.fact.bounds = old.fact.bounds.take();
+                        let z = old.fact.zero & mask(size);
                         if z != 0 {
-                            self.values[value].fact.zero |= z;
-                            self.values[value].fact.max =
-                                tighten_max_with_zero(self.values[value].fact.max, z);
+                            fresh.fact.zero |= z;
+                            fresh.fact.max = tighten_max_with_zero(fresh.fact.max, z);
                         }
                     }
                 }
+                *old = fresh;
             }
+            self.define(at, inst);
         } else {
             self.step(at, inst);
         }
         if let (Some(bounds), Inst::Load { dst, .. }) = (loaded, inst) {
             self.values[*dst].fact.bounds = Some(bounds.clone());
-            if !self.escaped_values && self.stable_values.contains(dst) {
+            if !self.escaped_values && self.stable_values[*dst] {
                 if let Some(dom) = self.dominating_facts.get_mut(dst) {
                     dom.bounds = Some(bounds);
                 }
@@ -355,7 +491,7 @@ impl<'a> Analysis<'a> {
                 if let Some(fact) = self.returns.and_then(|m| m.get(function)) {
                     if self.f.values[*dst].size <= 4 && fact.max <= mask(self.f.values[*dst].size) {
                         self.values[*dst].fact = fact.clone();
-                        if !self.escaped_values && self.stable_values.contains(dst) {
+                        if !self.escaped_values && self.stable_values[*dst] {
                             self.dominating_facts.insert(*dst, fact.clone());
                         }
                     }
@@ -371,6 +507,9 @@ impl<'a> Analysis<'a> {
         {
             self.reset(at);
         }
+        self.define(at, inst);
+    }
+    fn define(&mut self, at: usize, inst: &Inst) {
         if let Inst::Refine { value, lo, hi } = *inst {
             let size = self.f.values[value].size;
             if matches!(size, 1 | 2 | 4) && lo >= 0 {
@@ -413,7 +552,7 @@ impl<'a> Analysis<'a> {
         let Some(dst) = verify::destination(inst) else {
             return;
         };
-        let invariant = self.stable_values.contains(&dst)
+        let invariant = self.stable_values[dst]
             && match inst {
                 Inst::Const { .. }
                 | Inst::Address {
@@ -425,9 +564,9 @@ impl<'a> Analysis<'a> {
                     src,
                     boolean: false,
                     ..
-                } => self.invariant_values.contains(src),
+                } => self.invariant_values[*src],
                 Inst::Binary { lhs, rhs, .. } => {
-                    self.invariant_values.contains(lhs) && self.invariant_values.contains(rhs)
+                    self.invariant_values[*lhs] && self.invariant_values[*rhs]
                 }
                 Inst::Load {
                     address,
@@ -442,10 +581,7 @@ impl<'a> Analysis<'a> {
                 }
                 _ => false,
             };
-        self.invariant_values.remove(&dst);
-        if invariant {
-            self.invariant_values.insert(dst);
-        }
+        self.invariant_values[dst] = invariant;
         let size = self.f.values[dst].size;
         let mut result = Value::unknown(size, (at + 1) * (self.values.len() + 1) + dst);
         match inst {
@@ -820,11 +956,11 @@ impl<'a> Analysis<'a> {
                 {
                     result.fact.min = new_min;
                     result.fact.max = new_max;
-                    self.invariant_values.remove(&dst);
+                    self.invariant_values[dst] = false;
                 }
             }
         }
-        if !self.escaped_values && self.stable_values.contains(&dst) {
+        if !self.escaped_values && self.stable_values[dst] {
             self.dominating_facts.insert(dst, result.fact.clone());
             self.open_def_block.insert(dst);
         }
@@ -849,6 +985,7 @@ struct CallerFacts {
 
 fn parameter_facts_given_calls(
     program: &Program,
+    private: &[bool],
     safe_calls: &BTreeSet<String>,
     bounds: &[crate::c99::range::UnsignedBounds],
     spans: &[Vec<induction::Span>],
@@ -944,12 +1081,11 @@ fn parameter_facts_given_calls(
             }
         }
         last_tuples = tuples;
-        let next: Vec<_> = program
-            .functions
+        let next: Vec<_> = private
             .iter()
             .enumerate()
-            .map(|(i, f)| {
-                if program.is_private(f) {
+            .map(|(i, &internal)| {
+                if internal {
                     incoming[i].take().unwrap_or_else(|| unknown[i].clone())
                 } else {
                     unknown[i].clone()
@@ -1462,36 +1598,22 @@ fn write_proof(
     rom_ram: Option<&[std::ops::Range<u16>]>,
     bounds_cache: &mut BTreeMap<String, BoundsBucket>,
 ) -> Proof {
-    let call_graph: BTreeMap<&str, Vec<&str>> = program
-        .functions
-        .iter()
-        .map(|f| {
-            let callees = f
-                .instructions
-                .iter()
-                .filter_map(|inst| match inst {
-                    Inst::Call { function, .. } => Some(function.as_str()),
-                    _ => None,
-                })
-                .collect();
-            (f.name.as_str(), callees)
-        })
-        .collect();
-    let is_non_recursive = |start: &str| -> bool {
-        let mut seen = BTreeSet::new();
-        let mut stack = call_graph.get(start).cloned().unwrap_or_default();
-        while let Some(cur) = stack.pop() {
-            if cur == start {
-                return false;
-            }
-            if seen.insert(cur) {
-                if let Some(next) = call_graph.get(cur) {
-                    stack.extend(next.iter().copied());
-                }
-            }
-        }
-        true
+    // All facts in this proof refer to one immutable program. Reuse the
+    // visibility index through every propagation round and the same order
+    // proof for every local. On unresolved or recursive graphs fall back to
+    // unknown inputs and no local isolation.
+    let graph = crate::c99::call_graph::CallGraph::acyclic(program)
+        .ok()
+        .flatten();
+    let non_recursive = graph.is_some();
+    let (private, order) = match graph {
+        Some(g) => (g.private, g.order),
+        None => (
+            vec![false; program.functions.len()],
+            (0..program.functions.len()).rev().collect(),
+        ),
     };
+
     // Use only converged bounds at the exact pointer addition. A loop
     // guard or checked subtraction can bound a word even when the index
     // cannot be rematerialized across a join. Never narrow the index itself.
@@ -1523,7 +1645,7 @@ fn write_proof(
         .iter()
         .map(|f| {
             let (defs, esc) = metadata(f);
-            let isolated = is_non_recursive(&f.name) && bounded_local_accesses(f, &defs, &esc);
+            let isolated = non_recursive && local_accesses(f, &defs, &esc).is_some();
             bounds_for(f, isolated)
         })
         .collect();
@@ -1531,7 +1653,7 @@ fn write_proof(
         .functions
         .iter()
         .zip(&bounds)
-        .map(|(f, bounds)| induction::spans(f, &bounds.results, is_non_recursive(&f.name)))
+        .map(|(f, bounds)| induction::spans(f, &bounds.results, non_recursive))
         .collect();
     let objects = program
         .objects
@@ -1585,49 +1707,61 @@ fn write_proof(
             parameters: facts,
             call_tuples,
             returns,
-        } = parameter_facts_given_calls(program, &safe, &bounds, &spans, rom_ram);
-        let mut next = BTreeSet::new();
+        } = parameter_facts_given_calls(program, &private, &safe, &bounds, &spans, rom_ram);
+        let mut next = safe.clone();
         let mut loads = BTreeMap::new();
-        for ((((f, parameters), tuples), bounds), spans) in program
-            .functions
-            .iter()
-            .zip(&facts)
-            .zip(&call_tuples)
-            .zip(&bounds)
-            .zip(&spans)
-        {
+        // Check callees first. Rejection is permanent and a caller of
+        // an unsafe function must itself be rejected. Propagate that
+        // decision up an entire chain before recomputing any arguments.
+        // Keep synchronous rounds for graphs without a complete order.
+        for &i in order.iter().rev() {
+            let f = &program.functions[i];
             if !safe.contains(&f.name) {
                 continue;
             }
-            let verified =
-                check_function(f, parameters, bounds, spans, &safe, &returns).or_else(|| {
-                    if !program.is_private(f) || tuples.is_empty() || tuples.len() > 32 {
-                        return None;
-                    }
-                    let mut iter = tuples.iter();
-                    let mut common =
-                        check_function(f, iter.next()?, bounds, spans, &safe, &returns)?;
-                    for tuple in iter {
-                        let reads = check_function(f, tuple, bounds, spans, &safe, &returns)?;
-                        common.retain(|at| reads.contains(at));
-                    }
-                    Some(common)
-                });
+            let check = |params: &[Fact]| {
+                check_function(
+                    f,
+                    params,
+                    &bounds[i],
+                    &spans[i],
+                    if non_recursive { &next } else { &safe },
+                    &returns,
+                )
+            };
+            let verified = check(&facts[i]).or_else(|| {
+                let tuples = &call_tuples[i];
+                if !private[i] || tuples.len() < 2 || tuples.len() > 32 {
+                    return None;
+                }
+                let mut iter = tuples.iter();
+                let mut common = check(iter.next()?)?;
+                for tuple in iter {
+                    let reads = check(tuple)?;
+                    common.retain(|at| reads.contains(at));
+                }
+                Some(common)
+            });
             if let Some(reads) = verified {
-                next.insert(f.name.clone());
                 loads.insert(f.name.clone(), reads);
+            } else {
+                next.remove(&f.name);
             }
         }
         if next == safe {
             // Local bounds may survive a call or fill only under the same
             // write proof that just converged. Never export the optimistic
             // local facts for a function rejected during that proof.
+            let mut results = BTreeMap::new();
             let operand_maxima = program
                 .functions
                 .iter()
                 .zip(bounds)
                 .filter(|(f, _)| safe.contains(&f.name))
-                .map(|(f, b)| (f.name.clone(), b.operands))
+                .map(|(f, b)| {
+                    results.insert(f.name.clone(), b.results);
+                    (f.name.clone(), b.operands)
+                })
                 .collect();
             return Proof {
                 parameters: facts,
@@ -1635,6 +1769,7 @@ fn write_proof(
                 selection: SelectionFacts {
                     loads,
                     operand_maxima,
+                    results,
                 },
             };
         }
@@ -1662,6 +1797,7 @@ struct Proof {
 pub(crate) struct SelectionFacts {
     pub loads: BTreeMap<String, BTreeSet<usize>>,
     pub operand_maxima: BTreeMap<String, Vec<[Option<u32>; 2]>>,
+    pub results: BTreeMap<String, Vec<Option<(u32, u32)>>>,
 }
 
 fn prove(
@@ -2156,6 +2292,122 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unbounded_leaf_invalidates_its_whole_chain_in_either_function_order() {
+        let mut source = String::from(
+            "#include <stdint.h>\nuint8_t output[4];\n\
+             static void leaf(uint8_t *p) { *p = 23u; }\n\
+             static void store(uint8_t i) { output[i] = 42u; }\n",
+        );
+        let mut prior = String::from("leaf");
+        for i in 0..40 {
+            source.push_str(&format!(
+                "static void hop{i}(uint8_t *p) {{ {prior}(p); }}\n"
+            ));
+            prior = format!("hop{i}");
+        }
+        source.push_str(&format!(
+            "void entry(uint8_t *p) {{ {prior}(p); }}\nvoid bounded(void) {{ store(3u); }}"
+        ));
+        let mut program =
+            super::super::compile(&source, &[], &["entry".into(), "bounded".into()], false)
+                .unwrap();
+        for _ in 0..2 {
+            let mut cache = ProofCache::default();
+            let bounded = cache.bounded_writes(&program);
+            assert!(bounded.contains("bounded") && bounded.contains("store"));
+            assert_eq!(bounded.len(), 2);
+            assert!(!cache
+                .selection_facts(&program, None)
+                .operand_maxima
+                .contains_key("entry"));
+            program.functions.reverse();
+        }
+    }
+
+    #[test]
+    fn field_addresses_keep_only_unrelated_parameters_immutable() {
+        let p = super::super::compile(
+            r#"
+            #include <stdint.h>
+            typedef struct { uint8_t lo, hi; } pair;
+            uint8_t output[4];
+            static void move(uint8_t i, pair p) {
+                p.hi += 1u;
+                output[i] = p.hi;
+            }
+            void entry(pair p) { move(3u, p); }
+        "#,
+            &[],
+            &["entry".into()],
+            false,
+        )
+        .unwrap();
+        let f = p.functions.iter().find(|f| f.name == "move").unwrap();
+        let (definitions, escaped) = metadata(f);
+        let facts = local_accesses(f, &definitions, &escaped).unwrap();
+        assert!(facts.fields && facts.immutable[f.params[0]] && !facts.immutable[f.params[1]]);
+        assert!(isolated_locals(f) && !direct_locals(f));
+        assert!(ProofCache::default().bounded_writes(&p).contains("move"));
+        let (at, address) = f
+            .instructions
+            .windows(3)
+            .enumerate()
+            .find_map(|(at, group)| {
+                if let [Inst::Address {
+                    address: Address::Local(l),
+                    ..
+                }, Inst::Const { value: 1, .. }, Inst::Binary {
+                    dst,
+                    op: Binary::Add,
+                    ..
+                }] = group
+                {
+                    if *l == f.params[1] {
+                        return Some((at + 1, *dst));
+                    }
+                }
+                None
+            })
+            .unwrap();
+        for offset in [2, 65535] {
+            let mut bad = f.clone();
+            let Inst::Const { value, .. } = &mut bad.instructions[at] else {
+                unreachable!()
+            };
+            *value = offset;
+            assert!(!isolated_locals(&bad));
+        }
+        let Inst::Const { dst: word, .. } = f.instructions[at] else {
+            unreachable!()
+        };
+        for use_ in [
+            Inst::Call {
+                dst: None,
+                function: "escape".into(),
+                args: vec![address],
+            },
+            Inst::Store {
+                address,
+                src: address,
+                volatile: false,
+            },
+            Inst::Const {
+                dst: address,
+                value: 0,
+            },
+            Inst::Store {
+                address,
+                src: word,
+                volatile: false,
+            },
+        ] {
+            let mut bad = f.clone();
+            bad.instructions.push(use_);
+            assert!(!isolated_locals(&bad));
         }
     }
 

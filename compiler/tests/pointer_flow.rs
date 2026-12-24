@@ -86,9 +86,8 @@ fn optimize(
         &lines,
         eligible,
         &analysis,
-        program,
+        &register_alloc::Facts::new(program, &program.functions[0], frame),
         &program.functions[0],
-        frame,
     )
 }
 const PREFIX:&str="lda __eb_obj_data\nsta fixture__arg0\nlda #$91\nsta fixture__arg0+1\nlda __eb_obj_data+1\nsta fixture__arg1\nlda __eb_obj_data+2\npha\nplp\n";

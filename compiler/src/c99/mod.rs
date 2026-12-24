@@ -5,6 +5,7 @@ pub use crate::targets::mos6502::{backend, link};
 pub(crate) mod aggregate_copy;
 pub(crate) mod byte_loop;
 pub(crate) mod call_graph;
+pub(crate) mod conditional_shift;
 pub(crate) mod copy;
 pub(crate) mod cse;
 pub(crate) mod cursor;

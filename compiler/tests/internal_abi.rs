@@ -171,7 +171,10 @@ impl Native {
             })
             .collect();
         let mut cpu = Cpu::new(&fs::read(&binary).unwrap(), origin as u16);
-        cpu.allow_user_memory(0x200, origin - 0x200).unwrap();
+        // A flat image with its entire frame in zero page can have no BSS.
+        if origin > 0x200 {
+            cpu.allow_user_memory(0x200, origin - 0x200).unwrap();
+        }
         cpu.memory[0x200..origin].fill(0);
         let initial = fs::read(directory.join("program.data.bin")).unwrap();
         cpu.memory[0x200..0x200 + initial.len()].copy_from_slice(&initial);
@@ -939,45 +942,67 @@ fn special_return_fusions_respect_register_results_in_both_modes() {
             if optimized {
                 c99::opt::optimize(&mut p).unwrap();
             }
-            let mut n = Native::program(p, "");
-            assert!(n.assembly.contains("jsr __eb_fn_special"));
-            match kind {
-                0 => {
-                    for a in 0..=65535u32 {
-                        assert_eq!(
-                            n.call("entry", "entry", &[a, 0]),
-                            if a == 0 {
-                                0x1357
-                            } else {
-                                u32::from((a as u16).rotate_left(3))
+            // The flat linker owns the stack. A single site may borrow
+            // its continuation, whereas an adapter keeps the original ABI.
+            let adapter = Native::program(p.clone(), "");
+            assert!(adapter.assembly.contains("jsr __eb_fn_special"));
+            let flat = |p: Program| {
+                let asm = c99::backend::emit_flat_with_profile(
+                    &p,
+                    Default::default(),
+                    &Default::default(),
+                )
+                .unwrap();
+                Native::assembly(p, asm, "")
+            };
+            let one = flat(p.clone());
+            assert!(!one.assembly.contains("jsr __eb_fn_special"));
+            let mut second = p.functions[0].clone();
+            second.name = "alternate".into();
+            p.roots.push(second.name.clone());
+            p.functions.push(second);
+            c99::verify::verify(&p).unwrap();
+            let shared = flat(p);
+            assert_eq!(shared.assembly.matches("jsr __eb_fn_special").count(), 2);
+            for mut n in [adapter, one, shared] {
+                match kind {
+                    0 => {
+                        for a in 0..=65535u32 {
+                            assert_eq!(
+                                n.call("entry", "entry", &[a, 0]),
+                                if a == 0 {
+                                    0x1357
+                                } else {
+                                    u32::from((a as u16).rotate_left(3))
+                                }
+                            );
+                            calls += 1;
+                        }
+                    }
+                    1 => {
+                        for a in 0..=255u32 {
+                            for b in 0..=255u32 {
+                                assert_eq!(
+                                    n.call("entry", "entry", &[a, b]),
+                                    if a == 0 { 0x1357 } else { a * b }
+                                );
+                                calls += 1;
                             }
-                        );
-                        calls += 1;
-                    }
-                }
-                1 => {
-                    for a in 0..=255u32 {
-                        for b in 0..=255u32 {
-                            assert_eq!(
-                                n.call("entry", "entry", &[a, b]),
-                                if a == 0 { 0x1357 } else { a * b }
-                            );
-                            calls += 1;
                         }
                     }
-                }
-                2 => {
-                    for a in 0..10000u32 {
-                        for b in [0, 1, 99, 9999] {
-                            assert_eq!(
-                                n.call("entry", "entry", &[bcd(a), bcd(b)]),
-                                if a == 0 { 0x1357 } else { bcd((a + b) % 10000) }
-                            );
-                            calls += 1;
+                    2 => {
+                        for a in 0..10000u32 {
+                            for b in [0, 1, 99, 9999] {
+                                assert_eq!(
+                                    n.call("entry", "entry", &[bcd(a), bcd(b)]),
+                                    if a == 0 { 0x1357 } else { bcd((a + b) % 10000) }
+                                );
+                                calls += 1;
+                            }
                         }
                     }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
             }
         }
     }

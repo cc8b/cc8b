@@ -21,6 +21,10 @@ labels and encodes the listing in two passes. The tools share a
 and shared bytes. [Code generation](CODEGEN.md) explains how cc8b chooses
 instructions and tracks live values.
 
+The [optimization inventory](OPTIMIZATIONS.md) links individual transformations
+to the Rust code that implements them. See [performance results](../PERFORMANCE.md)
+for compiler comparisons and Z80 ROM measurements.
+
 ## Reading the measurements
 
 Run `make test` at the repository root for the Rust compiler, assembler,

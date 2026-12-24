@@ -108,6 +108,12 @@ impl<'a> AddressInputs<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IndexHome {
+    Temporary,
+    Local,
+}
+
 pub(super) struct AddressFacts<'a> {
     function: &'a Function,
     entries: &'a OnceCell<Option<Entries>>,
@@ -428,7 +434,17 @@ impl AddressFacts<'_> {
         dst: ValueId,
         window: &global_writes::IndexedWindow,
     ) -> Option<Known> {
-        let global_writes::IndexedWindow { base, index, width } = *window;
+        let global_writes::IndexedWindow {
+            base,
+            index,
+            width,
+            page_read,
+        } = *window;
+        // A numeric page never establishes that later reads or writes
+        // are confined. Only fold the immediate, single byte read.
+        if page_read && self.uses[dst].as_slice() != [position + 1] {
+            return None;
+        }
         if self.function.values[dst].size != 2
             || [base, index].iter().any(|&v| {
                 self.function.values[v].size != 2
@@ -451,7 +467,7 @@ impl AddressFacts<'_> {
                     address,
                     src,
                     volatile: false,
-                } if address == dst && src != dst => src,
+                } if !page_read && address == dst && src != dst => src,
                 _ => return None,
             };
             if at <= position || !(1..=width.min(8)).contains(&self.function.values[value].size) {
@@ -474,6 +490,7 @@ impl AddressFacts<'_> {
         op: Binary,
         lhs: ValueId,
         rhs: ValueId,
+        global_stores: &[bool],
     ) -> Option<Known> {
         if self.function.values[dst].size != 2 {
             return None;
@@ -488,14 +505,82 @@ impl AddressFacts<'_> {
         } = origin;
         let accesses = self.bounded_accesses(position, dst, &name, offset, maximum)?;
         let last = accesses.iter().map(|access| access.at).max()?;
-        self.stable_index(formed, last)?;
+        let private = OnceCell::new();
+        self.stable_index(formed, last, |at| {
+            let Inst::Store { address, src, .. } = self.function.instructions[at] else {
+                return false;
+            };
+            private
+                .get_or_init(|| self.private_index(index))
+                .is_some_and(|home| {
+                    global_stores.get(at) == Some(&true)
+                        || matches!(home, IndexHome::Temporary)
+                            && storage::direct_local(
+                                self.function,
+                                &self.known[address],
+                                self.function.values[src].size,
+                            )
+                            .is_some()
+                })
+        })?;
         Some(Known::Indexed(name, offset, index))
     }
 
-    fn stable_index(&self, formed: usize, last: usize) -> Option<()> {
+    /// A materialized product survives local and global stores. A direct
+    /// local load may be deferred, so only disjoint global stores are safe.
+    fn private_index(&self, mut index: ValueId) -> Option<IndexHome> {
+        for _ in 0..8 {
+            if self.count[index] != 1 || self.address_taken[index] {
+                return None;
+            }
+            let definition = self
+                .function
+                .instructions
+                .iter()
+                .find(|i| destination(i) == Some(index));
+            match definition {
+                Some(
+                    Inst::Cast {
+                        src,
+                        boolean: false,
+                        ..
+                    }
+                    | Inst::Copy { src, .. },
+                ) => index = *src,
+                Some(
+                    Inst::Binary {
+                        op: Binary::Mul | Binary::Shl | Binary::And,
+                        ..
+                    }
+                    | Inst::WideningMul { .. },
+                ) => return self.known[index].is_none().then_some(IndexHome::Temporary),
+                Some(Inst::Load {
+                    address,
+                    volatile: false,
+                    ..
+                }) if self.function.values[index] == ValueType::BYTE => {
+                    storage::direct_local(
+                        self.function,
+                        &self.known[*address],
+                        self.function.values[index].size,
+                    )?;
+                    return Some(IndexHome::Local);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn stable_index(
+        &self,
+        formed: usize,
+        last: usize,
+        safe_store: impl Fn(usize) -> bool,
+    ) -> Option<()> {
         // An assignment can compute the destination before a conditional
         // expression chooses the byte to store. Extend the same index through
-        // pure forward paths only. Every intervening label must be entered
+        // forward paths only. Every intervening label must be entered
         // from inside this window, never from a previous loop iteration.
         for at in formed + 1..last {
             match &self.function.instructions[at] {
@@ -506,6 +591,9 @@ impl AddressFacts<'_> {
                     }
                 }
                 Inst::Branch { .. } | Inst::Jump(_) => {}
+                Inst::Store {
+                    volatile: false, ..
+                } if safe_store(at) => {}
                 inst if barrier(inst) => return None,
                 _ => {}
             }
@@ -1089,9 +1177,9 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
             let function = &program.functions[0];
             let frame = frame(function, &program).unwrap();
             let mut helpers = BTreeSet::new();
-            let emitter = Emitter { program: &program, function, frame: &frame,
+            let emitter = Emitter { calls: &Default::default(), program: &program, function, frame: &frame,
                 text: String::new(), serial: 0, helpers: &mut helpers,
-                pointers: [None, None], global_writes: &[], global_write: false };
+                pointers: [None, None], global_writes: &[], global_write: false, expansion_budget: 0 };
             assert!(function.instructions.iter().any(|inst| match inst {
                 Inst::Load { address, .. } => emitter.absolute_index(*address)
                     .is_some_and(|(base, _)| base == "__eb_obj_data+1"),
@@ -1378,6 +1466,92 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
     }
 
     #[test]
+    fn a_deferred_byte_index_must_not_cross_a_local_or_unproven_store() {
+        let mut p = affine_ir();
+        p.objects[0].data.resize(257, 0);
+        let f = &mut p.functions[0];
+        f.instructions[6] = Inst::Binary {
+            dst: 6,
+            op: Binary::Add,
+            lhs: 0,
+            rhs: 3,
+        };
+        f.instructions.insert(
+            9,
+            Inst::Store {
+                address: 0,
+                src: 2,
+                volatile: false,
+            },
+        );
+        let folded = |p: &Program, prove: bool| {
+            let f = &p.functions[0];
+            let mut plan = global_writes::AccessPlan {
+                stores: vec![false; f.instructions.len()],
+                ..Default::default()
+            };
+            plan.stores[9] = prove;
+            let limits =
+                crate::c99::range::index_operand_maxima(f, p, &mut Default::default()).unwrap();
+            matches!(
+                address_plan(f, p, &plan, &limits).known[6],
+                Some(Known::Indexed(..))
+            )
+        };
+        assert!(folded(&p, true));
+        assert!(!folded(&p, false));
+        p.functions[0].instructions[9] = Inst::Store {
+            address: 1,
+            src: 2,
+            volatile: false,
+        };
+        assert!(!folded(&p, false));
+        p.functions[0].instructions[2] = Inst::Load {
+            dst: 2,
+            address: 1,
+            volatile: true,
+        };
+        p.functions[0].instructions[9] = Inst::Store {
+            address: 0,
+            src: 2,
+            volatile: false,
+        };
+        assert!(!folded(&p, true));
+    }
+
+    #[test]
+    fn a_private_index_survives_only_complete_ordinary_frame_stores() {
+        let mut p = affine_ir();
+        let f = &mut p.functions[0];
+        f.instructions.insert(
+            9,
+            Inst::Store {
+                address: 1,
+                src: 2,
+                volatile: false,
+            },
+        );
+        let has_index = |p: &Program| {
+            matches!(
+                known_values(&p.functions[0], p)[6],
+                Some(Known::Indexed(..))
+            )
+        };
+        assert!(has_index(&p));
+        for (src, volatile) in [(3, false), (2, true)] {
+            let mut changed = p.clone();
+            changed.functions[0].instructions[9] = Inst::Store {
+                address: 1,
+                src,
+                volatile,
+            };
+            assert!(!has_index(&changed));
+        }
+        p.functions[0].locals[0].volatile = true;
+        assert!(!has_index(&p));
+    }
+
+    #[test]
     fn affine_tree_rejects_mutable_escaped_early_and_observable_children() {
         let original = affine_ir();
         assert!(matches!(
@@ -1472,6 +1646,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
             let frame = frame(function, &program).unwrap();
             let mut helpers = BTreeSet::new();
             let emitter = Emitter {
+                calls: &Default::default(),
                 program: &program,
                 function,
                 frame: &frame,
@@ -1481,6 +1656,7 @@ uint8_t entry(uint8_t index, uint8_t *unknown) {{ {body} }}
                 pointers: [None, None],
                 global_writes: &[],
                 global_write: false,
+                expansion_budget: 0,
             };
             assert_eq!(
                 emitter.absolute_index(10),

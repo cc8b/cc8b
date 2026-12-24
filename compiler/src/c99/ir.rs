@@ -274,20 +274,42 @@ pub struct Program {
 }
 
 impl Program {
+    /// Include all roots and address references. Backends that need this
+    /// answer for many functions can index these names in one pass.
+    pub(crate) fn exposed_symbols(&self) -> impl Iterator<Item = &str> {
+        self.roots
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.objects
+                    .iter()
+                    .flat_map(|object| object.relocations.iter().map(|r| r.symbol.as_str())),
+            )
+            .chain(self.functions.iter().flat_map(|f| {
+                f.instructions.iter().filter_map(|inst| match inst {
+                    Inst::Address {
+                        address: Address::Global(name),
+                        ..
+                    } => Some(name.as_str()),
+                    _ => None,
+                })
+            }))
+    }
+
+    /// One visibility bit per function. Rebuild on a different program
+    /// rather than retaining names or indices across an IR rewrite.
+    pub(crate) fn private_functions(&self) -> Vec<bool> {
+        let exposed: std::collections::BTreeSet<_> = self.exposed_symbols().collect();
+        self.functions
+            .iter()
+            .map(|f| !exposed.contains(f.name.as_str()))
+            .collect()
+    }
+
     /// Only direct callers inside this program can observe a private
     /// function. Roots and address-taken routines retain their memory ABI,
     /// including the numbering and placement of named local slots.
     pub(crate) fn is_private(&self, function: &Function) -> bool {
-        !self.roots.contains(&function.name)
-            && !self
-                .objects
-                .iter()
-                .any(|object| object.relocations.iter().any(|r| r.symbol == function.name))
-            && !self.functions.iter().any(|caller| {
-                caller.instructions.iter().any(|inst| {
-                    matches!(inst, Inst::Address { address: Address::Global(name), .. }
-                        if name == &function.name)
-                })
-            })
+        !self.exposed_symbols().any(|name| name == function.name)
     }
 }

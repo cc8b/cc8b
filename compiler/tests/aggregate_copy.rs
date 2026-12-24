@@ -323,9 +323,9 @@ fn disjoint_fixed_copy_beats_independent_pointer_copy_in_bytes_and_cycles() {
         native.symbols["hand_copy_loop_end"] - native.symbols["hand_copy_loop"],
         22
     );
-    // The direct loop needs only Y. The reference uses 22 bytes of setup
+    // The direct loop needs only X. The reference uses 22 bytes of setup
     // and the 22-byte pointer helper checked above.
-    assert_eq!(native.code, 14);
+    assert_eq!(native.code, 12);
     assert!(!native.assembly.contains("jsr __eb_copy"));
     assert!(cycles[1] < cycles[2], "{cycles:?}");
     assert!(cycles[1] < cycles[0]);
@@ -333,6 +333,86 @@ fn disjoint_fixed_copy_beats_independent_pointer_copy_in_bytes_and_cycles() {
         "fixed aggregate CODE {} -> {}; cycles [snapshot,coalesced,hand] {cycles:?}",
         baseline.code, native.code
     );
+}
+
+#[test]
+fn direct_copies_handle_counter_boundaries_without_changing_neighbors() {
+    for width in [5usize, 8, 9, 127, 128, 129, 255, 256, 257] {
+        let input = format!(
+            "#include <stdint.h>\ntypedef struct {{uint8_t a[{width}];}} item;\n\
+             item buffer[4]; void move_item(void) {{ buffer[2] = buffer[1]; }}"
+        );
+        let p = c99::compile(&input, &[], &["move_item".into()], true).unwrap();
+        let mut n = Native::new(&p, true, "");
+        let at = usize::from(n.symbols["buffer"]);
+        let mut expected: Vec<u8> = (0..width * 4)
+            .map(|i| (i.wrapping_mul(53) ^ (i / 19)) as u8)
+            .collect();
+        n.cpu.memory[at..at + expected.len()].copy_from_slice(&expected);
+        expected.copy_within(width..width * 2, width * 2);
+        n.call("move_item", "move_item", &[]);
+        assert_eq!(
+            &n.cpu.memory[at..at + expected.len()],
+            expected,
+            "width {width}"
+        );
+        // A terminal transfer may fall directly through to the helper.
+        assert_eq!(
+            n.assembly.contains("__eb_copy:\n"),
+            width > 256,
+            "width {width}"
+        );
+        assert!(!n.assembly.contains("__eb_copy_small:"), "width {width}");
+    }
+}
+
+#[test]
+fn independent_record_copies_share_a_countdown_until_a_conflict_or_branch_limit() {
+    let independent: Vec<_> = (0..21).map(|i| (i + 24, i)).collect();
+    for (moves, barrier, loops) in [
+        (independent.as_slice(), None, 2),
+        (&[(1, 0), (2, 0), (3, 4)][..], None, 1),
+        (&[(1, 0), (2, 1), (3, 4)][..], None, 2),
+        (&[(1, 0), (0, 2), (3, 4)][..], None, 2),
+        (&[(1, 0), (1, 2), (3, 4)][..], None, 2),
+        (&[(1, 0), (2, 3), (4, 5)][..], Some(1), 2),
+    ] {
+        let mut source = String::from(
+            "#include <stdint.h>\ntypedef struct {uint8_t data[13];} Record;\n\
+             Record bank[46]; volatile uint8_t port; void move_all(void) {\n",
+        );
+        let mut expected: Vec<u8> = (0..46 * 13).map(|i| (i * 77 + i / 13 + 9) as u8).collect();
+        let before = expected.clone();
+        for (at, &(dst, src)) in moves.iter().enumerate() {
+            if barrier == Some(at) {
+                source.push_str("port=bank[1].data[0];\n");
+            }
+            source.push_str(&format!("bank[{dst}]=bank[{src}];\n"));
+            expected.copy_within(13 * src..13 * (src + 1), 13 * dst);
+        }
+        source.push('}');
+        let p = c99::compile(&source, &[], &["move_all".into()], true).unwrap();
+        let mut native = Native::new(&p, true, "");
+        let start = usize::from(native.symbols["bank"]);
+        native.cpu.memory[start..start + before.len()].copy_from_slice(&before);
+        native.call("move_all", "move_all", &[]);
+        assert_eq!(
+            &native.cpu.memory[start..start + before.len()],
+            expected,
+            "{source}"
+        );
+        if barrier.is_some() {
+            assert_eq!(
+                native.cpu.memory[usize::from(native.symbols["port"])],
+                before[0]
+            );
+        }
+        assert_eq!(
+            native.assembly.matches("ldx #12\n").count(),
+            loops,
+            "{source}"
+        );
+    }
 }
 
 #[test]

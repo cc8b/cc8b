@@ -293,35 +293,39 @@ fn merged_private_functions_preserve_offsets_and_wrapping_inputs() {
                 .filter(|s| s.starts_with("__eb_fn_update"))
                 .count()
         };
-        assert_eq!(bodies(&plain), 4);
+        // The flat MOS speed backend folds the four unique sites into
+        // tick. The Z80 retains each body. Check both complete executions.
+        assert_eq!(bodies(&plain), if target == "6502" { 0 } else { 4 });
         assert_eq!(bodies(&shared), 1);
         assert!(shared.bytes.len() < plain.bytes.len());
-        let mut cpu = Runner::new(target, &shared);
-        let port = usize::from(shared.symbols["port"]);
-        let regs = usize::from(shared.symbols["regs"]);
-        let entry = shared.symbols["tick"];
-        for input in 0..=u8::MAX {
-            cpu.memory()[port] = input;
-            let mut expected = std::array::from_fn::<_, 32, _>(|i| (i * 7) as u8);
-            cpu.memory()[regs..regs + 32].copy_from_slice(&expected);
-            match &mut cpu {
-                Runner::Mos(m) => {
-                    m.call(entry, &[]).unwrap();
+        for image in [&plain, &shared] {
+            let mut cpu = Runner::new(target, image);
+            let port = usize::from(image.symbols["port"]);
+            let regs = usize::from(image.symbols["regs"]);
+            let entry = image.symbols["tick"];
+            for input in 0..=u8::MAX {
+                cpu.memory()[port] = input;
+                let mut expected = std::array::from_fn::<_, 32, _>(|i| (i * 7) as u8);
+                cpu.memory()[regs..regs + 32].copy_from_slice(&expected);
+                match &mut cpu {
+                    Runner::Mos(m) => {
+                        m.call(entry, &[]).unwrap();
+                    }
+                    Runner::Z80(m) => {
+                        m.call(entry).unwrap();
+                    }
                 }
-                Runner::Z80(m) => {
-                    m.call(entry).unwrap();
+                for (index, byte) in expected.iter_mut().enumerate() {
+                    *byte ^= input.wrapping_add((index / 8 + index % 8) as u8);
                 }
-            }
-            for (index, byte) in expected.iter_mut().enumerate() {
-                *byte ^= input.wrapping_add((index / 8 + index % 8) as u8);
-            }
-            assert_eq!(
-                &cpu.memory()[regs..regs + 32],
-                &expected,
-                "{target} {input}"
-            );
-            for bank in 0..4 {
-                assert_eq!(cpu.memory()[port + bank], expected[8 * bank + 7]);
+                assert_eq!(
+                    &cpu.memory()[regs..regs + 32],
+                    &expected,
+                    "{target} {input}"
+                );
+                for bank in 0..4 {
+                    assert_eq!(cpu.memory()[port + bank], expected[8 * bank + 7]);
+                }
             }
         }
     }

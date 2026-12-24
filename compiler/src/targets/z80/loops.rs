@@ -460,9 +460,7 @@ fn transform_one(
             predecessors[to].push(from);
         }
     }
-    let (safe_locals, inst_local) = analyze_local_accesses(f, &edges);
-    let val_live_in = value_liveness(f, &edges);
-    let escaped = verify::escaped_values(f);
+    let facts = std::cell::OnceCell::new();
 
     for latch in 0..n {
         let Inst::Jump(head_label) = f.instructions[latch] else {
@@ -549,6 +547,16 @@ fn transform_one(
             pre_start -= 1;
         }
 
+        // Only a structurally viable loop needs address and liveness
+        // data. All candidates for this unmodified function share it.
+        let ((safe_locals, inst_local), val_live_in, escaped) = facts.get_or_init(|| {
+            (
+                analyze_local_accesses(f, &edges),
+                value_liveness(f, &edges),
+                verify::escaped_values(f),
+            )
+        });
+
         // An indirect store can overwrite an addressed temporary before
         // it initializes the counter. Never propagate it, even via a copy.
         let mut pre_consts = BTreeMap::<ValueId, u32>::new();
@@ -606,11 +614,11 @@ fn transform_one(
         let mut header_ok = true;
         for (_, inst, local) in accesses_in(head + 1..branch_idx) {
             if let Some(d) = verify::destination(inst) {
-                if escaped.contains(&d) || val_live(&val_live_in, latch + 1, d) {
+                if escaped.contains(&d) || val_live(val_live_in, latch + 1, d) {
                     header_ok = false;
                     break;
                 }
-                if val_live(&val_live_in, body_idx, d) {
+                if val_live(val_live_in, body_idx, d) {
                     let can_clone = matches!(
                         inst,
                         Inst::Const { .. }
@@ -1197,7 +1205,7 @@ fn transform_one(
                     matches!(f.instructions[k], Inst::Load { .. }) && inst_local[k] == Some(counter)
                 })
                 .count();
-            let counter_dead_at_exit = !local_live_at(f, &edges, &inst_local, counter, latch + 1);
+            let counter_dead_at_exit = !local_live_at(f, &edges, inst_local, counter, latch + 1);
 
             for ((base, scale), sites) in ptr_sites {
                 if sites.is_empty() {
@@ -1256,10 +1264,10 @@ fn transform_one(
                                 });
                                 if !read_before_store
                                     && !other_writes
-                                    && !local_live_at(f, &edges, &inst_local, p_id, latch + 1)
+                                    && !local_live_at(f, &edges, inst_local, p_id, latch + 1)
                                 {
                                     let dst_still_live =
-                                        val_live(&val_live_in, first.at + 2, first.dst);
+                                        val_live(val_live_in, first.at + 2, first.dst);
                                     reusable_local = Some((p_id, first.at + 1, dst_still_live));
                                 }
                             }

@@ -127,7 +127,8 @@ fn layout(program: &Program, f: &Function) -> Frame {
 
 enum Seed<'a> {
     Pointer(&'a Object, i16),
-    Offset,
+    Offset(u8),
+    Displacement(ValueId),
 }
 
 /// Schedule every change against the same input. In particular, an explicit
@@ -160,7 +161,7 @@ fn recurrence(f: &mut Function, slot: LocalId, stride: u8, start: Seed<'_>) -> R
     };
     let ty = match start {
         Seed::Pointer(..) => ValueType::WORD,
-        Seed::Offset => ValueType::BYTE,
+        Seed::Offset(_) | Seed::Displacement(_) => ValueType::BYTE,
     };
     let pointer = fresh(ValueType::WORD);
     let seed = fresh(ty);
@@ -168,8 +169,8 @@ fn recurrence(f: &mut Function, slot: LocalId, stride: u8, start: Seed<'_>) -> R
     let current = fresh(ty);
     let next = fresh(ty);
 
-    // Only the incoming fallthrough reaches the seed. The first update
-    // restores the first record address (or offset zero) before any use.
+    // Only the incoming fallthrough reaches the seed. A head update starts
+    // one stride early. A latch update starts at the first record.
     let mut init = vec![Inst::Address {
         dst: pointer,
         address: Address::Local(slot),
@@ -199,10 +200,17 @@ fn recurrence(f: &mut Function, slot: LocalId, stride: u8, start: Seed<'_>) -> R
                 },
             ]);
         }
-        Seed::Offset => init.push(Inst::Const {
+        Seed::Offset(first) => init.push(Inst::Const {
             dst: seed,
-            value: u32::from(stride.wrapping_neg()),
+            value: u32::from(first),
         }),
+        Seed::Displacement(src) => {
+            init.push(Inst::Cast {
+                dst: seed,
+                src,
+                boolean: false,
+            });
+        }
     }
     init.extend([
         Inst::Store {
@@ -256,14 +264,68 @@ fn indexed(f: &mut Function, walk: stride::Walk, seed: Seed<'_>) -> [Edit; 2] {
     ]
 }
 
-fn explicit(f: &mut Function, cursor: copy::relative::Cursor) -> [Edit; 4] {
-    let r = recurrence(f, cursor.slot, cursor.stride, Seed::Offset);
+/// Keep a byte displacement beside the counter. Zero on entry, then
+/// advance at the latch. Only the unused final update may wrap.
+fn displacement(f: &mut Function, offset: stride::Offset) -> [Edit; 3] {
+    let slot = f.locals.len();
+    f.locals.push(Local {
+        name: format!("offset{slot}"),
+        size: 1,
+        alignment: 1,
+        volatile: false,
+    });
+    let r = recurrence(f, slot, offset.stride, Seed::Offset(0));
+    let src = f.values.len();
+    f.values.push(ValueType::BYTE);
+    let read = vec![
+        Inst::Load {
+            dst: src,
+            address: r.pointer,
+            volatile: false,
+        },
+        // Carry the counted bound on the byte so the normal cast and
+        // absolute-index proofs still see a single word consumer.
+        Inst::Refine {
+            value: src,
+            lo: 0,
+            hi: i64::from(offset.maximum),
+        },
+        Inst::Cast {
+            dst: offset.product,
+            src,
+            boolean: false,
+        },
+    ];
+    [
+        (offset.head..offset.head, r.init),
+        (offset.at..offset.at + 1, read),
+        (offset.update..offset.update, r.advance),
+    ]
+}
+
+fn explicit(f: &mut Function, cursor: copy::relative::Cursor) -> Vec<Edit> {
+    if let Some(delta) = cursor.offset {
+        // Retain the original seed and update positions for a dynamic
+        // entry. The update after the last use may wrap, but the closed
+        // cursor proof rules out any subsequent observation of its value.
+        let r = recurrence(f, cursor.slot, cursor.stride, Seed::Displacement(delta));
+        return vec![
+            (cursor.init..cursor.init + 1, r.init),
+            (cursor.update..cursor.update + 1, r.advance),
+        ];
+    }
+    let r = recurrence(
+        f,
+        cursor.slot,
+        cursor.stride,
+        Seed::Offset(cursor.stride.wrapping_neg()),
+    );
     // Only the private stores move. Compute the next offset on entry to
     // an executed trip so the index is available for its first field.
     // No exit or header test observes the slot. Leave any shared operands
     // at their original positions for the normal word rewrite and pruning.
     let entry = cursor.body + 1;
-    [
+    vec![
         (cursor.init..cursor.init + 1, Vec::new()),
         (cursor.head..cursor.head, r.init),
         (entry..entry, r.advance),
@@ -271,10 +333,44 @@ fn explicit(f: &mut Function, cursor: copy::relative::Cursor) -> [Edit; 4] {
     ]
 }
 
+#[cfg(test)]
 pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Option<Trial> {
+    candidate_with_stores(program, proofs, &[]).map(|(trial, _)| trial)
+}
+
+/// Shared products and byte offsets need no separate pointer bounds.
+/// Price them as scalar forwarding, independently of pointer walks.
+pub(super) fn alternatives(
+    program: &Program,
+    proofs: &mut copy::ProofCache,
+    stores: &[Vec<bool>],
+) -> (Option<Program>, Option<Trial>) {
+    let Some((trial, walks)) = candidate_with_stores(program, proofs, stores) else {
+        return (opt::forwarded_locals(program), None);
+    };
+    if walks.is_empty() {
+        return (Some(trial.program), None);
+    }
+    let mut scalar = opt::forwarded_locals(program);
+    // Share a scalar-only edit even if a different function has a
+    // cursor. Pricing it twice can induce additional mixed layouts.
+    for (id, f) in trial.program.functions.iter().enumerate() {
+        if !walks.contains(&id) && f != &scalar.as_ref().unwrap_or(program).functions[id] {
+            scalar.get_or_insert_with(|| program.clone()).functions[id].clone_from(f);
+        }
+    }
+    (scalar, Some(trial))
+}
+
+fn candidate_with_stores(
+    program: &Program,
+    proofs: &mut copy::ProofCache,
+    stores: &[Vec<bool>],
+) -> Option<(Trial, BTreeSet<usize>)> {
     let mut trial = None;
     let mut labels = Vec::new();
     let mut bounded = None;
+    let mut cursors = BTreeSet::new();
     for (id, f) in program.functions.iter().enumerate() {
         let products = f
             .instructions
@@ -284,32 +380,67 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
         if products == 0 || !copy::direct_locals(f) {
             continue;
         }
-        let walks = stride::walks(program, f, &layout(program, f));
+        let global = stores.get(id).filter(|s| s.len() == f.instructions.len());
+        let (mut walks, mut offsets) = stride::plans(
+            program,
+            f,
+            &layout(program, f),
+            global.map_or(&[], Vec::as_slice),
+        );
         // The counter and the cursor must survive every instruction in
         // the loop, including indirect writes in any reachable callee.
-        if (walks.is_empty() && products < 2)
-            || !bounded
-                .get_or_insert_with(|| proofs.bounded_writes(program))
-                .contains(&f.name)
-        {
+        let isolated = bounded
+            .get_or_insert_with(|| proofs.bounded_writes(program))
+            .contains(&f.name);
+        if !isolated {
+            walks.clear();
+            if global.is_none() {
+                continue;
+            }
+        }
+        // A byte step in zero page costs ten cycles (CLC/LDA/ADC/STA).
+        // Prefer cheap shifts and keep a single scalar lowering per loop.
+        offsets.retain(|o| {
+            walks.is_empty() && 2 * o.stride.ilog2() + 3 * (o.stride.count_ones() - 1) > 10
+        });
+        if walks.is_empty() && products < 2 && offsets.is_empty() {
             continue;
         }
         let mut out = f.clone();
         let has_walk = !walks.is_empty();
-        let mut edits = Vec::new();
-        for walk in walks.into_iter().rev() {
-            if let Some(bound) = extent(&walk, &program.objects) {
-                labels.push((id, walk.body, bound));
+        if has_walk {
+            cursors.insert(id);
+            let mut edits = Vec::new();
+            for walk in walks.into_iter().rev() {
+                if let Some(bound) = extent(&walk, &program.objects) {
+                    labels.push((id, walk.body, bound));
+                }
+                let seed = Seed::Pointer(&program.objects[walk.object], walk.initial);
+                edits.extend(indexed(&mut out, walk, seed));
             }
-            let seed = Seed::Pointer(&program.objects[walk.object], walk.initial);
-            edits.extend(indexed(&mut out, walk, seed));
+            apply(&mut out, edits)?;
         }
-        apply(&mut out, edits)?;
-        let shared = products > 1 && cse::reuse_products(program, &mut out);
-        if has_walk || shared {
-            opt::prune_values(&mut out).ok()?;
-            trial.get_or_insert_with(|| program.clone()).functions[id] = out;
+        // Local rewrites change instruction positions. Use per-site
+        // proofs only when no walk has been substituted.
+        let shared = products > 1
+            && cse::reuse_products(program, &mut out, |at| {
+                isolated || !has_walk && global.is_some_and(|g| g[at])
+            });
+        // Product sharing preserves positions. Apply these scalar edits
+        // together without scheduling another walk or layout alternative.
+        let mut edits = Vec::new();
+        for offset in offsets {
+            if !matches!(out.instructions[offset.at], Inst::Copy { .. }) {
+                edits.extend(displacement(&mut out, offset));
+            }
         }
+        if !edits.is_empty() {
+            apply(&mut out, edits)?;
+        } else if !has_walk && !shared {
+            continue;
+        }
+        opt::prune_values(&mut out).ok()?;
+        trial.get_or_insert_with(|| program.clone()).functions[id] = out;
     }
     let trial = trial?;
     verify::verify(&trial).ok()?;
@@ -324,7 +455,7 @@ pub(super) fn candidate(program: &Program, proofs: &mut copy::ProofCache) -> Opt
                 .insert(at, bound);
         }
     }
-    Some(Trial { program, advances })
+    Some((Trial { program, advances }, cursors))
 }
 
 /// Narrow the call interface and the matching record walks together.
@@ -334,16 +465,18 @@ pub(super) fn relative_arguments(
     program: &Program,
     proofs: &mut copy::ProofCache,
     windows: &global_writes::ProgramBounds,
-    selected: Option<Trial>,
+    selected: Option<(&Program, &Advances)>,
 ) -> Option<Trial> {
-    let isolated = windows.isolated(program, &call_graph(program).ok()?);
-    let plan = copy::relative::Plan::analyze(program, proofs, &isolated);
+    let graph = call_graph(program).ok()?;
+    let isolated = windows.isolated(program, &graph);
+    let plan = copy::relative::Plan::analyze(program, proofs, &isolated, &graph.private);
+    let facts = proofs.selection_facts(program, None);
     let mut trial = None;
     let mut affected = BTreeSet::new();
     for (id, source) in program.functions.iter().enumerate() {
         let mut frame = None;
         let existing = if isolated[id] {
-            plan.existing_cursors(source, |value| {
+            plan.existing_cursors(source, facts, |value| {
                 let frame = frame.get_or_insert_with(|| layout(program, source));
                 let (object, offset) = frame.object_address(program, value)?;
                 Some((object, u16::try_from(offset).ok()?))
@@ -365,7 +498,8 @@ pub(super) fn relative_arguments(
                     if cursors.insert(walk.slot, base).is_some() {
                         return None;
                     }
-                    edits.extend(indexed(f, walk, Seed::Offset));
+                    let seed = Seed::Offset(walk.stride.wrapping_neg());
+                    edits.extend(indexed(f, walk, seed));
                 }
             }
         }
@@ -383,18 +517,18 @@ pub(super) fn relative_arguments(
     verify::verify(&trial).ok()?;
     let mut program = opt::forwarded_locals(&trial).unwrap_or(trial);
     let mut advances = Advances::new();
-    if let Some(previous) = selected {
-        advances = previous.advances;
+    if let Some((previous, bounds)) = selected {
+        advances.clone_from(bounds);
         for (id, (f, old)) in program
             .functions
             .iter_mut()
-            .zip(previous.program.functions)
+            .zip(&previous.functions)
             .enumerate()
         {
             if affected.contains(&id) {
                 advances.remove(&f.name);
             } else {
-                *f = old;
+                f.clone_from(old);
             }
         }
     }
@@ -445,6 +579,48 @@ mod tests {
         let result = relative_arguments(&p, &mut proofs, &windows, None)?;
         verify::verify(&result.program).unwrap();
         Some(result.program)
+    }
+
+    #[test]
+    fn byte_steps_share_scalar_forwarding_and_need_a_closed_bounded_loop() {
+        let source = include_str!("../../../../tests/fixtures/record_step.c");
+        let check = |source: &str, prove: bool, expected: Option<i64>| {
+            let p = crate::c99::compile(source, &[], &["place".into()], true).unwrap();
+            let frames = super::super::frames(&p).unwrap();
+            let stores: Vec<_> = global_writes::test_plans(&p, &frames)
+                .into_iter()
+                .map(|a| a.stores)
+                .collect();
+            let (scalar, pointers) = alternatives(
+                &p,
+                &mut copy::ProofCache::default(),
+                if prove { &stores } else { &[] },
+            );
+            assert!(
+                pointers.is_none(),
+                "scalar steps must not add a pointer trial"
+            );
+            let lowered = scalar.as_ref().unwrap_or(&p);
+            verify::verify(lowered).unwrap();
+            let step = lowered.functions[0]
+                .instructions
+                .iter()
+                .find_map(|i| match i {
+                    Inst::Refine { lo: 0, hi, .. } => Some(*hi),
+                    _ => None,
+                });
+            assert_eq!(step, expected, "{source}");
+        };
+        check(source, true, Some(252)); // The unused final step wraps to 17.
+        check(source, false, None);
+        check(&source.replace("13", "14"), true, None);
+        check(&source.replace("gap[19]", "gap[6]"), true, None);
+        for effect in ["++i;", "if (seed == i) break;", "*alias = i;"] {
+            let changed = source
+                .replace("place(uint8_t seed)", "place(uint8_t seed, uint8_t *alias)")
+                .replace("i - seed;", &format!("i - seed; {effect}"));
+            check(&changed, true, None);
+        }
     }
 
     #[test]
@@ -556,6 +732,34 @@ mod tests {
                     .any(|i| { matches!(i, Inst::Refine { lo: 0, hi: 255, .. }) }));
                 assert!(f.locals.iter().any(|l| l.name == "p" && l.size == 1));
             }
+        }
+    }
+
+    #[test]
+    fn dynamic_start_requires_a_full_displacement_and_trip_bound() {
+        for (start, count, after, accepted) in [
+            (15, 16, "", true),
+            (30, 16, "", false), // 30 + 15 * 16 = 270
+            (15, 17, "", false),
+            (15, 16, "sum ^= *p;", false),
+        ] {
+            let source = format!(
+                "#include <stdint.h>\nuint8_t rows[512];\n\
+                 uint8_t scan(uint8_t offset, uint8_t n) {{\
+                    uint8_t sum = 0; uint8_t *p;\
+                    if (offset > {start}u || n == 0u || n > {count}u) return 0;\
+                    uint8_t remaining = n; p = &rows[227] + offset;\
+                    do {{ sum ^= *p; p += 16; }} while (--remaining != 0u);\
+                    {after} return sum; }}"
+            );
+            let trial = relative(&source, &["scan"]);
+            let narrowed = trial.as_ref().is_some_and(|p| {
+                p.functions[0]
+                    .locals
+                    .iter()
+                    .any(|l| l.name == "p" && l.size == 1)
+            });
+            assert_eq!(narrowed, accepted, "{source}");
         }
     }
 

@@ -4,6 +4,7 @@
 //! the fact. No memory loads or source-language evaluations are combined here.
 use super::super::ir::*;
 use super::super::verify::{destination, escaped_values};
+use super::BlockFacts;
 
 #[derive(Clone, Copy)]
 struct Shift {
@@ -15,8 +16,8 @@ struct Shift {
 pub(super) fn recognize(function: &mut Function) {
     let escaped = escaped_values(function);
     let types = &function.values;
-    let mut constants = vec![None; types.len()];
-    let mut shifts: Vec<Option<Shift>> = vec![None; types.len()];
+    let mut constants = BlockFacts::new(types.len());
+    let mut shifts = BlockFacts::<Shift>::new(types.len());
     for inst in &mut function.instructions {
         if matches!(
             inst,
@@ -35,8 +36,8 @@ pub(super) fn recognize(function: &mut Function) {
                 | Inst::Trap { .. }
                 | Inst::Return(_)
         ) {
-            constants.fill(None);
-            shifts.fill(None);
+            constants.clear();
+            shifts.clear();
         }
         let mut saved_shift = None;
         let mut saved_constant = None;
@@ -71,7 +72,8 @@ pub(super) fn recognize(function: &mut Function) {
                 lhs,
                 rhs,
             } => {
-                if let (Some(a), Some(b)) = (shifts[lhs], shifts[rhs]) {
+                let shift = |id| shifts.current(id, |s| s.source);
+                if let (Some(a), Some(b)) = (shift(lhs), shift(rhs)) {
                     if a.source == b.source
                         && a.op != b.op
                         && types[lhs] == types[dst]
@@ -95,19 +97,9 @@ pub(super) fn recognize(function: &mut Function) {
             _ => {}
         }
         if let Some(dst) = destination(inst) {
-            // Kill both overwritten results and expressions of the previous
-            // source value, before recording this instruction's new result.
-            for (value, shift) in shifts.iter_mut().enumerate() {
-                if value == dst || shift.is_some_and(|shift| shift.source == dst) {
-                    *shift = None;
-                }
-            }
-            if escaped.contains(&dst) {
-                constants[dst] = None;
-            } else {
-                constants[dst] = saved_constant;
-                shifts[dst] = saved_shift;
-            }
+            let private = !escaped.contains(&dst);
+            constants.set(dst, saved_constant.filter(|_| private));
+            shifts.set(dst, saved_shift.filter(|_| private));
         }
     }
 }

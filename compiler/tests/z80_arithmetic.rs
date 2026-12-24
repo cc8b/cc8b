@@ -524,6 +524,13 @@ fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
     ]);
     let mut old = Native::new(&p, false, true);
     let mut new = Native::new(&p, true, true);
+    let mut compact = Native::with_options(
+        &p,
+        z80::backend::EmitOptions {
+            outline: true,
+            ..z80::backend::EmitOptions::default()
+        },
+    );
     // Independent shift/add routine: B is the multiplier, DE the multiplicand,
     // C counts iterations. This differs from the compiler's fused HL method.
     let hand = [
@@ -541,6 +548,7 @@ fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
     reference.allow_memory(0xd000, 4);
     let mut old_cycles = 0u64;
     let mut new_cycles = 0u64;
+    let mut compact_cycles = 0u64;
     for left in 0..=255u32 {
         for right in 0..=255u32 {
             reference.memory[0xd000] = left as u8;
@@ -551,7 +559,7 @@ fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
                 left * right
             );
             for (name, width) in [("full", 2), ("low_left", 1), ("low_right", 1)] {
-                for native in [&mut old, &mut new] {
+                for native in [&mut old, &mut new, &mut compact] {
                     native.put(name, 0, left, 1);
                     native.put(name, 1, right, 1);
                     native.cpu.call(native.labels[name]).unwrap();
@@ -564,6 +572,7 @@ fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
                 if name == "full" {
                     old_cycles += old.cpu.cycles;
                     new_cycles += new.cpu.cycles;
+                    compact_cycles += compact.cpu.cycles;
                 }
             }
         }
@@ -571,10 +580,15 @@ fn register_product_matches_all_65536_pairs_and_handwritten_multiplication() {
     assert!(new.bytes < old.bytes);
     assert!(new_cycles < old_cycles);
     eprintln!("8x8→16 complete fixture CODE old={} new={}; exhaustive full-product mean T-states old={} new={}",old.bytes,new.bytes,old_cycles/65536,new_cycles/65536);
-    assert_eq!(
-        new.labels["__eb_z80_w2u_repeat"] - new.labels["__eb_z80_w2u"],
-        5
-    );
+    assert!(compact.labels.contains_key("__eb_z80_w2u_repeat"));
+    assert!(!new.labels.contains_key("__eb_z80_w2u_repeat"));
+    assert!(new_cycles < compact_cycles);
+    assert!(compact.bytes < new.bytes);
+    // The size build may additionally share tails among the three ABI
+    // wrappers. Measure the multiply itself, through its final RET.
+    let fast_body = new.labels["__eb_z80_w2u_skip7"] - new.labels["__eb_z80_w2u"] + 1;
+    let small_body = compact.labels["__eb_z80_w2u_skip0"] - compact.labels["__eb_z80_w2u"] + 3;
+    assert_eq!((fast_body, small_body), (35, 11));
 }
 
 #[test]

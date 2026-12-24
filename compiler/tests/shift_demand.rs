@@ -779,13 +779,20 @@ fn constant_byte_shifts_four_through_six_match_hosts_and_handwritten_costs() {
                     assert_eq!(native.call("hand_shift", &name, &[value]), wanted);
                     assert_eq!(native.cpu.last_cycles(), 14 + u64::from(bits) * 2);
                     if optimized {
-                        assert_eq!(generated_cycles, 14 + u64::from(bits) * 2);
+                        let expected = if bits == 6 {
+                            22
+                        } else {
+                            14 + u64::from(bits) * 2
+                        };
+                        assert_eq!(generated_cycles, expected);
                     }
                 }
                 if optimized {
-                    assert_eq!(native.code, hand_bytes);
+                    assert_eq!(native.code, hand_bytes - usize::from(bits == 6));
                     println!(
-                        "{name}: generated/handwritten {hand_bytes} bytes, {} cycles includingRTS",
+                        "{name} generated {} bytes and {} cycles against handwritten {hand_bytes} bytes and {} cycles including RTS",
+                        native.code,
+                        if bits == 6 { 22 } else { 14 + bits * 2 },
                         14 + bits * 2
                     );
                 }
@@ -874,6 +881,38 @@ fn constant_byte_shifts_four_through_six_match_hosts_and_handwritten_costs() {
 
 #[path = "support/byte_extract.rs"]
 mod byte_extract;
+
+#[test]
+fn shifted_edge_bit_can_also_supply_a_later_result() {
+    let source = r#"
+        #include <stdint.h>
+        uint32_t saved(uint8_t x, uint8_t y) {
+            uint8_t edge = x >> 7;
+            x <<= 1;
+            y >>= 1;
+            if (edge) y ^= 0x35u;
+            return ((uint32_t)edge << 16) | ((uint16_t)x << 8) | y;
+        }
+        uint16_t step(uint8_t x, uint8_t y) {
+            uint8_t edge = x & 1u;
+            x >>= 1;
+            y <<= 1;
+            if (!edge) y |= 1u;
+            return ((uint16_t)x << 8) | y;
+        }
+    "#;
+    let roots = ["saved", "step"].map(str::to_owned);
+    let mut native = Native::new(source, &roots, true, "");
+    for x in 0..=255 {
+        for y in 0..=255 {
+            let edge = x >> 7;
+            let saved = (x << 9) | ((y >> 1) ^ (edge * 0x35));
+            let step = (x >> 1) << 8 | ((y << 1) & 255) | ((x & 1) ^ 1);
+            assert_eq!(native.call("saved", "saved", &[x, y]), saved);
+            assert_eq!(native.call("step", "step", &[x, y]), step);
+        }
+    }
+}
 
 #[test]
 fn shifted_byte_windows_match_every_pair_of_input_bytes() {

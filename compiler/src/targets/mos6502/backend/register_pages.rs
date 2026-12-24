@@ -247,7 +247,7 @@ pub(super) fn optimize(
             if op.opcode != Some(Opcode::Jmp) {
                 continue;
             }
-            if let Some((head, step)) = setup.induction(live, &pred, jump, access) {
+            if let Some((head, step)) = setup.induction(live, pred, jump, access) {
                 return setup.emit(lines, live, head, step);
             }
         }

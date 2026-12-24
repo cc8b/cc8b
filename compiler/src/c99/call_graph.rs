@@ -6,6 +6,17 @@ use std::collections::{BTreeSet, HashMap};
 pub(crate) struct CallGraph {
     pub edges: Vec<BTreeSet<usize>>,
     pub order: Vec<usize>,
+    /// Count repeated calls on the same edge without another IR walk.
+    pub sites: Vec<CallSites>,
+    pub private: Vec<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallSites {
+    None,
+    One(usize),
+    // Four is the largest threshold used to select argument registers.
+    Many(u8),
 }
 
 impl CallGraph {
@@ -21,12 +32,18 @@ impl CallGraph {
         let count = program.functions.len();
         let mut edges = vec![BTreeSet::new(); count];
         let mut incoming = vec![0; count];
+        let mut sites = vec![CallSites::None; count];
         for (i, f) in program.functions.iter().enumerate() {
             for inst in &f.instructions {
                 if let Inst::Call { function, .. } = inst {
                     let next = *names
                         .get(function.as_str())
                         .ok_or_else(|| format!("undefined function {function}"))?;
+                    sites[next] = match sites[next] {
+                        CallSites::None => CallSites::One(i),
+                        CallSites::One(_) => CallSites::Many(2),
+                        CallSites::Many(n) => CallSites::Many((n + 1).min(4)),
+                    };
                     if edges[i].insert(next) {
                         incoming[next] += 1;
                     }
@@ -44,6 +61,15 @@ impl CallGraph {
                 }
             }
         }
-        Ok((order.len() == count).then_some(Self { edges, order }))
+        if order.len() != count {
+            return Ok(None);
+        }
+        let private = program.private_functions();
+        Ok(Some(Self {
+            edges,
+            order,
+            sites,
+            private,
+        }))
     }
 }

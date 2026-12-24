@@ -65,7 +65,7 @@ fn exhaustive_native_flags_control_flow_and_memory_match_original_and_hand_code(
                 &BTreeMap::new(),
                 StateSet::A | StateSet::D,
             );
-            let output = register_dead::optimize(&lines, &analysis);
+            let output = register_dead::optimize(&lines, &analysis, &|_| false);
             totals.instructions_removed += output.stats.instructions_removed;
             totals.bytes_saved += output.stats.bytes_saved;
             totals.cycles_saved += output.stats.cycles_saved;

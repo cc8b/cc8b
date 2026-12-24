@@ -268,6 +268,76 @@ fn packed_shapes_keep_all_live_results_and_full_byte_word_domains() {
     }
 }
 #[test]
+fn forwarded_arguments_preserve_volatile_snapshots_results_and_suffix_order() {
+    let source = r#"#include <stdint.h>
+        volatile uint8_t port;
+        uint8_t state;
+        static void update(uint8_t v, uint16_t step) {
+            port = v ^ 0x5au;
+            state += v + (uint8_t)(step >> 8);
+        }
+        static uint8_t next(uint8_t v, uint16_t step) {
+            update(v, step);
+            if (state & 1u) return state ^ 0x3cu;
+            return state + 1u;
+        }
+        uint8_t entry(uint16_t step) {
+            uint8_t a = next(port, step);
+            uint8_t b = next(port, step + 256u);
+            return a + b;
+        }
+    "#;
+    for optimized in [false, true] {
+        let mut image = Native::source(source, &["entry".into()], optimized, "");
+        let address = image.symbols["port"];
+        let state = usize::from(image.symbols["state"]);
+        image.cpu.trace_user_memory(true);
+        for x in 0..=255u8 {
+            for hi in [0u8, 1, 127, 128, 255] {
+                image.cpu.memory[usize::from(address)] = x;
+                image.cpu.memory[state] = 7;
+                let first = 7u8.wrapping_add(x).wrapping_add(hi);
+                let second = first
+                    .wrapping_add(x ^ 0x5a)
+                    .wrapping_add(hi)
+                    .wrapping_add(1);
+                let result = |v: u8| if v & 1 != 0 { v ^ 0x3c } else { v + 1 };
+                assert_eq!(
+                    image.call("entry", "entry", &[(u32::from(hi) << 8) | 0x5c]),
+                    u32::from(result(first).wrapping_add(result(second)))
+                );
+                assert_eq!(image.cpu.memory[state], second);
+                let accesses: Vec<_> = image
+                    .cpu
+                    .memory_accesses()
+                    .iter()
+                    .copied()
+                    .filter(|a| match a {
+                        MemoryAccess::Read { address: addr, .. }
+                        | MemoryAccess::Write { address: addr, .. } => *addr == address,
+                    })
+                    .collect();
+                assert_eq!(
+                    accesses,
+                    [
+                        MemoryAccess::Read { address, value: x },
+                        MemoryAccess::Write {
+                            address,
+                            value: x ^ 0x5a
+                        },
+                        MemoryAccess::Read {
+                            address,
+                            value: x ^ 0x5a
+                        },
+                        MemoryAccess::Write { address, value: x },
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn volatile_reads_stay_once_in_source_order_across_nested_argument_capture() {
     for optimized in [false, true] {
         let mut n = Native::source(

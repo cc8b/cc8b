@@ -1316,6 +1316,14 @@ fn small_constant_copy_helpers_match_handwritten_forward_bus_order_and_wrap() {
             outline: compact,
             ..Default::default()
         };
+        if !compact {
+            // Only a flat speed build owns the hardware stack. Its second
+            // snapshot pass can fall directly through to the helper.
+            let flat = c99::backend::emit_flat_with_profile(&program, options, &Default::default())
+                .unwrap();
+            assert_eq!(flat.matches("jsr __eb_copy_small").count(), 1);
+            assert!(flat.contains(&format!("ldx #{size}\n__eb_copy_small:")));
+        }
         let assembly = c99::backend::emit_with_options(&program, options).unwrap();
         let mut n = Native::assembly(program, assembly, &extra);
         let helper_bytes = if compact { 22 } else { 44 };
@@ -1329,14 +1337,22 @@ fn small_constant_copy_helpers_match_handwritten_forward_bus_order_and_wrap() {
         );
         assert!(n.code <= 45 + usize::from(helper_bytes), "{}", n.code);
         let assembly = fs::read_to_string(n.directory.join("program.asm")).unwrap();
+        if !compact {
+            assert_eq!(n.code, 89);
+            assert_eq!(assembly.matches("jsr __eb_copy_small").count(), 2);
+        }
         assert!(!assembly.contains("__eb_copy:\n"));
         assert!(!assembly.contains("    sta __eb_len"));
         n.cpu.allow_user_memory(BASE as u16, 1024).unwrap();
         n.cpu.allow_user_memory(0xff00, 256).unwrap();
         n.cpu.allow_user_memory(0, 16).unwrap();
         let wrapping = (0x1_0008usize - size) as u16;
+        let last = (256 - size) as u16;
         for (src, dst) in [
             (BASE as u16, BASE as u16 + 512),
+            (BASE as u16 + last, BASE as u16 + 512 + last),
+            (BASE as u16 + last + 1, BASE as u16 + 512),
+            (BASE as u16, BASE as u16 + 512 + last + 1),
             (BASE as u16 + 253, BASE as u16 + 513),
             (BASE as u16 + 1, BASE as u16 + 1),
             (BASE as u16, BASE as u16 + 1),

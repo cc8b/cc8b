@@ -116,7 +116,13 @@ fn cheap_to_duplicate(function: &Function) -> bool {
     cost <= argument_bytes + function.return_type.map_or(0, |t| usize::from(t.size)) + 2
 }
 
-fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Option<ValueId>) {
+fn expand(
+    caller: &mut Function,
+    callee: &Function,
+    args: &[ValueId],
+    result: Option<ValueId>,
+    slot: Option<(LocalId, LocalId)>,
+) {
     let local_base = caller.locals.len();
     let value_base = caller.values.len();
     caller
@@ -144,7 +150,10 @@ fn expand(caller: &mut Function, callee: &Function, args: &[ValueId], result: Op
     }
     // Use the same operand remapping as compaction. In particular, a
     // resolved range refinement belongs to this clone's value snapshot.
-    let locals: Vec<_> = (local_base..local_base + callee.locals.len()).collect();
+    let mut locals: Vec<_> = (local_base..local_base + callee.locals.len()).collect();
+    if let Some((result_local, target)) = slot {
+        locals[result_local] = target;
+    }
     let values: Vec<_> = (value_base..value_base + callee.values.len()).collect();
     for mut instruction in callee.instructions.iter().cloned() {
         remap(&mut instruction, &values, &locals);
@@ -287,10 +296,98 @@ pub(super) fn call_counts(program: &Program) -> HashMap<&str, usize> {
     calls
 }
 
+/// Recognize the entire parameter list passed straight through a private
+/// wrapper. The call has no incoming jumps and the suffix can run without
+/// seeing any of the parameters or their snapshots.
+fn forwarding_call(f: &Function) -> Option<&str> {
+    let n = f.params.len();
+    let at = 2 * n;
+    let Inst::Call {
+        dst: None,
+        function,
+        args,
+    } = f.instructions.get(at)?
+    else {
+        return None;
+    };
+    if n < 2 || args.len() != n || function == &f.name {
+        return None;
+    }
+    let single = crate::c99::verify::single_use_values(f);
+    for ((pair, &param), &arg) in f.instructions[..at]
+        .chunks_exact(2)
+        .zip(&f.params)
+        .zip(args)
+    {
+        let [Inst::Address {
+            dst: addr,
+            address: Address::Local(local),
+        }, Inst::Load {
+            dst,
+            address,
+            volatile: false,
+        }] = pair
+        else {
+            return None;
+        };
+        let slot = &f.locals[param];
+        if *local != param
+            || slot.volatile
+            || addr != address
+            || *dst != arg
+            || !single[*addr]
+            || !single[arg]
+            || !matches!(slot.size, 1 | 2)
+            || f.values[arg].size != slot.size
+        {
+            return None;
+        }
+    }
+    if f.instructions[at + 1..].iter().any(|i| {
+        matches!(i,
+        Inst::Address { address: Address::Local(id), .. } if f.params.contains(id))
+    }) {
+        return None;
+    }
+    Some(function)
+}
+
+/// Charge one additional call instruction per site against the inliner
+/// budget. Only the leading call moves. Its suffix stays shared.
+fn forwarding_calls(program: &Program, calls: &HashMap<&str, usize>) -> HashMap<String, String> {
+    let mut plan = HashMap::new();
+    let mut reserved = 0;
+    if program.roots.is_empty() {
+        return plan;
+    }
+    for f in &program.functions {
+        let Some(&sites) = calls.get(f.name.as_str()) else {
+            continue;
+        };
+        if sites > f.params.len() + 1 || reserved + sites > MAX_FUNCTION_GROWTH {
+            continue;
+        }
+        if let Some(target) = forwarding_call(f) {
+            reserved += sites;
+            plan.insert(f.name.clone(), target.to_string());
+        }
+    }
+    if !plan.is_empty() {
+        for name in program.exposed_symbols() {
+            plan.remove(name);
+        }
+        // Never change both signatures on one edge of a wrapper chain.
+        let names: HashSet<_> = plan.keys().cloned().collect();
+        plan.retain(|_, target| !names.contains(target));
+    }
+    plan
+}
+
 /// One deterministic round. The caller runs simplification before another
 /// round, so newly exposed constants and copies affect the next decision.
 pub(super) fn inline(program: &mut Program) -> bool {
     let calls = call_counts(program);
+    let forwarded = forwarding_calls(program, &calls);
     let candidates: HashMap<_, _> = program
         .functions
         .iter()
@@ -317,9 +414,13 @@ pub(super) fn inline(program: &mut Program) -> bool {
         })
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
-    let mut changed = false;
-    let mut program_growth = 0;
+    let mut changed = !forwarded.is_empty();
+    let mut program_growth: usize = forwarded.keys().map(|f| calls[f.as_str()]).sum();
     for caller in &mut program.functions {
+        if forwarded.contains_key(&caller.name) {
+            caller.instructions.drain(..2 * caller.params.len() + 1);
+            caller.params.clear();
+        }
         if !caller
             .instructions
             .iter()
@@ -329,22 +430,50 @@ pub(super) fn inline(program: &mut Program) -> bool {
         }
         let unique = unique_values(caller);
         let mut constants = vec![None; caller.values.len()];
+        let mut direct = HashMap::new();
+        let mut growth = 0;
         for inst in &caller.instructions {
+            if let Inst::Address {
+                dst,
+                address: Address::Local(local),
+            } = *inst
+            {
+                if unique[dst] && !caller.locals[local].volatile && caller.locals[local].size > 1 {
+                    direct.insert(dst, local);
+                }
+            }
+            if matches!(inst, Inst::Call { function, .. } if forwarded.contains_key(function)) {
+                growth += 1;
+            }
             if let Inst::Const { dst, value } = *inst {
                 if unique[dst] && matches!(caller.values[dst].size, 1 | 2 | 4) {
                     constants[dst] = Some(value);
                 }
             }
         }
-        let mut growth = 0;
-        let instructions = std::mem::take(&mut caller.instructions);
-        for inst in instructions {
+        let mut instructions = std::mem::take(&mut caller.instructions)
+            .into_iter()
+            .peekable();
+        while let Some(inst) = instructions.next() {
             if let Inst::Call {
                 dst,
                 function,
                 args,
             } = &inst
             {
+                if let Some(target) = forwarded.get(function) {
+                    caller.instructions.push(Inst::Call {
+                        dst: None,
+                        function: target.clone(),
+                        args: args.clone(),
+                    });
+                    caller.instructions.push(Inst::Call {
+                        dst: *dst,
+                        function: function.clone(),
+                        args: Vec::new(),
+                    });
+                    continue;
+                }
                 let specialized = guarded
                     .get(function)
                     .and_then(|f| specialize(f, args, &constants));
@@ -354,7 +483,29 @@ pub(super) fn inline(program: &mut Program) -> bool {
                     if growth + extra <= MAX_FUNCTION_GROWTH
                         && program_growth + extra <= MAX_PROGRAM_GROWTH
                     {
-                        expand(caller, callee, args, *dst);
+                        // All argument snapshots precede the first write, even
+                        // for a self-assignment. Retain the call result for any
+                        // other consumers. Only the immediate copy disappears.
+                        let slot = match instructions.peek() {
+                            Some(Inst::Store {
+                                address,
+                                src,
+                                volatile: false,
+                            }) if Some(*src) == *dst => direct.get(address).and_then(|&target| {
+                                let to = &caller.locals[target];
+                                if to.size != caller.values[*src].size {
+                                    return None;
+                                }
+                                let from = super::super::copy::constructed_result(callee)?;
+                                (to.alignment >= callee.locals[from].alignment)
+                                    .then_some((from, target))
+                            }),
+                            _ => None,
+                        };
+                        expand(caller, callee, args, *dst, slot);
+                        if slot.is_some() {
+                            instructions.next();
+                        }
                         growth += extra;
                         program_growth += extra;
                         changed = true;
@@ -379,6 +530,152 @@ mod tests {
             simplify(&mut p).unwrap();
             p
         }
+    }
+
+    #[test]
+    fn direct_result_requires_a_complete_private_constructor_and_destination() {
+        let code = r#"#include <stdint.h>
+            typedef struct { uint8_t x,y; } Pair;
+            static Pair flip(Pair a) { Pair r; r.x=a.y; r.y=a.x; return r; }
+            Pair entry(Pair p) { p=flip(p); return p; }
+        "#;
+        let mut p = parsed(code);
+        let leaf = p.functions.iter().find(|f| f.name == "flip").unwrap();
+        let slot = super::super::super::copy::constructed_result;
+        let id = slot(leaf).expect("the two fields cover the complete result");
+        assert!(!leaf.params.contains(&id));
+        let mut volatile = leaf.clone();
+        volatile.locals[id].volatile = true;
+        assert_eq!(slot(&volatile), None);
+        let mut missing = leaf.clone();
+        let first = missing
+            .instructions
+            .iter()
+            .position(|i| matches!(i, Inst::Store { .. }))
+            .unwrap();
+        missing.instructions.remove(first);
+        assert_eq!(slot(&missing), None);
+        let mut observed = leaf.clone();
+        if let Inst::Load { volatile, .. } = observed
+            .instructions
+            .iter_mut()
+            .find(|i| matches!(i, Inst::Load { .. }))
+            .unwrap()
+        {
+            *volatile = true;
+        }
+        assert_eq!(slot(&observed), None);
+        let mut alias = parsed(
+            &code
+                .replace("flip(Pair a)", "flip(Pair *a)")
+                .replace("a.", "a->")
+                .replace("flip(p)", "flip(&p)"),
+        );
+        assert_eq!(
+            slot(alias.functions.iter().find(|f| f.name == "flip").unwrap()),
+            None
+        );
+        for (program, expected) in [(&mut p, 0), (&mut alias, 1)] {
+            assert!(inline(program));
+            simplify(program).unwrap();
+            let e = program
+                .functions
+                .iter()
+                .find(|f| f.name == "entry")
+                .unwrap();
+            assert!(!e
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Inst::Call { .. })));
+            // A by-value input snapshot is still required for p = flip(p).
+            // Only count complete copies *back* to the assignment target.
+            let copies = e
+                .instructions
+                .iter()
+                .filter(|i| matches!(i, Inst::Store { address, src, .. } if e.values[*src].size == 2
+                    && e.instructions.iter().any(|a| matches!(a, Inst::Address {
+                        dst, address: Address::Local(local) } if dst == address && *local == e.params[0]))))
+                .count();
+            assert_eq!(copies, expected, "{:?}", e.instructions);
+        }
+    }
+
+    #[test]
+    fn forward_only_unobserved_parameter_snapshots_in_order() {
+        let c = r#"#include <stdint.h>
+            volatile uint8_t out;
+            void consume(uint8_t a, uint8_t b) { out = a ^ b; }
+            void step(uint8_t a, uint8_t b) { consume(a,b); out = 1; }
+            void entry(uint8_t x) { step(x, 7); step(3, x); }
+        "#;
+        let contains = |p: &Program| forwarding_calls(p, &call_counts(p)).contains_key("step");
+        let mut p = parsed(c);
+        assert!(contains(&p));
+        let mut exposed = p.clone();
+        exposed.roots.push("step".into());
+        assert!(!contains(&exposed));
+        let mut address_taken = p.clone();
+        let entry = address_taken
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "entry")
+            .unwrap();
+        let dst = entry.values.len();
+        entry.values.push(ValueType::WORD);
+        entry.instructions.insert(
+            0,
+            Inst::Address {
+                dst,
+                address: Address::Global("step".into()),
+            },
+        );
+        assert!(!contains(&address_taken));
+        for changed in [
+            c.replace("consume(a,b);", "consume(b,a);"),
+            c.replace("consume(a,b);", "consume(a,a);"),
+            c.replace("consume(a,b);", "out = 4; consume(a,b);"),
+            c.replace("out = 1;", "out = a;"),
+            c.replace("step(uint8_t a", "step(volatile uint8_t a"),
+            c.replace("step(x, 7);", "step(x, 0); step(x, 1); step(x, 7);"),
+        ] {
+            assert!(!contains(&parsed(&changed)), "{changed}");
+        }
+        assert!(inline(&mut p));
+        verify(&p).unwrap();
+        let step = p.functions.iter().find(|f| f.name == "step").unwrap();
+        assert!(step.params.is_empty());
+        let entry = p.functions.iter().find(|f| f.name == "entry").unwrap();
+        let calls: Vec<_> = entry
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Inst::Call { function, args, .. } => Some((function.as_str(), args.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [("consume", 2), ("step", 0), ("consume", 2), ("step", 0)]
+        );
+    }
+
+    #[test]
+    fn split_at_most_one_link_per_edge_in_a_forwarding_chain() {
+        let mut p = parsed(
+            r#"#include <stdint.h>
+            volatile uint8_t out;
+            void publish(uint8_t x, uint8_t y){out = x; out = y;}
+            void inner(uint8_t x, uint8_t y){publish(x,y); out = 2;}
+            void outer(uint8_t x, uint8_t y){inner(x,y); out = 1;}
+            void entry(uint8_t x){outer(x,0); outer(1,x);}
+        "#,
+        );
+        let plan = forwarding_calls(&p, &call_counts(&p));
+        assert!(plan.contains_key("inner") && !plan.contains_key("outer"));
+        assert!(inline(&mut p));
+        verify(&p).unwrap();
+        optimize(&mut p).unwrap();
+        verify(&p).unwrap();
     }
 
     #[test]
