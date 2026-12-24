@@ -192,24 +192,7 @@ impl Emitter<'_> {
                 }
             }
         }
-        let opcode = match op {
-            Binary::Add => "adc",
-            Binary::Sub => "sbc",
-            Binary::And => "and",
-            Binary::Or => "ora",
-            Binary::Xor => "eor",
-            _ => unreachable!(),
-        };
-        if op == Binary::Add {
-            self.line("clc", "");
-        } else if op == Binary::Sub {
-            self.line("sec", "");
-        }
-        for byte in 0..width {
-            self.line("lda", self.byte(lhs, byte));
-            self.line(opcode, self.byte(rhs, byte));
-            self.line("sta", format!("{output}+{byte}"));
-        }
+        self.accumulator_into(dst, op, lhs, rhs, Some(&output));
         if returning {
             self.line("rts", "");
         }

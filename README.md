@@ -317,7 +317,7 @@ The native 65816 target uses this backend before it selects 65816 instructions. 
 | 71 | [Relative pointer arguments](compiler/src/c99/copy/relative.rs) | Pass a byte offset when every caller supplies a pointer into the same 256-byte window. |
 | 72 | [Aggregate result forwarding](compiler/src/targets/mos6502/backend/aggregate_copy.rs) | Copy a single-use result straight from a callee frame to disjoint storage. |
 | 73 | [Snapshot registers](compiler/src/targets/mos6502/backend/snapshot_store.rs) | Keep the ends of a multi-byte snapshot in X and A across the load and store. |
-| 74 | [Direct result placement](compiler/src/targets/mos6502/backend/result_placement.rs) | Write a sole arithmetic result to its final object or return slot. |
+| 74 | [Direct result placement](compiler/src/targets/mos6502/backend/result_placement.rs) | Write a sole arithmetic result to its final object or return slot. For commutative operations, keep a computed value in A and use the constant or symbol address as the immediate operand. |
 | 75 | [In-place updates](compiler/src/targets/mos6502/backend/byte_update.rs) | Update an ordinary scalar at its address without staging a separate load and copy back. |
 | 76 | [Descending transfers](compiler/src/targets/mos6502/backend/reroll.rs) | Count backward over independent byte streams when that avoids a separate comparison. |
 

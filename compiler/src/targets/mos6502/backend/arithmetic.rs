@@ -1280,6 +1280,39 @@ impl Emitter<'_> {
         true
     }
 
+    /// Apply the same operand order to temporaries, final stores and ABI
+    /// results. Loading the variable leaves an immediate ALU operand and
+    /// lets allocation reuse a value already in A. Subtraction keeps its
+    /// original order. The caller proves any overlap with an explicit home.
+    pub(super) fn accumulator_into(
+        &mut self,
+        dst: ValueId,
+        op: Binary,
+        lhs: ValueId,
+        rhs: ValueId,
+        home: Option<&str>,
+    ) {
+        let (opcode, carry) = accumulator_op(op).expect("not an accumulator operation");
+        if let Some(set) = carry {
+            self.line(set, "");
+        }
+        let (load, argument) = if op != Binary::Sub
+            && matches!(
+                self.frame.known[lhs],
+                Some(Known::Constant(_) | Known::Address(..))
+            ) {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
+        for byte in 0..usize::from(self.ty(dst).size) {
+            self.line("lda", self.byte(load, byte));
+            self.line(opcode, self.byte(argument, byte));
+            let output = home.map_or_else(|| self.slot(dst, byte), |name| format!("{name}+{byte}"));
+            self.line("sta", output);
+        }
+    }
+
     pub(super) fn binary(
         &mut self,
         position: usize,
@@ -1340,29 +1373,7 @@ impl Emitter<'_> {
                     self.line("sta", self.slot(dst, b));
                 }
             }
-            _ => {
-                let (opcode, carry) = accumulator_op(op).expect("unhandled binary operation");
-                if let Some(set) = carry {
-                    self.line(set, "");
-                }
-                // An immediately preceding shift may already have the
-                // nonconstant operand in A. Keep it on the load side so
-                // elimination can retain it and use an immediate ALU op.
-                let (load, argument) = if op != Binary::Sub
-                    && matches!(
-                        self.frame.known[lhs],
-                        Some(Known::Constant(_) | Known::Address(..))
-                    ) {
-                    (rhs, lhs)
-                } else {
-                    (lhs, rhs)
-                };
-                for b in 0..usize::from(self.ty(dst).size) {
-                    self.line("lda", self.byte(load, b));
-                    self.line(opcode, self.byte(argument, b));
-                    self.line("sta", self.slot(dst, b));
-                }
-            }
+            _ => self.accumulator_into(dst, op, lhs, rhs, None),
         }
         Ok(())
     }

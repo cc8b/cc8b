@@ -215,6 +215,40 @@ fn read(n: &Native, address: usize, width: u16) -> u32 {
         .copy_from_slice(&n.cpu.memory[address..address + usize::from(width)]);
     u32::from_le_bytes(bytes)
 }
+
+#[test]
+fn placed_pointer_addition_retains_the_scaled_value_and_its_carry() {
+    let source = r#"
+#include <cc8b.h>
+CC8B_BSS uintptr_t current;
+CC8B_BSS uint8_t bytes[768];
+void locate(uint8_t index) { current = (uintptr_t)(bytes + 3u * (uint16_t)index); }
+uint16_t distance(uint16_t end) { return (uint16_t)(0x3120u - end); }
+"#;
+    let roots = ["locate".into(), "distance".into()];
+    let mut image = Native::new(source, &roots, true, "");
+    let base = u32::from(image.symbols["bytes"]);
+    let output = usize::from(image.symbols["current"]);
+    assert_ne!(
+        base & 0xff,
+        0,
+        "exercise low-byte carry into the relocation"
+    );
+    for i in 0..=255u32 {
+        image.call("locate", "locate", &[i]);
+        let address = base + 3 * i;
+        assert_eq!(read(&image, output, 2), address);
+        let value = i * 257;
+        assert_eq!(
+            image.call("distance", "distance", &[value]),
+            0x3120u32.wrapping_sub(value) & 0xffff
+        );
+    }
+    let asm = fs::read_to_string(image.directory.join("program.asm")).unwrap();
+    assert!(asm.contains("adc #<__eb_obj_bytes"));
+    assert!(asm.contains("adc #>__eb_obj_bytes"));
+}
+
 #[test]
 fn complete_byte_pairs_words_and_wide_boundaries_reach_final_storage() {
     let mut calls = 0;
