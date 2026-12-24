@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–349 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–350 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -683,6 +683,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 347 | [Infer repeated calls in loops](compiler/src/targets/mos6502/backend/inline.rs) | Without a profile, try expanding a small private byte helper used at several sites when a loop calls it. On 6502 and 65816 keep the trial only if both code and linked size shrink without introducing a frame spill. |
 | 348 | [Calls reached through loops](compiler/src/targets/call_weights.rs) | When weighing code sharing on 6502, 65816 and Z80, follow calls and tail jumps from loops into helpers. Charge the loop premium once, even across nested loops and cycles. |
 | 349 | [Keep a search key in the accumulator](compiler/src/targets/mos6502/backend/register_countdown.rs) | In descending 6502 and 65816 searches, retry an equality test with the key still in A. Reload after other paths. Require ordinary loads, a stable key address and proof that swapping operands preserves every live result and flag. |
+| 350 | [Keep a page pointer across iterations](compiler/src/targets/mos6502/backend/register_pages.rs) | On 6502 and 65816, form a bounded array's base pointer once and increment its high byte on the same edge as the word index. Require an exclusive scratch pair and check every path back to the header. This trades up to three code bytes for less work per element. |
 
 </details>
 

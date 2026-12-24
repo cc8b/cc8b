@@ -1230,6 +1230,33 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code.len() <= 372);
 }
 
+#[path = "../../../../compiler/tests/support/page_walk.rs"]
+mod page_walk;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn word_subscript_keeps_the_access_sequence_across_pages() {
+    let mut image = Image::compile_source("-O1", &["find", "fill"], page_walk::SOURCE);
+    let clocks = page_walk::exercise(|case| {
+        let base = image.symbols[case.object];
+        image.trace = base..base + case.data.len();
+        image.memory[image.trace.clone()].copy_from_slice(&case.data);
+        let routine = image.routine(case.entry, 2, 2);
+        let answer = routine.run(&mut image, case.start, case.value);
+        assert_eq!(answer, case.answer, "{}({})", case.entry, case.start);
+        assert_eq!(image.accesses.len(), case.accesses.len());
+        for (&op, (kind, offset, value)) in image.accesses.iter().zip(case.accesses) {
+            assert_eq!(op, (kind, base as u32 + offset, value));
+        }
+        image.cost.1
+    });
+    println!(
+        "W65C816 page walks, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 102 && clocks <= 7_000_000);
+}
+
 #[path = "../../../../compiler/tests/support/search_key.rs"]
 mod search_key;
 

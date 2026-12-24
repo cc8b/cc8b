@@ -353,6 +353,15 @@ fn emit(
             lines = folded;
             live = analyze(&lines);
         }
+        if let Some(advanced) =
+            register_pages::optimize(&lines, &live, &private, &|e| facts().access(e))
+        {
+            lines = advanced;
+            text = lines.join("\n");
+            text.push('\n');
+            live = analyze(&lines);
+        }
+
         let globals = register_globals::optimize(&lines, &live, program, f, frame);
         if globals.stats.loads_removed != 0 {
             let stats = globals.stats;

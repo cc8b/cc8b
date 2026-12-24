@@ -37,6 +37,7 @@ mod register_globals;
 mod register_indices;
 mod register_liveness;
 mod register_loops;
+mod register_pages;
 mod register_promotion;
 mod register_select;
 mod reroll;

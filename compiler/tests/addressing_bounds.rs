@@ -1903,6 +1903,55 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code <= 378);
 }
 
+#[path = "support/page_walk.rs"]
+mod page_walk;
+
+#[test]
+fn word_subscript_keeps_the_access_sequence_across_pages() {
+    let program = c99::compile(
+        page_walk::SOURCE,
+        &[],
+        &["find".into(), "fill".into()],
+        true,
+    )
+    .unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&program, flat);
+        let clocks = page_walk::exercise(|case| {
+            let base = usize::from(image.symbols[case.object]);
+            let range = base..base + case.data.len();
+            image.cpu.memory[range.clone()].copy_from_slice(&case.data);
+            let answer = image.call(case.entry, case.entry, &[case.start, case.value]);
+            assert_eq!(answer, case.answer, "{}({})", case.entry, case.start);
+            let ops = image.cpu.memory_accesses().iter().filter_map(|&op| {
+                let (kind, address, value) = match op {
+                    MemoryAccess::Read { address, value } => ('R', address, value),
+                    MemoryAccess::Write { address, value } => ('W', address, value),
+                };
+                let at = usize::from(address);
+                range
+                    .contains(&at)
+                    .then(|| (kind, (at - base) as u32, value))
+            });
+            assert_eq!(
+                ops.collect::<Vec<_>>(),
+                case.accesses,
+                "{}({})",
+                case.entry,
+                case.start
+            );
+            image.cpu.last_cycles()
+        });
+        println!("NMOS page walks, {} bytes, {clocks} clocks", image.code);
+        // Recomputing both pointers took 9,069,779 clocks in the flat image.
+        if flat {
+            assert!(image.code <= 102 && clocks <= 7_000_000);
+        } else {
+            assert!(clocks <= 7_700_000);
+        }
+    }
+}
+
 #[path = "support/search_key.rs"]
 mod search_key;
 
