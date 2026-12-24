@@ -1173,6 +1173,22 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/indexed_lookup.rs"]
+mod indexed_lookup;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn indexed_load_preserves_each_read_write_and_early_exit() {
+    let mut image = Image::compile_source("-O1", &["probe"], indexed_lookup::SOURCE);
+    let cycles = indexed_lookup::exercise(|mask, data, expected, result| {
+        check_indirect_call(&mut image, "probe", "cells", mask, data, expected, result)
+    });
+    println!(
+        "W65C816 indexed lookup, {} bytes, {cycles} clocks",
+        image.code.len()
+    );
+}
+
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
 fn repeated_local_tests_preserve_conditional_reads() {

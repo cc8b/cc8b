@@ -1,5 +1,6 @@
 //! Physical symbols shared by emission, register allocation and outlining.
 use super::{Frame, Function, Program};
+use std::collections::BTreeMap;
 
 pub(super) fn local_symbol(f: &Function, id: usize) -> String {
     format!("{}__local{id}", f.name)
@@ -50,4 +51,21 @@ pub(super) fn named_slots<'a>(
             f.return_type.map_or(0, |ty| usize::from(ty.size)),
         ),
     )))
+}
+
+/// Physical addresses relative to the overlay, including every exported alias.
+pub(super) fn frame_aliases(program: &Program, frames: &[Frame]) -> BTreeMap<String, usize> {
+    let mut aliases = BTreeMap::new();
+    for (f, frame) in program.functions.iter().zip(frames) {
+        for (id, &offset) in frame.locals.iter().enumerate() {
+            aliases.insert(local_symbol(f, id), frame.base + offset);
+        }
+        for (id, offset) in frame.values.iter().enumerate() {
+            if let Some(offset) = offset {
+                aliases.insert(format!("{}__value{id}", f.name), frame.base + offset);
+            }
+        }
+        aliases.extend(named_slots(f, frame).map(|(name, (address, _))| (name, address)));
+    }
+    aliases
 }

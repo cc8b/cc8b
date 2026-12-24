@@ -1833,6 +1833,25 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/indexed_lookup.rs"]
+mod indexed_lookup;
+
+#[test]
+fn indexed_load_preserves_each_read_write_and_early_exit() {
+    let p = c99::compile(indexed_lookup::SOURCE, &[], &["probe".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let cycles = indexed_lookup::exercise(|mask, data, expected, result| {
+            check_indirect_call(&mut image, "probe", "cells", mask, data, expected, result)
+        });
+        println!(
+            "NMOS indexed lookup flat {flat}, {} bytes, {cycles} clocks",
+            image.code
+        );
+        assert!(image.assembly.contains("ldy __eb_obj_cells"));
+    }
+}
+
 #[test]
 fn repeated_local_tests_preserve_conditional_reads() {
     let roots = ["accept".into(), "gate".into()];

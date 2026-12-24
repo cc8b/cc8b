@@ -417,6 +417,19 @@ pub(super) fn optimize(
             (Some(Lda), Some(Tax | Tay)) if direct(a) && !live.intersects(StateSet::A) => {
                 operation(if b.opcode == Some(Tax) { Ldx } else { Ldy }, a)
             }
+            // Only the opposite index has a native load. The bounded access
+            // stays within the same object even if the linker selects ZP,Y.
+            // Both forms set N/Z from the byte read and leave carry alone.
+            (Some(Lda), Some(transfer @ (Tax | Tay)))
+                if a.global_access
+                    && a.operand.starts_with("__eb_obj_")
+                    && a.operand
+                        .ends_with(if transfer == Tax { ",y" } else { ",x" })
+                    && !live.intersects(StateSet::A) =>
+            {
+                let op = if transfer == Tax { Ldx } else { Ldy };
+                format!("{} ; cc8b:global-load", operation(op, a))
+            }
             (Some(Txa | Tya), Some(Sta | Cmp))
                 if direct(b)
                     && !live.intersects(StateSet::A)
@@ -511,6 +524,22 @@ mod tests {
         })
     }
 
+    #[test]
+    fn indexed_load_targets_only_the_other_register_with_a_bounded_read() {
+        let live = StateSet::ALL.without(StateSet::A);
+        for (index, transfer, op, invalid) in
+            [("y", "tax", "ldx", "tay"), ("x", "tay", "ldy", "tax")]
+        {
+            let read = format!("__eb_obj_items+1,{index} ; cc8b:global-load");
+            let code = format!("lda {read}\n{transfer}\nrts");
+            let result = run(&code, live).unwrap();
+            assert_eq!(result.lines.join("\n"), format!("    {op} {read}\nrts"));
+            assert!(run(&code, StateSet::ALL).is_none());
+            assert!(run(&code.replace(transfer, invalid), live).is_none());
+            assert!(run(&code.replace(" ; cc8b:global-load", ""), live).is_none());
+        }
+        assert!(run("lda (__eb_src),y ; cc8b:global-load\ntax\nrts", live).is_none());
+    }
     #[test]
     fn memory_shifts_keep_flags_and_require_a_private_byte_and_dead_accumulator() {
         let private = BTreeSet::from([1]);

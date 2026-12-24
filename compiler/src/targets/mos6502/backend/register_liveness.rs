@@ -427,6 +427,11 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
     let global_access = match (opcode, marker) {
         (Opcode::Sta, Some("cc8b:global-store")) => global_access_operand(&argument),
         (Opcode::Lda, Some("cc8b:global-load")) if argument == "(__eb_src),y" => true,
+        (Opcode::Ldx | Opcode::Ldy, Some("cc8b:global-load")) => {
+            argument.ends_with(if opcode == Opcode::Ldx { ",y" } else { ",x" })
+                && argument.starts_with("__eb_obj_")
+                && global_access_operand(&argument)
+        }
         (
             Opcode::Lda
             | Opcode::Cmp
@@ -656,6 +661,16 @@ mod tests {
 
     #[test]
     fn only_exact_compiler_global_access_markers_preserve_private_memory() {
+        for (op, index, input, result) in [
+            ("ldx", "y", State::Y, State::X),
+            ("ldy", "x", State::X, State::Y),
+        ] {
+            let text = format!("{op} __eb_obj_data+2,{index} ; cc8b:global-load");
+            let read = &run(&text, StateSet::EMPTY).effects[0];
+            assert!(read.known && read.global_access && !read.barrier);
+            assert!(read.reads.contains(input) && !read.reads.contains(State::A));
+            assert!(read.writes.contains(result) && !read.writes.contains(State::A));
+        }
         for op in ["lda", "adc", "sbc", "and", "eor", "ora", "cmp"] {
             let text = format!("{op} __eb_obj_data+21+0,y ; cc8b:global-load");
             let read = run(&text, StateSet::EMPTY);
@@ -694,7 +709,9 @@ mod tests {
             "lda __eb_obj_data+21+0,y ; cc8b:global-load extra",
             "lda (__eb_dst),y ; cc8b:global-load",
             "lda $8000,y ; cc8b:global-load",
-            "ldx __eb_obj_data,y ; cc8b:global-load",
+            "ldx __eb_obj_data,x ; cc8b:global-load",
+            "ldy __eb_obj_data,y ; cc8b:global-load",
+            "ldx (__eb_src),y ; cc8b:global-load",
             "sta __eb_obj_data,y ; cc8b:global-load",
             "lda __eb_frames+1,y ; cc8b:global-load",
             "cmp __eb_frames+1,y ; cc8b:global-load",

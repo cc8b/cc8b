@@ -133,19 +133,7 @@ struct Facts {
 }
 impl Facts {
     fn new(program: &Program, frames: &[Frame]) -> Self {
-        let mut aliases = BTreeMap::new();
-        for (f, frame) in program.functions.iter().zip(frames) {
-            for (id, &offset) in frame.locals.iter().enumerate() {
-                aliases.insert(local_symbol(f, id), frame.base + offset);
-            }
-            for (id, offset) in frame.values.iter().enumerate() {
-                if let Some(offset) = offset {
-                    aliases.insert(format!("{}__value{id}", f.name), frame.base + offset);
-                }
-            }
-            aliases
-                .extend(symbols::named_slots(f, frame).map(|(name, (address, _))| (name, address)));
-        }
+        let aliases = symbols::frame_aliases(program, frames);
         Self {
             aliases,
             objects: program

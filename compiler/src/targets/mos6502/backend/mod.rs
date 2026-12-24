@@ -92,6 +92,8 @@ pub(in crate::targets) struct Layout {
     pub text: String,
     pub calls: CallEffects,
     body_bytes: Vec<Option<usize>>,
+    bytes: Option<(usize, usize)>,
+    hot_calls: usize,
     pub frame_spill: Option<FrameSpill>,
 }
 
@@ -860,18 +862,9 @@ fn emit_variants(
     let mut select = |p: &Program| emit_program(p, options, profile, flat, cpu, proofs);
     let mut best = select(program)?;
     if options.register_allocation {
-        if let Some((expanded, sites)) = inline::hot_leaves(program, profile) {
-            // Rebuild the call graph, addressing proofs and frame overlay.
-            // A profiled call can spend up to one more JSR's worth of code
-            // to save the call and return. Never buy speed with a frame spill.
+        if let Some(expanded) = inline::hot_leaves(program, profile) {
             if let Ok(trial) = select(&expanded) {
-                let budget = 3 * sites;
-                if trial.frame_spill.is_none()
-                    && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&best.text)),
-                        (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code + budget && rom <= old_rom + budget)
-                {
-                    best = trial;
-                }
+                best.consider(trial);
             }
         }
     }
@@ -977,8 +970,8 @@ impl Layout {
         // A longer lifetime or changed call graph can spill the entire
         // overlay. Charge the final placement, including aligned tables.
         if (trial.frame_spill.is_none() || self.frame_spill.is_some())
-            && matches!((selection::image_bytes(&trial.text), selection::image_bytes(&self.text)),
-                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom < old_rom)
+            && matches!((trial.bytes, self.bytes),
+                (Some(new), Some(old)) if inline::prefer(new,trial.hot_calls,old,self.hot_calls))
         {
             *self = trial;
         }
@@ -1012,7 +1005,7 @@ fn select_layout(
     // final emitted images, including the gap before aligned RODATA, and keep
     // the conservative chain when exact accounting cannot be established.
     Ok(
-        if matches!((selection::image_bytes(&selected.text), selection::image_bytes(&linear.text)),
+        if matches!((selected.bytes, linear.bytes),
         (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code && rom <= old_rom)
         {
             selected
@@ -1074,7 +1067,8 @@ fn emit_selected(
     out.push_str(
         ".ifdef CC8B_ZP_GLOBALS\n.exportzp __cc8b_zp_bss_start\n__cc8b_zp_bss_start:\n.endif\n",
     );
-    let zp_used = emit_objects(&mut out, program)?;
+    let mut direct = BTreeSet::new();
+    let zp_used = emit_objects(&mut out, program, flat.then_some(&mut direct))?;
     let alignment = frames
         .iter()
         .map(|f| f.alignment)
@@ -1105,6 +1099,8 @@ fn emit_selected(
     // aliases, array addresses and public argument offsets stay contiguous.
     out.push_str(".segment \"BSS\"\n");
     if flat && size <= available {
+        direct.insert("__eb_frames".to_owned());
+        direct.extend(symbols::frame_aliases(program, &frames).into_keys());
         // The flat target can dereference a pointer right in its frame.
         // Make this layout explicit even if its source is reassembled
         // without the flat link driver's normal preamble.
@@ -1246,8 +1242,11 @@ fn emit_selected(
     };
     // Outlining can lose a repeated sequence after a locally profitable
     // allocation. Keep the original complete image if that reverses the win.
+    let text = finish(&bodies);
     let mut layout = Layout {
-        text: finish(&bodies),
+        bytes: selection::placed_bytes(&text, &direct),
+        hot_calls: inline::hot_calls(program, profile),
+        text,
         body_bytes: bodies.iter().map(selection::Candidate::bytes).collect(),
         frame_spill: (flat && size > available).then_some(FrameSpill {
             required: size,
@@ -1260,9 +1259,11 @@ fn emit_selected(
             call_preservation::optimize(program, &frames, &graph.order, &layout.calls, &mut bodies)
         {
             let improved = finish(&bodies);
-            if matches!((selection::image_bytes(&improved), selection::image_bytes(&layout.text)),
+            let bytes = selection::placed_bytes(&improved, &direct);
+            if matches!((bytes, layout.bytes),
                 (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
             {
+                layout.bytes = bytes;
                 layout.text = improved;
                 layout.calls.summaries = summaries;
             }
@@ -1284,7 +1285,11 @@ fn object_segment(object: &Object) -> &'static str {
 // Only explicitly marked mutable zero objects compete for zero page. A
 // custom linker with less scratch can omit CC8B_ZP_GLOBALS. Its normal BSS
 // clear then covers these objects as well. No data image is emitted either way.
-fn emit_objects(out: &mut String, program: &Program) -> Result<usize, String> {
+fn emit_objects(
+    out: &mut String,
+    program: &Program,
+    mut direct: Option<&mut BTreeSet<String>>,
+) -> Result<usize, String> {
     let mut zp_used = 21; // private registers through __eb_sign
     for object in &program.objects {
         object.validate_placement()?;
@@ -1295,6 +1300,9 @@ fn emit_objects(out: &mut String, program: &Program) -> Result<usize, String> {
             let next = align(zp_used, alignment) + object.data.len();
             if alignment <= 0x40 && next <= super::link::ZP_BYTES {
                 out.push_str(".ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.endif\n");
+                if let Some(direct) = &mut direct {
+                    direct.insert(format!("__eb_obj_{}", object.name));
+                }
                 zp_used = next;
             }
         }

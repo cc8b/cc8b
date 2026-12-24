@@ -394,6 +394,10 @@ pub(super) fn body_bytes<'a>(lines: impl Iterator<Item = &'a str>) -> Option<usi
 /// Absolute,Y accumulator operations have no zero-page encoding; only LDX/STX
 /// can use zero-page,Y. Counting those as two bytes would bias the table trial.
 pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
+    instruction_bytes_in(code, &BTreeSet::new())
+}
+
+fn instruction_bytes_in(code: &str, direct: &BTreeSet<String>) -> Option<usize> {
     let (op, operand) = code
         .split_once(char::is_whitespace)
         .map_or((code, ""), |(op, operand)| (op, operand.trim()));
@@ -498,7 +502,7 @@ pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
             }
             true
         }
-        Some(_) => false,
+        Some(name) => direct.contains(name),
     };
     if index == "y" {
         return match op {
@@ -540,6 +544,14 @@ pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
 pub(super) fn image_bytes(text: &str) -> Option<(usize, usize)> {
     let (code, image, _) = image_stats(text)?;
     Some((code, image))
+}
+
+/// Complete layouts can charge every selected object and overlay alias at
+/// its real width. Unplaced candidates and external adapters retain the
+/// conservative absolute width for symbols with optional placement.
+pub(super) fn placed_bytes(text: &str, direct: &BTreeSet<String>) -> Option<(usize, usize)> {
+    let (code, rom, _) = measure(text, |line| instruction_bytes_in(line, direct))?;
+    Some((code, rom))
 }
 
 /// CODE bytes, aligned image bytes and static instruction count.
@@ -599,6 +611,33 @@ pub(in crate::targets) fn measure(
 #[cfg(test)]
 mod tests {
     use super::instruction_bytes;
+    use super::placed_bytes;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn final_price_distinguishes_placed_objects_aliases_and_index_modes() {
+        let body = r#".segment "CODE"
+            lda __eb_obj_selected+1,x
+            lda __eb_obj_selected,y
+            ldx __eb_obj_selected,y
+            sta __eb_obj_spilled,x
+            sty entry__local0
+            adc __eb_frames+2
+            rts
+            .segment "RODATA"
+            .align 4
+            .byte 0,1
+"#;
+        let mut page = BTreeSet::new();
+        assert_eq!(placed_bytes(body, &page), Some((19, 22)));
+        page.insert("__eb_obj_selected".to_owned());
+        assert_eq!(placed_bytes(body, &page), Some((17, 22)));
+        page.extend(["entry__local0".to_owned(), "__eb_frames".to_owned()]);
+        assert_eq!(placed_bytes(body, &page), Some((15, 18)));
+        let invalid = body.replace("ldx __eb_obj_selected,y", "ldx __eb_obj_selected,x");
+        assert_eq!(placed_bytes(&invalid, &page), None);
+    }
+
     #[test]
     fn indexed_numeric_and_scratch_modes_use_native_widths() {
         for address in ["128", "$80", "$0080+0", "127+1", "__eb_a"] {

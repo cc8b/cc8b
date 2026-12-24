@@ -10,6 +10,31 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CALLEE: usize = 96;
 const MAX_CALLER: usize = 512;
 
+/// Count actual remaining direct sites, including calls inside expanded
+/// bodies. A site is hot only if its caller and callee are both protected.
+pub(super) fn hot_calls(program: &Program, profile: &Profile) -> usize {
+    program
+        .functions
+        .iter()
+        .filter(|caller| profile.protects(&caller.name))
+        .flat_map(|caller| &caller.instructions)
+        .filter(|i| matches!(i, Inst::Call {function,..} if profile.protects(function)))
+        .count()
+}
+
+/// In a profiled build allow up to one JSR of code per removed hot
+/// call. Apply the same price to single-use and repeated calls, regardless
+/// of the order of the trials. Ties favor fewer hot calls.
+pub(super) fn prefer(
+    new: (usize, usize),
+    new_calls: usize,
+    old: (usize, usize),
+    old_calls: usize,
+) -> bool {
+    let wins = |a: usize, b: usize| (a + 3 * new_calls, new_calls) < (b + 3 * old_calls, old_calls);
+    wins(new.0, old.0) && wins(new.1, old.1)
+}
+
 fn expansion_cost(f: &Function) -> usize {
     // Each value parameter needs a snapshot, address and store. Each return
     // can add a jump. The extra exit label replaces the call instruction.
@@ -116,7 +141,7 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
 /// Make one additional layout trial for small repeated leaves. Require both
 /// ends of each expanded call to be hot, and retain the original body for
 /// any cold or over-budget callers.
-pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<(Program, usize)> {
+pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<Program> {
     if program.roots.is_empty() || !program.functions.iter().any(|f| profile.protects(&f.name)) {
         return None;
     }
@@ -177,7 +202,7 @@ pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<(Progra
         .functions
         .retain(|f| !targets.contains_key(&f.name) || called.contains(&f.name));
     verify::verify(&trial).ok()?;
-    Some((trial, sites))
+    Some(trial)
 }
 
 #[cfg(test)]
@@ -202,6 +227,22 @@ uint8_t entry(uint8_t x) {
     }
 
     #[test]
+    fn one_hot_call_buys_one_jsr_across_both_size_limits() {
+        let current = (100, 120);
+        assert!(prefer((103, 123), 0, current, 1));
+        assert!(!prefer((104, 123), 0, current, 1));
+        assert!(!prefer((103, 124), 0, current, 1));
+        assert!(!prefer((97, 117), 1, current, 0));
+        assert!(prefer((96, 116), 1, current, 0));
+        assert!(!prefer((99, 120), 0, current, 0));
+        assert!(prefer((99, 119), 0, current, 0));
+        let single = parse(SOURCE);
+        let hot = Profile::train([("helper", 1), ("entry", 1)]);
+        assert_eq!(hot_calls(&single, &hot), 1);
+        assert_eq!(hot_calls(&candidate(&single, &hot).unwrap(), &hot), 0);
+    }
+
+    #[test]
     fn profile_expands_only_hot_calls_and_preserves_cold_or_public_helpers() {
         let source = r#"
             #include <stdint.h>
@@ -214,12 +255,14 @@ uint8_t entry(uint8_t x) {
         for one in ["fold", "entry"] {
             assert!(hot_leaves(&body, &Profile::train([(one, 1)])).is_none());
         }
-        let (expanded, sites) = hot_leaves(&body, &hot).unwrap();
-        assert_eq!(sites, 2);
+        let expanded = hot_leaves(&body, &hot).unwrap();
+        assert_eq!(hot_calls(&body, &hot), 2);
+        assert_eq!(hot_calls(&expanded, &hot), 0);
         assert_eq!(expanded.functions.len(), 1);
         let mixed = c99::compile(source, &[], &["entry".into(), "cold".into()], true).unwrap();
-        let (expanded, sites) = hot_leaves(&mixed, &hot).unwrap();
-        assert_eq!(sites, 2);
+        let expanded = hot_leaves(&mixed, &hot).unwrap();
+        assert_eq!(hot_calls(&mixed, &hot), 2);
+        assert_eq!(hot_calls(&expanded, &hot), 0);
         assert!(expanded.functions.iter().any(|f| f.name == "fold"));
         for f in &expanded.functions {
             let calls = f

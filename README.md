@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–323 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–326 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -657,6 +657,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 321 | [Share packed-decimal setup](compiler/src/targets/mos6502/backend/helpers.rs) | Pass packed bytes in A and X. Let the low byte and increments enter the same arithmetic routine at different points, while preserving the carry chain and the adjustment for malformed digits. |
 | 322 | [Account for shared entry points](compiler/src/targets/mos6502/backend/outline.rs) | Treat a balanced fallthrough into an adjacent routine like a tail jump when bounding hardware stack use. Reject gaps, unbalanced pushes and cycles. |
 | 323 | [Infer register use inside packed addition](compiler/src/targets/mos6502/backend/call_preservation.rs) | Analyze the emitted routine from each entry point and check the entire body for register writes and frame accesses. Keep a live index in Y only when those checks permit it. |
+| 324 | [Price the zero-page layout](compiler/src/targets/mos6502/backend/selection.rs) | Count the actual globals and frame aliases that fit in zero page when choosing a flat MOS layout. Charge full width for spilled storage and instructions without a short indexed form. |
+| 325 | [Compare remaining hot calls](compiler/src/targets/mos6502/backend/inline.rs) | Apply the same three-byte budget to single-use and repeated hot calls on 6502 and 65816. Count calls after expanding the bodies and check both code and aligned ROM size. |
+| 326 | [Load the opposite index](compiler/src/targets/mos6502/backend/register_transfers.rs) | Use `LDX table,Y` or `LDY table,X` for a bounded array read followed by a transfer when A is dead. Preserve the index, the access order and the flags from the loaded byte. |
 
 </details>
 
