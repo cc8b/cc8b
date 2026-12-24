@@ -803,12 +803,16 @@ eligible. GCC and Clang ignore the comment. The profile
 supplies no proofs about inputs, branch outcomes or loop bounds.
 
 On 6502 and 65816, mark both a small byte helper and its caller as hot
-to let cc8b try inlining repeated calls across a single decision. The
-compiler checks the result after allocating registers and laying out the
-whole image. It allows up to three extra bytes per expanded call, the
-size of a `JSR`, and rejects the trial if the frames spill out of zero
-page. A cold caller can still use the original helper. Compare the clocks
-and the final image size on your own input trace.
+to let cc8b try inlining repeated calls across a single decision. After
+register allocation, cc8b compares the code size and the aligned ROM size
+of the complete layouts. It counts the calls that still connect hot
+functions. Removing one such call can justify three extra bytes, the size
+of a `JSR`. A site inside a loop counts twice, even in nested loops.
+For example, eliminating two calls to the same helper, one inside a loop
+and one outside, can justify up to nine bytes. The compiler rejects a new
+zero-page frame spill. Cold callers can still use the original helper.
+Without a profile, the inlining trial must reduce both sizes. Check the
+final image and the clocks on your own input trace.
 
 | Whole-program options | Behavior |
 | --- | --- |
