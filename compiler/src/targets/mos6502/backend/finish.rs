@@ -1,8 +1,8 @@
 //! Final transfer selection after shared routines and switch tables have
-//! settled. Only shorten code. The existing size model overestimates any
-//! optional zero-page promotion, so new branches fit either frame layout.
-use super::selection::instruction_bytes;
-use std::collections::HashMap;
+//! settled. Only shorten code. An instruction gets its page size only
+//! when this layout actually places the operand on the direct page.
+use super::selection::instruction_bytes_in;
+use std::collections::{BTreeSet, HashMap};
 mod placement;
 const ANCHOR: &str = "__cc8b_finish_";
 
@@ -41,11 +41,12 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
+    #[cfg(test)]
     fn new(text: &'a str) -> Option<Self> {
-        Self::parse(text, false)
+        Self::parse(text, false, &BTreeSet::new())
     }
 
-    fn parse(text: &'a str, mut code: bool) -> Option<Self> {
+    fn parse(text: &'a str, mut code: bool, direct: &BTreeSet<String>) -> Option<Self> {
         let lines: Vec<_> = text.lines().collect();
         let mut ops = Vec::with_capacity(lines.len());
         let mut pc = Vec::with_capacity(lines.len());
@@ -84,7 +85,7 @@ impl<'a> Layout<'a> {
                 if s.contains('*') {
                     return None;
                 }
-                pos += instruction_bytes(s)? as isize;
+                pos += instruction_bytes_in(s, direct)? as isize;
                 let (op, arg) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
                 let arg = arg.trim();
                 // The only supported indirect transfer uses the compiler's
@@ -449,7 +450,7 @@ impl<'a> Layout<'a> {
 /// Reordering a function can lengthen an existing branch as well as
 /// introduce a new one. Check every displacement before accepting it.
 pub(super) fn branches_fit(body: &str) -> bool {
-    Layout::parse(body, true).is_some_and(|layout| {
+    Layout::parse(body, true, &BTreeSet::new()).is_some_and(|layout| {
         layout.ops.iter().enumerate().all(|(i, &(op, target))| {
             inverse(op).is_none()
                 || layout
@@ -459,38 +460,43 @@ pub(super) fn branches_fit(body: &str) -> bool {
     })
 }
 
-pub(super) fn simplify_jumps(source: &str) -> Option<String> {
+pub(super) fn simplify_jumps(source: &str, direct: &BTreeSet<String>) -> Option<String> {
     if source.contains(ANCHOR) {
         return None;
     }
     let mut best = None;
     for _ in 0..4 {
-        let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.jumps() else {
-            break;
-        };
+        let layout = Layout::parse(best.as_deref().unwrap_or(source), false, direct)?;
+        let Some(next) = layout.jumps() else { break };
         best = Some(next);
     }
     best
 }
 
-pub(super) fn optimize(source: &str) -> Option<String> {
+pub(super) fn optimize(source: &str, direct: &BTreeSet<String>) -> Option<String> {
     if source.contains(ANCHOR) {
         return None;
     }
-    let mut best = simplify_jumps(source);
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.loads() {
-        best = Some(next);
-    }
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.joins() {
-        best = Some(next);
-    }
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.exits() {
-        best = Some(next);
-    }
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.fallthrough() {
-        best = Some(next);
-    }
-    if let Some(next) = Layout::new(best.as_deref().unwrap_or(source))?.short_jumps() {
+    let mut best = simplify_jumps(source, direct);
+    // Shared exits and routine placement can bring a previously long edge
+    // into range. Revisit jumps before replacing terminators with branches.
+    // A pass that finds nothing leaves every displacement valid. Reparse
+    // the listing only after a successful substitution.
+    type Pass = fn(&Layout<'_>) -> Option<String>;
+    let passes: [Pass; 6] = [
+        |l| l.loads(),
+        |l| l.joins(),
+        |l| l.exits(),
+        |l| l.fallthrough(),
+        |l| l.jumps(),
+        |l| l.short_jumps(),
+    ];
+    let mut pending = passes.into_iter();
+    while pending.len() != 0 {
+        let layout = Layout::parse(best.as_deref().unwrap_or(source), false, direct)?;
+        let Some(next) = pending.find_map(|pass| pass(&layout)) else {
+            break;
+        };
         best = Some(next);
     }
     best
@@ -499,6 +505,14 @@ pub(super) fn optimize(source: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn simplify_jumps(source: &str) -> Option<String> {
+        super::simplify_jumps(source, &BTreeSet::new())
+    }
+
+    fn optimize(source: &str) -> Option<String> {
+        super::optimize(source, &BTreeSet::new())
+    }
 
     fn code(body: &str) -> String {
         format!(".segment \"CODE\"\n__eb_fn_sample:\n{body}\n")
@@ -590,6 +604,43 @@ mod tests {
                 if let Some(output) = changed {
                     assert_eq!(output.matches("jmp far").count(), 1);
                     assert!(output.contains("bcc __cc8b_finish_exit_"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn placed_operands_can_make_forward_and_backward_branches_reachable() {
+        let direct = BTreeSet::from(["__eb_obj_array".to_owned(), "span__local0".to_owned()]);
+        for (operand, short) in [
+            ("lda __eb_obj_array+0,x", true),
+            ("lda __eb_obj_array+0,y", false),
+            ("ldx __eb_obj_array+0,y", true),
+            ("sta span__local0+1", true),
+            ("sta span__local1+1", false),
+        ] {
+            for backward in [false, true] {
+                for extra in [0, 1] {
+                    // After removing JMP, the short form spans +127 or -128.
+                    let count = if backward { 124 } else { 125 };
+                    let gap = format!("    {operand}\n{}", "    nop\n".repeat(count + extra));
+                    let edges = "    bcs hit\n    jmp miss\nhit:\n";
+                    let input = if backward {
+                        code(&format!("miss:\n{gap}{edges}    lda #1\n    rts"))
+                    } else {
+                        code(&format!("{edges}{gap}miss:\n    lda #1\n    rts"))
+                    };
+                    for page in [&direct, &BTreeSet::new()] {
+                        let result =
+                            super::simplify_jumps(&input, page).unwrap_or_else(|| input.clone());
+                        let expected = !page.is_empty() && short && extra == 0;
+                        assert_eq!(
+                            result.contains("bcc miss"),
+                            expected,
+                            "{operand}, backward={backward}"
+                        );
+                        assert_eq!(result.contains("jmp miss"), !expected);
+                    }
                 }
             }
         }

@@ -393,7 +393,7 @@ impl Candidate {
     pub(super) fn dispatch_bytes(&self, direct: &BTreeSet<String>) -> Option<usize> {
         let mut text = String::from(".segment \"CODE\"\n");
         self.append_to(&mut text);
-        let text = finish::simplify_jumps(&text).unwrap_or(text);
+        let text = finish::simplify_jumps(&text, direct).unwrap_or(text);
         placed_bytes(&text, direct).map(|(_, rom)| rom)
     }
 

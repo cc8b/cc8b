@@ -1381,12 +1381,12 @@ fn emit_selected(
                     writeln!(code, "; Stack bound including switch calls, shared suffixes and IRQ reserve: {stack}/256.").unwrap();
                 }
             }
-            finish::optimize(&code).unwrap_or(code)
+            finish::optimize(&code, &direct).unwrap_or(code)
         } else if options.register_allocation {
             // Inlining and register allocation shorten branches even in
             // speed builds. Leave size-only placement and BRA substitutes
             // to the outliner.
-            finish::simplify_jumps(&assembly).unwrap_or(assembly)
+            finish::simplify_jumps(&assembly, &direct).unwrap_or(assembly)
         } else {
             assembly
         }
