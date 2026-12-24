@@ -1,4 +1,5 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
+use crate::c99::call_graph::CallGraph;
 use crate::c99::copy::ProofCache;
 use crate::c99::ir::*;
 use crate::c99::verify::destination;
@@ -650,10 +651,6 @@ fn allocate_storage(
     }
     Ok(())
 }
-struct CallGraph {
-    edges: Vec<BTreeSet<usize>>,
-    order: Vec<usize>,
-}
 
 #[cfg(test)]
 fn frames(program: &Program) -> Result<Vec<Frame>, String> {
@@ -736,42 +733,8 @@ fn refine_frames(
 }
 
 fn call_graph(program: &Program) -> Result<CallGraph, String> {
-    let names: HashMap<_, _> = program
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
-    let count = program.functions.len();
-    let mut edges = vec![BTreeSet::new(); count];
-    let mut incoming = vec![0; count];
-    for (i, f) in program.functions.iter().enumerate() {
-        for inst in &f.instructions {
-            if let Inst::Call { function, .. } = inst {
-                let next = *names
-                    .get(function.as_str())
-                    .ok_or_else(|| format!("undefined function {function}"))?;
-                if edges[i].insert(next) {
-                    incoming[next] += 1;
-                }
-            }
-        }
-    }
-    let mut ready: Vec<_> = (0..count).filter(|&i| incoming[i] == 0).collect();
-    let mut order = Vec::with_capacity(count);
-    while let Some(i) = ready.pop() {
-        order.push(i);
-        for &next in &edges[i] {
-            incoming[next] -= 1;
-            if incoming[next] == 0 {
-                ready.push(next);
-            }
-        }
-    }
-    if order.len() != count {
-        return Err("recursive call graph is unsupported by static 6502 ABI".into());
-    }
-    Ok(CallGraph { edges, order })
+    CallGraph::acyclic(program)?
+        .ok_or_else(|| "recursive call graph is unsupported by static 6502 ABI".into())
 }
 
 fn layout_frames(graph: &CallGraph, frames: &mut [Frame]) -> Result<(), String> {

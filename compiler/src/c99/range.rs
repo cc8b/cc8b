@@ -4,6 +4,7 @@
 //! are invalidated whenever an operand is overwritten; memory refinements are
 //! attached only to still-current loads and stores. Checks always see the state
 //! before their own refinement. Loop joins widen instead of trusting the first trip.
+use super::call_graph::CallGraph;
 use super::ir::*;
 use super::verify::{destination, escaped_values};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -749,6 +750,7 @@ struct Context<'a> {
     objects: &'a HashMap<String, u16>,
     escaped: HashSet<ValueId>,
     isolation: LocalIsolation<'a>,
+    returns: Option<&'a HashMap<String, Fact>>,
     /// Only native index selection can use the direct-local proof across
     /// a volatile read. Source contracts still see a full memory barrier.
     private_indices: bool,
@@ -979,7 +981,12 @@ impl Context<'_> {
                 seen.fill_count = Some(FillCount { min, max });
             }
         }
-        let mut fact = destination(inst).map(|dst| Fact::full(types[dst]));
+        // A summary constrains only the returned value. Keep the memory
+        // barriers below even when the callee always returns a constant.
+        let mut fact = match inst {
+            Inst::Call { function, .. } => self.returns.and_then(|r| r.get(function)).copied(),
+            _ => None,
+        };
         let mut expression = None;
         let mut pointer = None;
         let mut load = None;
@@ -1003,6 +1010,10 @@ impl Context<'_> {
                 fact = Some(cast(state.facts[*src], types[*src], types[*dst], *boolean));
                 expression = Some(if *boolean {
                     Expr::Truth(*src)
+                } else if types[*dst] == types[*src] {
+                    // Narrowing may leave a cast between identical types.
+                    // A later guard also constrains this earlier snapshot.
+                    Expr::Alias(*src)
                 } else {
                     Expr::Cast(*src)
                 });
@@ -1279,7 +1290,7 @@ fn analyze(
     function: &Function,
     objects: &HashMap<String, u16>,
 ) -> Result<Vec<Observation>, String> {
-    analyze_with(function, objects, None, None, LocalIsolation::Unknown)
+    analyze_with(function, objects, None, None, LocalIsolation::Unknown, None)
 }
 
 fn analyze_with(
@@ -1288,6 +1299,7 @@ fn analyze_with(
     mut indices: Option<&mut IndexFacts<'_>>,
     mut refinements: Option<&mut HashMap<usize, Vec<Inst>>>,
     isolation: LocalIsolation<'_>,
+    returns: Option<&mut HashMap<String, Fact>>,
 ) -> Result<Vec<Observation>, String> {
     let blocks = blocks(function)?;
     let mut result = vec![Observation::default(); function.instructions.len()];
@@ -1299,6 +1311,7 @@ fn analyze_with(
         objects,
         escaped: escaped_values(function),
         isolation,
+        returns: returns.as_deref(),
         private_indices: indices.is_some() && !matches!(isolation, LocalIsolation::Unknown),
     };
     let mut entries = vec![None; blocks.len()];
@@ -1356,6 +1369,7 @@ fn analyze_with(
         }
     }
     // Only converged entries authorize transformations and contract decisions.
+    let mut returned = None::<Fact>;
     for (block, entry) in blocks.iter().zip(entries) {
         if let Some(mut state) = entry {
             for (index, inst) in function
@@ -1365,6 +1379,13 @@ fn analyze_with(
                 .take(block.end)
                 .skip(block.start)
             {
+                if let Inst::Return(Some(value)) = inst {
+                    let ty = function.values[*value];
+                    if state.alive && scalar(ty) {
+                        let value = state.facts[*value];
+                        returned = Some(returned.map_or(value, |old| old.join(value, ty, false)));
+                    }
+                }
                 if let (Some(facts), Inst::Call { args, .. }) = (indices.as_deref_mut(), inst) {
                     let bounds = args
                         .iter()
@@ -1408,6 +1429,9 @@ fn analyze_with(
                 }
             }
         }
+    }
+    if let (Some(returns), Some(fact)) = (returns, returned) {
+        returns.insert(function.name.clone(), fact);
     }
     Ok(result)
 }
@@ -1517,7 +1541,7 @@ fn bounds_with(
     let objects = object_sizes(program);
     let interval = |fact: Fact| Some((u32::try_from(fact.lo).ok()?, u32::try_from(fact.hi).ok()?));
     let mut bounds = UnsignedBounds::default();
-    for observation in analyze_with(function, &objects, indices, None, isolation)? {
+    for observation in analyze_with(function, &objects, indices, None, isolation, None)? {
         bounds.operands.push(match observation.operands {
             Some((left, right)) if observation.reachable => {
                 [left, right].map(|fact| interval(fact).map(|(_, hi)| hi))
@@ -1578,15 +1602,52 @@ fn bounded_calls(program: &Program, relevant: impl Fn(&Function) -> bool) -> BTr
     }
 }
 
+/// Include the callees that can supply scalar results to each requested
+/// function. Analyze each once with unconstrained arguments, before callers.
+/// No assumption about a caller may be used to prove a callee's result.
+fn analysis_order(
+    program: &Program,
+    relevant: impl Fn(&Function) -> bool,
+) -> Result<Vec<usize>, String> {
+    let mut needed: Vec<_> = program.functions.iter().map(relevant).collect();
+    let Some(graph) = CallGraph::acyclic(program)? else {
+        // Keep source order for recursive graphs. Calls without a completed
+        // summary have the full result range, so no proof can be circular.
+        return Ok((0..needed.len()).filter(|&id| needed[id]).collect());
+    };
+    for &caller in &graph.order {
+        if needed[caller] {
+            for &callee in &graph.edges[caller] {
+                needed[callee] |= program.functions[callee].return_type.is_some_and(scalar);
+            }
+        }
+    }
+    Ok(graph
+        .order
+        .into_iter()
+        .rev()
+        .filter(|&id| needed[id])
+        .collect())
+}
+
 /// Optimize using converged facts. Contracts remain present until `resolve`,
 /// so debug guards cannot accidentally be discharged by their own refinements.
 pub fn optimize(program: &mut Program) -> Result<bool, String> {
     let objects = object_sizes(program);
     let bounded = bounded_calls(program, |_| true);
+    let mut returns = HashMap::new();
     let mut changed = false;
-    for function in &mut program.functions {
+    for id in analysis_order(program, |_| true)? {
+        let function = &mut program.functions[id];
         let isolation = LocalIsolation::for_function(function, &bounded);
-        let observations = analyze_with(function, &objects, None, None, isolation)?;
+        let observations = analyze_with(
+            function,
+            &objects,
+            None,
+            None,
+            isolation,
+            Some(&mut returns),
+        )?;
         let old = std::mem::take(&mut function.instructions);
         let mut code = Vec::with_capacity(old.len());
         for (inst, seen) in old.into_iter().zip(observations) {
@@ -1765,12 +1826,14 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
             .iter()
             .any(|inst| matches!(inst, Inst::Contract { .. }))
     };
+    if !program.functions.iter().any(has_contract) {
+        return Ok(());
+    }
     let objects = object_sizes(program);
     let bounded = bounded_calls(program, has_contract);
-    for function in &mut program.functions {
-        if !has_contract(function) {
-            continue;
-        }
+    let mut returns = HashMap::new();
+    for id in analysis_order(program, has_contract)? {
+        let function = &mut program.functions[id];
         let mut refinements = HashMap::new();
         let observations = analyze_with(
             function,
@@ -1778,7 +1841,11 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
             None,
             (!debug_contracts).then_some(&mut refinements),
             LocalIsolation::for_function(function, &bounded),
+            Some(&mut returns),
         )?;
+        if !has_contract(function) {
+            continue;
+        }
         // A load on the far side of a join may be bounded even if every
         // snapshot used in the predicates dies on its incoming edge. In a
         // function losing predicates, retain those converged results too.
@@ -2241,6 +2308,20 @@ uint16_t masked(uint16_t value) {
             seen[seen.len() - 2].result.unwrap().hi
         };
         assert_eq!(maximum(&function), 3 * 7);
+        // Narrowing may express the same snapshot as a cast to its own
+        // type. A boolean conversion, in contrast, is a different value.
+        function.instructions[3] = Inst::Cast {
+            dst: 3,
+            src: 2,
+            boolean: true,
+        };
+        assert_eq!(maximum(&function), 7);
+        function.instructions[3] = Inst::Cast {
+            dst: 3,
+            src: 2,
+            boolean: false,
+        };
+        assert_eq!(maximum(&function), 3 * 7);
         function
             .instructions
             .insert(4, Inst::Const { dst: 1, value: 0 });
@@ -2399,6 +2480,94 @@ void flush(void) {{
             let mut program = parse(&source);
             assert!(resolve(&mut program, false).is_err(), "accepted {body}");
         }
+    }
+
+    #[test]
+    fn return_bounds_join_all_exits_and_follow_calls_in_dependency_order() {
+        let source = r#"
+            #include <stdint.h>
+            #include <eightbit_contracts.h>
+            uint8_t select(uint8_t x) {
+                if (x < 5u) return x;
+                return 7u;
+            }
+            uint16_t offset(uint8_t x) { return (uint16_t)select(x) * 4u; }
+            void test(uint8_t x) {
+                uint16_t n = offset(x);
+                EIGHTBIT_PROVE(n <= 28u);
+            }
+        "#;
+        for debug in [false, true] {
+            let mut p = parse(source);
+            p.functions.reverse();
+            resolve(&mut p, debug).unwrap();
+            let mut wider = parse(&source.replace("return 7u", "return 8u"));
+            assert!(resolve(&mut wider, debug).is_err());
+        }
+    }
+
+    #[test]
+    fn callee_assumptions_support_return_bounds_without_erasing_debug_checks() {
+        let source = r#"
+            #include <stdint.h>
+            #include <eightbit_contracts.h>
+            uint8_t bucket(uint8_t x) {
+                EIGHTBIT_ASSUME(x < 64u);
+                return x >> 4;
+            }
+            void test(uint8_t x) {
+                uint8_t n = bucket(x);
+                EIGHTBIT_PROVE(n < 4u);
+            }
+        "#;
+        for debug in [false, true] {
+            let mut p = parse(source);
+            resolve(&mut p, debug).unwrap();
+            for f in &p.functions {
+                let guards = f
+                    .instructions
+                    .iter()
+                    .filter(|inst| matches!(inst, Inst::Guard { .. }))
+                    .count();
+                assert_eq!(guards, usize::from(debug && f.name == "bucket"));
+            }
+            // Neither an unchecked proof request nor the caller's use of
+            // the result can establish the callee's precondition.
+            let mut unproved = parse(&source.replace("EIGHTBIT_ASSUME", "EIGHTBIT_PROVE"));
+            assert!(resolve(&mut unproved, debug).is_err());
+        }
+    }
+
+    #[test]
+    fn a_known_result_does_not_remove_call_effects_or_validate_stale_loads() {
+        let source = r#"
+            #include <stdint.h>
+            #include <eightbit_contracts.h>
+            uint8_t shared;
+            uint8_t write(void) { shared = 42u; return 1u; }
+            uint8_t test(void) {
+                shared = 5u;
+                uint8_t n = write();
+                uint8_t current = shared;
+                EIGHTBIT_PROVE(n == 1u);
+                if (n) return current;
+                return 0u;
+            }
+        "#;
+        let mut p = parse(source);
+        optimize(&mut p).unwrap();
+        resolve(&mut p, false).unwrap();
+        let test = p.functions.iter().find(|f| f.name == "test").unwrap();
+        assert!(test
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Call { .. })));
+        assert!(!test
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Branch { .. })));
+        let mut stale = parse(&source.replace("n == 1u", "current == 5u"));
+        assert!(resolve(&mut stale, false).is_err());
     }
 
     #[test]
@@ -2812,6 +2981,7 @@ uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
             objects: &objects,
             escaped: HashSet::new(),
             isolation: LocalIsolation::Unknown,
+            returns: None,
             private_indices: false,
         };
         let mut state = State::full(&function);
