@@ -21,6 +21,7 @@ pub(super) fn emit(
     needed: &BTreeSet<String>,
     cpu: super::MosCpu,
     index_copies: bool,
+    speed: bool,
 ) {
     let mut needed = needed.clone();
     for size in [1, 2, 4] {
@@ -30,7 +31,7 @@ pub(super) fn emit(
     }
     if needed.contains("fill") {
         match cpu {
-            super::MosCpu::Nmos6502 => fill(out),
+            super::MosCpu::Nmos6502 => fill(out, speed),
             super::MosCpu::W65C816 => fill_near(out),
         }
     }
@@ -57,13 +58,30 @@ pub(super) fn emit(
             signed_divide(out, size);
         }
     }
+    if needed.contains("bit_masks") {
+        out.push_str(".segment \"RODATA\"\n__eb_bit_masks:\n    .byte 1,2,4,8,16,32,64,128\n.segment \"CODE\"\n");
+    }
+    if needed.contains("square8") {
+        out.push_str(".segment \"RODATA\"\n");
+        for (name, shift) in [("__eb_square_lo", 0), ("__eb_square_hi", 8)] {
+            label(out, name);
+            for base in (0u16..128).step_by(16) {
+                let bytes = (base..base + 16)
+                    .map(|x| format!("${:02x}", ((x * x) >> shift) & 255))
+                    .collect::<Vec<_>>();
+                line(out, ".byte", bytes.join(","));
+            }
+        }
+        out.push_str(".segment \"CODE\"\n");
+    }
 }
 
 /// Private binary-mode byte kernel: A + X + C -> adjusted A, decimal C.
 /// The increment and low-byte entries fall through to the carry entry.
 /// The half carry is reconstructed from the operand/result XOR. Both decimal
 /// corrections test the original sum, so malformed digits match Z80 DAA too.
-/// One balanced status save preserves carry throughout binary arithmetic.
+/// Keep the high correction in X. CPX restores decimal carry after the
+/// low adjustment without pushing flags or changing decimal mode.
 pub(super) fn bcd_add_byte(out: &mut String, increment: bool) {
     if increment {
         label(out, "__eb_bcd_increment");
@@ -74,40 +92,42 @@ pub(super) fn bcd_add_byte(out: &mut String, increment: bool) {
     label(out, "__eb_bcd_add_byte");
     line(out, "stx", "__eb_b");
     line(out, "sta", "__eb_tmp");
-    line(out, "adc", "__eb_b");
-    line(out, "tax", "");
+    bcd_adjust(out, "__eb_bcd", "__eb_tmp", "__eb_b");
+    line(out, "cpx", "#$60");
+    line(out, "rts", "");
+}
 
-    // Save the decimal carry once. The unadjusted sum is above $99
-    // if the addition overflowed or the byte in X is at least $9a.
-    line(out, "bcs", "__eb_bcd_save");
+// A holds the left operand. Preserve carry-in until ADC. The caller
+// needs CPX only when another digit pair consumes the decimal carry.
+pub(super) fn bcd_adjust(out: &mut String, prefix: &str, left: &str, right: &str) {
+    let half = format!("{prefix}_half");
+    let digit = format!("{prefix}_digit");
+    let result = format!("{prefix}_result");
+    line(out, "adc", right);
+    line(out, "sta", "__eb_sign");
+    line(out, "ldx", "#$60");
+    line(out, "bcs", &half);
     line(out, "cmp", "#$9a");
-    label(out, "__eb_bcd_save");
-    line(out, "php", "");
-
-    // Bit 4 of lhs ^ rhs ^ sum is the carry out of the low nibble.
-    // Compare either that $10 marker or the raw low digit against ten.
-    line(out, "eor", "__eb_tmp");
-    line(out, "eor", "__eb_b");
+    line(out, "bcs", &half);
+    line(out, "ldx", "#0");
+    label(out, &half);
+    line(out, "eor", left);
+    line(out, "eor", right);
     line(out, "and", "#$10");
-    line(out, "bne", "__eb_bcd_digit");
-    line(out, "txa", "");
+    // A half carry contributes the marker $10, which passes the same
+    // comparison as any low digit above nine.
+    line(out, "bne", &digit);
+    line(out, "lda", "__eb_sign");
     line(out, "and", "#$0f");
-    label(out, "__eb_bcd_digit");
+    label(out, &digit);
     line(out, "cmp", "#10");
     line(out, "txa", "");
-
-    // Both ADCs include a set carry, so #5 adds 6 and #$5f adds $60.
-    // Low correction can wrap. Only the saved comparison decides whether
-    // to apply the high correction and propagate a carry to the next byte.
-    line(out, "bcc", "__eb_bcd_high");
+    line(out, "bcc", &result);
+    // X is zero or $60. With carry set the correction grows by six
+    // and cannot overflow. Both paths reach the final ADC with C clear.
     line(out, "adc", "#5");
-    label(out, "__eb_bcd_high");
-    line(out, "plp", "");
-    line(out, "bcc", "__eb_bcd_done");
-    line(out, "adc", "#$5f");
-    line(out, "sec", "");
-    label(out, "__eb_bcd_done");
-    line(out, "rts", "");
+    label(out, &result);
+    line(out, "adc", "__eb_sign");
 }
 /// Keep the fill byte in A. X counts the first partial page, then
 /// complete pages. Y=0 after rounding up denotes 256 nonempty pages.
@@ -139,14 +159,16 @@ fn fill_near(out: &mut String) {
 /// A is the fill byte, dst/len are unsigned words. Full pages retain A and
 /// use Y as their byte index; a partial final page uses X as its count. Unlike
 /// decrementing a word for every byte, this pays pointer carry once per page.
-fn fill(out: &mut String) {
+fn fill(out: &mut String, speed: bool) {
     label(out, "__eb_fill");
     line(out, "ldy", "#0");
     line(out, "ldx", "__eb_len+1");
     line(out, "beq", "__eb_fill_tail");
     label(out, "__eb_fill_page");
-    line(out, "sta", "(__eb_dst),y");
-    line(out, "iny", "");
+    for _ in 0..if speed { 8 } else { 1 } {
+        line(out, "sta", "(__eb_dst),y");
+        line(out, "iny", "");
+    }
     line(out, "bne", "__eb_fill_page");
     line(out, "inc", "__eb_dst+1");
     line(out, "dex", "");
@@ -349,6 +371,7 @@ mod constant_copy_tests {
         for count in [0, 1, 8, 9, 12, 14, 16, 255, 256, 257, 65535] {
             let mut helpers = BTreeSet::new();
             let mut emitter = Emitter {
+                calls: &Default::default(),
                 program: &program,
                 function: &function,
                 frame: &frame,
@@ -358,6 +381,7 @@ mod constant_copy_tests {
                 pointers: [None, None],
                 global_writes: &[],
                 global_write: false,
+                expansion_budget: 0,
             };
             emitter.copy_count(count);
             let small = (9..=255).contains(&count);

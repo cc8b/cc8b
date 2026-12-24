@@ -108,6 +108,19 @@ impl Region {
     }
 }
 
+/// A bounded ordinary frame access cannot reach an unaddressed value.
+pub(super) fn direct_local(f: &Function, fact: &Option<Known>, width: u16) -> Option<LocalId> {
+    let Some(Known::Address(name, offset)) = fact else {
+        return None;
+    };
+    let end = u16::try_from(*offset).ok()?.checked_add(width)?;
+    // Decode one canonical symbol instead of formatting every local name.
+    let digits = name.strip_prefix(&f.name)?.strip_prefix("__local")?;
+    let id = digits.parse::<LocalId>().ok()?;
+    let local = f.locals.get(id)?;
+    (!local.volatile && end <= local.size && *name == local_symbol(f, id)).then_some(id)
+}
+
 fn region(
     f: &Function,
     program: &Program,

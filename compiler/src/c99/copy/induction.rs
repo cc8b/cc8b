@@ -11,7 +11,7 @@ pub(super) struct Recurrence {
     pub(super) local: LocalId,
     pub(super) init: usize,
     pub(super) read: usize,
-    binary: usize,
+    pub(super) binary: usize,
     pub(super) update: usize,
     pub(super) step: u32,
 }
@@ -337,7 +337,7 @@ pub(super) fn walks(f: &Function, ranges: &[Option<(u32, u32)>], non_recursive: 
         return vec![];
     }
     let (counts, escaped) = metadata(f);
-    if !escaped.is_empty() || !bounded_local_accesses(f, &counts, &escaped) {
+    if !escaped.is_empty() || direct_parameters(f, &counts, &escaped).is_none() {
         return vec![];
     }
     let Ok(edges) = verify::successors(f) else {

@@ -5,7 +5,7 @@
 //! the start of that interval. Preserve all address observations as
 //! words. A separate backend trial prices callers and callees together.
 
-use super::{immutable_parameter, induction, metadata, Fact, ProofCache};
+use super::{direct_parameters, induction, metadata, Fact, ProofCache};
 use crate::c99::{ir::*, stride};
 use std::collections::BTreeMap;
 
@@ -131,6 +131,9 @@ fn fresh(f: &mut Function, ty: ValueType) -> ValueId {
 /// refer to the input function, before any walk is rewritten.
 pub(crate) struct Cursor {
     pub slot: LocalId,
+    /// Byte displacement from the region base at the original seed.
+    /// None means that the starting pointer is constant.
+    pub offset: Option<ValueId>,
     pub region: Region,
     pub stride: u8,
     pub init: usize,
@@ -166,26 +169,35 @@ pub(crate) struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub(crate) fn analyze(program: &'a Program, cache: &mut ProofCache, isolated: &[bool]) -> Self {
+    pub(crate) fn analyze(
+        program: &'a Program,
+        cache: &mut ProofCache,
+        isolated: &[bool],
+        private: &[bool],
+    ) -> Self {
         let proof = cache.get(program);
         let mut parameters = BTreeMap::new();
-        for ((f, args), &safe) in program
+        for (((f, args), &safe), &internal) in program
             .functions
             .iter()
             .zip(&proof.parameters)
             .zip(isolated)
+            .zip(private)
         {
-            if !safe || f.params.is_empty() || !program.is_private(f) {
+            if !safe || f.params.is_empty() || !internal {
                 continue;
             }
             let (definitions, escaped) = metadata(f);
+            let Some(immutable) = direct_parameters(f, &definitions, &escaped) else {
+                continue;
+            };
             let mut changed = Vec::new();
             for (i, fact) in args.iter().enumerate() {
                 let Some(region) = Region::from_fact(program, fact) else {
                     continue;
                 };
                 let id = f.params[i];
-                if f.locals[id].size == 2 && immutable_parameter(f, id, &definitions, &escaped) {
+                if f.locals[id].size == 2 && immutable[id] {
                     changed.push((i, region));
                 }
             }
@@ -222,9 +234,11 @@ impl<'a> Plan<'a> {
     pub(crate) fn existing_cursors(
         &self,
         f: &Function,
+        facts: &super::SelectionFacts,
         mut base: impl FnMut(ValueId) -> Option<(usize, u16)>,
     ) -> Vec<Cursor> {
-        let walks = induction::walks(f, &[], true);
+        let ranges = facts.results.get(&f.name).map_or(&[][..], Vec::as_slice);
+        let walks = induction::walks(f, ranges, true);
         if walks.is_empty() {
             return Vec::new();
         }
@@ -245,18 +259,61 @@ impl<'a> Plan<'a> {
                 if f.params.contains(&c.local)
                     || c.step == 0
                     || !matches!(f.instructions[walk.body], Inst::Label(_))
-                    || !walk.loads.iter().any(|&at| at != c.read)
                     || !closed(f, &locals, &walk)
                 {
                     return None;
                 }
+                // Local forwarding can reuse the load of the current
+                // record for its address and for the latch increment.
+                if !walk.loads.iter().any(|&at| at != c.read) {
+                    let Inst::Load { dst, .. } = f.instructions[c.read] else {
+                        return None;
+                    };
+                    if !walk.loads.contains(&c.read)
+                        || !f.instructions.iter().enumerate().any(|(at, i)| {
+                            at != c.binary && crate::c99::verify::uses(i).contains(&dst)
+                        })
+                    {
+                        return None;
+                    }
+                }
                 let Inst::Store { src, .. } = f.instructions[c.init] else {
                     return None;
                 };
-                let (object, start) = base(src)?;
-                let span = u8::try_from(walk.last_offset).ok()?;
+                let (object, start, offset, initial_max) = if let Some((object, start)) = base(src)
+                {
+                    (object, start, None, 0)
+                } else {
+                    // Capture the same displacement at the seed store. We
+                    // require an adjacent definition, so neither a branch
+                    // nor a mutable-ID change can separate the two.
+                    let add = c.init.checked_sub(1)?;
+                    let Inst::Binary {
+                        op: Binary::Add,
+                        dst,
+                        lhs,
+                        rhs,
+                    } = f.instructions[add]
+                    else {
+                        return None;
+                    };
+                    if dst != src || dst == lhs || dst == rhs || f.values[dst] != ValueType::WORD {
+                        return None;
+                    }
+                    let maxima = facts.operand_maxima.get(&f.name)?.get(add)?;
+                    if let Some((object, start)) = base(lhs) {
+                        (object, start, Some(rhs), maxima[1]?)
+                    } else {
+                        let (object, start) = base(rhs)?;
+                        (object, start, Some(lhs), maxima[0]?)
+                    }
+                };
+                // Use the whole Cartesian product of starting offsets
+                // and loop trips. No correlation is needed for safety.
+                let span = u8::try_from(walk.last_offset.checked_add(initial_max)?).ok()?;
                 Some(Cursor {
                     slot: c.local,
+                    offset,
                     region: Region::checked(self.program, object, start, span)?,
                     stride: u8::try_from(c.step).ok()?,
                     init: c.init,

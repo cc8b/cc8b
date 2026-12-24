@@ -129,6 +129,7 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
         ..Frame::default()
     };
     let mut assembly=".setcpu \"6502\"\n.segment \"CODE\"\n__eb_obj_data=$9000\n__eb_obj_rom=$9040\n__eb_frames=$9200\n".to_owned();
+    let facts = register_alloc::Facts::new(&program, &function, &frame);
     for (name, body, expected) in CASES {
         let source = format!("{PREFIX}{body}{SUFFIX}");
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
@@ -138,7 +139,7 @@ fn native_actual_pass_preserves_flags_aliases_writes_and_all_unqualified_reads()
             &BTreeMap::new(),
             StateSet::A | StateSet::D,
         );
-        let output = register_globals::optimize(&lines, &analysis, &program, &function, &frame);
+        let output = register_globals::optimize(&lines, &analysis, &facts, &function);
         assert_eq!(output.stats.loads_removed, *expected, "{name}");
         assert_eq!(output.stats.bytes_saved, expected * 3);
         assert_eq!(output.stats.cycles_saved, expected * 4);

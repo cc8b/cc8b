@@ -323,6 +323,89 @@ fn data_accesses(native: &Native) -> Vec<MemoryAccess> {
         .collect()
 }
 #[test]
+fn wrapped_private_fixed_fills_write_exactly_once_in_ascending_order() {
+    for count in [0u16, 1, 2, 3, 4, 7, 12, 28, 127, 128, 255, 256, 257, 768] {
+        let source = format!(
+            "#include <stdint.h>\n\
+             static void paint(uint8_t color,uint8_t *p,uint16_t length){{\
+                while(length){{*p++=color; --length;}}\
+             }}\n\
+             void draw(uint8_t *p,uint8_t color){{paint(color,p,{count}u);}}"
+        );
+        let p = c99::compile(&source, &[], &["draw".into()], true).unwrap();
+        let mut native = Native::program(p, "");
+        let start = 0x82fcu16;
+        native.cpu.trace_user_memory(true);
+        native.call("draw", &[u32::from(start), 0x69]);
+        let expected = (0..count)
+            .map(|i| MemoryAccess::Write {
+                address: start + i,
+                value: 0x69,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(data_accesses(&native), expected, "count {count}");
+        if (1..=256).contains(&count) {
+            assert!(!native.symbols.contains_key("paint"));
+            let text = fs::read_to_string(native.directory.join("program.asm")).unwrap();
+            assert!(!text.contains("__eb_fill:"), "count {count}");
+        }
+    }
+}
+
+#[test]
+fn direct_multi_page_fills_preserve_guards_and_exact_write_order() {
+    for count in [
+        31u16, 32, 33, 40, 120, 128, 248, 255, 256, 257, 258, 259, 384, 511, 512, 513, 768, 776,
+        1023, 1024, 1025,
+    ] {
+        let source = format!(
+            "#include <stdint.h>\n\
+             uint8_t canvas[1040];\n\
+             static void paint(uint8_t *p,uint16_t length,uint8_t color){{\
+                while(length){{*p++=color; --length;}}\
+             }}\n\
+             void draw(uint8_t color){{paint(canvas+7u,{count}u,color);}}"
+        );
+        let program = c99::compile(&source, &[], &["draw".into()], true).unwrap();
+        let mut native = Native::program(program, "");
+        let text = fs::read_to_string(native.directory.join("program.asm")).unwrap();
+        assert_eq!(text.contains("__eb_fill:"), count >= 1024, "count {count}");
+        let base = native.symbols["canvas"];
+        let range = base..base + 1040;
+        native.cpu.memory[usize::from(base)..usize::from(base) + 1040].fill(0x31);
+        native.cpu.trace_user_memory(true);
+        native.call("draw", &[0x69]);
+        if matches!(count, 128 | 256 | 512) {
+            let cycles = native.cpu.last_cycles();
+            assert!(
+                cycles < u64::from(count) * 7,
+                "{count}: {cycles} cycles\n{text}"
+            );
+        }
+        let accesses = native
+            .cpu
+            .memory_accesses()
+            .iter()
+            .filter(|a| match a {
+                MemoryAccess::Read { address, .. } | MemoryAccess::Write { address, .. } => {
+                    range.contains(address)
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let expected = (0..count)
+            .map(|i| MemoryAccess::Write {
+                address: base + 7 + i,
+                value: 0x69,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(accesses, expected, "count {count}");
+        assert_eq!(native.cpu.memory[usize::from(base + 6)], 0x31);
+        assert_eq!(native.cpu.memory[usize::from(base + 7 + count)], 0x31);
+    }
+}
+
+#[test]
 fn aliases_changing_values_volatile_accesses_and_other_effects_keep_order() {
     for optimized in [false, true] {
         let mut native = Native::new(KERNELS, optimized, false);

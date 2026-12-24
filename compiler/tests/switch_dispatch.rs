@@ -350,6 +350,24 @@ fn byte_switch_source(count: u32) -> String {
 }
 
 #[test]
+fn a_folded_zero_case_can_appear_anywhere_in_the_dispatch() {
+    for shift in [0, 1, 7] {
+        let body = (0..16)
+            .map(|i| (i + shift) % 16)
+            .map(|value| format!("case {value}:return {};", value * 7 + 3))
+            .collect::<String>();
+        let source = format!("#include <stdint.h>\nuint8_t choose(uint8_t x){{switch(x){{{body}default:return 199;}}}}");
+        let (linear, mut selected) = switch_pair(&source, true);
+        assert!(selected.rom < linear.rom);
+        assert_eq!(selected.assembly.matches("jmp (__eb_dst)").count(), 1);
+        for key in 0..256 {
+            let expected = if key < 16 { key * 7 + 3 } else { 199 };
+            assert_eq!(selected.call("choose", "choose", &[key]), expected);
+        }
+    }
+}
+
+#[test]
 fn shortened_eight_case_chain_beats_the_complete_table_by_one_byte() {
     // Short branches make eight cases fit in 90 bytes. The split dispatch
     // would take 75 bytes of instructions plus two eight-byte address tables.

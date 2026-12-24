@@ -2,7 +2,7 @@
 //! Each call has its own parameter snapshots, local storage and label range.
 //! Use the optimizer's normal value remapping so new IR operands have the
 //! same meaning after cloning as they have after compaction.
-use super::{ir::*, opt};
+use super::{copy, ir::*, opt};
 use std::collections::BTreeMap;
 
 fn next_label(f: &Function) -> Result<Label, String> {
@@ -54,6 +54,17 @@ fn expand_call(
     caller.values.extend_from_slice(&callee.values);
 
     let mut expanded = Vec::with_capacity(callee.instructions.len() + callee.params.len() * 3 + 2);
+    // Reuse an immutable word parameter's entry snapshot across the
+    // cloned branches. This keeps a relocated address directly usable
+    // when a caller's other locals have field accesses. The snapshot is
+    // a fresh value even when a call redefines its own argument.
+    let immutable = callee
+        .params
+        .iter()
+        .any(|&p| callee.locals[p].size == 2)
+        .then(|| copy::immutable_words(callee))
+        .flatten();
+    let mut snapshots = BTreeMap::new();
     for (&param_local, &arg) in callee.params.iter().zip(&args) {
         let snap_id = caller.values.len();
         caller.values.push(caller.values[arg]);
@@ -61,6 +72,9 @@ fn expand_call(
             dst: snap_id,
             src: arg,
         });
+        if immutable.is_some() && callee.locals[param_local].size == 2 {
+            snapshots.insert(param_local, snap_id);
+        }
         let addr_id = caller.values.len();
         caller.values.push(ValueType::WORD);
         expanded.push(Inst::Address {
@@ -78,6 +92,27 @@ fn expand_call(
     let values: Vec<_> = (value_base..value_base + callee.values.len()).collect();
     let mut need_exit = false;
     for (idx, mut inst) in callee.instructions.iter().cloned().enumerate() {
+        if let (
+            Some(lookup),
+            Inst::Load {
+                dst,
+                address,
+                volatile: false,
+            },
+        ) = (&immutable, &inst)
+        {
+            if let Some(&snap) = lookup(*address)
+                .and_then(|id| snapshots.get(&id))
+                .filter(|&&v| caller.values[v] == callee.values[*dst])
+            {
+                expanded.push(Inst::Copy {
+                    dst: values[*dst],
+                    src: snap,
+                });
+                continue;
+            }
+        }
+
         opt::remap(&mut inst, &values, &locals);
         match &mut inst {
             Inst::Label(label) | Inst::Jump(label) => *label += label_base,

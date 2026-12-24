@@ -4,7 +4,6 @@
 use super::super::register_constants::immediate;
 use super::super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, StateSet};
-use std::cell::OnceCell;
 use std::ops::Range;
 
 fn round_trip(first: &LineEffects, last: &LineEffects) -> bool {
@@ -20,6 +19,37 @@ fn round_trip(first: &LineEffects, last: &LineEffects) -> bool {
 
 fn operation(op: Opcode, arg: &LineEffects) -> String {
     format!("    {} {}", op.mnemonic(), arg.operand)
+}
+
+/// An unsigned high byte plus carry can go straight into the result
+/// register. Preserve A (the low byte) throughout. Both INX and INY
+/// wrap just like a binary ADC, including at $ff. No status output of
+/// the addition or final transfer may be observed.
+fn carry_step(analysis: &Analysis, at: usize) -> Option<(String, Opcode)> {
+    use Opcode::*;
+    let [save, load, add, result, restore] = analysis.effects.get(at..at + 5)? else {
+        return None;
+    };
+    let (temporary, dest, step) = match (save.opcode?, result.opcode?, restore.opcode?) {
+        (Tay, Tax, Tya) => (StateSet::Y, Ldx, Inx),
+        (Tax, Tay, Txa) => (StateSet::X, Ldy, Iny),
+        _ => return None,
+    };
+    if load.opcode != Some(Lda)
+        || add.opcode != Some(Adc)
+        || analysis.live_out[at + 4]
+            .intersects(temporary | StateSet::N | StateSet::Z | StateSet::C | StateSet::V)
+    {
+        return None;
+    }
+    let high = if immediate(&load.operand) == Some(0) {
+        add
+    } else if immediate(&add.operand) == Some(0) {
+        load
+    } else {
+        return None;
+    };
+    high.plain_operand().then(|| (operation(dest, high), step))
 }
 
 /// LDA and STA preserve carry. A memory shift uses the same carry input
@@ -81,17 +111,14 @@ fn memory_step(analysis: &Analysis, private: &impl Fn(&str) -> bool, at: usize) 
 struct IndexStep {
     replaced: Range<usize>,
     opcode: Opcode,
+    count: usize,
     transfers: [Option<Opcode>; 2],
 }
 
 /// A promoted byte step may still take a round trip through A. In binary
 /// mode the index instruction has the same wrapping result and N/Z. The
 /// carry and overflow outputs of ADC/SBC must be unobservable.
-fn index_step(
-    analysis: &Analysis,
-    at: usize,
-    incoming: &OnceCell<Vec<usize>>,
-) -> Option<IndexStep> {
+fn index_step(analysis: &Analysis, at: usize) -> Option<IndexStep> {
     use Opcode::*;
     let effects = &analysis.effects;
     let [first, second] = effects.get(at..at + 2)? else {
@@ -105,8 +132,7 @@ fn index_step(
         // Keep that transfer and branch. Only their fallthrough can reach
         // the arithmetic, so A still equals the same index on this path.
         (load @ (Txa | Tya), Beq | Bne)
-            if effects.get(at + 2)?.opcode.is_none()
-                && incoming.get_or_init(|| analysis.incoming_counts())[at + 2] == 1 =>
+            if effects.get(at + 2)?.opcode.is_none() && analysis.incoming_counts()[at + 2] == 1 =>
         {
             (load, effects.get(at + 3)?.opcode?, at + 3..at + 6)
         }
@@ -134,13 +160,35 @@ fn index_step(
         _ => return None,
     };
     let live = analysis.live_out[replaced.end - 1];
-    if immediate(&arithmetic.operand) != Some(1) || live.intersects(StateSet::C | StateSet::V) {
+    if live.intersects(StateSet::C | StateSet::V) {
         return None;
     }
     let restore = (other.is_some() || live.intersects(StateSet::A)).then_some(load);
+    // Addition and subtraction are modulo 256. A small negative literal
+    // is cheaper as steps in the other direction. Charge every transfer
+    // and accept a tie in cycles only when at least one byte is saved.
+    let delta = immediate(&arithmetic.operand)? as i8;
+    let count = usize::from(delta.unsigned_abs());
+    if count == 0
+        || count + usize::from(restore.is_some()) + usize::from(other.is_some()) > replaced.len()
+    {
+        return None;
+    }
+    let opcode = if delta >= 0 {
+        step
+    } else {
+        match step {
+            Dex => Inx,
+            Inx => Dex,
+            Dey => Iny,
+            Iny => Dey,
+            _ => unreachable!(),
+        }
+    };
     Some(IndexStep {
         replaced,
-        opcode: step,
+        opcode,
+        count,
         transfers: [restore, other],
     })
 }
@@ -148,11 +196,7 @@ fn index_step(
 /// When TXA/TAY only copies an index, keep the whole run in X. Reject
 /// readers of the transferred accumulator or flags, even before the first
 /// indexed instruction. Retain every data access, in order.
-fn copied_index(
-    analysis: &Analysis,
-    at: usize,
-    incoming: &OnceCell<Vec<usize>>,
-) -> Option<Vec<(usize, Option<String>)>> {
+fn copied_index(analysis: &Analysis, at: usize) -> Option<Vec<(usize, Option<String>)>> {
     let [a, b] = analysis.effects.get(at..at + 2)? else {
         return None;
     };
@@ -162,7 +206,7 @@ fn copied_index(
     {
         return None;
     }
-    let counts = incoming.get_or_init(|| analysis.incoming_counts());
+    let counts = analysis.incoming_counts();
     analysis.index_uses_in_x(at + 1, |next| counts[next] == 1)
 }
 
@@ -310,7 +354,7 @@ pub(super) fn optimize(
     let mut start = 0;
     let mut i = 0;
     let binary = analysis.binary_arithmetic();
-    let incoming = OnceCell::new();
+    let mut serial = None;
     while i + 1 < lines.len() {
         let a = &effects[i];
         let b = &effects[i + 1];
@@ -318,6 +362,40 @@ pub(super) fn optimize(
         if !a.known || !b.known {
             i += 1;
             continue;
+        }
+        if binary && matches!(a.opcode, Some(Tax | Tay)) && b.opcode == Some(Lda) {
+            if let Some((load, step)) = carry_step(analysis, i) {
+                let name = lines[0].strip_prefix("__eb_fn_")?.strip_suffix(':')?;
+                let prefix = format!("{name}__internal");
+                let next = serial.get_or_insert_with(|| {
+                    lines
+                        .iter()
+                        .filter_map(|s| {
+                            s.strip_prefix(&prefix)?
+                                .strip_suffix(':')?
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .max()
+                        .unwrap_or(0)
+                });
+                *next = next.checked_add(1)?;
+                let done = format!("{prefix}{next}");
+                out.extend_from_slice(&lines[start..i]);
+                out.extend([
+                    load,
+                    format!("    bcc {done}"),
+                    format!("    {}", step.mnemonic()),
+                    format!("{done}:"),
+                ]);
+                // A taken branch across a page and the increment path
+                // each cost at most four cycles after the load.
+                bytes += 2;
+                cycles += 4;
+                i += 5;
+                start = i;
+                continue;
+            }
         }
         if let Some(line) = memory_shift(analysis, private, i) {
             out.extend_from_slice(&lines[start..i]);
@@ -339,10 +417,12 @@ pub(super) fn optimize(
             start = i;
             continue;
         }
-        if let Some(step) = index_step(analysis, i, &incoming).filter(|_| binary) {
+        if let Some(step) = index_step(analysis, i).filter(|_| binary) {
             out.extend_from_slice(&lines[start..step.replaced.start]);
-            out.push(format!("    {}", step.opcode.mnemonic()));
-            let mut saved = step.replaced.len() - 1;
+            for _ in 0..step.count {
+                out.push(format!("    {}", step.opcode.mnemonic()));
+            }
+            let mut saved = step.replaced.len() - step.count;
             for transfer in step.transfers.into_iter().flatten() {
                 out.push(format!("    {}", transfer.mnemonic()));
                 saved -= 1;
@@ -354,7 +434,7 @@ pub(super) fn optimize(
             start = i;
             continue;
         }
-        if let Some(uses) = copied_index(analysis, i, &incoming) {
+        if let Some(uses) = copied_index(analysis, i) {
             out.extend_from_slice(&lines[start..i]);
             bytes += 2;
             cycles += 4;
@@ -520,6 +600,43 @@ mod tests {
     }
 
     #[test]
+    fn high_byte_carry_needs_binary_arithmetic_and_dead_flags_and_temporary() {
+        let input = "__eb_fn_get:\nget__internal8:\ntay\nlda #0\nadc #>(table+6)\ntax\ntya\nrts";
+        let pair = StateSet::A | StateSet::X;
+        let folded = run(input, pair).unwrap();
+        assert_eq!(folded.lines.join("\n"), "__eb_fn_get:\nget__internal8:\n    ldx #>(table+6)\n    bcc get__internal9\n    inx\nget__internal9:\nrts");
+        assert_eq!((folded.bytes, folded.cycles), (2, 4));
+        let other = "__eb_fn_get:\ntax\nlda high\nadc #$00\ntay\ntxa\nrts";
+        let folded = run(other, StateSet::A | StateSet::Y).unwrap();
+        assert!(folded
+            .lines
+            .join("\n")
+            .contains("ldy high\n    bcc get__internal1\n    iny"));
+        for state in [
+            StateSet::N,
+            StateSet::Z,
+            StateSet::C,
+            StateSet::V,
+            StateSet::Y,
+        ] {
+            assert!(run(input, pair | state).is_none());
+        }
+        for bad in [
+            input.replace("tay", "sed\ntay"),
+            input.replace("lda #0", "lda #1"),
+            input.replace("adc", "sbc"),
+            input.replace("adc", "other:\nadc"),
+            input.replace("#>(table+6)", "(ptr),y"),
+            input.replace("#>(table+6)", "table,x"),
+        ] {
+            assert!(
+                !run(&bad, pair).is_some_and(|r| r.lines.iter().any(|s| s.contains("bcc"))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn indexed_load_targets_only_the_other_register_with_a_bounded_read() {
         let live = StateSet::ALL.without(StateSet::A);
         for (index, transfer, op, invalid) in
@@ -616,6 +733,30 @@ mod tests {
             for prefix in ["sed", "plp", "unknown"] {
                 assert!(run(&format!("{prefix}\n{body}"), live).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn short_index_strides_charge_every_step_and_transfer() {
+        let live = StateSet::X | StateSet::Y | StateSet::N | StateSet::Z;
+        for (source, expected, count) in [
+            ("clc\ntya\nadc #3\ntay", "iny", 3),
+            ("txa\nclc\nadc #$fe\ntax", "dex", 2),
+            ("sec\ntya\nsbc #4\ntay", "dey", 4),
+            ("sec\ntxa\nsbc #255\ntax", "inx", 1),
+        ] {
+            let text = format!("{source}\nrts");
+            let folded = run(&text, live).unwrap();
+            assert_eq!(
+                folded.lines.join("\n"),
+                format!("{}rts", format!("    {expected}\n").repeat(count))
+            );
+            assert!(run(&text, live | StateSet::C).is_none());
+            assert!(run(&text, live | StateSet::V).is_none());
+            assert_eq!(run(&text, live | StateSet::A).is_some(), count < 4);
+        }
+        for amount in [0, 5, 128, 251] {
+            assert!(run(&format!("clc\ntya\nadc #{amount}\ntay\nrts"), live).is_none());
         }
     }
 

@@ -190,8 +190,8 @@ pub(crate) fn forwarded_locals(program: &Program) -> Option<Program> {
     }
     let mut trial = program.clone();
     let mut changed = false;
-    for f in &mut trial.functions {
-        if f.locals.len() > f.params.len() && program.is_private(f) {
+    for (f, private) in trial.functions.iter_mut().zip(program.private_functions()) {
+        if f.locals.len() > f.params.len() && private {
             changed |= forward(f).ok()?;
         }
         changed |= forward_unit_scales(f).ok()?;

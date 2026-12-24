@@ -7,7 +7,8 @@
 use super::call_graph::CallGraph;
 use super::ir::*;
 use super::verify::{destination, escaped_values};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 fn scalar(ty: ValueType) -> bool {
     matches!(ty.size, 1 | 2 | 4)
@@ -563,21 +564,80 @@ enum Expr {
     Compare(Binary, ValueId, ValueId),
 }
 impl Expr {
-    fn dependencies(&self) -> Vec<ValueId> {
+    fn reads(&self, value: ValueId) -> bool {
         match self {
-            Self::Compare(_, a, b) => vec![*a, *b],
+            Self::Compare(_, a, b) => *a == value || *b == value,
             Self::Alias(v) | Self::Cast(v) | Self::Truth(v) | Self::Not(v) | Self::Mask(v, _) => {
-                vec![*v]
+                *v == value
             }
         }
     }
 }
+// Most control-flow edges change a small subset of the current values.
+// Keep untouched pages shared across the work list and the final replay.
+// Sharing only skips identical values, never a join or a widening decision.
+const PAGE: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Values<T>(Vec<Rc<[T]>>);
+
+impl<T> Values<T> {
+    fn new(n: usize, init: impl Fn(usize) -> T) -> Self {
+        Self(
+            (0..n)
+                .step_by(PAGE)
+                .map(|i| (i..n.min(i + PAGE)).map(&init).collect())
+                .collect(),
+        )
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().flat_map(|page| page.iter())
+    }
+}
+
+impl<T> std::ops::Index<ValueId> for Values<T> {
+    type Output = T;
+    fn index(&self, i: ValueId) -> &T {
+        &self.0[i / PAGE][i % PAGE]
+    }
+}
+
+impl<T: Clone> std::ops::IndexMut<ValueId> for Values<T> {
+    fn index_mut(&mut self, i: ValueId) -> &mut T {
+        &mut Rc::make_mut(&mut self.0[i / PAGE])[i % PAGE]
+    }
+}
+
+impl<T: Clone + Eq> Values<T> {
+    fn join(&mut self, other: &Self, merge: impl Fn(usize, &T, &T) -> T) -> bool {
+        let mut changed = false;
+        for (page, (old, new)) in self.0.iter_mut().zip(&other.0).enumerate() {
+            if Rc::ptr_eq(old, new) {
+                continue;
+            }
+            for (i, item) in new.iter().enumerate() {
+                if old[i] != *item {
+                    let next = merge(page * PAGE + i, &old[i], item);
+                    if next != old[i] {
+                        Rc::make_mut(old)[i] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
-    facts: Vec<Fact>,
-    expressions: Vec<Option<Expr>>,
-    pointers: Vec<Option<Pointer>>,
-    loads: Vec<Option<Cell>>,
+    facts: Values<Fact>,
+    expressions: Values<Option<Expr>>,
+    pointers: Values<Option<Pointer>>,
+    // Only exact, still-current loads have an origin. Most stores discard
+    // most of these, irrespective of how many values a function declares.
+    loads: HashMap<ValueId, Cell>,
     cells: HashMap<Cell, Fact>,
     // A cell still contains this value's current bits. Keep this separately
     // from load origins: one computed value may have been stored in many cells.
@@ -588,35 +648,35 @@ impl State {
     fn full(f: &Function) -> Self {
         let n = f.values.len();
         Self {
-            facts: f.values.iter().map(|&ty| Fact::full(ty)).collect(),
-            expressions: vec![None; n],
-            pointers: vec![None; n],
-            loads: vec![None; n],
+            facts: Values::new(n, |v| Fact::full(f.values[v])),
+            expressions: Values::new(n, |_| None),
+            pointers: Values::new(n, |_| None),
+            loads: HashMap::new(),
             cells: HashMap::new(),
             stored_values: HashMap::new(),
             alive: true,
         }
     }
     fn join(&mut self, other: &Self, f: &Function, widen: bool) -> bool {
-        let old = self.clone();
-        for v in 0..self.facts.len() {
-            self.facts[v] = self.facts[v].join(other.facts[v], f.values[v], widen);
-            if self.expressions[v] != other.expressions[v] {
-                self.expressions[v] = None;
-            }
-            if self.pointers[v] != other.pointers[v] {
-                self.pointers[v] = self.pointers[v]
-                    .as_ref()
-                    .zip(other.pointers[v].as_ref())
-                    .and_then(|(old, incoming)| old.join(incoming, widen));
-            }
-            if self.loads[v] != other.loads[v] {
-                self.loads[v] = None;
-            }
-        }
+        // Track changes in place. Joining an entry need not make a full
+        // extra copy of it just to decide whether to enqueue its block.
+        let previous = self.cells.len() + self.stored_values.len() + self.loads.len();
+        let mut changed = self
+            .facts
+            .join(&other.facts, |v, a, b| a.join(*b, f.values[v], widen));
+        changed |= self.expressions.join(&other.expressions, |_, _, _| None);
+        changed |= self.pointers.join(&other.pointers, |_, a, b| {
+            a.as_ref()
+                .zip(b.as_ref())
+                .and_then(|(old, incoming)| old.join(incoming, widen))
+        });
+        self.loads
+            .retain(|v, cell| other.loads.get(v) == Some(cell));
         self.cells.retain(|cell, fact| {
             if let Some(other) = other.cells.get(cell) {
-                *fact = fact.join(*other, cell.ty(), widen);
+                let joined = fact.join(*other, cell.ty(), widen);
+                changed |= *fact != joined;
+                *fact = joined;
                 true
             } else {
                 false
@@ -624,10 +684,11 @@ impl State {
         });
         self.stored_values
             .retain(|cell, value| other.stored_values.get(cell) == Some(value));
-        *self != old
+        changed || previous != self.cells.len() + self.stored_values.len() + self.loads.len()
     }
     fn overwrite(
         &mut self,
+        context: &Context<'_>,
         value: ValueId,
         fact: Fact,
         expression: Option<Expr>,
@@ -636,62 +697,68 @@ impl State {
     ) {
         // Keep old scalar snapshots, but forget recipes that refer to a value
         // whose current contents have changed (also through an alias chain).
-        let mut stale: HashSet<_> = [value].into_iter().collect();
+        // A recipe can only refer to the operands of the instruction
+        // defining it. The static index is a superset for mutable values.
+        // Check the current recipe and clear it when enqueued, so even a
+        // diamond of aliases visits each invalidated recipe just once.
+        self.expressions[value] = None;
+        let mut stale = Vec::new();
+        let mut source = value;
         loop {
-            let mut changed = false;
-            for (id, expression) in self.expressions.iter().enumerate() {
-                if expression
+            for &id in &context.users[source] {
+                if self.expressions[id]
                     .as_ref()
-                    .is_some_and(|e| e.dependencies().iter().any(|v| stale.contains(v)))
+                    .is_some_and(|e| e.reads(source))
                 {
-                    changed |= stale.insert(id);
+                    self.expressions[id] = None;
+                    stale.push(id);
                 }
             }
-            if !changed {
-                break;
-            }
-        }
-        for id in &stale {
-            self.expressions[*id] = None;
+            let Some(next) = stale.pop() else { break };
+            source = next;
         }
         self.stored_values.retain(|_, source| *source != value);
         self.facts[value] = fact;
-        self.expressions[value] = expression.filter(|e| !e.dependencies().contains(&value));
+        self.expressions[value] = expression.filter(|e| !e.reads(value));
         self.pointers[value] = pointer;
-        self.loads[value] = load;
+        if let Some(cell) = load {
+            self.loads.insert(value, cell);
+        } else {
+            self.loads.remove(&value);
+        }
     }
-    fn clobber(&mut self, cell: Option<&Cell>, escaped: &HashSet<ValueId>, f: &Function) {
+    fn clobber(&mut self, cell: Option<&Cell>, context: &Context<'_>) {
         if let Some(cell) = cell {
             self.cells.retain(|other, _| !cell.overlaps(other));
             self.stored_values.retain(|other, _| !cell.overlaps(other));
-            for load in &mut self.loads {
-                if load.as_ref().is_some_and(|other| cell.overlaps(other)) {
-                    *load = None;
-                }
-            }
+            self.loads.retain(|_, other| !cell.overlaps(other));
         } else {
             self.cells.clear();
             self.stored_values.clear();
-            self.loads.fill(None);
+            self.loads.clear();
         }
         // A pointer may designate temporary backing storage. Initial support
         // deliberately gives up all addressed-temp facts on a memory write.
-        for &value in escaped {
-            self.overwrite(value, Fact::full(f.values[value]), None, None, None);
-        }
+        self.forget_escaped(context);
     }
-    fn clobber_preserving_locals(&mut self, escaped: &HashSet<ValueId>, f: &Function) {
-        let keep = |cell: &Cell| matches!(cell.pointer.object, Object::Local(id) if !f.locals[id].volatile);
+    fn clobber_preserving_locals(&mut self, context: &Context<'_>) {
+        let keep = |cell: &Cell| matches!(cell.pointer.object, Object::Local(id) if !context.function.locals[id].volatile);
         self.cells.retain(|cell, _| keep(cell));
         self.stored_values
-            .retain(|cell, value| !escaped.contains(value) && keep(cell));
-        for load in &mut self.loads {
-            if !load.as_ref().is_some_and(keep) {
-                *load = None;
-            }
-        }
-        for &value in escaped {
-            self.overwrite(value, Fact::full(f.values[value]), None, None, None);
+            .retain(|cell, value| !context.escaped.contains(value) && keep(cell));
+        self.loads.retain(|_, cell| keep(cell));
+        self.forget_escaped(context);
+    }
+    fn forget_escaped(&mut self, context: &Context<'_>) {
+        for &value in &context.escaped {
+            self.overwrite(
+                context,
+                value,
+                Fact::full(context.function.values[value]),
+                None,
+                None,
+                None,
+            );
         }
     }
     fn truth(&self, value: ValueId) -> Option<bool> {
@@ -725,7 +792,7 @@ impl<'a> LocalIsolation<'a> {
                 Inst::Call { .. } | Inst::Fill { .. } | Inst::Load { volatile: true, .. }
             )
         });
-        if !has_barrier || !super::copy::direct_locals(f) {
+        if !has_barrier || !super::copy::isolated_locals(f) {
             Self::Unknown
         } else if bounded.contains(&f.name) {
             Self::All
@@ -747,6 +814,7 @@ impl<'a> LocalIsolation<'a> {
 
 struct Context<'a> {
     function: &'a Function,
+    users: Vec<Vec<ValueId>>,
     objects: &'a HashMap<String, u16>,
     escaped: HashSet<ValueId>,
     isolation: LocalIsolation<'a>,
@@ -785,7 +853,7 @@ impl Context<'_> {
             state.facts[value] = fact;
             self.refine_copies(state, value);
         }
-        if let Some(cell) = state.loads[value].clone() {
+        if let Some(cell) = state.loads.get(&value).cloned() {
             state.cells.insert(cell, fact);
         }
         for (cell, &source) in &state.stored_values {
@@ -831,8 +899,8 @@ impl Context<'_> {
         let ty = self.function.values[source];
         let mut pending = vec![source];
         while let Some(value) = pending.pop() {
-            for (copy, expr) in state.expressions.iter().enumerate() {
-                if !matches!(expr, Some(Expr::Alias(id)) if *id == value)
+            for &copy in &self.users[value] {
+                if !matches!(state.expressions[copy], Some(Expr::Alias(id)) if id == value)
                     || self.function.values[copy] != ty
                 {
                     continue;
@@ -959,6 +1027,7 @@ impl Context<'_> {
 struct Observation {
     reachable: bool,
     condition: Option<bool>,
+    tested_width: Option<u16>,
     result: Option<Fact>,
     operands: Option<(Fact, Fact)>,
     fill_count: Option<FillCount>,
@@ -1036,9 +1105,9 @@ impl Context<'_> {
                             .cell(state, *address, types[*dst])
                             .is_some_and(|cell| matches!(cell.pointer.object, Object::Global(_)))
                     {
-                        state.clobber_preserving_locals(&self.escaped, self.function);
+                        state.clobber_preserving_locals(self);
                     } else {
-                        state.clobber(None, &self.escaped, self.function);
+                        state.clobber(None, self);
                     }
                 } else if let Some(cell) =
                     self.cell(state, *address, types[*dst]).filter(Cell::exact)
@@ -1062,7 +1131,7 @@ impl Context<'_> {
                 } else {
                     self.cell(state, *address, types[*src])
                 };
-                state.clobber(cell.as_ref(), &self.escaped, self.function);
+                state.clobber(cell.as_ref(), self);
                 if let Some(cell) = cell.filter(Cell::exact) {
                     // clobber may overwrite addressed temporary backing
                     // storage, including src itself. Do not relate that new
@@ -1155,13 +1224,13 @@ impl Context<'_> {
                 }
             }
             Inst::Call { .. } | Inst::Fill { .. } if self.isolation.preserves(inst) => {
-                state.clobber_preserving_locals(&self.escaped, self.function)
+                state.clobber_preserving_locals(self)
             }
             Inst::Call { .. }
             | Inst::FarLoad { .. }
             | Inst::FarStore { .. }
             | Inst::Vram { .. }
-            | Inst::Fill { .. } => state.clobber(None, &self.escaped, self.function),
+            | Inst::Fill { .. } => state.clobber(None, self),
             Inst::Contract {
                 kind, condition, ..
             } => {
@@ -1180,14 +1249,20 @@ impl Context<'_> {
                 let bound = Fact::bounded(*lo, *hi, types[*value]);
                 self.refine_value(state, *value, bound, 0);
             }
-            Inst::Branch { condition, .. } => seen.condition = state.truth(*condition),
+            Inst::Branch { condition, .. } => {
+                seen.condition = state.truth(*condition);
+                let tested = state.facts[*condition];
+                if tested.lo >= 0 {
+                    seen.tested_width = Some(unsigned_width(tested.hi));
+                }
+            }
             Inst::Trap { .. } => state.alive = false,
             _ => {}
         }
         if let Some(dst) = destination(inst) {
             let fact = fact.unwrap_or(Fact::full(types[dst]));
             seen.result = Some(fact);
-            state.overwrite(dst, fact, expression, pointer, load);
+            state.overwrite(self, dst, fact, expression, pointer, load);
         }
         seen
     }
@@ -1199,13 +1274,18 @@ struct Block {
     edges: Vec<(usize, Option<(ValueId, bool)>)>,
 }
 
-fn blocks(function: &Function) -> Result<Vec<Block>, String> {
+fn blocks(function: &Function, users: &mut [Vec<ValueId>]) -> Result<Vec<Block>, String> {
     let code = &function.instructions;
     if code.is_empty() {
         return Ok(vec![]);
     }
     let mut starts = vec![0];
     for (index, inst) in code.iter().enumerate() {
+        if let Some(dst) = destination(inst) {
+            for src in super::verify::uses(inst) {
+                users[src].push(dst);
+            }
+        }
         if matches!(inst, Inst::Label(_)) {
             starts.push(index);
         }
@@ -1265,10 +1345,44 @@ fn blocks(function: &Function) -> Result<Vec<Block>, String> {
 pub(crate) struct IndexFacts<'a> {
     pub inputs: Vec<u32>,
     pub calls: HashMap<usize, Vec<u32>>,
+    /// Instruction, page base and byte index. This describes arithmetic
+    /// only. It gives no evidence of object ownership or non-aliasing.
+    pub page_reads: Vec<(usize, ValueId, ValueId)>,
     pub isolation: LocalIsolation<'a>,
 }
 
 impl IndexFacts<'_> {
+    fn observe_page_read(&mut self, f: &Function, at: usize, state: &State) {
+        let Inst::Binary {
+            dst,
+            lhs,
+            rhs,
+            op: Binary::Add | Binary::Or | Binary::Xor,
+        } = f.instructions[at]
+        else {
+            return;
+        };
+        if !state.alive
+            || f.values[dst].size != 2
+            || !matches!(
+                f.instructions.get(at + 1),
+                Some(Inst::Load { address, dst: result, volatile: false })
+                    if *address == dst && f.values[*result].size == 1
+            )
+        {
+            return;
+        }
+        for (base, index) in [(lhs, rhs), (rhs, lhs)] {
+            let offset = state.facts[index];
+            // Addition, OR and XOR coincide on these disjoint lanes.
+            // Even $ff00 + $ff cannot cross a page or bank.
+            if state.facts[base].zero & 255 == 255 && offset.lo >= 0 && offset.hi <= 255 {
+                self.page_reads.push((at, base, index));
+                return;
+            }
+        }
+    }
+
     fn seed(&self, f: &Function, entry: &mut State) {
         for (&id, &max) in f.params.iter().zip(&self.inputs) {
             let ty = ValueType {
@@ -1307,13 +1421,15 @@ fn analyze_with(
     isolation: LocalIsolation<'_>,
     returns: Option<&mut HashMap<String, Fact>>,
 ) -> Result<Vec<Observation>, String> {
-    let blocks = blocks(function)?;
+    let mut users = vec![Vec::new(); function.values.len()];
+    let blocks = blocks(function, &mut users)?;
     let mut result = vec![Observation::default(); function.instructions.len()];
     if blocks.is_empty() {
         return Ok(result);
     }
     let context = Context {
         function,
+        users,
         objects,
         escaped: escaped_values(function),
         isolation,
@@ -1327,11 +1443,12 @@ fn analyze_with(
     }
     entries[0] = Some(entry);
     let mut changes = vec![0usize; blocks.len()];
-    let mut pending = VecDeque::from([0]);
-    let mut queued: HashSet<_> = [0].into_iter().collect();
+    // Visit a forward join after its earlier predecessors. A FIFO can
+    // repeatedly propagate a partial join through all subsequent blocks.
+    // Back edges still requeue the header and use the same widening rule.
+    let mut pending = BTreeSet::from([0]);
     let mut steps = 0;
-    while let Some(id) = pending.pop_front() {
-        queued.remove(&id);
+    while let Some(id) = pending.pop_first() {
         steps += 1;
         // A failed budget is a refusal to optimize/prove, never a partially
         // converged loop fact. Widening normally reaches stability much sooner.
@@ -1349,8 +1466,15 @@ fn analyze_with(
         if !state.alive {
             continue;
         }
-        for &(target, edge) in &block.edges {
-            let mut next = state.clone();
+        // Only a split needs an independent snapshot. Move the final
+        // state along the last edge without changing the edge order.
+        let mut outgoing = Some(state);
+        for (i, &(target, edge)) in block.edges.iter().enumerate() {
+            let mut next = if i + 1 == block.edges.len() {
+                outgoing.take().unwrap()
+            } else {
+                outgoing.as_ref().unwrap().clone()
+            };
             if let Some((condition, truth)) = edge {
                 context.refine(&mut next, condition, truth, 0);
             }
@@ -1368,9 +1492,7 @@ fn analyze_with(
             };
             if changed {
                 changes[target] += 1;
-                if queued.insert(target) {
-                    pending.push_back(target);
-                }
+                pending.insert(target);
             }
         }
     }
@@ -1391,6 +1513,9 @@ fn analyze_with(
                         let value = state.facts[*value];
                         returned = Some(returned.map_or(value, |old| old.join(value, ty, false)));
                     }
+                }
+                if let (Some(facts), Inst::Binary { .. }) = (indices.as_deref_mut(), inst) {
+                    facts.observe_page_read(function, index, &state);
                 }
                 if let (Some(facts), Inst::Call { args, .. }) = (indices.as_deref_mut(), inst) {
                     let bounds = args
@@ -1422,7 +1547,7 @@ fn analyze_with(
                 result[index] = context.transfer(&mut state, inst);
                 if let (Some(old), Some(bounds)) = (before, refinements.as_deref_mut()) {
                     if state.alive && result[index].condition.is_none() {
-                        for (value, (was, now)) in old.iter().zip(&state.facts).enumerate() {
+                        for (value, (was, now)) in old.iter().zip(state.facts.iter()).enumerate() {
                             if (now.lo, now.hi) != (was.lo, was.hi) {
                                 bounds.entry(index).or_default().push(Inst::Refine {
                                     value,
@@ -1512,6 +1637,7 @@ pub(crate) fn index_operand_maxima(
     facts: &mut IndexFacts<'_>,
 ) -> Result<Vec<[Option<u32>; 2]>, String> {
     facts.calls.clear();
+    facts.page_reads.clear();
     let isolation = facts.isolation;
     Ok(bounds_with(function, program, Some(facts), isolation)?.operands)
 }
@@ -1684,9 +1810,24 @@ pub fn optimize(program: &mut Program) -> Result<bool, String> {
                     continue;
                 }
             }
-            if let Inst::Branch { yes, no, .. } = inst {
+            if let Inst::Branch { condition, yes, no } = inst {
                 if let Some(truth) = seen.condition {
                     code.push(Inst::Jump(if truth { yes } else { no }));
+                    changed = true;
+                    continue;
+                }
+                // A truth test after folding a comparison to zero needs
+                // the same significant bytes as the original comparison.
+                if let Some(size) = seen
+                    .tested_width
+                    .filter(|&n| n < function.values[condition].size)
+                {
+                    let ty = ValueType {
+                        size,
+                        signed: false,
+                    };
+                    let condition = cast_operand(function, &mut code, condition, ty);
+                    code.push(Inst::Branch { condition, yes, no });
                     changed = true;
                     continue;
                 }
@@ -1927,6 +2068,83 @@ pub fn resolve(program: &mut Program, debug_contracts: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_ranges_detach_at_page_boundaries_and_merge_only_changes() {
+        let original = Values::new(3 * PAGE + 1, |i| i);
+        let mut branch = original.clone();
+        for i in [PAGE - 1, PAGE, 3 * PAGE] {
+            branch[i] += 1;
+            assert_eq!(original[i], i);
+        }
+        assert!(Rc::ptr_eq(&branch.0[2], &original.0[2]));
+        let mut join = original.clone();
+        assert!(join.join(&branch, |i, a, b| {
+            assert_eq!((*a, *b), (i, i + 1));
+            *a.max(b)
+        }));
+        assert_eq!(join, branch);
+        assert!(!join.join(&original, |_, a, b| *a.max(b)));
+        assert!(Rc::ptr_eq(&join.0[2], &original.0[2]));
+        assert!(original.iter().copied().eq(0..=3 * PAGE));
+        assert!(!Values::<u8>::new(0, |_| 0).join(&Values::new(0, |_| 0), |_, _, _| unreachable!()));
+    }
+
+    #[test]
+    fn overwriting_a_source_reaches_only_current_transitive_predicates() {
+        let f = Function {
+            name: "snapshots".into(),
+            params: vec![],
+            locals: vec![],
+            return_type: None,
+            values: vec![ValueType::BYTE; 8],
+            instructions: vec![
+                Inst::Copy { dst: 1, src: 0 },
+                Inst::Copy { dst: 2, src: 0 },
+                Inst::Binary {
+                    dst: 3,
+                    op: Binary::Eq,
+                    lhs: 1,
+                    rhs: 2,
+                },
+                Inst::Cast {
+                    dst: 4,
+                    src: 3,
+                    boolean: true,
+                },
+                Inst::Copy { dst: 5, src: 1 },
+                Inst::Copy { dst: 5, src: 6 },
+                Inst::Copy { dst: 7, src: 5 },
+                Inst::Const { dst: 0, value: 193 },
+                Inst::Copy { dst: 7, src: 7 },
+            ],
+        };
+        let mut users = vec![Vec::new(); f.values.len()];
+        blocks(&f, &mut users).unwrap();
+        let context = Context {
+            function: &f,
+            users,
+            objects: &HashMap::new(),
+            escaped: HashSet::new(),
+            isolation: LocalIsolation::Unknown,
+            returns: None,
+            private_indices: false,
+        };
+        let mut state = State::full(&f);
+        for inst in &f.instructions[..7] {
+            context.transfer(&mut state, inst);
+        }
+        assert!((1..=4).all(|i| state.expressions[i].is_some()));
+        let mut before = state.clone();
+        context.transfer(&mut state, &f.instructions[7]);
+        assert!((1..=4).all(|i| state.expressions[i].is_none()));
+        assert_eq!(state.expressions[5], Some(Expr::Alias(6)));
+        assert_eq!(state.expressions[7], Some(Expr::Alias(5)));
+        assert!(before.join(&state, &f, false));
+        assert!(!before.join(&state, &f, false));
+        context.transfer(&mut state, &f.instructions[8]);
+        assert!(state.expressions[7].is_none());
+    }
 
     #[test]
     fn byte_fill_counter_must_distinguish_empty_from_full_page() {
@@ -2177,6 +2395,32 @@ mod tests {
     fn parse(source: &str) -> Program {
         let source = super::super::preprocess::preprocess(source, &[]).unwrap();
         super::super::frontend::parse(&source, &[]).unwrap()
+    }
+
+    #[test]
+    fn direct_truth_tests_keep_every_potentially_nonzero_byte() {
+        for (mask, width) in [(0x00ff, 1), (0x0100, 2), (0xffff, 2)] {
+            let mut program = parse(&format!(
+                r#"
+                #include <stdint.h>
+                uint8_t test(uint16_t x) {{
+                    if (x & {mask}u) return 7;
+                    return 4;
+                }}
+            "#
+            ));
+            optimize(&mut program).unwrap();
+            let f = &program.functions[0];
+            let condition = f
+                .instructions
+                .iter()
+                .find_map(|inst| match inst {
+                    Inst::Branch { condition, .. } => Some(*condition),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(f.values[condition].size, width, "mask {mask:#x}");
+        }
     }
 
     #[test]
@@ -2984,6 +3228,7 @@ uint16_t power(uint8_t x) { return (uint16_t)x * 8u; }
         let objects = HashMap::new();
         let context = Context {
             function: &function,
+            users: vec![Vec::new(); function.values.len()],
             objects: &objects,
             escaped: HashSet::new(),
             isolation: LocalIsolation::Unknown,

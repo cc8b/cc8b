@@ -36,6 +36,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
     };
     let mut helpers = BTreeSet::new();
     let mut emitter = Emitter {
+        calls: &Default::default(),
         program: &program,
         function: &function,
         frame: &frame,
@@ -45,6 +46,7 @@ fn with_indirect_bytes(indirect_bytes: BTreeSet<usize>, test: impl FnOnce(&mut E
         pointers: [None, None],
         global_writes: &[],
         global_write: false,
+        expansion_budget: 0,
     };
     test(&mut emitter);
 }

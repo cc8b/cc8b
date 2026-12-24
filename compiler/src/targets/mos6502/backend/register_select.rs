@@ -9,7 +9,8 @@
 //! exactly once, in its original order and with the same addressing mode.
 use super::register_alloc::{Facts, Location};
 use super::register_liveness::{Analysis, LineEffects};
-use super::{Frame, Function, Program};
+#[cfg(test)]
+use super::{Function, Program};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,22 +216,6 @@ pub(super) fn optimize(
     lines: &[String],
     private: &BTreeSet<usize>,
     analysis: &Analysis,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
-) -> Output {
-    select(
-        lines,
-        private,
-        analysis,
-        &Facts::new(program, function, frame),
-    )
-}
-
-fn select(
-    lines: &[String],
-    private: &BTreeSet<usize>,
-    analysis: &Analysis,
     facts: &Facts,
 ) -> Output {
     let mut output = Output {
@@ -383,7 +368,7 @@ mod tests {
             &BTreeMap::new(),
             crate::machine::StateSet::EMPTY,
         );
-        select(
+        optimize(
             &lines,
             &BTreeSet::from([8, 9]),
             &analysis,

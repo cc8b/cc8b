@@ -1,14 +1,17 @@
-//! Rotate a pre-tested byte loop when its first test is known to pass.
+//! Move a loop test to its backedge. Keep the entry jump unless the
+//! first comparison is proved to pass.
 //!
 //! Move the original load and comparison to the backedge. All branches to
 //! the old header still execute that test. Only the fallthrough from the
-//! initializer bypasses it. No assumption about the step, other exits or
+//! initializer may bypass it. No assumption about the step, other exits or
 //! the counter's value after a call is needed for rotation. A separate,
 //! stronger proof permits a private, biased counter and a zero-flag test.
 use super::register_alloc::{Facts, Location};
 use super::register_constants::immediate;
 use super::register_liveness::Analysis;
-use super::{finish, register_globals, Frame, Function, Program};
+#[cfg(test)]
+use super::Program;
+use super::{finish, register_globals, Frame, Function};
 use crate::machine::{Flow, MemoryEffect, Opcode, StateSet};
 use std::collections::BTreeSet;
 
@@ -34,18 +37,20 @@ fn counter_seed(
     loop {
         let store = end.checked_sub(1)?;
         let mut at = store;
-        let mut found = false;
+        let mut found = None;
         while live.effects[at].opcode == Some(Opcode::Sta) {
+            // Earlier stores of the same accumulator do not affect
+            // the last one. Keep them in order even when biasing the
+            // counter requires loading a different literal afterwards.
+            if found.is_some() {
+                at = at.checked_sub(1)?;
+                continue;
+            }
             let Location::Frame(written) = facts.location(&live.effects[at].operand, true)? else {
                 return None;
             };
             if written == byte {
-                // Only an index stored last may receive a new literal
-                // without changing a following store of the original A.
-                if at != store {
-                    return None;
-                }
-                found = true;
+                found = Some(at);
             }
             at = at.checked_sub(1)?;
         }
@@ -53,11 +58,102 @@ fn counter_seed(
         if at == store || init.opcode != Some(Opcode::Lda) || !init.operand.starts_with('#') {
             return None;
         }
-        if found {
-            return Some((at, store));
+        if let Some(counter) = found {
+            return Some((at, counter));
         }
         end = at;
     }
+}
+
+fn body_label<'a>(
+    lines: &'a [String],
+    live: &Analysis,
+    branch: usize,
+    jump: usize,
+) -> Option<&'a str> {
+    let [next, exit] = *live.successors[branch].as_slice() else {
+        return None;
+    };
+    if next != branch + 1
+        || exit <= jump
+        || !lines[jump + 1..=exit].iter().all(|s| s.ends_with(':'))
+    {
+        return None;
+    }
+    lines[next].trim().strip_suffix(':')
+}
+
+/// Move a short pre-test with its original entry jump. This keeps every
+/// read and write in execution order, including the terminating byte of
+/// a sentinel scan. A word comparison can also have a private join.
+fn entry_guard<'a>(
+    lines: &'a [String],
+    live: &Analysis,
+    head: usize,
+    jump: usize,
+) -> Option<(usize, &'a str, &'static str)> {
+    use Opcode::*;
+    let ops = &live.effects;
+    // Do not move the zero test of a counter. The update itself can
+    // supply those flags in the later countdown selection.
+    let stop = jump.min(head + 8);
+    for branch in head + 1..stop {
+        if ops[branch].flow != Flow::Next {
+            if ops[branch].opcode == Some(Beq)
+                && matches!(ops[branch - 1].opcode, Some(Cmp | Cpx | Cpy))
+            {
+                return Some((branch, body_label(lines, live, branch, jump)?, "bne"));
+            }
+            break;
+        }
+    }
+    let high = head + 1 + usize::from(ops[head + 1].opcode == Some(Lda));
+    let branch = high + 5;
+    if branch + 1 >= jump
+        || ops[high].opcode != Some(Cmp)
+        || ops[high + 1].opcode != Some(Bne)
+        || ops[high + 2].opcode != Some(Lda)
+        || ops[high + 3].opcode != Some(Cmp)
+        || lines[high + 4].trim().strip_suffix(':')? != ops[high + 1].operand
+        || ops[branch].opcode != Some(Bcs)
+    {
+        return None;
+    }
+    Some((branch, body_label(lines, live, branch, jump)?, "bcc"))
+}
+
+/// A rotated loop may set up the same immediate index on every trip.
+/// If the backedge already supplies it, set it up only on entry. The
+/// test and any zero-trip exit must not observe the index or the flags.
+fn entry_index(live: &Analysis, head: usize, branch: usize, jump: usize) -> Option<usize> {
+    let ops = &live.effects;
+    let at = (branch + 1..jump).find(|&i| {
+        matches!(ops[i].opcode, Some(Opcode::Ldx | Opcode::Ldy))
+            && immediate(&ops[i].operand).is_some()
+    })?;
+    let reg = if ops[at].opcode == Some(Opcode::Ldx) {
+        StateSet::X
+    } else {
+        StateSet::Y
+    };
+    let nz = StateSet::N | StateSet::Z;
+    if live.live_in[head].intersects(reg | nz) || live.live_out[at].intersects(nz) {
+        return None;
+    }
+    // A jump to any point before the load would bypass its new home.
+    let pred = live.predecessors()?;
+    if (head + 1..=at).any(|i| {
+        pred[i].iter().any(|&p| p < head || p >= i) || i != at && ops[i].writes.intersects(reg)
+    }) {
+        return None;
+    }
+    // Stop at a join, call or intervening definition. The candidate
+    // itself can be the final definition of the index.
+    let last = ops[at..jump]
+        .iter()
+        .rev()
+        .find(|op| op.writes.intersects(reg) || op.flow != Flow::Next || op.opcode.is_none())?;
+    (last.opcode == ops[at].opcode && last.operand == ops[at].operand).then_some(at)
 }
 
 fn rotation<'a>(
@@ -65,16 +161,11 @@ fn rotation<'a>(
     live: &Analysis,
     private: &BTreeSet<usize>,
     facts: &Facts,
+    head: usize,
     jump: usize,
 ) -> Option<Rotation<'a>> {
     use Opcode::*;
-    let [head] = *live.successors[jump].as_slice() else {
-        return None;
-    };
-    if head < 2
-        || head + 4 >= jump
-        || lines[head].trim().strip_suffix(':')? != live.effects[jump].operand
-    {
+    if head < 2 || head + 4 >= jump {
         return None;
     }
     let effects = &live.effects;
@@ -92,20 +183,18 @@ fn rotation<'a>(
     if immediate(&effects[seed].operand)? >= immediate(&cmp.operand)? {
         return None;
     }
-    // A still contains the byte just stored only for an adjacent seed.
+    // Other stores of the same literal leave A intact. A later cursor
+    // initializer can replace it before the body uses the counter.
     if !private.contains(&byte)
-        || (store + 1 != head && live.live_in[body].intersects(StateSet::A))
+        || (live.live_in[body].intersects(StateSet::A)
+            && effects[store + 1..head]
+                .iter()
+                .any(|op| op.writes.intersects(StateSet::A)))
         || live.live_in[body].intersects(StateSet::N | StateSet::Z | StateSet::C)
     {
         return None;
     }
-    let [next, exit] = *live.successors[branch].as_slice() else {
-        return None;
-    };
-    if next != body || exit <= jump || !lines[jump + 1..=exit].iter().all(|s| s.ends_with(':')) {
-        return None;
-    }
-    let body = lines[body].trim().strip_suffix(':')?;
+    let body = body_label(lines, live, branch, jump)?;
     Some(Rotation {
         seed,
         store,
@@ -220,6 +309,8 @@ impl Rotation<'_> {
         let slot = Some(Location::Frame(self.byte));
         let changed = StateSet::A | StateSet::N | StateSet::Z | StateSet::C;
         if !frame.isolated
+            // A following store still needs the original literal.
+            || effects[self.store + 1].opcode == Some(Sta)
             || live.live_in[body].intersects(changed)
             || live.live_in[jump + 1].intersects(changed)
             || !frame.locals.iter().enumerate().any(|(id, &offset)| {
@@ -334,40 +425,85 @@ pub(super) fn optimize(
     lines: &[String],
     live: &Analysis,
     private: &BTreeSet<usize>,
-    program: &Program,
+    facts: &Facts,
     f: &Function,
     frame: &Frame,
 ) -> Option<String> {
-    if private.is_empty()
-        || !register_globals::ordinary_loads(f)
-        || live.effects.iter().any(|e| !e.known)
-    {
+    if !live.all_known() {
         return None;
     }
-    let mut facts = None;
+    let allow_first_test_removal = !private.is_empty() && register_globals::ordinary_loads(f);
     let mut start = 0;
     let mut out = Vec::new();
     for (jump, effect) in live.effects.iter().enumerate() {
-        if effect.opcode != Some(Opcode::Jmp) || !live.successors[jump].iter().any(|&to| to < jump)
+        if effect.opcode != Some(Opcode::Jmp) {
+            continue;
+        }
+        let [head] = *live.successors[jump].as_slice() else {
+            continue;
+        };
+        if head == 0
+            || head < start
+            || head >= jump
+            || lines[head].trim().strip_suffix(':') != Some(effect.operand.as_str())
         {
             continue;
         }
-        let facts = facts.get_or_insert_with(|| Facts::new(program, f, frame));
-        let Some(plan) = rotation(lines, live, private, facts, jump) else {
+        let mut guard_start = head + 1;
+        let mut preload = None;
+        let (branch, body, repeat) = if let Some(guard) = entry_guard(lines, live, head, jump) {
+            out.extend_from_slice(&lines[start..head]);
+            // The fallthrough from the rotated body already has the
+            // stored byte in A. Only the initial jump needs this reload.
+            let load = &live.effects[head + 1];
+            let store = &live.effects[jump - 1];
+            let closed =
+                live.effects[head - 1].flow == Flow::Next && live.incoming_counts()[head] == 2;
+            if closed
+                && load.opcode == Some(Opcode::Lda)
+                && store.opcode == Some(Opcode::Sta)
+                && store.operand == load.operand
+                && facts.private_byte(&load.operand, private)
+                && !live.live_out[head + 1].intersects(StateSet::N | StateSet::Z)
+            {
+                out.push(lines[head + 1].clone());
+                guard_start = head + 2;
+            }
+            if closed {
+                preload = entry_index(live, head, guard.0, jump);
+                if let Some(i) = preload {
+                    out.push(lines[i].clone());
+                }
+            }
+            out.push(lines[jump].clone());
+            guard
+        } else if allow_first_test_removal {
+            let Some(plan) = rotation(lines, live, private, facts, head, jump) else {
+                continue;
+            };
+            if plan.seed < start {
+                continue;
+            }
+            if let Some(scan) = plan.biased(lines, live, facts, f, frame, jump) {
+                out.extend_from_slice(&lines[start..plan.seed]);
+                out.extend(scan);
+                start = jump + 1;
+                continue;
+            }
+            out.extend_from_slice(&lines[start..head]);
+            (plan.branch, plan.body, "bcc")
+        } else {
             continue;
         };
-        if plan.seed < start {
-            continue;
-        }
-        out.extend_from_slice(&lines[start..plan.seed]);
-        if let Some(scan) = plan.biased(lines, live, facts, f, frame, jump) {
-            out.extend(scan);
+        if let Some(i) = preload {
+            out.extend_from_slice(&lines[branch + 1..i]);
+            out.extend_from_slice(&lines[i + 1..jump]);
         } else {
-            out.extend_from_slice(&lines[plan.seed..plan.head]);
-            out.extend_from_slice(&lines[plan.branch + 1..jump]);
-            out.extend_from_slice(&lines[plan.head..plan.branch]);
-            out.push(format!("    bcc {}", plan.body));
+            out.extend_from_slice(&lines[branch + 1..jump]);
         }
+        out.push(lines[head].clone());
+        out.extend_from_slice(&lines[guard_start..branch]);
+        out.push(format!("    {repeat} {body}"));
         start = jump + 1;
     }
     if start == 0 {
@@ -427,10 +563,96 @@ rts";
             &lines,
             &live,
             &BTreeSet::from([1]),
-            &Program::default(),
+            &Facts::new(&Program::default(), &f, &frame),
             &f,
             &frame,
         )
+    }
+
+    #[test]
+    fn preload_an_index_only_if_the_backedge_restores_it() {
+        let source = "clc\nhead:\nlda __eb_frames+1\ncmp #0\nbeq end\nbody:\nldy #3\nlda (src),y\nsta __eb_frames+1\njmp head\nend:\nrts";
+        let moved = "clc\nlda __eb_frames+1\nldy #3\njmp head\nbody:\nlda (src),y\nsta __eb_frames+1\nhead:\ncmp #0\n    bne body\nend:\nrts\n";
+        assert_eq!(run(source).unwrap(), moved);
+        let x = |s: &str| s.replace("ldy", "ldx").replace("(src),y", "src,x");
+        assert_eq!(run(&x(source)).unwrap(), x(moved));
+        let restored = source.replace(
+            "sta __eb_frames+1",
+            "ldy slot\nand table,y\nldy #3\nsta __eb_frames+1",
+        );
+        assert!(run(&restored).unwrap().contains("ldy #3\njmp head"));
+        for bad in [
+            source.replace("lda (src),y", "php\nplp\nlda (src),y"),
+            source.replace("cmp #0", "dey\ncmp #0"),
+            source.replace("jmp head", "ldy #4\njmp head"),
+            source.replace("jmp head", "iny\njmp head"),
+            source.replace("clc", "bmi body\nclc"),
+            source.replace("clc", "bne head\nclc"),
+            source.replace("jmp head", "after:\njmp head"),
+        ] {
+            assert!(run(&bad).unwrap().contains("body:\nldy #3"), "{bad}");
+        }
+        assert!(trial(source, false, StateSet::Y)
+            .unwrap()
+            .contains("body:\nldy #3"));
+    }
+
+    #[test]
+    fn guard_can_take_the_last_store_in_a_only_on_a_closed_backedge() {
+        let text = "clc\nhead:\nlda __eb_frames+1\ncmp #5\nbeq done\nbody:\nadc #1\nsta __eb_frames+1\njmp head\ndone:\nrts";
+        let moved = run(text).unwrap();
+        assert!(moved.starts_with("clc\nlda __eb_frames+1\njmp head\nbody:"));
+        assert!(moved.contains("sta __eb_frames+1\nhead:\ncmp #5"));
+        for bad in [
+            text.replace("__eb_frames+1", "port"),
+            text.replace("sta __eb_frames+1", "sta __eb_frames+2"),
+            text.replace("sta __eb_frames+1", "stx __eb_frames+1"),
+            text.replace("cmp #5", "php\nplp\ncmp #5"),
+            text.replace("clc", "bmi head\nclc"),
+            text.replace("clc", "jmp head"),
+            text.replace("jmp head", "lda #9\njmp head"),
+        ] {
+            let rotated = run(&bad).unwrap();
+            assert!(rotated.contains("head:\nlda "), "{bad}\n{rotated}");
+        }
+    }
+
+    #[test]
+    fn sentinel_guard_keeps_its_entry_and_the_last_read() {
+        let text = "ldy #0\nscan:\nlda (ptr),y\nsta sample\ncmp #42\nbeq done\ncopy:\nsta data,y\niny\njmp scan\ndone:\nrts";
+        assert_eq!(run(text).unwrap(), "ldy #0\njmp scan\ncopy:\nsta data,y\niny\nscan:\nlda (ptr),y\nsta sample\ncmp #42\n    bne copy\ndone:\nrts\n");
+        for bad in [
+            text.replace("sta sample", "bmi done"),
+            text.replace("jmp scan", "jmp scan\nsta sample"),
+            text.replace("sta data,y", &"nop\n".repeat(124)),
+            text.replace("cmp #42", "and #42"),
+        ] {
+            assert!(run(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn word_guard_runs_before_entry_and_after_every_iteration() {
+        let source = "lda $3124\nhead:\ncmp $3151\nbne joined\nlda $3123\ncmp $3150\njoined:\nbcs done\nbody:\nsta $8123\nlda $3124\njmp head\ndone:\nrts";
+        assert!(run(source.split_once('\n').unwrap().1).is_none());
+        for load in ["", "lda $3124\n"] {
+            let text = source.replace("head:\n", &format!("head:\n{load}"));
+            let result = run(&text).unwrap();
+            assert!(result.contains(&format!(
+                "jmp head\nbody:\nsta $8123\nlda $3124\nhead:\n{load}cmp $3151"
+            )));
+            assert!(result.contains("joined:\n    bcc body\ndone:"));
+        }
+        for (old, new) in [
+            ("bne joined", "bne body"),
+            ("bcs done", "bcc done"),
+            ("jmp head", "jmp head\nsta $8124"),
+            ("body:", ""),
+            ("jmp head", "jmp (head)"),
+        ] {
+            assert!(run(&source.replace(old, new)).is_none(), "{new}");
+        }
+        assert!(run(&source.replace("sta $8123", &"nop\n".repeat(128))).is_none());
     }
 
     #[test]
@@ -549,6 +771,36 @@ rts";
         }
         assert!(run(&SOURCE.replace("__eb_frames+1", "__eb_frames+2")).is_none());
         assert!(run(&SOURCE.replace("__eb_frames+1", "$9f23")).is_none());
+    }
+
+    #[test]
+    fn rotate_through_other_stores_of_the_same_literal_without_biasing_them() {
+        let shared = SOURCE.replace("head:", "sta __eb_frames+2\nhead:");
+        let first = shared.replace("body:", "body:\nand #1");
+        for s in [&shared, &first] {
+            let body = trial(s, true, StateSet::EMPTY).unwrap();
+            assert!(body.starts_with("lda #0\nsta __eb_frames+1\nsta __eb_frames+2\nbody:"));
+            assert!(body.contains("cmp #10\n    bcc body"));
+        }
+        for later in [
+            "lda #10\nsta __eb_frames+1",
+            "lda #8\nsta __eb_frames+2",
+            "sta (ptr),y",
+        ] {
+            assert!(run(&first.replace("head:", &format!("{later}\nhead:"))).is_none());
+        }
+    }
+
+    #[test]
+    fn last_counter_store_can_share_a_seed_with_external_stores() {
+        let prefix = "lda #0\nsta $9f23\nsta $3800\n";
+        let src = SOURCE.replace("lda #0\n", prefix);
+        let plain = run(&src).unwrap();
+        assert!(plain.starts_with(&format!("{prefix}sta __eb_frames+1\nbody:")));
+        let biased = trial(&src, true, StateSet::EMPTY).unwrap();
+        assert!(biased.starts_with(&format!("{prefix}    lda #246\nsta __eb_frames+1")));
+        let alias = SOURCE.replace("head:", "sta (ptr),y\nhead:");
+        assert!(run(&alias).is_none());
     }
 
     #[test]

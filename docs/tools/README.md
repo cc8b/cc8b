@@ -1,7 +1,7 @@
 # Compiler and assembly tools
 
-Run these commands from the repository root with Make, stable Rust and Cargo.
-The examples use the default Cargo output directory.
+For a user installation, follow [Install](../../README.md#install). To keep the binaries
+in the checkout instead, use Make, stable Rust and Cargo at the repository root.
 
 ```sh
 make
@@ -12,6 +12,13 @@ mkdir -p work
 Use `make test` for the Rust suites and Python utility checks. Use `make test-c`
 for portable C examples with Clang and GNU GCC. Native tests also need the
 cc65 tools and Pasmo.
+
+Without Make, use `cargo build --locked --release --manifest-path compiler/Cargo.toml --bins`.
+The default output directory is `compiler/target/release/`. On Windows the
+executables have an `.exe` suffix.
+
+[Worked C examples](EXAMPLES.md) · [Port builds](#build-and-test-directories) ·
+[Emulators](#optional-emulators) · [Verification](#verification)
 
 ## Compile C
 
@@ -30,9 +37,9 @@ and compare function costs. Stop the server with Ctrl+C.
 
 | Guide | What it covers |
 | --- | --- |
-| [cc8b](CC8B.md) | C subset, 6502 code generation, whole programs and linking |
+| [cc8b](CC8B.md) | Compiling C routines, optimizing whole programs and linking native code |
 | [Compiler and library responsibilities](CC8B.md#compiler-and-library-responsibilities) | When to inline, when to call a library and what floating point costs |
-| [Deliberate exclusions](CC8B.md#deliberate-exclusions) | Language and runtime features outside cc8b's scope |
+| [Current language and runtime limits](CC8B.md#current-language-and-runtime-limits) | Calling conventions, storage and library support in the current compiler |
 | [65816](CC8B.md#native-65816-target) | Native mode, near pointers and banked memory |
 | [Z80](Z80.md) | Z80 options, Pasmo, calling convention and memory layout |
 | [Compiler explorer](EXPLORER.md) | Examples, optimization controls and local HTTP API |
@@ -58,3 +65,48 @@ trips and control-flow hints.
 
 For hardware integration, see the [X16 porting guide](../x16/README.md). For compiler
 implementation details, see the [optimization pipeline](../internals/PIPELINE.md).
+
+## Optional emulators
+
+For X16 development, run `make emulator` to install the optional
+[emulator and system firmware](../../tools/x16_compat/README.md) in `emulator/`.
+Keep external projects in independent checkouts under `ports/`. Git
+ignores both directories. The tools build and test without them. To boot the emulator, run
+`emulator/x16emu -rom emulator/rom.bin`.
+
+For the Wildbits K2, `make k2-run` clones the
+[Rust emulator](https://github.com/benjcooley/wildbitsk2-emu) into
+`emulators/wildbitsk2-emu/` and boots the verified firmware. The checkout
+stays independent of cc8b. `make k2-probe` runs a [standalone C example](../../tools/k2/README.md)
+in both CPU modes without downloading firmware.
+
+## Build and test directories
+
+With a compatible checkout in `ports/`, run `make ports` to list its targets.
+`make all` builds the tools and every supported package. The compiler tools
+stay under `compiler/target/release/`. Git ignores both `build/` and `work/`.
+
+| Command | Output |
+| --- | --- |
+| `make x16`, `make k2`, `make c64` | One folder per program with launch notes and required files under `build/<platform>/` |
+| `make sdl` | Standalone desktop executables for all three operating systems |
+| `make windows`, `make mac`, `make linux` | One executable per program under `build/windows/`, `build/mac/` or `build/linux/` |
+| `make build/PLATFORM/PORT` | One program for the selected platform |
+| `make test/PORT` | Local checks in `work/` |
+
+The ports checkout describes the SDKs and local inputs for each target.
+The complete desktop build uses macOS for the universal Mac executable,
+MinGW-w64 for Windows and a local Docker installation for Linux.
+
+`make clean-work` removes the disposable `work/` directory, including
+intermediate files, test builds and captures. `make clean-build` removes
+the packages. `make clean` removes both directories. Move any saves you want
+to keep outside these directories before cleaning.
+
+## Verification
+
+Run `make check` to type-check the Rust targets, `make test` for the Rust
+and Python suites, and `make test-c` to compare the C examples under GCC
+and Clang. Full validation also uses Python 3, ca65, ld65, od65 and Pasmo.
+The [benchmarks](../internals/BENCHMARKS.md) compare generated routines
+with handwritten assembly.

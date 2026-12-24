@@ -207,12 +207,13 @@ struct Plan {
     preserves: bool,
 }
 
-/// Facts at an addition, before either operand can change. The bound
-/// includes both the caller's object and the remaining range of Y.
+/// At a proved object access the bound includes both the remaining
+/// object and Y. A page-aligned byte read proves only the arithmetic.
 pub(super) struct IndexedWindow {
     pub base: ValueId,
     pub index: ValueId,
     pub width: u16,
+    pub page_read: bool,
 }
 
 #[derive(Default)]
@@ -250,6 +251,7 @@ impl Context<'_> {
                         base,
                         index,
                         width: end - maximum as u16,
+                        page_read: false,
                     });
                 }
             }
@@ -306,22 +308,7 @@ impl Context<'_> {
             .then_some(address)
     }
     fn local(&self, address: ValueId, width: u16) -> Option<usize> {
-        let Some(Known::Address(name, offset)) = &self.frame.known[address] else {
-            return None;
-        };
-        let end = usize::try_from(*offset)
-            .ok()?
-            .checked_add(usize::from(width))?;
-        self.function
-            .locals
-            .iter()
-            .enumerate()
-            .find_map(|(id, local)| {
-                (!local.volatile
-                    && *name == local_symbol(self.function, id)
-                    && end <= usize::from(local.size))
-                .then_some(id)
-            })
+        storage::direct_local(self.function, &self.frame.known[address], width)
     }
     fn transfer(
         &self,
@@ -542,12 +529,15 @@ fn function_plan(
     }
 }
 
-fn eligible_parameters(program: &Program, f: &Function) -> Vec<bool> {
+fn eligible_parameters(f: &Function, private: bool) -> Vec<bool> {
+    if !private || f.params.is_empty() {
+        return vec![false; f.params.len()];
+    }
     let (escaped, origins) = crate::c99::opt::escaping_locals(f);
     f.params
         .iter()
         .map(|&local| {
-            program.is_private(f) && f.locals[local].size == 2
+            f.locals[local].size == 2
             && !f.locals[local].volatile && !escaped.contains(&local)
             && !f.instructions.iter().any(|inst| {
                 matches!(inst, Inst::Store { address, .. } if origins[*address].contains(&local))
@@ -570,7 +560,8 @@ fn call_summaries<'a>(program: &'a Program, frames: &'a [Frame]) -> CallSummarie
         eligible: program
             .functions
             .iter()
-            .map(|f| eligible_parameters(program, f))
+            .zip(program.private_functions())
+            .map(|(f, private)| eligible_parameters(f, private))
             .collect(),
         cache: HashMap::new(),
         active: BTreeSet::new(),
@@ -731,14 +722,14 @@ fn propagate(
     result
 }
 
-/// Only a complete object window can justify deferring an address or a
-/// load. Never use the weaker BSS placement fact in this analysis.
+/// Object windows can supersede a plain page read. Neither a page
+/// alignment nor BSS placement alone proves that a store is confined.
 pub(super) fn plans(
     program: &Program,
     frames: &[Frame],
     windows: &AccessBounds<'_>,
-) -> Vec<AccessPlan> {
-    let mut result: Vec<_> = frames.iter().map(|_| AccessPlan::default()).collect();
+    result: &mut [AccessPlan],
+) {
     let effects = propagate(
         call_summaries(program, frames),
         windows,
@@ -752,7 +743,6 @@ pub(super) fn plans(
         // Unreachable call sites can leave an entire callee unvisited.
         plan.stores = effect.map_or_else(|| vec![false; function.instructions.len()], |p| p.stores);
     }
-    result
 }
 
 pub(super) fn bounded_accesses(
@@ -790,6 +780,7 @@ pub(super) fn bounded_accesses(
 
 #[cfg(test)]
 pub(super) fn test_plans(program: &Program, frames: &[Frame]) -> Vec<AccessPlan> {
+    let mut result: Vec<_> = frames.iter().map(|_| AccessPlan::default()).collect();
     plans(
         program,
         frames,
@@ -797,7 +788,9 @@ pub(super) fn test_plans(program: &Program, frames: &[Frame]) -> Vec<AccessPlan>
             program: &ProgramBounds::analyze(program, &mut ProofCache::default()),
             advances: &Default::default(),
         },
-    )
+        &mut result,
+    );
+    result
 }
 
 #[cfg(test)]

@@ -12,7 +12,51 @@ impl Emitter<'_> {
         format!("({scratch}),y")
     }
 
-    pub(super) fn aggregate_copy(&mut self, plan: &Plan) {
+    pub(super) fn aggregate_copy(&mut self, at: usize, plan: &Plan) -> usize {
+        let mut end = at + 2;
+        // A disjoint ordinary copy can run backwards. Reuse the register
+        // result loop where DEX can test the sign without a comparison.
+        // The native 65816 copy contract keeps ascending destination writes.
+        if self.frame.cpu == MosCpu::Nmos6502 && plan.size <= 128 {
+            if let (Some(src), Some(dst)) = (
+                self.direct_address(plan.source),
+                self.direct_address(plan.output),
+            ) {
+                // Keep consecutive disjoint transfers on the same X
+                // countdown. Only skip address arithmetic already folded
+                // by this frame. Each direct pair costs six bytes, so 20
+                // pairs plus DEX/BPL still fit a single backward branch.
+                let mut pairs = vec![(src, dst)];
+                for (&next, item) in self.frame.copies.range(end..).take(19) {
+                    if !self
+                        .frame
+                        .copies
+                        .range(at..next)
+                        .all(|(_, p)| p.independent(item))
+                    {
+                        break;
+                    }
+                    if !self.function.instructions[end..next].iter().all(|inst| {
+                        matches!(inst,
+                            Inst::Const { dst, .. } | Inst::Address { dst, .. }
+                            | Inst::Binary { dst, op: Binary::Add | Binary::Sub, .. }
+                            if matches!(self.frame.known[*dst], Some(Known::Address(..) | Known::Constant(_))))
+                    }) {
+                        break;
+                    }
+                    let (Some(src), Some(dst)) = (
+                        self.direct_address(item.source),
+                        self.direct_address(item.output),
+                    ) else {
+                        break;
+                    };
+                    pairs.push((src, dst));
+                    end = next + 2;
+                }
+                self.copy_direct(&pairs, plan.size);
+                return end;
+            }
+        }
         if plan.size <= 256 {
             // Both spans are disjoint and wholly inside ordinary objects.
             // One Y traversal therefore covers the whole copy, including
@@ -30,11 +74,12 @@ impl Emitter<'_> {
                 self.line("cpy", format!("#{}", plan.size));
             }
             self.line("bne", repeat);
-            return;
+            return end;
         }
         self.pointer(plan.source, "__eb_src");
         self.pointer(plan.output, "__eb_dst");
         self.copy_count(plan.size);
+        end
     }
 
     /// A static callee frame is disjoint from its caller and all globals.
@@ -68,14 +113,21 @@ impl Emitter<'_> {
         let Some(output) = self.placement_store(*address, usize::from(size)) else {
             return false;
         };
+        self.copy_direct(&[(format!("{}__result", callee.name), output)], size);
+        true
+    }
+
+    fn copy_direct(&mut self, pairs: &[(String, String)], size: u16) {
+        debug_assert!((1..=128).contains(&size));
         let repeat = self.fresh();
         self.line("ldx", format!("#{}", size - 1));
         self.label(&repeat);
-        self.line("lda", format!("{}__result,x", callee.name));
-        self.line("sta", format!("{output},x"));
+        for (src, dst) in pairs {
+            self.line("lda", format!("{src},x"));
+            self.line("sta", format!("{dst},x"));
+        }
         self.line("dex", "");
         self.line("bpl", repeat);
-        true
     }
 }
 

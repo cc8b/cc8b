@@ -407,6 +407,125 @@ fn shared_increment_handles_both_operand_orders_and_preserves_higher_bytes() {
 }
 
 #[test]
+fn decimal_order_after_inline_adjustment_uses_decimal_carry() {
+    let source = r#"
+        #include <cc8b.h>
+        uint16_t add16(uint16_t a, uint16_t b) {
+            if (b > 0x9999u) return 0x5555u;
+            uint16_t sum = eb_bcd_add16(a, b);
+            if (sum < a) return 0x1234u;
+            return 0x5678u;
+        }
+    "#;
+    let entries = roots(&[2]);
+    let program = c99::compile(source, &[], &entries, true).unwrap();
+    for outline in [false, true] {
+        let asm = c99::backend::emit_with_options(
+            &program,
+            c99::backend::EmitOptions {
+                outline,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            asm.lines()
+                .any(|s| s.contains("__internal") && s.ends_with("_half:")),
+            !outline
+        );
+        let mut image = Native::assembly(asm, &entries, directory("decimal-order"), "");
+        // Both outcomes of the low adjustment and both sides of high
+        // binary overflow. For example $9900+$9900 ends in a binary
+        // carry of zero even though decimal addition wrapped.
+        for high in 0..=255 {
+            for other in 0..=0x99 {
+                let a = (high << 8) | if other & 1 == 0 { 0 } else { 0x99 };
+                let b = (other << 8) | if other & 1 == 0 { 0x99 } else { 1 };
+                let expected = if raw_add(2, a, b) < a { 0x1234 } else { 0x5678 };
+                assert_eq!(image.call(raw_case(2, a, b)), expected, "{a:#x} + {b:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_decimal_sites_share_one_bounded_expansion_allowance() {
+    let entries = roots(&[2]);
+    for count in [1, 4, 16] {
+        let source = format!(
+            "#include <cc8b.h>\nuint16_t add16(uint16_t a, uint16_t b){{ {} return a; }}",
+            "a = eb_bcd_add16(a, b);".repeat(count)
+        );
+        let program = c99::compile(&source, &[], &entries, true).unwrap();
+        for (outline, allocate) in [(false, true), (true, true), (false, false)] {
+            let options = c99::backend::EmitOptions {
+                outline,
+                register_allocation: allocate,
+                ..Default::default()
+            };
+            let asm = c99::backend::emit_with_options(&program, options).unwrap();
+            let expanded = asm
+                .lines()
+                .filter(|l| l.contains("__internal") && l.ends_with("_half:"))
+                .count();
+            assert_eq!(expanded, usize::from(!outline && allocate), "{asm}");
+            let mut native = Native::assembly(asm, &entries, directory("budget"), "");
+            for (a, b) in [
+                (0, 0),
+                (0x9999, 1),
+                (0x7f09, 0xff91),
+                (0xffff, 0xffff),
+                (0x5782, 0x9238),
+            ] {
+                let expected = (0..count).fold(a, |value, _| raw_add(2, value, b));
+                assert_eq!(
+                    native.call(raw_case(2, a, b)),
+                    expected,
+                    "{count} {outline} {allocate}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_add_streams_into_ordinary_fields_with_the_original_incoming_carry() {
+    let source = r#"
+        #include <cc8b.h>
+        typedef struct {uint8_t guard; uint16_t total;} Amount;
+        Amount receipt;
+        uint16_t add16(uint16_t a, uint16_t b) {
+            receipt.total = a;
+            receipt.total = eb_bcd_add16(receipt.total, b);
+            return receipt.total;
+        }
+    "#;
+    let entries = roots(&[2]);
+    for optimized in [false, true] {
+        let program = c99::compile(source, &[], &entries, optimized).unwrap();
+        let assembly = c99::backend::emit(&program).unwrap();
+        let (_, store) = assembly.split_once("jsr __eb_bcd_start").unwrap();
+        assert!(
+            store.trim_start().starts_with("sta __eb_obj_receipt"),
+            "{assembly}"
+        );
+        assert!(!assembly.contains("    php") && !assembly.contains("    plp"));
+        let mut native = Native::assembly(assembly, &entries, directory("field-total"), "");
+        for low in 0..=255 {
+            for (left, right) in [
+                (0x0000, 0x0001),
+                (0x9900, 0x00ff),
+                (0x5500, 0x4499),
+                (0xff00, 0xffff),
+            ] {
+                let case = raw_case(2, left | low, right);
+                assert_eq!(native.call(case), case.expected, "{case:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn native_all_high_byte_pairs_receive_the_low_bytes_decimal_carry() {
     let cases = incoming_carry_cases();
     assert_eq!(cases.len(), 65_536);

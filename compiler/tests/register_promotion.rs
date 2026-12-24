@@ -417,12 +417,67 @@ int main(void) {{
 }
 
 #[test]
+fn terminal_arithmetic_keeps_the_counter_in_an_index_until_the_exit() {
+    let extra = r#"
+        uint8_t scan_end(uint8_t seed, uint8_t match) {
+            uint8_t count = (seed & 31u) + 1u;
+            uint8_t pos = seed;
+            do {
+                if (pos == match) return (uint8_t)(19u - count);
+                ++pos;
+            } while (--count);
+            return 253;
+        }
+    "#;
+    let mut roots: Vec<String> = ROOTS.iter().map(|&name| name.to_owned()).collect();
+    roots.push("scan_end".into());
+    let input = c99::compile(&format!("{SOURCE}\n{extra}"), &[], &roots, true).unwrap();
+    let mut native = Native::new(&input, true);
+    let body = native
+        .assembly
+        .split("__eb_fn_scan_end:\n")
+        .nth(1)
+        .unwrap()
+        .split("__eb_fn_")
+        .next()
+        .unwrap();
+    assert!(body.contains("dey\n") || body.contains("dex\n"), "{body}");
+    assert!(
+        body.lines().zip(body.lines().skip(1)).any(|(store, alu)| {
+            (store.trim().starts_with("stx ") || store.trim().starts_with("sty "))
+                && alu.trim().starts_with("sbc ")
+        }),
+        "{body}"
+    );
+    for seed in 0..=255u8 {
+        for goal in 0..=255u8 {
+            let distance = goal.wrapping_sub(seed);
+            let count = (seed & 31) + 1;
+            let expected = if distance < count {
+                19u8.wrapping_sub(count - distance)
+            } else {
+                253
+            };
+            assert_eq!(
+                native.call("scan_end", &[seed.into(), goal.into()]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn breaks_diamonds_calls_and_escaped_parameters_preserve_postloop_values() {
     let program = program();
     let mut baseline = Native::new(&program, false);
     let mut promoted = Native::new(&program, true);
     assert!(promoted.assembly.contains("jsr __eb_fn_promotion_step"));
-    assert!(promoted.assembly.contains("jsr __eb_fn_promotion_touch"));
+    // A single private pointer leaf can now inline. Exercise that normal
+    // choice and a separately callable version that must retain the barrier.
+    let mut explicit_call = program.clone();
+    explicit_call.roots.push("promotion_touch".into());
+    let mut retained = Native::new(&explicit_call, true);
+    assert!(retained.assembly.contains("jsr __eb_fn_promotion_touch"));
     let mut expected = Vec::with_capacity(65_536 * 5);
     for a in 0u16..256 {
         for b in 0u16..256 {
@@ -471,6 +526,10 @@ fn breaks_diamonds_calls_and_escaped_parameters_preserve_postloop_values() {
             let escaped = value;
             let volatile = (a as u8).wrapping_add(count);
             expected.extend([broken, diamond, called, escaped, volatile]);
+            assert_eq!(
+                retained.call("promotion_escape", &[a, u16::from(count)]),
+                escaped
+            );
             for native in [&mut baseline, &mut promoted] {
                 assert_eq!(
                     native.call("promotion_break", &[a, u16::from(count), u16::from(stop)]),

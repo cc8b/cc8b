@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn scaling_requires_a_private_loop_and_dead_counter_and_flags() {
-        let input = "lda #20\nsta __eb_r\nlda #0\nldx #8\nlsr __eb_r\n\
+        let input = "lda #20\nlsr a\nsta __eb_r\nlda #0\nldx #8\n\
                      f__internal1:\nbcc f__internal2\nclc\nadc right\nf__internal2:\n\
                      ror a\nror __eb_r\ndex\nbne f__internal1\nsta out+1\nlda __eb_r\nsta out\n";
         let native = rewrite(input, S::A, true);
@@ -443,6 +443,7 @@ mod tests {
             input.replace("right", "device"),
             input.replace("out+1", "left+1"),
             input.replace("#20", "#23"),
+            input.replace("lsr a", "lsr right"),
             input.replace("#8", "#7"),
             input.replace("bcc f__internal2", "bcc f__internal1"),
         ] {

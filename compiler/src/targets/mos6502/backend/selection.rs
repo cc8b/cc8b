@@ -7,6 +7,7 @@ use super::*;
 #[path = "register_transfers.rs"]
 mod transfers;
 
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub text: String,
     pub switches: switch::Output,
@@ -22,40 +23,32 @@ pub(super) enum Variant<'a> {
     Cursor(&'a crate::c99::cursor::Plan),
 }
 
-/// Keep the comparison chain when a jump table wins before the
-/// call-aware pass. Both forms use the same ABI, frame, and helpers.
-pub(super) struct Choice {
-    pub selected: Candidate,
-    pub linear: Option<Candidate>,
-}
-
+/// Preserve both listings until the linear body's register placement is
+/// known. The final comparison also charges outlining and alignment.
 pub(super) fn choose(
     program: &Program,
     f: &Function,
     frame: &Frame,
     writes: &[bool],
-    call_inputs: &BTreeMap<String, crate::machine::StateSet>,
+    calls: &CallEffects,
     options: EmitOptions,
     transfers: &crate::c99::byte_loop::Plans<'_>,
-) -> Result<Choice, String> {
-    let lower =
-        |layout: &Frame, variant| emit(program, f, layout, writes, call_inputs, options, variant);
+) -> Result<(Candidate, Option<Candidate>), String> {
+    let lower = |layout: &Frame, variant| emit(program, f, layout, writes, calls, options, variant);
     let standard = |tables| lower(frame, Variant::Standard { tables, transfers });
-    let mut best = standard(options.switch_tables)?;
-    if !best.switches.tables.is_empty() {
+    let first = standard(options.switch_tables)?;
+    let (mut best, tables) = if first.switches.tables.is_empty() {
+        (first, None)
+    } else {
         let linear = standard(false)?;
         // Equality dispatch introduces no arithmetic helpers. An unfamiliar
         // difference is not a size proof.
-        if best.helpers != linear.helpers || !best.smaller_than(&linear) {
-            best = linear;
-        } else {
-            return Ok(Choice {
-                selected: best,
-                linear: options.register_allocation.then_some(linear),
-            });
-        }
-    }
-    if options.register_allocation {
+        let keep = first.helpers == linear.helpers;
+        (linear, keep.then_some(first))
+    };
+    // A cursor trial disables aggregate coalescing and would require
+    // snapshots that no longer have storage in this frame.
+    if options.register_allocation && frame.copies.is_empty() {
         if let Some((layout, plan)) = cursor::candidate(program, f, frame, writes) {
             if let Ok(trial) = lower(&layout, Variant::Cursor(&plan)) {
                 if trial.helpers.is_subset(&best.helpers) && trial.smaller_than(&best) {
@@ -64,15 +57,13 @@ pub(super) fn choose(
             }
         }
     }
-    Ok(Choice {
-        selected: best,
-        linear: None,
-    })
+    Ok((best, tables))
 }
 
 #[derive(Default)]
 pub(super) struct Cleanup {
     dead: register_dead::Stats,
+    constants: register_constants::Stats,
     transfer_bytes: usize,
     transfer_cycles: usize,
 }
@@ -90,7 +81,7 @@ pub(super) fn cleanup_registers(
     // Deleting a dead result can expose another dead producer. Bound the
     // number of trips even when the input contains a very long chain.
     for _ in 0..4 {
-        let dead = register_dead::optimize(lines, live);
+        let dead = register_dead::optimize(lines, live, private);
         if dead.stats.instructions_removed != 0 {
             stats.dead.instructions_removed += dead.stats.instructions_removed;
             stats.dead.bytes_saved += dead.stats.bytes_saved;
@@ -108,8 +99,12 @@ pub(super) fn cleanup_registers(
             break;
         }
     }
-    if let Some(kept) = register_dead::remove_carry(lines, live, &mut stats.dead) {
-        update(kept, live, lines);
+    // Leave CLC/SEC in place until an entire step has had the chance
+    // to become INX or DEC. Then solve carry and registers together.
+    let constants = register_constants::optimize(lines, live);
+    if constants.stats.bytes_saved != 0 {
+        stats.constants = constants.stats;
+        update(constants.lines, live, lines);
     }
     stats
 }
@@ -119,7 +114,7 @@ fn emit(
     f: &Function,
     frame: &Frame,
     writes: &[bool],
-    call_inputs: &BTreeMap<String, crate::machine::StateSet>,
+    calls: &CallEffects,
     options: EmitOptions,
     variant: Variant<'_>,
 ) -> Result<Candidate, String> {
@@ -127,6 +122,7 @@ fn emit(
     let mut helpers = BTreeSet::new();
     let mut e = Emitter {
         program,
+        calls,
         function: f,
         frame,
         text: String::new(),
@@ -135,6 +131,13 @@ fn emit(
         pointers: [None, None],
         global_writes: writes,
         global_write: false,
+        // The native 65816 word selector consumes the compact byte loop.
+        // Reserve the NMOS expansion allowance only for its speed builds.
+        expansion_budget: if frame.speed {
+            SPEED_EXPANSION_BYTES
+        } else {
+            0
+        },
     };
     let switches = e.function(options.aggregate_copy, variant)?;
     // Ordinary global accesses need explicit provenance: their symbol
@@ -149,8 +152,8 @@ fn emit(
             register_liveness::analyze(
                 lines,
                 &switches.edges,
-                call_inputs,
-                abi::return_live(program, f),
+                &calls.inputs,
+                calls.signatures[&f.name].return_live(),
             )
         };
         let listing = |text: &str| {
@@ -159,30 +162,40 @@ fn emit(
             (lines, live)
         };
         let (mut lines, mut live) = listing(&text);
-        let aliases = std::cell::OnceCell::new();
-        let facts = || aliases.get_or_init(|| register_alloc::Facts::new(program, f, frame));
-        let private_slot = |arg: &str| match facts().location(arg, false) {
+        // Address identities belong to this frame. Listing edits only change
+        // instructions and liveness, never the locations of the symbols.
+        let facts = &register_alloc::Facts::new(program, f, frame);
+        let private_slot = |arg: &str| match facts.location(arg, false) {
             Some(register_alloc::Location::Frame(byte)) if private.contains(&byte) => Some(byte),
             _ => None,
         };
-        if let Some(folded) = super::shift_branch::optimize(&lines, &live, &private_slot) {
+        if let Some(folded) = super::shift_branch::optimize(&lines, &live, &private_slot, &|op| {
+            facts.indirect_frame_pointer(op)
+        }) {
             text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
             (lines, live) = listing(&text);
         }
-        if let Some(folded) =
-            register_distance::optimize(&lines, &live, &private, program, f, frame)
-        {
+        if let Some(folded) = register_distance::optimize(&lines, &live, &private, facts, f) {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;
             live = analyze(&lines);
         }
-        if let Some(rotated) = register_loops::optimize(&lines, &live, &private, program, f, frame)
+        // The page proof uses the original header and conditional high
+        // step. Loop rotation moves the test to the latch, so hoist first.
+        if let Some(advanced) =
+            register_pages::optimize(&lines, &live, &private, &|e| facts.access(e))
         {
+            lines = advanced;
+            text = lines.join("\n");
+            text.push('\n');
+            live = analyze(&lines);
+        }
+        if let Some(rotated) = register_loops::optimize(&lines, &live, &private, facts, f, frame) {
             text = rotated;
             (lines, live) = listing(&text);
         }
-        let pointers = pointer_flow::optimize(&lines, &private, &live, program, f, frame);
+        let pointers = pointer_flow::optimize(&lines, &private, &live, facts, f);
         if pointers.stats.stores_removed != 0 {
             let stats = pointers.stats;
             writeln!(out,
@@ -201,7 +214,7 @@ fn emit(
             if eligible.is_empty() {
                 return None;
             }
-            let plan = register_promotion::optimize(lines, eligible, live, program, f, frame);
+            let plan = register_promotion::optimize(lines, eligible, live, facts, f);
             let stats = plan.stats;
             if stats.bytes_promoted == 0 {
                 return None;
@@ -218,13 +231,22 @@ fn emit(
                 &switches.edges,
             ))
         };
-        let indices = register_promotion::index_bytes(&live, &private, program, f, frame);
+        let indices = register_promotion::index_bytes(&live, &private, facts);
         if let Some(promoted) = promote("indices", &mut out, &lines, &live, &indices) {
             text = promoted;
             (lines, live) = listing(&text);
         }
+        let ordinary_loads = register_globals::ordinary_loads(f);
+        if !indices.is_empty() && ordinary_loads {
+            if let Some(cached) = index_reuse::optimize(&lines, &live, facts, &private) {
+                text = cached.join("\n");
+                text.push('\n');
+                lines = cached;
+                live = analyze(&lines);
+            }
+        }
         let forward = |out: &mut String, lines: &[String], live: &register_liveness::Analysis| {
-            let retained = register_flow::optimize(lines, &private, live, program, f, frame);
+            let retained = register_flow::optimize(lines, &private, live, facts);
             let stats = retained.stats;
             if stats.loads_removed == 0 && stats.stores_removed == 0 {
                 return None;
@@ -246,17 +268,13 @@ fn emit(
         }
         // Only reserve a register for a guard if the new CFG actually
         // eliminates private traffic. Do this before assigning whole ranges.
-        if let Some(trial) =
-            register_flow::guarded_values(&lines, &private, &live, program, f, frame)
-        {
+        if let Some(trial) = register_flow::guarded_values(&lines, &private, &live, facts) {
             if let Some(retained) = forward(&mut out, &trial, &analyze(&trial)) {
                 text = retained;
                 (lines, live) = listing(&text);
             }
         }
-        if let Some(pairs) =
-            register_flow::pairs::optimize(&lines, &private, &live, program, f, frame)
-        {
+        if let Some(pairs) = register_flow::pairs::optimize(&lines, &private, &live, facts) {
             let stats = pairs.stats;
             writeln!(out,
                 "; register-pairs {}: {} private slots bypassed, {} bytes and {} static cycles saved before cleanup/outlining",
@@ -267,7 +285,7 @@ fn emit(
         }
         // Orient ALU operands before choosing a register for a scalar. A
         // memory-only use can otherwise prevent promotion of every access.
-        let selected = register_select::optimize(&lines, &private, &live, program, f, frame);
+        let selected = register_select::optimize(&lines, &private, &live, facts);
         if selected.stats.commuted_operations != 0 {
             let stats = selected.stats;
             writeln!(out,
@@ -282,7 +300,7 @@ fn emit(
             text = promoted;
             (lines, live) = listing(&text);
         }
-        let allocated = register_alloc::optimize(&lines, &private, &live, program, f, frame);
+        let allocated = register_alloc::optimize(&lines, &private, &live, facts);
         if allocated.stats.allocated_ranges != 0 {
             let stats = allocated.stats;
             writeln!(out,
@@ -291,43 +309,41 @@ fn emit(
                 stats.loads_replaced, stats.bytes_saved, stats.cycles_saved,
             ).unwrap();
             text = peephole::optimize(&allocated.lines.join("\n"), f, frame, &switches.edges);
-        }
-        let (lines, live) = listing(&text);
-        let constants = register_constants::optimize(&lines, &live);
-        if constants.stats.bytes_saved != 0 {
-            let stats = constants.stats;
-            writeln!(out,
-                "; register-constants {}: {} loads removed, {} transfers, {} steps, {} bytes and {} static cycles saved before cleanup/outlining",
-                f.name, stats.loads_removed, stats.transfers, stats.steps,
-                stats.bytes_saved, stats.cycles_saved,
-            ).unwrap();
-            text = peephole::optimize(&constants.lines.join("\n"), f, frame, &switches.edges);
+            (lines, live) = listing(&text);
         }
         // Frame symbols may name a local, a temporary, or an ABI alias.
         // Resolve all of them against the same physical exclusion set.
-        let private_byte = |arg: &str| facts().private_byte(arg, &private);
-        let (mut lines, mut live) = listing(&text);
-        // A transfer folded into STX/STY can leave A intact across a
-        // store. Forward those values once, then clean up any copies
-        // exposed by that last change to the physical slots.
+        let private_byte = |arg: &str| facts.private_byte(arg, &private);
+        // A transfer folded into STX/STY can leave A intact across a store.
+        // Reuse the live listing. Only successful forwarding can expose a
+        // second cleanup and neither round generates another layout.
         for round in 0..2 {
             let cleanup =
                 cleanup_registers(&mut lines, &mut live, &private_byte, |next, live, lines| {
                     text = peephole::optimize(&next.join("\n"), f, frame, &switches.edges);
                     (*lines, *live) = listing(&text);
                 });
+            if cleanup.constants.bytes_saved != 0 {
+                let stats = cleanup.constants;
+                writeln!(out,
+                "; register-constants {}: {} loads removed, {} transfers, {} steps, {} carry setups removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, stats.loads_removed, stats.transfers, stats.steps, stats.carry_setups_removed,
+                stats.bytes_saved, stats.cycles_saved,
+            ).unwrap();
+            }
             if cleanup.dead.instructions_removed != 0 {
                 writeln!(out,
-                    "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
-                    f.name, cleanup.dead.instructions_removed,
-                    cleanup.dead.bytes_saved, cleanup.dead.cycles_saved,
-                ).unwrap();
+                "; register-dead {}: {} instructions removed, {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, cleanup.dead.instructions_removed,
+                cleanup.dead.bytes_saved, cleanup.dead.cycles_saved,
+            ).unwrap();
             }
-            if cleanup.transfer_bytes != 0 {
-                writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
-                    f.name, cleanup.transfer_bytes, cleanup.transfer_cycles).unwrap();
+            if cleanup.transfer_bytes == 0 {
+                break;
             }
-            if round == 1 || cleanup.transfer_bytes == 0 {
+            writeln!(out, "; register-transfers {}: {} bytes and {} static cycles saved before cleanup/outlining",
+                f.name, cleanup.transfer_bytes, cleanup.transfer_cycles).unwrap();
+            if round == 1 {
                 break;
             }
             let Some(retained) = forward(&mut out, &lines, &live) else {
@@ -336,36 +352,20 @@ fn emit(
             text = retained;
             (lines, live) = listing(&text);
         }
-        if let Some(folded) =
-            super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot, &|op| {
-                facts().indirect_frame_pointer(op)
-            })
-        {
-            text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
-            (lines, live) = listing(&text);
-        }
         if let Some(folded) = register_countdown::optimize(
             &lines,
             &live,
             &private,
-            &|e| facts().access(e),
-            register_globals::ordinary_loads(f),
+            &|e| facts.access(e),
+            frame.speed,
+            ordinary_loads,
         ) {
             text = folded.join("\n");
             text.push('\n');
             lines = folded;
             live = analyze(&lines);
         }
-        if let Some(advanced) =
-            register_pages::optimize(&lines, &live, &private, &|e| facts().access(e))
-        {
-            lines = advanced;
-            text = lines.join("\n");
-            text.push('\n');
-            live = analyze(&lines);
-        }
-
-        let globals = register_globals::optimize(&lines, &live, program, f, frame);
+        let globals = register_globals::optimize(&lines, &live, facts, f);
         if globals.stats.loads_removed != 0 {
             let stats = globals.stats;
             writeln!(out,
@@ -394,23 +394,16 @@ impl Candidate {
     /// analysis. Strip them from both images before matching instructions
     /// for outlining or relocation.
     pub(super) fn append_to(&self, assembly: &mut String) {
+        self.append_text(assembly, &self.text);
+    }
+
+    pub(super) fn append_text(&self, assembly: &mut String, text: &str) {
         assembly.push_str(
-            &self
-                .text
+            &text
                 .replace(" ; cc8b:global-store", "")
                 .replace(" ; cc8b:global-load", ""),
         );
         assembly.push_str(&self.switches.tables);
-    }
-
-    /// Price both split tables and the branches that remain after final
-    /// jump shortening. The complete layout still checks section alignment,
-    /// shared code and any interactions with other functions.
-    pub(super) fn dispatch_bytes(&self, direct: &BTreeSet<String>) -> Option<usize> {
-        let mut text = String::from(".segment \"CODE\"\n");
-        self.append_to(&mut text);
-        let text = finish::simplify_jumps(&text, direct).unwrap_or(text);
-        placed_bytes(&text, direct).map(|(_, rom)| rom)
     }
 
     fn smaller_than(&self, other: &Self) -> bool {

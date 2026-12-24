@@ -586,6 +586,140 @@ uint8_t single(void)
 "#;
 
 #[test]
+fn shifted_sums_observe_the_carry_only_for_zero_extended_inputs() {
+    #[path = "support/shifted_sum.rs"]
+    mod shifted_sum;
+    let entries = shifted_sum::NAMES.map(String::from);
+    let p = eightbit_c::c99::compile(shifted_sum::SOURCE, &[], &entries, true).unwrap();
+    let mut image = Native::new(&p, true, true);
+    shifted_sum::exercise(|name, x, y| {
+        let width = if name == "wide" { 2 } else { 1 };
+        image.put(name, 0, x, width);
+        image.put(name, 1, y, width);
+        image.cpu.call(image.labels[name]).unwrap();
+        image.result(name, 1)
+    });
+}
+
+#[test]
+fn separate_unsigned_bytes_feed_carry_in_both_directions() {
+    #[path = "support/paired_shift.rs"]
+    mod paired_shift;
+    let entries = ["push_left".into(), "push_right".into()];
+    let p = eightbit_c::c99::compile(paired_shift::SOURCE, &[], &entries, true).unwrap();
+    let mut image = Native::new(&p, true, true);
+    assert!(image.bytes < Native::new(&p, false, true).bytes);
+    paired_shift::exercise(|name, hi, lo| {
+        image.put(name, 0, hi.into(), 1);
+        image.put(name, 1, lo.into(), 1);
+        image.cpu.call(image.labels[name]).unwrap();
+        image.result(name, 2)
+    });
+}
+
+#[test]
+fn range_notes_allow_carry_fusion_but_debug_checks_still_trap() {
+    let source = r#"
+        #include <stdint.h>
+        #include <eightbit_contracts.h>
+        uint8_t step(uint8_t seed) {
+            uint8_t value = seed;
+            EIGHTBIT_ASSUME(value <= 239u);
+            EIGHTBIT_PROVE(value < 240u);
+            if (value & 128u) value = (uint8_t)((value << 1) | 5u);
+            else value <<= 1;
+            return value;
+        }
+    "#;
+    let plain = source
+        .replace("EIGHTBIT_ASSUME(value <= 239u);", "")
+        .replace("EIGHTBIT_PROVE(value < 240u);", "");
+    let compile = |text: &str, debug| {
+        eightbit_c::c99::compile_with_options(text, &[], Some(&["step".into()]), true, debug)
+            .unwrap()
+    };
+    let program = compile(source, false);
+    assert!(program.functions[0]
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Inst::Refine { .. })));
+    let mut fast = Native::new(&program, true, true);
+    let mut original = Native::new(&compile(&plain, false), true, true);
+    let mut checked = Native::new(&compile(source, true), true, true);
+    assert_eq!(fast.bytes, original.bytes);
+    assert!(fast.bytes < Native::new(&program, false, true).bytes);
+    for n in 0..=255u8 {
+        let expected = u32::from((n << 1) | if n & 128 != 0 { 5 } else { 0 });
+        assert_eq!(original.call("step", n.into(), 1), expected);
+        if n <= 239 {
+            assert_eq!(fast.call("step", n.into(), 1), expected);
+            assert_eq!(checked.call("step", n.into(), 1), expected);
+        }
+    }
+    checked.put("step", 0, 240, 1);
+    assert!(checked
+        .cpu
+        .call(checked.labels["step"])
+        .unwrap_err()
+        .contains("HALT"));
+}
+
+#[test]
+fn conditional_shifts_reuse_carry_across_unsigned_byte_word_and_long_updates() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t octet(uint8_t n) {
+            uint8_t x=n;
+            if (x & 128u) x=(uint8_t)((x<<1)^0x75u); else x<<=1;
+            if (!(x & 128u)) x=(uint8_t)((x<<1)|5u); else x<<=1;
+            if (x & 1u) x>>=1; else x=(uint8_t)((x>>1)&0x55u);
+            return x;
+        }
+        uint16_t pair(uint16_t n) {
+            uint16_t x=n;
+            if ((x & 1u) != 0u) x=(x>>1)^0x8b17u; else x>>=1;
+            if ((x & 0x8000u) == 0u) x<<=1; else x=(x<<1)&0xa6f0u;
+            return x;
+        }
+        uint32_t wide(uint32_t n) {
+            uint32_t x=n;
+            if (x & 0x80000000ul) x=(x<<1)^0xa070002dul; else x<<=1;
+            if (x & 1ul) x>>=1; else x=(x>>1)|0x810503ul;
+            return x;
+        }
+    "#;
+    let roots = ["octet".into(), "pair".into(), "wide".into()];
+    let program = eightbit_c::c99::compile(source, &[], &roots, true).unwrap();
+    let baseline = Native::new(&program, false, true).bytes;
+    for cfg in [false, true] {
+        let mut native = Native::new(&program, true, cfg);
+        if cfg {
+            assert!(native.bytes < baseline, "{} vs {baseline}", native.bytes);
+        }
+        for n in 0..=255u8 {
+            let mut x = (n << 1) ^ if n & 128 != 0 { 0x75 } else { 0 };
+            x = (x << 1) | if x & 128 == 0 { 5 } else { 0 };
+            x = (x >> 1) & if x & 1 == 0 { 0x55 } else { 255 };
+            assert_eq!(native.call("octet", n.into(), 1), u32::from(x), "byte {n}");
+        }
+        for n in 0..=65535u16 {
+            let mut x = (n >> 1) ^ if n & 1 != 0 { 0x8b17 } else { 0 };
+            x = (x << 1) & if x & 0x8000 != 0 { 0xa6f0 } else { 65535 };
+            assert_eq!(native.call("pair", n.into(), 2), u32::from(x), "word {n}");
+            let value = u32::from(n).wrapping_mul(0x9e3779b9);
+            let y = (value << 1)
+                ^ if value & 0x80000000 != 0 {
+                    0xa070002d
+                } else {
+                    0
+                };
+            let expected = (y >> 1) | if y & 1 == 0 { 0x810503 } else { 0 };
+            assert_eq!(native.call("wide", value, 4), expected, "long {value}");
+        }
+    }
+}
+
+#[test]
 fn portable_c_selection_matches_gcc_clang_and_handwritten_register_carry() {
     let program =
         eightbit_c::c99::compile(SOURCE, &[], &["selected".into(), "single".into()], true).unwrap();

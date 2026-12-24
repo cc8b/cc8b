@@ -25,7 +25,7 @@ pub(super) fn select(
 ) -> Option<usize> {
     // Match widening_mul after register and branch selection. If either
     // byte was promoted, the result layout may have changed. Leave it alone.
-    let [("lda", multiplier), ("sta", "__eb_r"), ("lda", zero), ("ldx", count), ("lsr", "__eb_r"), body @ ..] =
+    let [("lda", multiplier), ("lsr", "a"), ("sta", "__eb_r"), ("lda", zero), ("ldx", count), body @ ..] =
         ops
     else {
         return None;

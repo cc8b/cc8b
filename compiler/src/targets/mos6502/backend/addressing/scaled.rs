@@ -124,7 +124,7 @@ impl AddressFacts<'_> {
         }
         let offset = base.checked_add(i32::from(bias))?;
         let accesses = self.bounded_accesses(at, address, name, offset, u16::from(maximum))?;
-        self.stable_index(at, accesses.iter().map(|a| a.at).max()?)?;
+        self.stable_index(at, accesses.iter().map(|a| a.at).max()?, |_| false)?;
         Some(Known::Indexed(name.clone(), offset, source))
     }
 

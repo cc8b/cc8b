@@ -2,7 +2,7 @@
 //! The front end already folds small straight-line functions. Branches and
 //! early returns need a new CFG and a fresh native allocation before we can
 //! tell if eliminating the call is worthwhile.
-use super::{call_graph, Function, Inst, Program};
+use super::{call_graph, CallGraph, CallSites, Function, Inst, Program};
 use crate::c99::{copy, native_inline::inline_into_caller, opt::inline, verify};
 use crate::profile::Profile;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,13 +46,44 @@ fn expansion_cost(f: &Function) -> usize {
     f.instructions.len() + 3 * f.params.len() + returns
 }
 
-fn eligible(program: &Program, callee: &Function) -> bool {
-    // Focus on control flow with a byte interface. Straight-line leaves
-    // already have an IR inliner. Wide argument and result transfers use
-    // register pairs and have a different pressure cost.
-    callee.instructions.len() <= MAX_CALLEE
-        && callee.return_type.is_none_or(|ty| ty.size == 1)
+// One private leaf may use the caller's existing budget when its wide
+// arguments are actual object addresses. A remapped pointer can then
+// collapse to direct field accesses. This only controls eligibility.
+// Normal IR cloning still captures the original argument snapshots.
+fn address_leaf(caller: &Function, callee: &Function) -> bool {
+    use crate::c99::ir::Address;
+    if callee
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Inst::Call { .. }))
+    {
+        return false;
+    }
+    let Some(args) = caller.instructions.iter().find_map(|i| match i {
+        Inst::Call { function, args, .. } if *function == callee.name => Some(args),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let mut addressed = false;
+    for (&p, &arg) in callee.params.iter().zip(args) {
+        match callee.locals[p].size {
+            1 => {}
+            2 if caller.instructions.iter().any(|inst| matches!(*inst,
+                Inst::Address { dst, address: Address::Local(_) | Address::Global(_) } if dst == arg)) => {
+                addressed = true;
+            }
+            _ => return false,
+        }
+    }
+    addressed
+}
+
+fn eligible(callee: &Function, caller: Option<&Function>) -> bool {
+    (callee.instructions.len() <= MAX_CALLEE
         && callee.params.iter().all(|&id| callee.locals[id].size == 1)
+        || caller.is_some_and(|caller| address_leaf(caller, callee)))
+        && callee.return_type.is_none_or(|ty| ty.size == 1)
         && callee
             .instructions
             .iter()
@@ -72,33 +103,28 @@ fn eligible(program: &Program, callee: &Function) -> bool {
                     | Inst::Store { volatile: true, .. }
             )
         })
-        && program.is_private(callee)
         && copy::direct_locals(callee)
 }
 
-/// A graph edge may represent several call sites. Remember the caller only
-/// for a unique site. Keep repeated sites for the separate profile trial.
-fn callers(program: &Program) -> BTreeMap<&str, Option<usize>> {
-    let mut callers = BTreeMap::new();
-    for (id, f) in program.functions.iter().enumerate() {
-        for inst in &f.instructions {
-            if let Inst::Call { function, .. } = inst {
-                callers
-                    .entry(function.as_str())
-                    .and_modify(|caller| *caller = None)
-                    .or_insert(Some(id));
-            }
-        }
+/// Both proposals use the same caller and visibility facts. Neither
+/// inlines into the output of the other.
+pub(super) fn candidates(
+    program: &Program,
+    profile: &Profile,
+) -> (Option<Program>, Option<Program>) {
+    if program.roots.is_empty() {
+        return (None, None);
     }
-    callers
+    let Ok(graph) = call_graph(program) else {
+        return (None, None);
+    };
+    (
+        single(program, profile, &graph),
+        repeated(program, profile, &graph),
+    )
 }
 
-pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program> {
-    if program.roots.is_empty() {
-        return None;
-    }
-    let graph = call_graph(program).ok()?;
-    let callers = callers(program);
+fn single(program: &Program, profile: &Profile, graph: &CallGraph) -> Option<Program> {
     // A chain of small wrappers can form a large routine. Charge every
     // expansion to its surviving caller, including argument snapshots.
     let mut owner: Vec<_> = (0..program.functions.len()).collect();
@@ -108,16 +134,17 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
         .map(|f| f.instructions.len())
         .collect();
     let mut targets = BTreeMap::new();
-    for id in graph.order {
+    for &id in &graph.order {
         let f = &program.functions[id];
-        let Some(&Some(caller)) = callers.get(f.name.as_str()) else {
+        let CallSites::One(caller) = graph.sites[id] else {
             continue;
         };
         let parent = owner[caller];
         let cost = expansion_cost(f);
         if sizes[parent] + cost > MAX_CALLER
             || profile.protects(&f.name) && !profile.protects(&program.functions[parent].name)
-            || !eligible(program, f)
+            || !graph.private[id]
+            || !eligible(f, Some(&program.functions[caller]))
         {
             continue;
         }
@@ -143,24 +170,22 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
 /// helpers called in loops, including their other sites so a private
 /// definition can disappear. The unprofiled trial must still win on both
 /// code and linked size, with no credit for presumed execution counts.
-pub(super) fn repeated_leaves(program: &Program, profile: &Profile) -> Option<Program> {
-    if program.roots.is_empty() {
-        return None;
-    }
+fn repeated(program: &Program, profile: &Profile, graph: &CallGraph) -> Option<Program> {
     let measured = program.functions.iter().any(|f| profile.protects(&f.name));
-    let callers = callers(program);
     let mut targets: BTreeMap<_, _> = program
         .functions
         .iter()
-        .filter(|f| {
+        .enumerate()
+        .filter(|&(id, f)| {
             (!measured || profile.protects(&f.name))
-                && callers.get(f.name.as_str()) == Some(&None)
+                && matches!(graph.sites[id], CallSites::Many(_))
+                && graph.private[id]
                 && f.params.len() == 1
                 && f.return_type.is_some()
                 && inline::cheap_branch_leaf(f)
-                && eligible(program, f)
+                && eligible(f, None)
         })
-        .map(|f| (f.name.clone(), f.clone()))
+        .map(|(_, f)| (f.name.clone(), f.clone()))
         .collect();
     if !measured && !targets.is_empty() {
         let loops = inline::loop_callees(program);
@@ -216,6 +241,14 @@ pub(super) fn repeated_leaves(program: &Program, profile: &Profile) -> Option<Pr
 mod tests {
     use super::*;
     use crate::c99;
+
+    fn candidate(program: &Program, profile: &Profile) -> Option<Program> {
+        candidates(program, profile).0
+    }
+
+    fn repeated_leaves(program: &Program, profile: &Profile) -> Option<Program> {
+        candidates(program, profile).1
+    }
 
     const SOURCE: &str = r#"
 #include <stdint.h>

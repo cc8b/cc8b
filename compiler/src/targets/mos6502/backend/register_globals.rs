@@ -6,7 +6,9 @@
 use super::register_alloc::{memory_writes, Facts, Location};
 use super::register_forward;
 use super::register_liveness::{Analysis, LineEffects};
-use super::{Frame, Function, Inst, Program};
+#[cfg(test)]
+use super::{Frame, Program};
+use super::{Function, Inst};
 use crate::machine::{Flow, MemoryEffect, Opcode, StateSet};
 use std::fmt::Write;
 
@@ -162,9 +164,8 @@ impl<'a> Update<'a> {
 pub(super) fn optimize(
     lines: &[String],
     analysis: &Analysis,
-    program: &Program,
+    facts: &Facts,
     function: &Function,
-    frame: &Frame,
 ) -> Output {
     let unchanged = || Output {
         lines: lines.to_vec(),
@@ -181,12 +182,11 @@ pub(super) fn optimize(
     {
         return unchanged();
     }
-    let facts = Facts::new(program, function, frame);
     let stores = ordinary_stores(function);
     let changes: Vec<_> = lines
         .iter()
         .zip(&analysis.effects)
-        .map(|(line, effect)| Update::classify(line, effect, &facts, stores))
+        .map(|(line, effect)| Update::classify(line, effect, facts, stores))
         .collect();
     let Some(values) = register_forward::solve(
         analysis,
@@ -279,7 +279,12 @@ mod tests {
             &BTreeMap::new(),
             StateSet::A | StateSet::D,
         );
-        optimize(&lines, &analysis, &program, &function, &frame)
+        optimize(
+            &lines,
+            &analysis,
+            &Facts::new(&program, &function, &frame),
+            &function,
+        )
     }
     fn load(operand: &str) -> String {
         format!("lda {operand} ; {LOAD_MARKER}")
@@ -549,7 +554,7 @@ mod tests {
         let removed = |first: &str, f: &Function| {
             let lines = vec![first.to_owned(), read.to_owned(), "rts".to_owned()];
             let live = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), StateSet::A);
-            optimize(&lines, &live, &program, f, &frame)
+            optimize(&lines, &live, &Facts::new(&program, f, &frame), f)
                 .stats
                 .loads_removed
         };
@@ -638,7 +643,13 @@ mod tests {
                 _ => a.successors[0].push(lines.len()),
             }
             assert_eq!(
-                optimize(&lines, &a, &program, &function, &frame).lines,
+                optimize(
+                    &lines,
+                    &a,
+                    &Facts::new(&program, &function, &frame),
+                    &function
+                )
+                .lines,
                 lines
             );
         }

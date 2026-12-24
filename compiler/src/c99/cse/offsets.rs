@@ -37,7 +37,7 @@ pub(super) struct Offsets {
 
 impl Offsets {
     fn index(&self, state: &State<'_>, id: ValueId) -> Option<Index> {
-        let base = state.values[id]?;
+        let base = state.number(id)?;
         Some(
             self.indices
                 .get(&base)
@@ -100,7 +100,7 @@ impl Offsets {
             } if lhs != dst && rhs != dst => dst,
             _ => return,
         };
-        let Some(number) = state.values[dst] else {
+        let Some(number) = state.number(dst) else {
             return;
         };
         let ty = state.function.values[dst];
@@ -128,7 +128,7 @@ impl Offsets {
             (None, Some(Property::Address(..))) => (rhs, lhs),
             _ => return,
         };
-        let (Some(object), Some(index)) = (state.values[base], self.index(state, index)) else {
+        let (Some(object), Some(index)) = (state.number(base), self.index(state, index)) else {
             return;
         };
         let current = AddressAt {

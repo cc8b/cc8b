@@ -5,7 +5,8 @@
 //! Reuse that pointer's existing storage. The preheader holds base - stride
 //! modulo 65536, which is never dereferenced. The original store then writes
 //! exactly the same pointer on each iteration, including the final one.
-//! No extra live temporary, register convention or RAM allocation is needed.
+//! For direct subscripts with no pointer slot, a bounded displacement can
+//! instead use one private byte, advanced alongside the original counter.
 
 use super::{ir::*, layout::Layout, verify};
 use std::collections::BTreeSet;
@@ -24,6 +25,21 @@ pub(crate) struct Walk {
     pub initial: i16,
     pub stride: u8,
     pub result: ValueId,
+}
+
+/// Byte displacement of an indexed record, bounded on every executed trip.
+pub(crate) struct Offset {
+    pub head: usize,
+    pub update: usize,
+    pub at: usize,
+    pub product: ValueId,
+    pub stride: u8,
+    pub maximum: u8,
+}
+
+enum Plan {
+    Pointer(Walk),
+    Offset(Offset),
 }
 
 struct Loop<'a> {
@@ -243,7 +259,23 @@ impl Loop<'_> {
             .then_some((counter, yes, limit))
     }
 
-    fn recognize(&self) -> Option<Walk> {
+    /// A new displacement can advance at the latch only if each iteration
+    /// sees the original counter and executes the entire update once.
+    fn straight_line(&self, globals: &[bool]) -> bool {
+        let code = &self.f.instructions;
+        let update = self.latch - 4;
+        globals.len() == code.len()
+            && (self.head + 7..update).all(|at| match &code[at] {
+                Inst::Store {
+                    volatile: false, ..
+                } => globals[at],
+                Inst::Label(_) => true,
+                other => super::opt::pure(other),
+            })
+            && self.closed(update)
+    }
+
+    fn recognize(&self, globals: &[bool]) -> Option<Plan> {
         let code = &self.f.instructions;
         let (head, latch) = (self.head, self.latch);
         if head == 0 || latch < head + 16 {
@@ -279,23 +311,36 @@ impl Loop<'_> {
         else {
             return None;
         };
-        let Inst::Store {
-            address: pointer,
-            src,
-            volatile: false,
-        } = code[store]
-        else {
-            return None;
-        };
-        let slot = self.local(pointer, 2)?;
         let (object, offset) = self.frame.object_address(self.program, base)?;
         if stride < 2
             || index != counter
             || addend != product
-            || result != src
             || self.f.values[result] != ValueType::WORD
-            || !self.closed(store)
         {
+            return None;
+        }
+        let slot = match code[store] {
+            Inst::Store {
+                address,
+                src,
+                volatile: false,
+            } if src == result => self.local(address, 2)?,
+            _ => {
+                let maximum = (count - 1).checked_mul(stride)?;
+                if count < 2 || !self.straight_line(globals) {
+                    return None;
+                }
+                return Some(Plan::Offset(Offset {
+                    head,
+                    update: latch - 4,
+                    at: add - 1,
+                    product,
+                    stride,
+                    maximum,
+                }));
+            }
+        };
+        if !self.closed(store) {
             return None;
         }
 
@@ -315,7 +360,7 @@ impl Loop<'_> {
                 }
             }
         }
-        Some(Walk {
+        Some(Plan::Pointer(Walk {
             head,
             latch,
             body,
@@ -326,7 +371,7 @@ impl Loop<'_> {
             initial: i16::try_from(offset).ok()?.checked_sub(i16::from(stride))?,
             stride,
             result,
-        })
+        }))
     }
 }
 
@@ -344,12 +389,22 @@ pub(crate) fn is_product(inst: &Inst) -> bool {
 /// The caller must still prove that indirect writes and calls cannot
 /// change either local. Do not use these plans on an unproved frame.
 pub(crate) fn walks(program: &Program, f: &Function, frame: &dyn Layout) -> Vec<Walk> {
+    plans(program, f, frame, &[]).0
+}
+
+pub(crate) fn plans(
+    program: &Program,
+    f: &Function,
+    frame: &dyn Layout,
+    globals: &[bool],
+) -> (Vec<Walk>, Vec<Offset>) {
     let mut result = Vec::new();
+    let mut offsets = Vec::new();
     if !f.instructions.iter().any(is_product) {
-        return result;
+        return (result, offsets);
     }
     let Ok(edges) = verify::successors(f) else {
-        return result;
+        return (result, offsets);
     };
     let private = frame.private_locals(f);
     let single_use = verify::single_use_values(f);
@@ -365,10 +420,12 @@ pub(crate) fn walks(program: &Program, f: &Function, frame: &dyn Layout) -> Vec<
                 head: edges[latch][0],
                 latch,
             };
-            if let Some(plan) = walk.recognize() {
-                result.push(plan);
+            match walk.recognize(globals) {
+                Some(Plan::Pointer(p)) => result.push(p),
+                Some(Plan::Offset(p)) => offsets.push(p),
+                None => {}
             }
         }
     }
-    result
+    (result, offsets)
 }

@@ -35,8 +35,9 @@ tests.
 
 ## 3. Translate a small piece and compare it
 
-In the [application project](README.md#optional-ports), keep shared logic in
-one C file. Use fixed-width types, ordinary C syntax and
+Use the [standard port folder](../skills/cc8b-c/SKILL.md#one-c-file-per-port) in the
+[application project](README.md#optional-ports). Keep all port behavior in one
+portable `.c` file. Use fixed-width types, ordinary C syntax and
 [cc8b.h](../compiler/include/cc8b.h). Budget frequently accessed globals
 separately from larger arrays, display buffers and compiler scratch. On
 6502, account for bank selectors and system use before assigning zero-page
@@ -63,10 +64,12 @@ to tests. Verify the destination on its own timing and memory budget.
 
 ## 4. Build one complete interaction
 
-Put video, audio, input, interrupt and startup code under the platform
-directory. Preserve the update rate when the target refresh differs.
-Have the adapter read the resulting state. Keep application logic
-in the shared C file so replay tests exercise the same behavior everywhere.
+Bind the [shared hardware macros](tools/CC8B.md#compile-time-hardware-bindings)
+in the platform build. Keep memory maps, setup, device access, interrupt
+handlers and packaging under the platform directory. Use the same C file
+for every target. Preserve the update rate when the target refresh differs.
+[Scale optional effects by capability](../skills/cc8b-c/SKILL.md#scale-presentation-by-capability)
+so even two builds for one machine can choose different budgets.
 
 Run the host comparison before packaging the program for the machine.
 See [X16 validation](x16/MCP.md) for live checks. Inspect the [generated code](tools/EXPLORER.md) if a routine
@@ -81,3 +84,45 @@ Check the heaviest scene for dropped ticks, lost sprites and audio underruns.
 Record the exact source revision, target, build command, input trace and
 unverified cases in the project README. Distinguish host tests, emulator
 measurements and results observed on physical hardware.
+
+
+Use the [optional switch conventions](../skills/cc8b-c/SKILL.md#optional-fixes-mods-and-test-controls)
+for fixes, modifications and test cheats. Verify the default behavior with
+all three disabled.
+
+## Porting with an agent
+
+Give the agent the [C skill](../skills/cc8b-c/SKILL.md), the CPU, the load
+address and the input you want to verify. For example, with a local 6502
+image loaded at `$0300`, ask it to run these commands in a private workspace.
+
+```sh
+da8b --target 6502 --origin 0x300 demo.bin -o demo.asm
+as8b demo.asm -o copy.bin
+cmp demo.bin copy.bin
+```
+
+On Windows use `fc.exe /b demo.bin copy.bin` for the byte comparison.
+If the files differ, resolve the CPU, load address or data boundaries first.
+Keep private images and listings out of the public tree. The
+[tool guide](tools/DA8B.md#round-trip-a-program) includes an example you
+can generate locally.
+
+Ask the agent to translate one routine, compare the same inputs and
+outputs, then integrate it into the port’s single C file. Compile back to
+the original CPU when supported. Measure the destination build separately.
+The [X16 skill](../skills/port-x16/SKILL.md) covers the hardware budget and
+the [clean-room skill](../skills/port-to-clean/SKILL.md) covers independent
+behavioral notes.
+
+## One source, two ways to run it
+
+**On another 8-bit machine**, compile the C for the destination CPU and map
+the original hardware operations onto the new machine. A successful port
+needs enough CPU cycles per update, usable memory, video bandwidth and
+sound capability. Measure the busiest update, including interrupts and
+output transfers, to see whether the new machine can keep up.
+
+**On a modern computer**, compile the same C with GCC or Clang and supply
+a host adapter. You can step through a routine in a debugger, run a recorded
+input sequence, or compare state changes with the original program.

@@ -587,7 +587,7 @@ pub(super) fn stack_required(
 /// Keep labels/directives/comments as boundaries; no other entry may lose
 /// its RTS. Registers, flags and memory effects are unchanged, while each
 /// replacement saves one byte, nine cycles and one two-byte stack entry.
-fn tail_calls(source: String, program: &Program) -> (String, usize) {
+pub(super) fn tail_calls(source: String, program: &Program) -> (String, usize) {
     let lines: Vec<_> = source.lines().collect();
     let functions: BTreeSet<_> = program
         .functions

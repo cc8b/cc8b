@@ -1,8 +1,7 @@
 //! Delete selected CPU computations whose complete results are dead.
 //!
-//! Memory accesses remain observable even when their loaded values are dead.
-//! This first stage therefore accepts only instructions with no memory effect;
-//! it never changes user reads, writes, stack traffic, or control flow. Each
+//! Only a direct load of a proved private, nonvolatile byte can lose
+//! a memory effect. Preserve user reads, writes, stack traffic and control flow. Each
 //! decision uses the original CFG liveness, so deleting several instructions
 //! together is conservative. A caller can reanalyze to expose another layer.
 use super::register_constants::immediate;
@@ -30,34 +29,13 @@ impl Stats {
     }
 }
 
-/// Keep explicit carry setup until the step selectors have seen it.
-/// Folding the entire step to INX or DEC can save more than removing CLC.
-pub(super) fn remove_carry(
-    lines: &[String],
-    analysis: &Analysis,
-    stats: &mut Stats,
-) -> Option<Vec<String>> {
-    let omit = super::register_forward::redundant_carry(analysis)?;
-    if omit.len() != lines.len() || !omit.iter().any(|&skip| skip) {
-        return None;
-    }
-    let mut kept = Vec::with_capacity(lines.len());
-    for (at, line) in lines.iter().enumerate() {
-        if let Some(cost) = omit[at].then(|| cost(&analysis.effects[at])).flatten() {
-            stats.removed(cost);
-        } else {
-            kept.push(line.clone());
-        }
-    }
-    Some(kept)
-}
-
-/// Recover only the non-memory addressing forms accepted by this pass, and
-/// obtain their size/timing from the shared instruction model. No cost table
-/// or assumption about linker-selected addressing widths is needed here.
+/// Use the minimum size and timing for a private byte. A frame which
+/// spills into absolute memory saves an additional byte and cycle.
 fn cost(effect: &LineEffects) -> Option<Cost> {
     let opcode = effect.opcode?;
-    let operand = if effect.operand.starts_with('#') {
+    let operand = if effect.memory != MemoryEffect::None {
+        Operand::ZeroPage(0)
+    } else if effect.operand.starts_with('#') {
         Operand::Immediate(0)
     } else if matches!(
         opcode,
@@ -73,7 +51,11 @@ fn cost(effect: &LineEffects) -> Option<Cost> {
     Instruction { opcode, operand }.cost().ok()
 }
 
-pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
+pub(super) fn optimize(
+    lines: &[String],
+    analysis: &Analysis,
+    private: &impl Fn(&str) -> bool,
+) -> Output {
     let mut output = Output {
         lines: lines.to_vec(),
         stats: Stats::default(),
@@ -110,13 +92,18 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
         }
         let removable = effect.known
             && effect.flow == Flow::Next
-            && effect.memory == MemoryEffect::None
             && !effect.writes.is_empty()
             // CLI/SEI affect interrupt delivery between instructions. Their
             // effects are externally visible even before another I write.
             // Keep stack-state writes independently of the memory guard too.
             && !effect.writes.intersects(StateSet::I | StateSet::SP)
-            && !changed.intersects(analysis.live_out[at]);
+            && !changed.intersects(analysis.live_out[at])
+            && (effect.memory == MemoryEffect::None
+                // Symbolic addresses have an Unknown memory effect until
+                // the layout resolves the exact physical frame byte.
+                || (matches!(effect.opcode, Some(Opcode::Lda | Opcode::Ldx | Opcode::Ldy))
+                    && !effect.global_access
+                    && private(&effect.operand)));
         if let Some(cost) = removable.then(|| cost(effect)).flatten() {
             output.stats.removed(cost);
         } else {
@@ -136,7 +123,27 @@ mod tests {
     fn run(source: &str, returns: StateSet) -> Output {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
-        optimize(&lines, &analysis)
+        optimize(&lines, &analysis, &|_| false)
+    }
+
+    #[test]
+    fn discard_only_direct_private_loads_with_dead_register_and_flags() {
+        let input = "lda saved\nldx saved\nldy port\nlda #1\nldx #0\nrts";
+        let lines: Vec<_> = input.lines().map(str::to_owned).collect();
+        let analysis = analyze(
+            &lines,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            StateSet::A | StateSet::X,
+        );
+        let out = optimize(&lines, &analysis, &|op| op == "saved");
+        assert_eq!(out.lines, ["ldy port", "lda #1", "ldx #0", "rts"]);
+        assert_eq!((out.stats.bytes_saved, out.stats.cycles_saved), (4, 6));
+        for flag in [StateSet::A, StateSet::N, StateSet::Z] {
+            let lines = vec!["lda saved".into(), "rts".into()];
+            let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), flag);
+            assert_eq!(optimize(&lines, &analysis, &|_| true).lines, lines);
+        }
     }
 
     #[test]
@@ -171,12 +178,10 @@ mod tests {
         );
     }
 
-    fn carry(source: &str, returns: StateSet) -> Output {
+    fn carry(source: &str, returns: StateSet) -> super::super::register_constants::Output {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
-        let mut stats = Stats::default();
-        let lines = remove_carry(&lines, &analysis, &mut stats).unwrap_or(lines);
-        Output { lines, stats }
+        super::super::register_constants::optimize(&lines, &analysis)
     }
 
     #[test]
@@ -364,7 +369,7 @@ mod tests {
             .collect();
         let calls = BTreeMap::from([("callee".into(), StateSet::X | StateSet::D)]);
         let analysis = analyze(&lines, &BTreeMap::new(), &calls, StateSet::A | StateSet::D);
-        let result = optimize(&lines, &analysis);
+        let result = optimize(&lines, &analysis, &|_| false);
         assert_eq!(result.lines, ["ldx #2", "jsr callee", "rts"]);
         assert_eq!(run(&lines.join("\n"), StateSet::A).lines, lines);
     }
@@ -420,7 +425,7 @@ mod tests {
                 }
                 _ => analysis.successors[0].push(lines.len()),
             }
-            let output = optimize(&lines, &analysis);
+            let output = optimize(&lines, &analysis, &|_| false);
             assert_eq!(output.lines, lines);
             assert_eq!(output.stats, Stats::default());
         }

@@ -94,6 +94,12 @@ impl Facts {
     /// even for STA. Keep this distinct from a direct, disjoint access.
     pub(super) fn indirect_frame_pointer(&self, effect: &LineEffects) -> Option<usize> {
         let base = self.isolated_base?;
+        self.pointer_slot(effect).filter(|&offset| offset >= base)
+    }
+
+    /// The addressing bytes can be determined independently of any
+    /// proof about the memory reached through those bytes.
+    pub(super) fn pointer_slot(&self, effect: &LineEffects) -> Option<usize> {
         if !effect.known || !matches!(effect.opcode, Some(Opcode::Lda | Opcode::Sta)) {
             return None;
         }
@@ -103,7 +109,7 @@ impl Facts {
             .strip_suffix("),y")?
             .parse::<usize>()
             .ok()?;
-        (offset >= base && offset.checked_add(2)? <= self.frame_extent).then_some(offset)
+        (offset.checked_add(2)? <= self.frame_extent).then_some(offset)
     }
 
     /// Direct operands have an exact physical home. An absolute indexed
@@ -341,22 +347,6 @@ pub(super) fn optimize(
     lines: &[String],
     private: &BTreeSet<usize>,
     analysis: &Analysis,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
-) -> Output {
-    allocate(
-        lines,
-        private,
-        analysis,
-        &Facts::new(program, function, frame),
-    )
-}
-
-fn allocate(
-    lines: &[String],
-    private: &BTreeSet<usize>,
-    analysis: &Analysis,
     facts: &Facts,
 ) -> Output {
     let mut output = Output {
@@ -447,7 +437,7 @@ mod tests {
             globals: BTreeMap::from([("__eb_obj_data".into(), (4, false))]),
         };
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), return_live);
-        allocate(&lines, &BTreeSet::from([8, 9, 10]), &analysis, &facts)
+        optimize(&lines, &BTreeSet::from([8, 9, 10]), &analysis, &facts)
     }
 
     #[test]

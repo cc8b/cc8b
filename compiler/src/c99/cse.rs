@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod offsets;
 
-type Number = usize;
+type Number = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Type(u16, bool);
@@ -70,7 +70,8 @@ struct State<'a> {
     function: &'a Function,
     objects: HashMap<&'a str, usize>,
     eligible: Vec<bool>,
-    values: Vec<Option<Number>>,
+    base: Number,
+    values: Vec<Number>,
     available: BTreeMap<Number, BTreeSet<ValueId>>,
     expressions: BTreeMap<Expression, Number>,
     properties: BTreeMap<Number, Property>,
@@ -94,11 +95,12 @@ impl<'a> State<'a> {
                 .map(|object| (object.name.as_str(), object.data.len()))
                 .collect(),
             eligible,
-            values: vec![None; function.values.len()],
+            base: 0,
+            values: vec![0; function.values.len()],
             available: BTreeMap::new(),
             expressions: BTreeMap::new(),
             properties: BTreeMap::new(),
-            next: 0,
+            next: 1,
         };
         state.reset();
         state
@@ -111,12 +113,10 @@ impl<'a> State<'a> {
     }
 
     fn assign(&mut self, dst: ValueId, number: Number) {
-        if let Some(old) = self.values[dst] {
-            if let Some(values) = self.available.get_mut(&old) {
-                values.remove(&dst);
-            }
+        if let Some(values) = self.available.get_mut(&self.values[dst]) {
+            values.remove(&dst);
         }
-        self.values[dst] = Some(number);
+        self.values[dst] = number;
         self.available.entry(number).or_default().insert(dst);
     }
 
@@ -124,24 +124,34 @@ impl<'a> State<'a> {
         self.expressions.clear();
         self.available.clear();
         self.properties.clear();
-        self.values.fill(None);
-        for id in 0..self.values.len() {
-            if self.eligible[id] {
-                let number = self.fresh();
-                self.assign(id, number);
+        // Reserve distinct identities for live-ins without constructing
+        // singleton sets for every variable at every label or side effect.
+        // Available expressions only refer to assignments made in this
+        // block. Offsets retain numbers across blocks, so never recycle them.
+        self.base = self.next;
+        self.next += self.values.len() as Number;
+    }
+
+    fn number(&self, id: ValueId) -> Option<Number> {
+        self.eligible[id].then(|| {
+            let n = self.values[id];
+            if n < self.base {
+                self.base + id as Number
+            } else {
+                n
             }
-        }
+        })
     }
 
     fn operand(&self, value: ValueId) -> Option<Operand> {
         Some(Operand(
-            self.values[value]?,
+            self.number(value)?,
             self.function.values[value].into(),
         ))
     }
 
     fn property(&self, value: ValueId) -> Option<Property> {
-        self.properties.get(&self.values[value]?).copied()
+        self.properties.get(&self.number(value)?).copied()
     }
 
     fn bounded(&self, address: ValueId, width: usize) -> bool {
@@ -320,7 +330,7 @@ impl<'a> State<'a> {
         let property = self.result_property(inst, dst);
         let mut replacement = None;
         let number = if let Inst::Copy { src, .. } = inst {
-            self.values[*src].unwrap_or_else(|| self.fresh())
+            self.number(*src).unwrap_or_else(|| self.fresh())
         } else if let Some(expression) = self.expression(inst, dst) {
             if let Some(&number) = self.expressions.get(&expression) {
                 if let Some(&src) = self.available.get(&number).and_then(|set| set.last()) {
@@ -367,8 +377,14 @@ pub(crate) fn optimize(program: &Program) -> Program {
 /// Capture a scaled subscript once for multiple fields of the same record.
 /// Only replace products. Each effective address remains independently
 /// eligible for base-plus-index folding at its original use.
-/// The caller has proved that ordinary stores cannot alias any snapshot.
-pub(crate) fn reuse_products(program: &Program, f: &mut Function) -> bool {
+/// Only bypass a store when its complete access window is known to be
+/// disjoint from private snapshots. Other effects retain the normal CSE
+/// barriers, even if a later portion of this function is fully bounded.
+pub(crate) fn reuse_products(
+    program: &Program,
+    f: &mut Function,
+    disjoint: impl Fn(usize) -> bool,
+) -> bool {
     let mut state = State::new(program, f);
     let mut replacements = Vec::new();
     for (at, inst) in f.instructions.iter().enumerate() {
@@ -378,7 +394,8 @@ pub(crate) fn reuse_products(program: &Program, f: &mut Function) -> bool {
                 volatile: false,
                 ..
             }
-        ) {
+        ) && disjoint(at)
+        {
             continue;
         }
         if let Some(copy) = state.step(inst) {
@@ -395,4 +412,140 @@ pub(crate) fn reuse_products(program: &Program, f: &mut Function) -> bool {
     }
     super::opt::forward_copies(f);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_live_ins_keep_separate_identities_across_copies_and_barriers() {
+        let p = crate::c99::compile(
+            "#include <stdint.h>\nuint8_t probe(uint8_t x) { return x; }",
+            &[],
+            &["probe".into()],
+            true,
+        )
+        .unwrap();
+        let mut f = p.functions[0].clone();
+        f.values = vec![ValueType::BYTE; 5];
+        f.values.push(ValueType::WORD);
+        f.instructions = vec![Inst::Address {
+            dst: 5,
+            address: Address::Value(4),
+        }];
+        let mut s = State::new(&p, &f);
+        let a = s.number(0).unwrap();
+        let b = s.number(1).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(s.number(4), None);
+        assert!(s.available.is_empty());
+        s.step(&Inst::Copy { dst: 1, src: 0 });
+        assert_eq!(s.number(1), Some(a));
+        let add = |dst| Inst::Binary {
+            dst,
+            op: Binary::Add,
+            lhs: 0,
+            rhs: 1,
+        };
+        assert_eq!(s.step(&add(2)), None);
+        assert_eq!(s.step(&add(3)), Some(Inst::Copy { dst: 3, src: 2 }));
+        let prior: BTreeSet<_> = (0..6).filter_map(|i| s.number(i)).collect();
+        s.step(&Inst::Label(3));
+        assert!(s.available.is_empty());
+        let after: BTreeSet<_> = (0..6).filter_map(|i| s.number(i)).collect();
+        assert_eq!(after.len(), 5);
+        assert!(after.is_disjoint(&prior));
+        assert_eq!(s.number(4), None);
+        assert_eq!(s.step(&add(3)), None);
+        s.step(&Inst::Const { dst: 3, value: 7 });
+        assert_eq!(s.step(&add(2)), None);
+    }
+
+    #[test]
+    fn reuse_a_product_only_across_the_exact_proved_store() {
+        let p = crate::c99::compile(
+            "#include <stdint.h>\nuint16_t probe(uint8_t n, uint8_t *p) { *p = n; return n; }",
+            &[],
+            &["probe".into()],
+            true,
+        )
+        .unwrap();
+        let mut f = p.functions[0].clone();
+        let (b, w) = (ValueType::BYTE, ValueType::WORD);
+        f.values = vec![w, b, w, w, b, w, b, w, w];
+        f.instructions = vec![
+            Inst::Address {
+                dst: 0,
+                address: Address::Local(f.params[0]),
+            },
+            Inst::Load {
+                dst: 1,
+                address: 0,
+                volatile: false,
+            },
+            Inst::Address {
+                dst: 2,
+                address: Address::Local(f.params[1]),
+            },
+            Inst::Load {
+                dst: 3,
+                address: 2,
+                volatile: false,
+            },
+            Inst::Const { dst: 4, value: 13 },
+            Inst::WideningMul {
+                dst: 5,
+                lhs: 1,
+                rhs: 4,
+            },
+            Inst::Store {
+                address: 3,
+                src: 1,
+                volatile: false,
+            },
+            Inst::Const { dst: 6, value: 13 },
+            Inst::WideningMul {
+                dst: 7,
+                lhs: 6,
+                rhs: 1,
+            },
+            Inst::Binary {
+                dst: 8,
+                op: Binary::Add,
+                lhs: 5,
+                rhs: 7,
+            },
+            Inst::Return(Some(8)),
+        ];
+        let mut trial = f.clone();
+        assert!(reuse_products(&p, &mut trial, |at| at == 6));
+        assert_eq!(
+            trial
+                .instructions
+                .iter()
+                .filter(|i| matches!(i, Inst::WideningMul { .. }))
+                .count(),
+            1
+        );
+        assert!(!reuse_products(&p, &mut f.clone(), |at| at == 7));
+        for effect in [
+            Inst::Const { dst: 1, value: 44 },
+            Inst::Store {
+                address: 3,
+                src: 1,
+                volatile: true,
+            },
+            Inst::Store {
+                address: 3,
+                src: 1,
+                volatile: false,
+            },
+            Inst::Label(31),
+        ] {
+            let mut trial = f.clone();
+            trial.instructions.insert(7, effect);
+            assert!(!reuse_products(&p, &mut trial, |at| at == 6));
+        }
+    }
 }

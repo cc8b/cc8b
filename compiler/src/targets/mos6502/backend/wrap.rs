@@ -83,13 +83,21 @@ impl Emitter<'_> {
         };
         // Values in the IR are mutable. Between the arithmetic and its
         // test, admit only pure computations on other destinations and
-        // stores proved to stay inside globals. Even an address-taken
-        // temporary cannot be changed by such a store.
+        // stores confined to globals or ordinary local objects. Neither
+        // can reach an address-taken IR temporary.
         for (index, inst) in code.iter().enumerate().take(at).skip(prior + 1) {
             match inst {
                 Inst::Store {
-                    volatile: false, ..
-                } if self.global_writes.get(index) == Some(&true) => {}
+                    address,
+                    src,
+                    volatile: false,
+                } if self.global_writes.get(index) == Some(&true)
+                    || storage::direct_local(
+                        self.function,
+                        &self.frame.known[*address],
+                        self.ty(*src).size,
+                    )
+                    .is_some() => {}
                 Inst::Address { dst, .. }
                 | Inst::Const { dst, .. }
                 | Inst::Copy { dst, .. }

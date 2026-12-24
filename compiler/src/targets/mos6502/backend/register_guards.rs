@@ -2,7 +2,7 @@
 //!
 //! The original store and both paths stay in the trial. Forwarding over
 //! the resulting CFG must independently prove every omitted load and store.
-use super::{source, Analysis, Facts, Frame, Function, LineEffects, Program, Source};
+use super::{source, Analysis, Facts, LineEffects, Source};
 use crate::machine::{Opcode, StateSet};
 use std::collections::BTreeSet;
 
@@ -43,19 +43,15 @@ pub(in super::super) fn guarded_values(
     lines: &[String],
     private: &BTreeSet<usize>,
     live: &Analysis,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
+    facts: &Facts,
 ) -> Option<Vec<String>> {
     use Opcode::*;
     let effects = &live.effects;
-    if private.is_empty() || effects.iter().any(|e| !e.known) {
+    if private.is_empty() || !live.all_known() {
         return None;
     }
-    let facts = Facts::new(program, function, frame);
     let mut trial = None;
-    let slot = |e: &LineEffects| source(e, private, &facts);
-    let mut incoming = None;
+    let slot = |e: &LineEffects| source(e, private, facts);
     for (at, triple) in effects.windows(3).enumerate() {
         let [save, test, branch] = triple else {
             unreachable!()
@@ -112,9 +108,11 @@ pub(in super::super) fn guarded_values(
             if !negates(&effects[first..], slot, saved) {
                 continue;
             }
-            let (counts, binary) =
-                incoming.get_or_insert_with(|| (live.incoming_counts(), live.binary_arithmetic()));
-            if *binary && counts[start..=first].iter().all(|&n| n == 1) {
+            if live.binary_arithmetic()
+                && live.incoming_counts()[start..=first]
+                    .iter()
+                    .all(|&n| n == 1)
+            {
                 next[first] = "    eor #$ff".into();
                 next[first + 1] = "    clc".into();
                 next[first + 2] = "    adc #1".into();

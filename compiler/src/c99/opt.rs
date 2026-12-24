@@ -3,7 +3,7 @@
 //! are objects whose contents may change through aliases.
 use super::ir::*;
 use super::verify::{destination, escaped_values, reachable_indices, successors, uses, verify};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[path = "field_args.rs"]
 mod field_args;
@@ -26,6 +26,50 @@ pub(crate) use snapshots::forwarded_locals;
 pub(super) use snapshots::initialized_locals;
 #[path = "static_calls.rs"]
 pub(crate) mod static_calls;
+
+// Each write has an increasing number within this walk. A boundary
+// invalidates all earlier entries in constant time. A saved expression of
+// x is usable only while x has not been reassigned since it was recorded.
+struct BlockFacts<T> {
+    entries: Vec<(usize, Option<T>)>,
+    writes: usize,
+    boundary: usize,
+}
+
+impl<T: Copy> BlockFacts<T> {
+    fn new(values: usize) -> Self {
+        Self {
+            entries: vec![(0, None); values],
+            writes: 0,
+            boundary: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.boundary = self.writes;
+    }
+
+    fn set(&mut self, id: ValueId, fact: Option<T>) {
+        self.writes += 1;
+        self.entries[id] = (self.writes, fact);
+    }
+
+    fn current(&self, id: ValueId, source: impl FnOnce(T) -> ValueId) -> Option<T> {
+        self[id].filter(|fact| self.entries[source(*fact)].0 < self.entries[id].0)
+    }
+}
+
+impl<T> std::ops::Index<ValueId> for BlockFacts<T> {
+    type Output = Option<T>;
+    fn index(&self, id: ValueId) -> &Self::Output {
+        let (written, fact) = &self.entries[id];
+        if *written > self.boundary {
+            fact
+        } else {
+            &None
+        }
+    }
+}
 
 fn mask(ty: ValueType) -> u32 {
     match ty.size {
@@ -200,6 +244,82 @@ struct SavedLocal {
     address: LocalAddress,
     size: u16,
     value: ValueId,
+    wide_field: bool,
+}
+
+// A field of a by-value copy can use an older, still identical range.
+// Both entries are killed by the existing overlap, escape and control
+// rules. Prefer the earliest entry so a chain never redirects back.
+fn original_field(saved: &[SavedLocal], base: LocalAddress, size: u16) -> Option<LocalAddress> {
+    let (index, copy) = saved.iter().enumerate().find(|(_, s)| {
+        s.address.local == base.local
+            && s.size > size
+            && s.address.offset <= base.offset
+            && base.offset - s.address.offset <= s.size - size
+    })?;
+    let source = saved[..index]
+        .iter()
+        .find(|s| s.value == copy.value && s.size == copy.size && s.address.local != base.local)?;
+    Some(LocalAddress {
+        local: source.address.local,
+        offset: source.address.offset + (base.offset - copy.address.offset),
+    })
+}
+
+enum LocalEdit {
+    Redirect(LocalAddress),
+    DeleteStore,
+}
+
+fn edit_locals(f: &mut Function, edits: BTreeMap<usize, LocalEdit>) {
+    if edits.is_empty() {
+        return;
+    }
+    let mut input = std::mem::take(&mut f.instructions).into_iter();
+    let mut next = 0;
+    for (at, edit) in edits {
+        f.instructions.extend(input.by_ref().take(at - next));
+        let mut load = input.next().unwrap();
+        next = at + 1;
+        let LocalEdit::Redirect(base) = edit else {
+            debug_assert!(matches!(
+                load,
+                Inst::Store {
+                    volatile: false,
+                    ..
+                }
+            ));
+            continue;
+        };
+        // Give the load its own address. Rewriting the existing pointer could
+        // redirect a store or a later use after one of the ranges changes.
+        let Inst::Load { address, .. } = &mut load else {
+            unreachable!()
+        };
+        let ptr = f.values.len();
+        f.values.push(ValueType::WORD);
+        f.instructions.push(Inst::Address {
+            dst: ptr,
+            address: Address::Local(base.local),
+        });
+        *address = ptr;
+        if base.offset != 0 {
+            f.values.extend([ValueType::WORD; 2]);
+            f.instructions.push(Inst::Const {
+                dst: ptr + 1,
+                value: u32::from(base.offset),
+            });
+            f.instructions.push(Inst::Binary {
+                dst: ptr + 2,
+                lhs: ptr,
+                op: Binary::Add,
+                rhs: ptr + 1,
+            });
+            *address = ptr + 2;
+        }
+        f.instructions.push(load);
+    }
+    f.instructions.extend(input);
 }
 
 pub(crate) fn escaping_locals(function: &Function) -> (HashSet<LocalId>, Vec<HashSet<LocalId>>) {
@@ -269,14 +389,25 @@ pub(crate) fn escaping_locals(function: &Function) -> (HashSet<LocalId>, Vec<Has
 fn forward_locals(function: &mut Function) {
     let escaped = escaped_values(function);
     let (local_escapes, local_origins) = escaping_locals(function);
-    let mut addresses: Vec<Option<LocalAddress>> = vec![None; function.values.len()];
-    let mut constants: Vec<Option<u32>> = vec![None; function.values.len()];
+    let mut addresses = BlockFacts::<LocalAddress>::new(function.values.len());
+    let mut constants = BlockFacts::<u32>::new(function.values.len());
     let mut saved: Vec<SavedLocal> = vec![];
-    for inst in &mut function.instructions {
+    let mut edits = BTreeMap::new();
+    // One candidate per private object. Track the contiguous prefix overwritten
+    // since its last whole-object store. A gap costs a missed optimization,
+    // never an exploration of alternative field orders.
+    let mut pending = BlockFacts::<(usize, u16)>::new(function.locals.len());
+    for (at, inst) in function.instructions.iter_mut().enumerate() {
         if matches!(inst, Inst::Label(_)) {
-            addresses.fill(None);
-            constants.fill(None);
+            addresses.clear();
+            constants.clear();
             saved.clear();
+            pending.clear();
+        }
+        if let Inst::Load { address, .. } = inst {
+            for &local in &local_origins[*address] {
+                pending.set(local, None);
+            }
         }
         if matches!(inst, Inst::Call { .. }) {
             saved.retain(|prior| !local_escapes.contains(&prior.address.local));
@@ -358,12 +489,23 @@ fn forward_locals(function: &mut Function) {
                         };
                         address_result = addresses[prior.value];
                         constant_result = constants[prior.value];
+                    } else if function.locals[base.local].size > size {
+                        if let Some(source) = original_field(&saved, base, size) {
+                            let private = |id: LocalId| {
+                                !local_escapes.contains(&id) && !function.locals[id].volatile
+                            };
+                            if private(base.local) && private(source.local) {
+                                pending.set(source.local, None);
+                                edits.insert(at, LocalEdit::Redirect(source));
+                            }
+                        }
                     }
                     if !escaped.contains(&dst) {
                         remember = Some(SavedLocal {
                             address: base,
                             size,
                             value: dst,
+                            wide_field: size > 1 && function.locals[base.local].size > size,
                         });
                     }
                 }
@@ -375,6 +517,22 @@ fn forward_locals(function: &mut Function) {
             } => {
                 let size = function.values[src].size;
                 if let Some(base) = range(address, size) {
+                    let id = base.local;
+                    let local = &function.locals[id];
+                    if let Some((store, covered)) = pending[id] {
+                        if base.offset <= covered {
+                            let end = covered.max(base.offset + size);
+                            if end == local.size {
+                                edits.insert(store, LocalEdit::DeleteStore);
+                                pending.set(id, None);
+                            } else {
+                                pending.set(id, Some((store, end)));
+                            }
+                        }
+                    }
+                    if size == local.size && !local.volatile && !local_escapes.contains(&id) {
+                        pending.set(id, Some((at, 0)));
+                    }
                     saved.retain(|prior| {
                         prior.address.local != base.local
                             || u32::from(prior.address.offset) + u32::from(prior.size)
@@ -387,13 +545,18 @@ fn forward_locals(function: &mut Function) {
                             address: base,
                             size,
                             value: src,
+                            wide_field: false,
                         });
                     }
                 } else {
                     // An arbitrary C pointer cannot designate an automatic
                     // object whose address never escapes its accounted uses.
                     saved.retain(|prior| {
-                        !local_escapes.contains(&prior.address.local)
+                        // Joining wide field loads across a pointer write
+                        // forces both bytes to survive the store. Let each
+                        // consumer read only its own lane from the local.
+                        !prior.wide_field
+                            && !local_escapes.contains(&prior.address.local)
                             && !local_origins[address].contains(&prior.address.local)
                     });
                 }
@@ -403,7 +566,10 @@ fn forward_locals(function: &mut Function) {
             | Inst::FarLoad { .. }
             | Inst::FarStore { .. }
             | Inst::Vram { .. }
-            | Inst::Fill { .. } => saved.clear(),
+            | Inst::Fill { .. } => {
+                saved.clear();
+                pending.clear();
+            }
             _ => {}
         }
         if matches!(
@@ -416,24 +582,17 @@ fn forward_locals(function: &mut Function) {
                 | Inst::Fill { .. }
         ) {
             for value in &escaped {
-                addresses[*value] = None;
-                constants[*value] = None;
+                addresses.set(*value, None);
+                constants.set(*value, None);
             }
         }
         if let Some(dst) = destination(inst) {
             // A remembered store refers to a snapshot, not whatever a reused
             // temporary slot contains after a later explicit assignment.
             saved.retain(|prior| prior.value != dst);
-            addresses[dst] = if escaped.contains(&dst) {
-                None
-            } else {
-                address_result
-            };
-            constants[dst] = if escaped.contains(&dst) {
-                None
-            } else {
-                constant_result
-            };
+            let private = !escaped.contains(&dst);
+            addresses.set(dst, address_result.filter(|_| private));
+            constants.set(dst, constant_result.filter(|_| private));
         }
         if let Some(remember) = remember {
             saved.push(remember);
@@ -442,11 +601,13 @@ fn forward_locals(function: &mut Function) {
             inst,
             Inst::Jump(_) | Inst::Branch { .. } | Inst::Return(_) | Inst::Trap { .. }
         ) {
-            addresses.fill(None);
-            constants.fill(None);
+            addresses.clear();
+            constants.clear();
             saved.clear();
+            pending.clear();
         }
     }
+    edit_locals(function, edits);
 }
 
 /// Forward private scalar snapshots only while their source is still
@@ -464,17 +625,18 @@ pub(super) fn forward_copies(function: &mut Function) {
     // effect. The backend must then retain its snapshot unless its separate
     // storage proof establishes that the backing bytes stayed unchanged.
     let escaped = escaped_values(function);
-    let mut aliases: Vec<Option<Alias>> = vec![None; function.values.len()];
+    let mut aliases = BlockFacts::<Alias>::new(function.values.len());
     let mut predicate = None;
     for inst in &mut function.instructions {
         if matches!(inst, Inst::Label(_)) {
-            aliases.fill(None);
+            aliases.clear();
         }
+        let alias_of = |id| aliases.current(id, |alias| alias.source);
         let rewrite = |value: &mut ValueId| {
             if let Some(Alias {
                 source,
                 truth_only: false,
-            }) = aliases[*value]
+            }) = alias_of(*value)
             {
                 *value = source;
             }
@@ -517,7 +679,7 @@ pub(super) fn forward_copies(function: &mut Function) {
             | Inst::Contract { condition, .. }
             | Inst::Guard { condition, .. } => {
                 // A numeric use still needs the original conversion.
-                if let Some(alias) = aliases[*condition] {
+                if let Some(alias) = alias_of(*condition) {
                     *condition = alias.source;
                 }
             }
@@ -535,13 +697,7 @@ pub(super) fn forward_copies(function: &mut Function) {
             _ => {}
         }
         if let Some(dst) = destination(inst) {
-            // Sources are flattened when recorded, so one invalidation removes
-            // every alias depending on the destination's previous contents.
-            for (value, source) in aliases.iter_mut().enumerate() {
-                if value == dst || source.is_some_and(|alias| alias.source == dst) {
-                    *source = None;
-                }
-            }
+            let mut next = None;
             if let Inst::Copy { src, .. } | Inst::Cast { src, .. } = *inst {
                 let (from, to) = (function.values[src], function.values[dst]);
                 // Ordinary truncation can discard the only nonzero byte.
@@ -554,12 +710,13 @@ pub(super) fn forward_copies(function: &mut Function) {
                     && !escaped.contains(&dst)
                     && !escaped.contains(&src)
                 {
-                    aliases[dst] = Some(Alias {
+                    next = Some(Alias {
                         source: src,
                         truth_only: boolean || from != to,
                     });
                 }
             }
+            aliases.set(dst, next);
         }
         predicate = match *inst {
             Inst::Binary { dst, op, .. } if super::range::is_comparison(op) => Some(dst),
@@ -583,19 +740,19 @@ pub(super) fn forward_copies(function: &mut Function) {
                 | Inst::Trap { .. }
                 | Inst::Return(_)
         ) {
-            aliases.fill(None);
+            aliases.clear();
         }
     }
 }
 
 fn fold_block_locals(function: &mut Function) {
     let escaped = escaped_values(function);
-    let mut constants = vec![None; function.values.len()];
+    let mut constants = BlockFacts::new(function.values.len());
     let mut expressions: Vec<(Expression, ValueId)> = vec![];
     let mut test = None;
     function.instructions.retain_mut(|inst| {
         if matches!(inst, Inst::Label(_)) {
-            constants.fill(None);
+            constants.clear();
             expressions.clear();
         }
         if matches!(
@@ -612,7 +769,7 @@ fn fold_block_locals(function: &mut Function) {
             // scalar snapshots survive calls and writes through arbitrary C
             // pointers, just as a compiler's private registers do.
             for value in &escaped {
-                constants[*value] = None;
+                constants.set(*value, None);
             }
             expressions.retain(|(key, result)| {
                 !escaped.contains(result) && escaped.iter().all(|value| !key.contains(*value))
@@ -678,11 +835,7 @@ fn fold_block_locals(function: &mut Function) {
             // Assignment kills expressions that used the previous contents of
             // this ID, including cached results stored in that same slot.
             expressions.retain(|(key, result)| *result != dst && !key.contains(dst));
-            constants[dst] = if escaped.contains(&dst) {
-                None
-            } else {
-                constant
-            };
+            constants.set(dst, constant.filter(|_| !escaped.contains(&dst)));
             if let Some(key) = key {
                 if !escaped.contains(&dst) && !key.contains(dst) {
                     expressions.push((key, dst));
@@ -741,7 +894,7 @@ fn fold_block_locals(function: &mut Function) {
             inst,
             Inst::Jump(_) | Inst::Branch { .. } | Inst::Return(_) | Inst::Trap { .. }
         ) {
-            constants.fill(None);
+            constants.clear();
             expressions.clear();
         }
         true
@@ -759,7 +912,7 @@ fn remove_unreachable(function: &mut Function) -> Result<(), String> {
     Ok(())
 }
 
-fn pure(inst: &Inst) -> bool {
+pub(super) fn pure(inst: &Inst) -> bool {
     matches!(
         inst,
         Inst::Const { .. }
@@ -1157,74 +1310,61 @@ fn discard_private_results(program: &mut Program) -> Result<(), String> {
     }
 }
 
-pub(crate) fn clean_inlined_function(function: &mut Function) -> Result<(), String> {
-    for _ in 0..4 {
+// Within a cleanup group only instructions and newly allocated value IDs
+// may change. Stop at an exact fixed point, always within the original cap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    Full,
+    ValuesOnly,
+    FinalInline,
+}
+
+fn cleanup(function: &mut Function, limit: usize, kind: Cleanup) -> Result<(), String> {
+    let mut previous = Vec::new();
+    for round in 0..limit {
+        let slots = function.values.len();
+        if round + 1 < limit {
+            previous.clone_from(&function.instructions);
+        }
         forward_copies(function);
         fold_block_locals(function);
         forward_locals(function);
-        rotate::recognize(function);
+        if kind != Cleanup::FinalInline {
+            rotate::recognize(function);
+        }
         remove_unreachable(function)?;
         remove_dead_values(function)?;
-        remove_unread_local_stores(function);
+        if kind != Cleanup::ValuesOnly {
+            remove_unread_local_stores(function);
+        }
+        if slots == function.values.len() && previous == function.instructions {
+            break;
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn clean_inlined_function(function: &mut Function) -> Result<(), String> {
+    cleanup(function, 4, Cleanup::Full)?;
     if function.locals.len() > function.params.len() {
         let _ = snapshots::forward(function)?;
     }
     if loops::optimize(function) {
-        for _ in 0..2 {
-            forward_copies(function);
-            fold_block_locals(function);
-            forward_locals(function);
-            rotate::recognize(function);
-            remove_unreachable(function)?;
-            remove_dead_values(function)?;
-            remove_unread_local_stores(function);
-        }
+        cleanup(function, 2, Cleanup::Full)?;
     }
-    for _ in 0..2 {
-        forward_copies(function);
-        fold_block_locals(function);
-        forward_locals(function);
-        remove_unreachable(function)?;
-        remove_dead_values(function)?;
-        remove_unread_local_stores(function);
-    }
+    cleanup(function, 2, Cleanup::FinalInline)?;
     compact(function);
     Ok(())
 }
 
 fn simplify(program: &mut Program) -> Result<(), String> {
     for function in &mut program.functions {
-        // A small repeated group removes chains exposed by earlier DCE without
-        // assigning whole-program fixed-point cost to every compilation.
-        for _ in 0..4 {
-            forward_copies(function);
-            fold_block_locals(function);
-            forward_locals(function);
-            rotate::recognize(function);
-            remove_unreachable(function)?;
-            remove_dead_values(function)?;
-            remove_unread_local_stores(function);
-        }
+        cleanup(function, 4, Cleanup::Full)?;
         if narrow::narrow(function) {
-            for _ in 0..2 {
-                forward_copies(function);
-                fold_block_locals(function);
-                forward_locals(function);
-                rotate::recognize(function);
-                remove_unreachable(function)?;
-                remove_dead_values(function)?;
-            }
+            cleanup(function, 2, Cleanup::ValuesOnly)?;
         }
         if loops::optimize(function) {
-            for _ in 0..2 {
-                forward_copies(function);
-                fold_block_locals(function);
-                forward_locals(function);
-                rotate::recognize(function);
-                remove_unreachable(function)?;
-                remove_dead_values(function)?;
-            }
+            cleanup(function, 2, Cleanup::ValuesOnly)?;
         }
         compact(function);
     }
@@ -1246,23 +1386,9 @@ pub fn optimize(program: &mut Program) -> Result<(), String> {
     }
     if super::range::optimize(program)? {
         for function in &mut program.functions {
-            for _ in 0..4 {
-                forward_copies(function);
-                fold_block_locals(function);
-                forward_locals(function);
-                rotate::recognize(function);
-                remove_unreachable(function)?;
-                remove_dead_values(function)?;
-            }
+            cleanup(function, 4, Cleanup::ValuesOnly)?;
             if narrow::narrow(function) {
-                for _ in 0..2 {
-                    forward_copies(function);
-                    fold_block_locals(function);
-                    forward_locals(function);
-                    rotate::recognize(function);
-                    remove_unreachable(function)?;
-                    remove_dead_values(function)?;
-                }
+                cleanup(function, 2, Cleanup::ValuesOnly)?;
             }
             compact(function);
         }
@@ -1284,6 +1410,111 @@ pub fn optimize(program: &mut Program) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_wide_fields_do_not_pin_pointer_or_full_word_snapshots() {
+        let c = r#"
+#include <stdint.h>
+typedef struct { uint16_t value; uint8_t active; } Pair;
+void entry(Pair p, uint8_t *out) {
+    out[0] = (uint8_t)p.value;
+    out[1] = (uint8_t)(p.value >> 8);
+    out[2] = p.active;
+    out[3] = p.active;
+}"#;
+        let source = super::super::preprocess::preprocess(c, &[]).unwrap();
+        let mut p = super::super::frontend::parse(&source, &["entry".into()]).unwrap();
+        let f = &mut p.functions[0];
+        let (_, origins) = escaping_locals(f);
+        let count = |f: &Function, n: usize, width| {
+            f.instructions
+                .iter()
+                .filter(|inst| {
+                    matches!(inst, Inst::Load { address, dst, .. } if
+                origins[*address].contains(&f.params[n]) && f.values[*dst].size == width)
+                })
+                .count()
+        };
+        assert_eq!(count(f, 0, 2), 2);
+        assert_eq!(count(f, 0, 1), 2);
+        assert_eq!(count(f, 1, 2), 4);
+        forward_locals(f);
+        assert_eq!(count(f, 0, 2), 2);
+        assert_eq!(count(f, 0, 1), 1);
+        assert_eq!(count(f, 1, 2), 1);
+        verify(&p).unwrap();
+    }
+
+    #[test]
+    fn whole_store_needs_a_complete_unobserved_replacement_in_one_block() {
+        fn check(body: &str, remaining: usize) {
+            let c = format!(
+                r#"
+#include <stdint.h>
+typedef struct {{ uint8_t a, b, c; }} Triple;
+uint8_t observed;
+Triple *alias;
+uint8_t entry(uint8_t v) {{
+    Triple t = {body}
+    return t.a ^ t.b ^ t.c;
+}}"#
+            );
+            let source = super::super::preprocess::preprocess(&c, &[]).unwrap();
+            let mut p = super::super::frontend::parse(&source, &["entry".into()]).unwrap();
+            let f = &mut p.functions[0];
+            let count = |f: &Function| {
+                f.instructions
+                    .iter()
+                    .filter(|i| matches!(i, Inst::Store { src, .. } if f.values[*src].size == 3))
+                    .count()
+            };
+            assert_eq!(count(f), 1, "{c}");
+            forward_locals(f);
+            assert_eq!(count(f), remaining, "{c}");
+            verify(&p).unwrap();
+        }
+        check("{v, 1, 2};", 0);
+        check("{v}; t.a = v + 1u; t.b = 3; t.c = 7;", 0);
+        for body in [
+            "{v}; t.c = v;",
+            "{v}; t.a = v; t.a = v;",
+            "{v}; observed = t.b; t.b = 1; t.c = v;",
+            "{v}; if (v) t.b = v; t.c = v;",
+            "{v}; alias = &t; t.b = 1; t.c = v;",
+        ] {
+            check(body, 1);
+        }
+    }
+
+    #[test]
+    fn block_facts_match_eager_invalidation_after_writes_and_boundaries() {
+        // A copy refers to its source only until that source or the copy
+        // itself is overwritten. Compare every slot after every operation.
+        let mut eager = [None; 17];
+        let mut facts = BlockFacts::new(eager.len());
+        let mut seed = 1u32;
+        for step in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let dst = (seed as usize >> 16) % eager.len();
+            let src = (seed as usize & 0xffff) % eager.len();
+            if step % 47 == 0 {
+                eager.fill(None);
+                facts.clear();
+            } else {
+                for saved in &mut eager {
+                    if *saved == Some(dst) {
+                        *saved = None;
+                    }
+                }
+                let value = (dst != src && step % 5 != 0).then_some(src);
+                eager[dst] = value;
+                facts.set(dst, value);
+            }
+            for (id, &expected) in eager.iter().enumerate() {
+                assert_eq!(facts.current(id, |source| source), expected);
+            }
+        }
+    }
     fn function(values: Vec<ValueType>, instructions: Vec<Inst>) -> Function {
         Function {
             name: "f".into(),

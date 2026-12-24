@@ -8,7 +8,9 @@
 use super::register_alloc::{memory_writes, Facts, Location};
 use super::register_forward::{solve, validate_reloads, MAX_WORK_ITEMS};
 use super::register_liveness::{Analysis, LineEffects};
-use super::{Address, Frame, Function, Inst, Program};
+#[cfg(test)]
+use super::Program;
+use super::{Address, Frame, Function, Inst};
 use crate::machine::{Flow, Instruction, MemoryEffect, Opcode, Operand, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -328,11 +330,13 @@ fn index_order(
 }
 
 /// Backward liveness of eligible physical bytes after accepted load removal.
-/// Every unresolved memory access or exposed address observes all cells.
+/// Every unresolved read or exposed address observes all cells. An
+/// indirect STA reads its two addressing bytes but not its destination.
 /// Only plain STA/STX/STY can be deleted; RMW inputs remain required even if
 /// the resulting memory value is dead, because their CPU flags can be live.
 fn dead_stores(
     analysis: &Analysis,
+    facts: &Facts,
     sources: &[Source],
     bounded: &[bool],
     eligible: &BTreeSet<usize>,
@@ -362,6 +366,23 @@ fn dead_stores(
             continue;
         }
         let effect = &analysis.effects[at];
+        if effect.known && effect.opcode == Some(Opcode::Sta) {
+            // An unproved destination still kills all forward register
+            // relations. For backwards liveness it neither reads nor
+            // definitely overwrites a private cell. Preserve both bytes
+            // of the address itself, even when the target may alias them.
+            if matches!(effect.operand.as_str(), "(__eb_src),y" | "(__eb_dst),y") {
+                continue;
+            }
+            if let Some(pointer) = facts.pointer_slot(effect) {
+                for byte in [pointer, pointer + 1] {
+                    if let Some(&id) = ids.get(&byte) {
+                        used[at][id / 64] |= 1u64 << (id % 64);
+                    }
+                }
+                continue;
+            }
+        }
         let memory = !matches!(
             effect.memory,
             MemoryEffect::None | MemoryEffect::Stack { .. }
@@ -437,22 +458,6 @@ fn dead_stores(
     )
 }
 
-pub(super) fn optimize(
-    lines: &[String],
-    eligible: &BTreeSet<usize>,
-    analysis: &Analysis,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
-) -> Output {
-    retain(
-        lines,
-        eligible,
-        analysis,
-        &Facts::new(program, function, frame),
-    )
-}
-
 fn address_info(
     eligible: &BTreeSet<usize>,
     analysis: &Analysis,
@@ -487,7 +492,7 @@ fn address_info(
     (sources, bounded)
 }
 
-fn retain(
+pub(super) fn optimize(
     lines: &[String],
     eligible: &BTreeSet<usize>,
     analysis: &Analysis,
@@ -567,7 +572,7 @@ fn retain(
             remove[at] = transfers[at].is_some();
         }
     }
-    let stores = dead_stores(analysis, &sources, &bounded, eligible, &remove)
+    let stores = dead_stores(analysis, facts, &sources, &bounded, eligible, &remove)
         .unwrap_or_else(|| vec![false; lines.len()]);
     let mut output = Output {
         lines: Vec::with_capacity(lines.len()),
@@ -673,9 +678,7 @@ mod tests {
             &lines,
             &BTreeSet::from([0, 1, 8, 9, 10]),
             &analysis,
-            program,
-            &program.functions[0],
-            frame,
+            &Facts::new(program, &program.functions[0], frame),
         )
     }
 
@@ -687,9 +690,7 @@ mod tests {
             &lines,
             &BTreeSet::from([8]),
             &live,
-            &program,
-            &program.functions[0],
-            &frame,
+            &Facts::new(&program, &program.functions[0], &frame),
         )?;
         Some(trial.join("\n"))
     }
@@ -769,7 +770,12 @@ mod tests {
                 out.lines.join("\n"),
                 source.replace("sty __eb_frames+10\n", "")
             );
-            assert_eq!(run(&source).lines.join("\n"), source);
+            let without_isolation = if op == "sta" {
+                source.replace("sty __eb_frames+10\n", "")
+            } else {
+                source.clone()
+            };
+            assert_eq!(run(&source).lines.join("\n"), without_isolation);
             for operand in [
                 "($80),y",
                 "(__eb_frames+15),y",
@@ -777,7 +783,15 @@ mod tests {
                 "(__eb_src),y",
             ] {
                 let unknown = source.replace("(__eb_frames+8),y", operand);
-                assert_eq!(run_with_isolation(&unknown, true).lines.join("\n"), unknown);
+                let expected = if op == "sta" && operand == "(__eb_src),y" {
+                    "sta (__eb_src),y\nrts"
+                } else {
+                    &unknown
+                };
+                assert_eq!(
+                    run_with_isolation(&unknown, true).lines.join("\n"),
+                    expected
+                );
             }
         }
     }
@@ -1075,9 +1089,7 @@ mod tests {
                 &lines,
                 &BTreeSet::from([1]),
                 &analysis,
-                &program,
-                &program.functions[0],
-                &frame,
+                &Facts::new(&program, &program.functions[0], &frame),
             );
             assert_eq!(out.stats.stores_removed, usize::from(isolated));
             assert!(out.lines.iter().any(|line| line == "jsr leaf"));
@@ -1112,9 +1124,7 @@ mod tests {
                 &lines,
                 &BTreeSet::from([1]),
                 &analysis,
-                &program,
-                &program.functions[0],
-                &frame,
+                &Facts::new(&program, &program.functions[0], &frame),
             );
             assert_eq!(out.stats.stores_removed, usize::from(safe), "{access}");
             assert!(out.lines.iter().any(|line| line == access));
@@ -1135,6 +1145,23 @@ mod tests {
                 assert_eq!(output.stats.loads_removed, 0);
                 assert_eq!(output.stats.stores_removed, 0);
             }
+        }
+    }
+
+    #[test]
+    fn indirect_store_needs_its_pointer_but_cannot_observe_unrelated_dead_values() {
+        let setup = "sta __eb_frames+8\nstx __eb_frames+9\nsty __eb_frames+10\n";
+        for (op, saved) in [
+            ("sta (__eb_frames+8),y", 1),
+            ("sta (__eb_frames+9),y", 1),
+            ("sta (__eb_dst),y", 3),
+            ("lda (__eb_dst),y", 0),
+            ("sta (unknown),y", 0),
+            ("sta (__eb_frames+8),y\nlda __eb_frames+10", 0),
+            ("sta (__eb_src),y\nlda (__eb_dst),y", 0),
+        ] {
+            let out = run(&format!("{setup}{op}\nrts"));
+            assert_eq!(out.stats.stores_removed, saved, "{op}: {:?}", out.lines);
         }
     }
 
@@ -1185,9 +1212,7 @@ mod tests {
             &lines,
             &eligible,
             &analysis,
-            &program,
-            &program.functions[0],
-            &frame,
+            &Facts::new(&program, &program.functions[0], &frame),
         );
         assert_eq!(output.stats.stores_removed, 0);
     }

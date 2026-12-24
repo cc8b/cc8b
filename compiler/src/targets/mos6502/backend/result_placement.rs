@@ -78,57 +78,48 @@ impl Emitter<'_> {
         ordinary.then(|| self.direct_address(address)).flatten()
     }
 
+    /// Equal offsets permit in-place updates. Earlier writes must miss all
+    /// higher input bytes, including aliases of colored frame slots.
+    pub(super) fn ascending_safe<T: PartialEq>(
+        &self,
+        output: &str,
+        width: usize,
+        inputs: [ValueId; 2],
+        resolve: impl Fn(&str) -> Option<T>,
+    ) -> bool {
+        (0..width - 1).all(|written| {
+            let Some(target) = resolve(&format!("{output}+{written}")) else {
+                return false;
+            };
+            (written + 1..width).all(|later| {
+                inputs.iter().all(|&id| {
+                    let operand = self.byte(id, later);
+                    operand.starts_with('#') || resolve(&operand).is_some_and(|byte| byte != target)
+                })
+            })
+        })
+    }
+
     pub(super) fn result_placement(&mut self, position: usize, uses: &[usize]) -> bool {
-        if let Inst::Rotate { dst, src, left } = self.function.instructions[position] {
-            if uses[dst] != 1 {
-                return false;
-            }
-            let Some(Inst::Store {
-                address,
-                src: stored,
-                volatile: false,
-            }) = self.function.instructions.get(position + 1)
-            else {
-                return false;
-            };
-            if *stored != dst {
-                return false;
-            }
-            let width = usize::from(self.ty(dst).size);
-            let Some(output) = self.placement_store(*address, width) else {
-                return false;
-            };
-            // Capture overlapping input before any write. An exact in-place
-            // snapshot can use memory ROL/ROR directly.
-            self.rotate_into(
-                src,
-                left,
-                (0..width).map(|b| format!("{output}+{b}")).collect(),
-            );
-            return true;
-        }
-        let Inst::Binary { dst, op, lhs, rhs } = self.function.instructions[position] else {
-            return false;
+        let inst = &self.function.instructions[position];
+        let dst = match *inst {
+            Inst::Rotate { dst, .. } | Inst::BcdAdd { dst, .. } => dst,
+            Inst::Binary {
+                dst,
+                op: Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor | Binary::Mul,
+                ..
+            } if self.frame.known[dst].is_none() => dst,
+            _ => return false,
         };
-        let width = usize::from(self.ty(dst).size);
-        // A folded address already includes its displacement. Lowering
-        // its original ADD here would redo the linker's work at runtime.
-        if self.frame.known[dst].is_some()
-            || uses[dst] != 1
-            || !matches!(width, 1 | 2 | 4)
-            || self.ty(lhs).size != self.ty(dst).size
-            || self.ty(rhs).size != self.ty(dst).size
-            || !matches!(
-                op,
-                Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor | Binary::Mul
-            )
-        {
+        if uses[dst] != 1 {
             return false;
         }
+        let width = usize::from(self.ty(dst).size);
         let (output, returning) = match self.function.instructions.get(position + 1) {
             Some(Inst::Return(Some(value))) if *value == dst => {
-                if abi::register_result(self.program, self.function).is_some()
+                if self.register_result().is_some()
                     || self.function.return_type.map(|ty| ty.size) != Some(self.ty(dst).size)
+                    || matches!(inst, Inst::Rotate { .. })
                 {
                     return false;
                 }
@@ -139,14 +130,6 @@ impl Emitter<'_> {
                 src,
                 volatile: false,
             }) if *src == dst => {
-                // Unit updates have their own RMW proof and lowering. Keep
-                // that path independent, including its unsupported cases.
-                if matches!(op, Binary::Add | Binary::Sub)
-                    && (self.frame.known[rhs] == Some(Known::Constant(1))
-                        || (op == Binary::Add && self.frame.known[lhs] == Some(Known::Constant(1))))
-                {
-                    return false;
-                }
                 let Some(output) = self.placement_store(*address, width) else {
                     return false;
                 };
@@ -154,45 +137,57 @@ impl Emitter<'_> {
             }
             _ => return false,
         };
-        if op == Binary::Mul {
-            // Preserve the existing zero/one/power-of-two reductions. The
-            // remaining supported constant plans capture their whole input
-            // before either output byte, including arbitrary colored overlap.
-            let coefficient = self
-                .scalar_constant(rhs)
-                .or_else(|| self.scalar_constant(lhs));
-            if !returning
-                || coefficient.is_none_or(|n| n == 0 || n.is_power_of_two())
-                || !self.constant_multiply(dst, lhs, rhs, Some(&output))
-            {
-                return false;
+        match *inst {
+            Inst::Rotate { src, left, .. } => {
+                self.rotate_into(
+                    src,
+                    left,
+                    (0..width).map(|b| format!("{output}+{b}")).collect(),
+                );
             }
-            self.line("rts", "");
-            return true;
-        }
-        // Each output byte is written after both corresponding input bytes
-        // are read. Equal-offset in-place arithmetic is safe; shifted overlap
-        // is safe only if no earlier write destroys a later input snapshot.
-        for written in 0..width - 1 {
-            let Some(target) = self.placement_byte(&format!("{output}+{written}")) else {
-                return false;
-            };
-            for later in written + 1..width {
-                for source in [lhs, rhs] {
-                    let operand = self.byte(source, later);
-                    if operand.starts_with('#') {
-                        continue;
-                    }
-                    if self
-                        .placement_byte(&operand)
-                        .is_none_or(|byte| byte == target)
+            Inst::BcdAdd {
+                lhs, rhs, bytes, ..
+            } => self.bcd_add(&output, lhs, rhs, bytes),
+            Inst::Binary { op, lhs, rhs, .. } => {
+                if !matches!(width, 1 | 2 | 4)
+                    || self.ty(lhs).size != self.ty(dst).size
+                    || self.ty(rhs).size != self.ty(dst).size
+                {
+                    return false;
+                }
+                // Unit updates have their own physical RMW proof.
+                if !returning
+                    && matches!(op, Binary::Add | Binary::Sub)
+                    && (self.frame.known[rhs] == Some(Known::Constant(1))
+                        || (op == Binary::Add && self.frame.known[lhs] == Some(Known::Constant(1))))
+                {
+                    return false;
+                }
+                if op == Binary::Mul {
+                    // Preserve the existing zero/one/power-of-two reductions. The
+                    // remaining supported constant plans capture their whole input
+                    // before either output byte, including arbitrary colored overlap.
+                    let coefficient = self
+                        .scalar_constant(rhs)
+                        .or_else(|| self.scalar_constant(lhs));
+                    if !returning
+                        || coefficient.is_none_or(|n| n == 0 || n.is_power_of_two())
+                        || !self.constant_multiply(dst, lhs, rhs, Some(&output))
                     {
                         return false;
                     }
+                } else {
+                    if !self.ascending_safe(&output, width, [lhs, rhs], |operand| {
+                        self.placement_byte(operand)
+                    }) {
+                        return false;
+                    }
+                    self.accumulator_into(dst, op, lhs, rhs, Some(&output));
                 }
             }
+            _ => unreachable!(),
         }
-        self.accumulator_into(dst, op, lhs, rhs, Some(&output));
+
         if returning {
             self.line("rts", "");
         }

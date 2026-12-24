@@ -38,6 +38,76 @@ pub(super) fn plan(program: &Program, function: &Function, frame: &Frame) -> Pla
 }
 
 impl Emitter<'_> {
+    /// Shift the complete unsigned scalar once. Its outgoing bit is
+    /// already in carry. Adjacent private diamonds share the registers.
+    pub(super) fn conditional_shift(&mut self, plan: &crate::c99::conditional_shift::Shift) {
+        use crate::c99::conditional_shift::Action;
+        let base = self.direct(plan.address).expect("proved direct shift");
+        let changes = match &plan.action {
+            Action::Carry { input, yes, no } => {
+                let source = self.direct(*input).expect("proved direct shift input");
+                self.line("ld", format!("hl,{source}"));
+                self.line(if plan.left { "sla" } else { "srl" }, "(hl)");
+                self.line("ld", format!("hl,{base}"));
+                self.line(if plan.left { "rl" } else { "rr" }, "(hl)");
+                self.line("jp", format!("c,{}", self.block(*yes)));
+                self.line("jp", self.block(*no));
+                return;
+            }
+            Action::Masks(changes) => changes,
+        };
+        let (low, lanes): (&str, &[&str]) = match plan.width {
+            1 => ("a", &["a"]),
+            2 => ("hl", &["l", "h"]),
+            4 => ("hl", &["l", "h", "e", "d"]),
+            _ => unreachable!(),
+        };
+        self.line("ld", format!("{low},({base})"));
+        if plan.width == 4 {
+            self.line("ld", format!("de,({base}+2)"));
+        }
+        for change in changes {
+            if plan.left {
+                self.line("add", format!("{low},{low}"));
+                for lane in lanes.iter().skip(2) {
+                    self.line("rl", lane);
+                }
+            } else {
+                for (i, lane) in lanes.iter().rev().enumerate() {
+                    self.line(if i == 0 { "srl" } else { "rr" }, lane);
+                }
+            }
+            let done = self.fresh();
+            self.line(
+                "jp",
+                format!("{},{done}", if change.when_set { "nc" } else { "c" }),
+            );
+            for (i, &lane) in lanes.iter().enumerate() {
+                let Some((op, byte)) = change.byte(i as u16) else {
+                    continue;
+                };
+                if lane != "a" {
+                    self.line("ld", format!("a,{lane}"));
+                }
+                let instruction = match op {
+                    Binary::And => "and",
+                    Binary::Or => "or",
+                    Binary::Xor => "xor",
+                    _ => unreachable!(),
+                };
+                self.line(instruction, byte.to_string());
+                if lane != "a" {
+                    self.line("ld", format!("{lane},a"));
+                }
+            }
+            self.label(&done);
+        }
+        self.line("ld", format!("({base}),{low}"));
+        if plan.width == 4 {
+            self.line("ld", format!("({base}+2),de"));
+        }
+    }
+
     pub(super) fn fused_rotation(&mut self, at: usize, plan: &Plan) -> bool {
         if let Some(rotation) = plan.rotations.get(&at) {
             let width = rotation.width;

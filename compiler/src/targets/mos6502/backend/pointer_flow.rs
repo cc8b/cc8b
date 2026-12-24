@@ -7,7 +7,7 @@
 //! Every user-memory access remains present and in its original order.
 use super::register_alloc::{Facts, Location};
 use super::register_liveness::{Analysis, LineEffects};
-use super::{scratch_byte, Frame, Function, Inst, Program};
+use super::{scratch_byte, Function, Inst};
 use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -178,9 +178,8 @@ pub(super) fn optimize(
     lines: &[String],
     eligible: &BTreeSet<usize>,
     analysis: &Analysis,
-    program: &Program,
+    facts: &Facts,
     function: &Function,
-    frame: &Frame,
 ) -> Output {
     let mut output = Output {
         lines: lines.to_vec(),
@@ -207,15 +206,14 @@ pub(super) fn optimize(
         || analysis.successors.len() != n
         || analysis.live_out.len() != n
         || analysis.successors.iter().flatten().any(|&next| next >= n)
-        || analysis.effects.iter().any(|effect| !effect.known)
+        || !analysis.all_known()
     {
         return output;
     }
-    let facts = Facts::new(program, function, frame);
     let accesses: Vec<_> = analysis
         .effects
         .iter()
-        .map(|effect| access(effect, &facts))
+        .map(|effect| access(effect, facts))
         .collect();
     // Unvisited predecessors contribute when first reached; later backedges
     // intersect earlier facts. The external entry always contributes unknown.

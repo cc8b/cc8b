@@ -501,24 +501,324 @@ impl Countdown {
     }
 }
 
+/// A byte step gives the flags of a private reload or a transfer to A.
+/// For an OR reduction, only the nonzero implication holds. In that
+/// case keep the jump back to the full test on the zero path.
+struct Step<'a> {
+    body: &'a str,
+    retest_zero: bool,
+}
+
+fn nonzero_step<'a>(
+    lines: &'a [String],
+    live: &Analysis,
+    jump: usize,
+    private: &BTreeSet<usize>,
+    access: &impl Fn(&LineEffects) -> Option<Location>,
+    speed: bool,
+) -> Option<Step<'a>> {
+    use Opcode::*;
+    let e = &live.effects;
+    let update = &e[jump.checked_sub(1)?];
+    if !matches!(update.opcode, Some(Inc | Dec | Inx | Dex | Iny | Dey)) {
+        return None;
+    }
+    let [head] = *live.successors[jump].as_slice() else {
+        return None;
+    };
+    if head + 4 >= jump {
+        return None;
+    }
+    let byte = |effect: &LineEffects| match access(effect)? {
+        Location::Frame(slot) if private.contains(&slot) => Some(slot),
+        _ => None,
+    };
+    let test = &e[head + 1];
+    let (changed, mut tested) = match (update.opcode?, test.opcode?) {
+        (Inx | Dex, Txa) | (Iny | Dey, Tya) => (None, true),
+        (Inc | Dec, Lda) => {
+            let slot = byte(update)?;
+            (Some(slot), byte(test)? == slot)
+        }
+        _ => return None,
+    };
+    let mut branch = head + 2;
+    while branch < jump && e[branch].opcode == Some(Ora) {
+        tested |= Some(byte(&e[branch])?) == changed;
+        branch += 1;
+    }
+    let single = branch == head + 2;
+    if !tested || !single && !speed {
+        return None;
+    }
+    let [next, taken] = *live.successors[branch].as_slice() else {
+        return None;
+    };
+    let (body, exit) = match e[branch].opcode? {
+        Beq => (next, taken),
+        Bne => (taken, next),
+        _ => return None,
+    };
+    // The new fallthrough must be the very same zero exit. N and Z
+    // agree with the skipped test, but A still holds its old value.
+    if single && (exit != jump + 1 || live.live_in[exit].intersects(StateSet::A)) {
+        return None;
+    }
+    // Z is known clear on this edge. A and N can differ after an OR.
+    if !(branch + 1..jump).contains(&body)
+        || live.live_in[body].intersects(StateSet::A)
+        || !single && live.live_in[body].intersects(StateSet::N)
+        || jump - body > 128
+        || super::selection::body_bytes(lines[body..jump].iter().map(String::as_str))? + 2 > 128
+    {
+        return None;
+    }
+    Some(Step {
+        body: lines[body].trim().strip_suffix(':')?,
+        retest_zero: !single,
+    })
+}
+
+/// An index copied at the top of a post-tested loop can itself supply
+/// the step and zero flag. Keep the memory write on every trip, so even
+/// a read through an unknown pointer observes the original counter.
+struct PostIndex {
+    head: usize,
+    step: usize,
+    test: usize,
+    reg: char,
+}
+
+fn post_index(
+    live: &Analysis,
+    incoming: &[usize],
+    jump: usize,
+    private: &BTreeSet<usize>,
+    access: &impl Fn(&LineEffects) -> Option<Location>,
+) -> Option<PostIndex> {
+    use Opcode::*;
+    let e = &live.effects;
+    let (branch, head, exit) = match (e[jump].opcode?, live.successors[jump].as_slice()) {
+        // Successors are sorted by position. On a backward branch the
+        // taken edge precedes the fallthrough.
+        (Bne, &[head, exit]) if exit == jump + 1 => (jump, head, exit),
+        (Jmp, &[head]) if jump > 0 && incoming[jump] == 1 && e[jump - 1].opcode == Some(Beq) => {
+            (jump - 1, head, *live.successors[jump - 1].get(1)?)
+        }
+        _ => return None,
+    };
+    let test = branch.checked_sub(1)?;
+    if head == 0
+        || head + 2 >= test
+        || jump - head > 256
+        || e[head].opcode.is_some()
+        || e[head - 1].opcode != Some(Sta)
+        || e[test].opcode != Some(Lda)
+        || incoming[head] != 2
+        || incoming[head + 1] != 1
+        || exit <= jump
+    {
+        return None;
+    }
+    let (reg, state) = match e[head + 1].opcode? {
+        Tax => ('x', StateSet::X),
+        Tay => ('y', StateSet::Y),
+        _ => return None,
+    };
+    let mut step = test.checked_sub(1)?;
+    while step > head + 1 && e[step].opcode.is_none() {
+        step -= 1;
+    }
+    if !matches!(e[step].opcode, Some(Inc | Dec))
+        || incoming[step + 1..=branch].iter().any(|&n| n != 1)
+        || live.live_out[head + 1].intersects(StateSet::A)
+        || live.live_in.get(exit)?.intersects(StateSet::A | state)
+        || e[head + 2..step]
+            .iter()
+            .any(|op| op.writes.intersects(state))
+    {
+        return None;
+    }
+    let slot = access(&e[step])?;
+    let Location::Frame(byte) = slot else {
+        return None;
+    };
+    if !private.contains(&byte) || access(&e[head - 1])? != slot || access(&e[test])? != slot {
+        return None;
+    }
+    if !single_entry(live, head, jump) {
+        return None;
+    }
+    unchanged(e[head + 2..step].iter(), byte, access)?;
+    Some(PostIndex {
+        head,
+        step,
+        test,
+        reg,
+    })
+}
+
+// After proving the fallthrough entry, exclude every other incoming edge.
+fn single_entry(live: &Analysis, head: usize, jump: usize) -> bool {
+    let internal = live.successors[head..=jump]
+        .iter()
+        .flatten()
+        .filter(|to| (head..=jump).contains(to))
+        .count();
+    live.incoming_counts()[head..=jump].iter().sum::<usize>() == internal + 1
+}
+
+// A repeated value can stay in A across joins when each operation either
+// preserves it or immediately writes its replacement to the same private
+// byte. Use the first data load as the only candidate. Never try combinations.
+fn carry_byte(
+    lines: &[String],
+    live: &Analysis,
+    jump: usize,
+    private: &BTreeSet<usize>,
+    access: &impl Fn(&LineEffects) -> Option<Location>,
+    next: usize,
+    out: &mut Vec<String>,
+) -> Option<usize> {
+    use Opcode::*;
+    let e = &live.effects;
+    let [head, exit] = *live.successors[jump].as_slice() else {
+        return None;
+    };
+    if exit != jump + 1
+        || head == 0
+        || head < next
+        || head >= jump
+        || jump - head > 256
+        || live.incoming_counts()[head] != 2
+        || live.live_in[head].intersects(StateSet::A | StateSet::N | StateSet::Z)
+        || e[head - 1].flow != Flow::Next
+        || !live.successors[head - 1].contains(&head)
+    {
+        return None;
+    }
+    let seed = e[head..jump]
+        .iter()
+        .find(|op| op.opcode == Some(Lda) && op.memory != MemoryEffect::None)?;
+    let slot @ Location::Frame(byte) = access(seed)? else {
+        return None;
+    };
+    if !private.contains(&byte) || !single_entry(live, head, jump) {
+        return None;
+    }
+
+    // No exit except the fallthrough, no observer of a delayed store.
+    // A memory shift preserves the original A, so its old value must be
+    // dead there. Removing an LDA requires that its flag result is dead.
+    let mut edits = Vec::new();
+    let mut shifts = 0;
+    for at in head..jump {
+        let op = &e[at];
+        if !matches!(op.flow, Flow::Next | Flow::Jump | Flow::Branch)
+            || live.successors[at].is_empty()
+            || live.successors[at].iter().any(|&to| to <= at || to > jump)
+        {
+            return None;
+        }
+        if op.memory != MemoryEffect::None && access(op)? == slot {
+            let replacement = match op.opcode? {
+                Lda if !live.live_out[at].intersects(StateSet::N | StateSet::Z) => None,
+                Sta => None,
+                shift @ (Asl | Lsr | Rol | Ror) if !live.live_out[at].intersects(StateSet::A) => {
+                    shifts += 1;
+                    Some(shift)
+                }
+                _ => return None,
+            };
+            edits.push((at, replacement));
+        } else if op.writes.intersects(StateSet::A)
+            && (e[at + 1].opcode != Some(Sta) || access(&e[at + 1])? != slot)
+        {
+            return None;
+        }
+    }
+    // At least one byte saved, even charging both boundary transfers.
+    if shifts == 0 || 2 * edits.len() - shifts <= 4 {
+        return None;
+    }
+    out.extend_from_slice(&lines[next..head]);
+    out.push(format!("    lda {}", seed.operand));
+    let mut start = head;
+    for (at, replacement) in edits {
+        out.extend_from_slice(&lines[start..at]);
+        if let Some(shift) = replacement {
+            out.push(format!("    {} a", shift.mnemonic()));
+        }
+        start = at + 1;
+    }
+    out.extend_from_slice(&lines[start..=jump]);
+    out.push(format!("    sta {}", seed.operand));
+    Some(exit)
+}
+
 pub(super) fn optimize(
     lines: &[String],
     live: &Analysis,
     private: &BTreeSet<usize>,
     access: &impl Fn(&LineEffects) -> Option<Location>,
+    speed: bool,
     ordinary_loads: bool,
 ) -> Option<Vec<String>> {
-    if live.effects.iter().any(|effect| !effect.known) {
+    if !live.all_known() {
         return None;
     }
-    let mut incoming = None;
     let mut next = 0;
     let mut out = Vec::new();
     for (jump, effect) in live.effects.iter().enumerate() {
-        if effect.opcode != Some(Opcode::Jmp) || effect.operand.starts_with('(') {
+        if !matches!(effect.opcode, Some(Opcode::Jmp | Opcode::Bne))
+            || effect.operand.starts_with('(')
+        {
             continue;
         }
-        let counts = incoming.get_or_insert_with(|| live.incoming_counts());
+        let counts = live.incoming_counts();
+        if let Some(PostIndex {
+            head,
+            step,
+            test,
+            reg,
+        }) = post_index(live, counts, jump, private, access).filter(|p| p.head >= next)
+        {
+            let update = &live.effects[step];
+            let op = if update.opcode == Some(Opcode::Inc) {
+                "in"
+            } else {
+                "de"
+            };
+            out.extend_from_slice(&lines[next..head]);
+            out.push(lines[head + 1].clone());
+            out.push(lines[head].clone());
+            out.extend_from_slice(&lines[head + 2..step]);
+            out.push(format!("    {op}{reg}"));
+            out.push(format!("    st{reg} {}", update.operand));
+            out.extend_from_slice(&lines[step + 1..test]);
+            out.extend_from_slice(&lines[test + 1..=jump]);
+            next = jump + 1;
+            continue;
+        }
+        if effect.opcode != Some(Opcode::Jmp) {
+            if let Some(exit) = carry_byte(lines, live, jump, private, access, next, &mut out) {
+                next = exit;
+            }
+            continue;
+        }
+        if counts[jump] == 1 && live.successors[jump].iter().any(|&h| h >= next && h < jump) {
+            if let Some(Step { body, retest_zero }) =
+                nonzero_step(lines, live, jump, private, access, speed)
+            {
+                out.extend_from_slice(&lines[next..jump]);
+                out.push(format!("    bne {body}"));
+                if retest_zero {
+                    out.push(lines[jump].clone());
+                }
+                next = jump + 1;
+                continue;
+            }
+        }
         let Some(guard) = Guard::find(live, counts, jump) else {
             continue;
         };
@@ -622,10 +922,167 @@ body:
         let access = |effect: &LineEffects| match effect.operand.as_str() {
             "slot" | "alias" => Some(Location::Frame(0)),
             "result" => Some(Location::Frame(1)),
-            "port" | "table,x" | "table,y" | "keys,y" => Some(Location::Other),
+            "upper" => Some(Location::Frame(2)),
+            "port" | "table,x" | "table,y" | "table+1,y" | "keys,y" => Some(Location::Other),
             _ => None,
         };
-        optimize(&lines, &live, &BTreeSet::from([0]), &access, ordinary).map(|v| v.join("\n"))
+        optimize(
+            &lines,
+            &live,
+            &BTreeSet::from([0, 2]),
+            &access,
+            true,
+            ordinary,
+        )
+        .map(|v| v.join("\n"))
+    }
+
+    #[test]
+    fn a_private_byte_survives_a_join_without_a_second_home() {
+        use StateSet as S;
+        let code = "    ldx #6
+top:
+    asl upper
+    rol slot
+    bcs update
+    lda alias
+    cmp port
+    bcc done
+update:
+    lda slot
+    sbc port
+    sta alias
+    inc upper
+done:
+    dex
+    bne top
+    lda upper
+    rts";
+        let optimize = |s: &str| fold(s, S::A | S::C | S::V | S::N | S::Z, S::EMPTY);
+        for op in ["rol", "ror", "asl", "lsr"] {
+            let input = code.replace("rol slot", &format!("{op} slot"));
+            let result = optimize(&input).unwrap();
+            assert!(result.contains(&format!("lda alias\ntop:\n    asl upper\n    {op} a")));
+            assert!(result.contains("bne top\n    sta alias\n    lda upper"));
+            assert_eq!(result.matches("lda alias").count(), 1);
+            assert!(!result.contains("lda slot"));
+        }
+        for bad in [
+            code.replace("bcs update", "bcs outside")
+                .replace("lda upper", "outside:\n    lda upper"),
+            code.replace("ldx #6", "ldx #6\n    beq update"),
+            code.replace("ldx #6", "ldx #6\n    jmp top"),
+            code.replace("cmp port", "beq done"),
+            code.replace("bcs update", "bcs done")
+                .replace("lda upper", "sta result"),
+            code.replace("inc upper", "inc alias"),
+            code.replace("asl upper", "sta result"),
+            code.replace("asl upper", "bmi done"),
+            code.replace("cmp port", "cmp (ptr),y"),
+            code.replace("inc upper", "jsr leaf"),
+            code.replace("inc upper", "lda #3"),
+            code.replace("sta alias", "sta result"),
+            code.replace("bcs update", "sta result\n    bcs update"),
+            code.replace("rol slot", "rol result"),
+        ] {
+            assert!(optimize(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn byte_backedge_keeps_the_entry_guard_but_falls_through_on_zero() {
+        use StateSet as S;
+        let fold_step = |s: &str| fold(s, S::C | S::V | S::Z | S::N, S::EMPTY);
+        for step in ["inc", "dec"] {
+            let code = format!("head:\n    lda slot\n    beq done\nbody:\n    lda data\n    sta result\n    {step} alias\n    jmp head\ndone:\n    rts");
+            assert_eq!(
+                fold_step(&code).unwrap(),
+                code.replace("jmp head", "bne body")
+            );
+            assert!(fold(&code, S::A, S::EMPTY).is_none());
+            for reg in ['x', 'y'] {
+                let transfer = format!("t{reg}a");
+                let op = if step == "inc" { "in" } else { "de" };
+                let reg_code = code
+                    .replace("lda slot", &transfer)
+                    .replace(&format!("{step} alias"), &format!("{op}{reg}"));
+                assert_eq!(
+                    fold_step(&reg_code).unwrap(),
+                    reg_code.replace("jmp head", "bne body")
+                );
+                assert!(fold_step(
+                    &reg_code.replace(&transfer, if reg == 'x' { "tya" } else { "txa" })
+                )
+                .is_none());
+            }
+            for bad in [
+                code.replace("lda data", "adc data"),
+                code.replace("lda slot", "lda upper"),
+                code.replace("lda slot", "lda port"),
+                code.replace("lda slot", "lda port\n    ora slot"),
+                code.replace("jmp head", "jmp head\n    nop"),
+                code.replace("beq done", "bne done"),
+                code.replace("sta result", &"sta result\n    ".repeat(60)),
+            ] {
+                assert!(fold_step(&bad).is_none(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn post_test_keeps_the_counter_in_memory_across_reads() {
+        use StateSet as S;
+        let loop_body = "    sta slot\ntop:\n    tay\n    lda (p),y\n    sta result\n    inc alias\ntest:\n    lda slot\n    bne top\ndone:\n    rts";
+        let expected = "    sta slot\n    tay\ntop:\n    lda (p),y\n    sta result\n    iny\n    sty alias\ntest:\n    bne top\ndone:\n    rts";
+        let flags = S::N | S::Z | S::C | S::V;
+        assert_eq!(fold(loop_body, flags, S::EMPTY).unwrap(), expected);
+        let far = loop_body.replace("bne top", "beq done\n    jmp top");
+        assert_eq!(
+            fold(&far, flags, S::EMPTY).unwrap(),
+            expected.replace("bne top", "beq done\n    jmp top")
+        );
+        let x = loop_body
+            .replace("tay", "tax")
+            .replace("lda (p),y", "lda data,x")
+            .replace("inc", "dec");
+        assert!(fold(&x, flags, S::EMPTY)
+            .unwrap()
+            .contains("dex\n    stx alias"));
+        for live in [S::A, S::Y] {
+            assert!(fold(loop_body, live, S::EMPTY).is_none());
+        }
+        for bad in [
+            loop_body.replace("sta result", "sta alias"),
+            loop_body.replace("sta result", "sta (p),y"),
+            loop_body.replace("sta result", "iny"),
+            loop_body.replace("sta result", "jsr opaque"),
+            loop_body.replace("lda (p),y", "adc data,y"),
+            loop_body.replace("inc alias", "inc upper"),
+            loop_body.replace("inc alias", "bcs test\n    inc alias"),
+            loop_body
+                .replace("sta slot", "beq inside\n    sta slot")
+                .replace("sta result", "inside:\n    sta result"),
+        ] {
+            assert!(fold(&bad, flags, S::EMPTY).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn step_flags_can_skip_a_private_word_test_but_never_its_zero_path() {
+        use StateSet as S;
+        let code = "start:\n    lda slot\n    ora upper\n    beq done\nbody:\n    lda #1\n    dec alias\n    jmp start\ndone:\n    rts";
+        let result = fold(code, S::ALL, S::EMPTY).unwrap();
+        assert_eq!(result, code.replace("jmp start", "bne body\n    jmp start"));
+        for bad in [
+            code.replace("ora upper", "ora port"),
+            code.replace("dec alias", "dec result"),
+            code.replace("dec alias", "dec alias\n    clc"),
+            code.replace("lda #1", "adc #1"),
+            code.replace("lda #1", "bmi done"),
+            code.replace("lda #1", &"nop\n".repeat(140)),
+        ] {
+            assert!(fold(&bad, S::ALL, S::EMPTY).is_none(), "{bad}");
+        }
     }
 
     const FIND: &str = "    ldx #16
@@ -696,6 +1153,15 @@ done:
             |s: &str| !fold(s, S::A, S::EMPTY).is_some_and(|text| text.contains("bne body"));
         let volatile = fold_with_loads(FIND, S::A, S::EMPTY, false).unwrap();
         assert!(volatile.contains("cmp keys,y") && !volatile.contains("bne body"));
+        // Both operands may name the same object. The direct retry only
+        // reads it, and a slow retry reloads the key after any changes.
+        for key in ["table,y", "table+1,y"] {
+            let same = FIND.replace("cmp keys,y", &format!("cmp {key}"));
+            assert!(fold(&same, S::A, S::EMPTY).unwrap().contains("bne body"));
+            let observed = fold_with_loads(&same, S::A, S::EMPTY, false).unwrap();
+            assert!(!observed.contains("bne body"));
+            assert!(observed.contains(&format!("cmp {key}")));
+        }
         for changed in [
             FIND.replace("cmp keys,y", "cmp result"),
             FIND.replace("lda flags,x", "bcc done\n    lda flags,x"),

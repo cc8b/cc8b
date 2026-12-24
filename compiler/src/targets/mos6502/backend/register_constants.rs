@@ -1,20 +1,21 @@
-//! Retain exact CPU byte constants through control-flow joins and backedges.
+//! Retain exact register and carry constants through joins and backedges.
 //!
 //! This tracks registers only: no user-memory read is removed or substituted.
-//! Every rewrite preserves register values; loads disappear only when N/Z are
-//! dead. Transfers and index steps preserve the original load's N/Z exactly.
+//! Rewrites preserve live register values. Loads disappear only when N/Z
+//! are dead. Transfers and steps preserve the original load's N/Z.
 use super::register_liveness::{Analysis, LineEffects};
 use crate::machine::{Opcode, State, StateSet};
-use std::collections::VecDeque;
 
 const MAX_LINES: usize = 16_384;
 const MAX_WORK: usize = 1_000_000;
-type Values = [Option<u8>; 3];
 const REGISTERS: [State; 3] = [State::A, State::X, State::Y];
+const CARRY: usize = REGISTERS.len();
+type Values = [Option<u8>; CARRY + 1];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
     pub loads_removed: usize,
+    pub carry_setups_removed: usize,
     pub transfers: usize,
     pub steps: usize,
     pub bytes_saved: usize,
@@ -44,11 +45,22 @@ fn load_register(opcode: Option<Opcode>) -> Option<usize> {
     }
 }
 
+fn carry_setup(op: Option<Opcode>) -> Option<u8> {
+    match op {
+        Some(Opcode::Clc) => Some(0),
+        Some(Opcode::Sec) => Some(1),
+        _ => None,
+    }
+}
+
 fn transfer(input: Values, effect: &LineEffects) -> Values {
     if !effect.known {
-        return [None; 3];
+        return Values::default();
     }
     let mut result = input;
+    if effect.writes.contains(State::C) || effect.flow == crate::machine::Flow::Call {
+        result[CARRY] = carry_setup(effect.opcode);
+    }
     for (at, register) in REGISTERS.iter().enumerate() {
         if effect.writes.contains(*register) {
             result[at] = None;
@@ -82,17 +94,26 @@ fn transfer(input: Values, effect: &LineEffects) -> Values {
     result
 }
 
-/// Only the equal edge supplies a value. Branch targets are separate label
-/// lines, so an instruction immediately before the branch is its sole
+/// Both carry edges supply C. Only the equal edge supplies a register value.
+/// Branch targets are separate label lines, so an instruction
+/// immediately before the branch is its sole
 /// predecessor. Do not infer an edge when both outcomes reach the same line.
 fn on_edge(mut values: Values, analysis: &Analysis, at: usize, next: usize) -> Values {
     use Opcode::*;
+    if analysis.successors[at].len() != 2 || !analysis.effects[at].known {
+        return values;
+    }
     let equal = match analysis.effects[at].opcode {
+        Some(op @ (Bcc | Bcs)) => {
+            let taken = next != at + 1;
+            values[CARRY] = Some(u8::from(taken == (op == Bcs)));
+            return values;
+        }
         Some(Beq) => next != at + 1,
         Some(Bne) => next == at + 1,
         _ => return values,
     };
-    if !equal || at == 0 || analysis.successors[at].len() != 2 {
+    if !equal || at == 0 {
         return values;
     }
     let test = &analysis.effects[at - 1];
@@ -115,37 +136,44 @@ fn on_edge(mut values: Values, analysis: &Analysis, at: usize, next: usize) -> V
 }
 
 fn constants(analysis: &Analysis) -> Option<Vec<Option<Values>>> {
-    let n = analysis.effects.len();
-    let mut incoming = vec![None; n];
-    incoming[0] = Some([None; 3]);
-    let mut queue = VecDeque::from([0]);
-    let mut queued = vec![false; n];
-    queued[0] = true;
-    let mut work = 0;
-    while let Some(at) = queue.pop_front() {
-        work += 1;
-        if work > MAX_WORK {
-            return None;
-        }
-        queued[at] = false;
-        let output = transfer(incoming[at]?, &analysis.effects[at]);
-        for &next in &analysis.successors[at] {
-            let output = on_edge(output, analysis, at, next);
-            let merged = incoming[next].map_or(output, |previous| {
-                std::array::from_fn(|register| {
-                    previous[register].filter(|value| output[register] == Some(*value))
-                })
-            });
-            if incoming[next] != Some(merged) {
-                incoming[next] = Some(merged);
-                if !queued[next] {
-                    queued[next] = true;
-                    queue.push_back(next);
-                }
-            }
-        }
+    super::register_forward::solve_edges(
+        analysis,
+        Values::default(),
+        MAX_WORK,
+        |from, to, prior, output| {
+            let edge = on_edge(*output, analysis, from, to);
+            prior.map_or(edge, |previous| {
+                std::array::from_fn(|i| previous[i].filter(|v| edge[i] == Some(*v)))
+            })
+        },
+        |at, input| transfer(*input, &analysis.effects[at]),
+    )
+}
+
+/// A temporary table index need not evict a known Y (often a pointer
+/// displacement). Use dead X up to the matching reload of Y. An unknown X
+/// on entry prevents later constant rewrites from relying on its old value.
+fn keep_y(analysis: &Analysis, at: usize, before: Values) -> Option<Vec<(usize, Option<String>)>> {
+    let op = &analysis.effects[at];
+    let y = before[2]?;
+    if before[1].is_some()
+        || analysis.live_out[at].intersects(StateSet::X)
+        || !op.known
+        || op.operand.starts_with('#')
+        || op.operand.contains(',')
+    {
+        return None;
     }
-    Some(incoming)
+    let incoming = analysis.incoming_counts();
+    let uses = analysis.index_uses_in_x(at, |i| incoming[i] == 1)?;
+    let end = at + 1 + uses.len();
+    let restore = analysis.effects.get(end)?;
+    (restore.opcode == Some(Opcode::Ldy)
+        && immediate(&restore.operand) == Some(y)
+        && !uses.is_empty()
+        && incoming[end] == 1
+        && !analysis.live_out[end].intersects(StateSet::N | StateSet::Z))
+    .then_some(uses)
 }
 
 pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
@@ -167,8 +195,35 @@ pub(super) fn optimize(lines: &[String], analysis: &Analysis) -> Output {
         return output;
     };
     output.lines.clear();
+    let mut resume = 0;
     for (at, line) in lines.iter().enumerate() {
+        if at < resume {
+            continue;
+        }
         let effect = &analysis.effects[at];
+        if effect.opcode == Some(Opcode::Ldy) {
+            if let Some(uses) = values[at].and_then(|v| keep_y(analysis, at, v)) {
+                resume = at + uses.len() + 2;
+                output.lines.push(format!("    ldx {}", effect.operand));
+                output.lines.extend(
+                    uses.into_iter()
+                        .map(|(i, edit)| edit.unwrap_or_else(|| lines[i].clone())),
+                );
+                output.stats.loads_removed += 1;
+                output.stats.bytes_saved += 2;
+                output.stats.cycles_saved += 2;
+                continue;
+            }
+        }
+        if effect.known
+            && carry_setup(effect.opcode)
+                .is_some_and(|c| values[at].is_some_and(|s| s[CARRY] == Some(c)))
+        {
+            output.stats.carry_setups_removed += 1;
+            output.stats.bytes_saved += 1;
+            output.stats.cycles_saved += 2;
+            continue;
+        }
         let candidate = load_register(effect.opcode)
             .zip(immediate(&effect.operand))
             .zip(values[at]);
@@ -215,6 +270,94 @@ mod tests {
         let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let analysis = analyze(&lines, &BTreeMap::new(), &BTreeMap::new(), returns);
         optimize(&lines, &analysis)
+    }
+
+    #[test]
+    fn an_index_can_leave_a_constant_pointer_displacement_in_y() {
+        let source = "ldy #3\nlda (p),y\nldy column\nand __eb_obj_mask,y ; cc8b:global-load\nora __eb_obj_set,y ; cc8b:global-load\nldy #3\nsta (p),y\nrts";
+        let result = run(source, StateSet::A | StateSet::Y);
+        assert_eq!(result.stats.loads_removed, 1);
+        assert_eq!(result.lines.join("\n"), "ldy #3\nlda (p),y\n    ldx column\n    and __eb_obj_mask,x ; cc8b:global-load\n    ora __eb_obj_set,x ; cc8b:global-load\nsta (p),y\nrts");
+        assert_eq!(
+            run(&result.lines.join("\n"), StateSet::A).stats.bytes_saved,
+            0
+        );
+        let stayed = |text: &str, live| {
+            assert!(
+                !run(text, live)
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("ldx column")),
+                "{text}"
+            );
+        };
+        stayed(source, StateSet::X);
+        stayed(source, StateSet::Z);
+        for bad in [
+            source.replacen("ldy #3", "ldy #4", 1),
+            source.replacen("ldy #3", "ldy other", 1),
+            source.replace("ldy column", "ldy column,x"),
+            source.replace("ldy column", "ldy column\nmid:"),
+            source.replace(" ; cc8b:global-load", ""),
+            source.replace("ora __eb_obj_set,y", "ora (p),y"),
+            source.replace("ora __eb_obj_set,y", "tax\nora __eb_obj_set,y"),
+            source.replace("ora __eb_obj_set,y", "tya\nora __eb_obj_set,y"),
+            source.replace("sta (p),y", "bne ret\nsta (p),y\nret:"),
+            format!("ldx #9\n{}", source.replace("rts", "lda #9\nrts")),
+        ] {
+            stayed(&bad, StateSet::A);
+        }
+    }
+
+    #[test]
+    fn carry_edges_remove_only_proved_identical_setups() {
+        for (branch, taken, other) in [("bcc", "clc", "sec"), ("bcs", "sec", "clc")] {
+            let source = format!("cmp data\n{branch} skip\nsta cell\n{other}\nsbc delta\nrts\nskip:\nldy #0\n{taken}\nadc delta\nrts");
+            let output = run(&source, StateSet::A | StateSet::C);
+            assert_eq!(output.stats.carry_setups_removed, 2);
+            assert_eq!(output.stats.bytes_saved, 2);
+            assert_eq!(output.stats.cycles_saved, 4);
+            assert_eq!(
+                output.lines.join("\n"),
+                source.replace("clc\n", "").replace("sec\n", "")
+            );
+            let wrong = source
+                .replace(taken, "tmp")
+                .replace(other, taken)
+                .replace("tmp", other);
+            assert_eq!(run(&wrong, StateSet::A).stats.carry_setups_removed, 0);
+        }
+        for clobber in [
+            "rol a",
+            "lsr cell",
+            "adc #0",
+            "sbc #0",
+            "cmp limit",
+            "cpx limit",
+            "plp",
+            "jsr other",
+        ] {
+            let source = format!("clc\n{clobber}\nclc\nrts");
+            assert_eq!(run(&source, StateSet::C).lines.join("\n"), source);
+        }
+        for source in [
+            "bcc same\nsame:\nclc\nrts",
+            "bcc left\nsta cell\nleft:\nclc\nrts",
+            "top:\nsec\nror a\nbne top\nrts",
+            "plp\nbcc skip\nclc\nskip:\nrts",
+        ] {
+            assert_eq!(run(source, StateSet::C).lines.join("\n"), source);
+        }
+        // The BCC fallthrough has C set. Its SEC is redundant, but the
+        // joined CLC is needed on that path.
+        assert_eq!(
+            run("bcc left\nsec\nleft:\nclc\nrts", StateSet::C)
+                .lines
+                .join("\n"),
+            "bcc left\nleft:\nclc\nrts"
+        );
+        let cycle = "sec\nloop:\nsec\nlda data\ndex\nbne loop\nrts";
+        assert_eq!(run(cycle, StateSet::C).stats.carry_setups_removed, 1);
     }
 
     #[test]

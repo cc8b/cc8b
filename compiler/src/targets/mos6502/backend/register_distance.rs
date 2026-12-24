@@ -8,16 +8,18 @@
 use super::register_alloc::{Facts, Location};
 use super::register_constants::immediate;
 use super::register_liveness::Analysis;
-use super::{register_globals, Frame, Function, Program};
+use super::{register_globals, Function};
+#[cfg(test)]
+use super::{Frame, Program};
 use crate::machine::{Opcode, StateSet};
 use std::collections::BTreeSet;
 
 struct Code<'a> {
     lines: &'a [String],
     live: &'a Analysis,
-    facts: Facts,
+    facts: &'a Facts,
     private: &'a BTreeSet<usize>,
-    incoming: Vec<usize>,
+    incoming: &'a [usize],
 }
 
 struct Arm<'a> {
@@ -153,9 +155,8 @@ pub(super) fn optimize(
     lines: &[String],
     live: &Analysis,
     private: &BTreeSet<usize>,
-    program: &Program,
+    facts: &Facts,
     f: &Function,
-    frame: &Frame,
 ) -> Option<Vec<String>> {
     if !live.effects.iter().any(|e| e.opcode == Some(Opcode::Sbc))
         || !live.binary_arithmetic()
@@ -166,7 +167,7 @@ pub(super) fn optimize(
     let code = Code {
         lines,
         live,
-        facts: Facts::new(program, f, frame),
+        facts,
         private,
         incoming: live.incoming_counts(),
     };
@@ -233,7 +234,13 @@ rts";
             size: 3,
             ..Frame::default()
         };
-        optimize(&lines, &live, private, &Program::default(), &f, &frame)
+        optimize(
+            &lines,
+            &live,
+            private,
+            &Facts::new(&Program::default(), &f, &frame),
+            &f,
+        )
     }
 
     fn folds(source: &str, result: StateSet) -> bool {

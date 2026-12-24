@@ -1,10 +1,10 @@
 # cc8b
 
-A C-subset compiler written from the ground up in Rust. It has its own lexer,
-parser, typed intermediate representation, optimizer, and native NMOS 6502,
-W65C816 and Z80 code generators. It does not invoke an existing C compiler to generate
-target code. The initial [Z80 target](Z80.md) shares the whole-program frontend
-and semantic optimizations; its machine optimizations are less mature.
+cc8b is an optimizing C compiler for the NMOS 6502, W65C816 and [Z80](Z80.md).
+It compiles individual routines and complete programs. The compiler is
+written in Rust and has its own lexer, parser, typed intermediate
+representation, optimizer and native code generators. All three targets
+share the whole-program C front end and its semantic optimizations.
 The [compiler internals](../internals/README.md) describe these optimizations
 and how to measure them with the standalone examples and tests.
 
@@ -52,11 +52,10 @@ the adapter or tests. In whole-program mode cc8b reads its bundled headers
 and skips includes in inactive branches.
 
 Use `#ifdef EB_HW_ACTIONS` to check whether a binding exists. For a numeric
-option use `#if defined(COMMANDER_X16) && COMMANDER_X16`. A definition of
-`0` still satisfies `#ifdef`. The bare command-line option
-`-DCOMMANDER_X16` supplies `1`. Choose the machine explicitly in the build
-because a CPU target alone cannot identify it. All native targets define
-`__EIGHTBIT__` in whole-program mode.
+setting such as `-DDRAW_SHADOWS=0`, use `#if DRAW_SHADOWS`. Defining a
+macro as `0` still satisfies `#ifdef`. A bare `-DDRAW_SHADOWS` supplies `1`.
+Select the hardware in the build and [scale detail by capability](../../skills/cc8b-c/SKILL.md#scale-presentation-by-capability).
+All native targets define `__EIGHTBIT__` in whole-program mode.
 
 ## Compiler and library responsibilities
 
@@ -85,16 +84,17 @@ precision allow it, compare the result with a fixed-point implementation.
 Check the linked size as well, since even one operation can pull a software
 helper into ROM.
 
-## Deliberate exclusions
+## Current language and runtime limits
 
-cc8b uses a portable subset of C for 8-bit machines. Keep the call graph,
-memory layout and cost of each operation visible to the programmer. The
-following features are outside the scope of the native compiler.
+cc8b implements a [portable subset of C](#complete-native-programs).
+The following limits apply to the current compiler and runtime.
 
 - **Complex arithmetic and integer arithmetic wider than 32 bits.**
   Use explicit multi-byte routines for wider integers.
-- **Recursion and reentrant call frames.** Direct and mutual recursion would
-  allow two live calls to overwrite the same static frame.
+- **Recursion and reentrant calls.** The current calling convention reuses
+  a function’s static frame on each call. cc8b rejects direct and mutual
+  recursion. Keep interrupt handlers from reentering a function while its
+  frame is in use.
 - **Indirect calls with unknown targets.** Frame sharing and register reuse
   require a complete set of possible callees.
 - **Variable-length arrays and `alloca`.** Keep temporary storage bounded
@@ -133,9 +133,10 @@ works on all three paths.
 Include [`<cc8b_hw.h>`](../../compiler/include/cc8b_hw.h) to share the same
 logical operations across CPU families. The header defines action bits and
 optional mapped planes. It allocates no buffers and installs no runtime
-dispatch. The core provides a fallback for each operation it needs. A target
-can bind a macro to a short C function before the core, or supply an entire
-binding block at the beginning of the translation unit.
+dispatch. Keep the [port in one C file](../../skills/cc8b-c/SKILL.md#one-c-file-per-port).
+Select device bindings in the build. A target can supply a binding block
+before the shared source at build time. Each required operation needs a
+binding or a portable fallback.
 
 | Operation | Semantics |
 | --- | --- |

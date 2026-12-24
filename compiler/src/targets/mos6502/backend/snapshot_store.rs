@@ -163,6 +163,7 @@ mod tests {
             };
             let mut helpers = BTreeSet::new();
             let mut emitter = Emitter {
+                calls: &Default::default(),
                 program: &program,
                 function: &function,
                 frame: &frame,
@@ -172,6 +173,7 @@ mod tests {
                 pointers: [None, None],
                 global_writes: &[],
                 global_write: false,
+                expansion_budget: 0,
             };
             let overlap = (local..local + 4).contains(&9) || (local..local + 4).contains(&10);
             assert_eq!(

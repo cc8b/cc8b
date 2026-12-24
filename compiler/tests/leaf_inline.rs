@@ -403,6 +403,27 @@ fn native_leaf_calls_keep_c_snapshots_side_effects_aliases_and_volatile_accesses
 }
 
 #[test]
+fn assigning_an_inlined_record_back_to_its_input_keeps_the_original_bytes() {
+    let source = r#"#include <stdint.h>
+        typedef struct { uint8_t x,y; } Pair;
+        static Pair rotate(Pair a) { Pair r; r.x=a.y; r.y=a.x; return r; }
+        static Pair indirect(Pair *a) { Pair r; r.x=a->y; r.y=a->x; return r; }
+        Pair direct(Pair p) { p=rotate(p); return p; }
+        Pair aliased(Pair p) { p=indirect(&p); return p; }
+    "#;
+    let mut cpu = Native::new(source, &["direct".into(), "aliased".into()], true, "");
+    for n in 0..=u16::MAX {
+        for entry in ["direct", "aliased"] {
+            assert_eq!(
+                cpu.call(entry, &[u32::from(n)]),
+                u32::from(n.swap_bytes()),
+                "{entry} {n}"
+            );
+        }
+    }
+}
+
+#[test]
 fn optimized_selected_leaves_disappear_while_exported_roots_remain() {
     let raw = c99::compile(SOURCE, &[], &roots(), false).unwrap();
     let optimized = c99::compile(SOURCE, &[], &roots(), true).unwrap();
@@ -441,6 +462,59 @@ fn optimized_selected_leaves_disappear_while_exported_roots_remain() {
         constant.instructions.as_slice(),
         [Inst::Const { value: 3, .. }, Inst::Return(_)]
     ));
+}
+
+#[test]
+fn one_use_record_pointers_keep_writes_and_conditional_reassignment() {
+    let source = r#"
+#include <stdint.h>
+typedef struct { uint8_t x, y, z; } record;
+static void step(record *p, uint8_t n) {
+    if (n & 2u) p->x += p->z;
+    else p->y ^= n;
+    if (p->x < p->y) p->z = p->y;
+    else p->z += p->x;
+}
+static void redirect(record *p, record *q, uint8_t n) {
+    if (n & 1u) p = q;
+    p->y += n;
+    if (n & 4u) p->x = p->y;
+}
+uint16_t entry(uint8_t n) {
+    record a, b;
+    a.x = n; a.y = 137; a.z = 79;
+    b.x = 201; b.y = n; b.z = 39;
+    step(&a, n);
+    redirect(&a, &b, n);
+    return (uint16_t)(((uint16_t)(a.x ^ a.y ^ a.z) << 8) | (b.x ^ b.y));
+}"#;
+    for optimized in [false, true] {
+        let mut native = Native::new(source, &["entry".into()], optimized, "");
+        for n in 0..=255u8 {
+            let (mut x, mut y, mut u, mut v) = (n, 137u8, 201u8, n);
+            if n & 2 != 0 {
+                x = x.wrapping_add(79);
+            } else {
+                y ^= n;
+            }
+            let z = if x < y { y } else { x.wrapping_add(79) };
+            let (i, j) = if n & 1 == 0 {
+                (&mut x, &mut y)
+            } else {
+                (&mut u, &mut v)
+            };
+            *j = j.wrapping_add(n);
+            if n & 4 != 0 {
+                *i = *j;
+            }
+            let expected = u16::from_be_bytes([x ^ y ^ z, u ^ v]);
+            assert_eq!(
+                native.call("entry", &[n.into()]),
+                u32::from(expected),
+                "n={n}"
+            );
+        }
+    }
 }
 
 #[test]

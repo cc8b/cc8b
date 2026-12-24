@@ -1,6 +1,6 @@
 //! Static, nonrecursive native 6502 ABI. Callers enter in binary mode.
 use super::link::ZeroPage;
-use crate::c99::call_graph::CallGraph;
+use crate::c99::call_graph::{CallGraph, CallSites};
 use crate::c99::copy::ProofCache;
 use crate::c99::ir::*;
 use crate::c99::verify::destination;
@@ -14,11 +14,14 @@ mod arithmetic;
 mod auto_page;
 mod byte_update;
 mod call_preservation;
+mod conditional_shift;
 mod cursor;
+mod fill;
 mod finish;
 mod frame_slots;
 mod global_writes;
 mod helpers;
+mod index_reuse;
 mod inline;
 mod outline;
 mod peephole;
@@ -45,6 +48,7 @@ mod result_placement;
 mod rotate;
 mod selection;
 mod shift_branch;
+mod single_call;
 mod snapshot_store;
 mod storage;
 mod stride;
@@ -68,10 +72,11 @@ pub(in crate::targets) use selection::{instruction_bytes, measure};
 /// The allocator can keep a value across a call that preserves its register.
 /// Later instruction selection must use the same summaries as the winning
 /// image or it can incorrectly discard the definition before the call.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::targets) struct CallEffects {
     inputs: BTreeMap<String, crate::machine::StateSet>,
     summaries: BTreeMap<String, register_liveness::CallSummary>,
+    signatures: BTreeMap<String, abi::Signature>,
 }
 
 impl CallEffects {
@@ -117,6 +122,8 @@ pub(in crate::targets) struct Layout {
     pub calls: CallEffects,
     direct: BTreeSet<String>,
     body_bytes: Vec<Option<usize>>,
+    /// Converged, per-instruction global-store proofs on this exact IR.
+    stores: Vec<Vec<bool>>,
     bytes: Option<(usize, usize)>,
     hot_calls: usize,
     spare_page: usize,
@@ -149,7 +156,7 @@ enum Known {
     Relocated(String, i32, ValueId),
     /// A bounded allocated-object address with a captured byte-valued index.
     Indexed(String, i32, ValueId),
-    /// An allocated object reached through a stable pointer slot plus Y.
+    /// A stable pointer slot plus Y with a proved non-wrapping offset.
     IndirectIndex {
         base: ValueId,
         index: ValueId,
@@ -167,11 +174,16 @@ pub(in crate::targets) enum MosCpu {
 #[derive(Clone, Default)]
 struct Frame {
     cpu: MosCpu,
+    /// Allow bounded code growth only in the NMOS speed configuration.
+    speed: bool,
     bounded_accesses: BTreeSet<ValueId>,
     /// All user accesses in this function and its callees stay within declared objects.
     isolated: bool,
     /// A single-use value can be captured directly in the next callee's frame.
     outgoing: BTreeMap<ValueId, usize>,
+    /// Disjoint load/store pairs selected before coloring. Keep the same
+    /// proof through emission so the omitted snapshot can never be read.
+    copies: BTreeMap<usize, crate::c99::aggregate_copy::Plan>,
     /// Exact argument and result symbols used for direct calls after final layout.
     callee_slots: BTreeMap<String, (usize, usize)>,
     locals: Vec<usize>,
@@ -196,6 +208,14 @@ struct Frame {
 fn align(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
+fn use_counts(f: &Function) -> Vec<usize> {
+    let mut uses = vec![0; f.values.len()];
+    for value in f.instructions.iter().flat_map(operands) {
+        uses[value] += 1;
+    }
+    uses
+}
+
 // Code generation also needs storage for address-taken values, even
 // where taking the address does not read the stored bytes.
 fn operands(inst: &Inst) -> Vec<ValueId> {
@@ -339,9 +359,11 @@ fn address_plan(
                     }
                     _ => {
                         let facts = inputs.facts(&known);
-                        let indexed = facts.indexed(position, dst, *op, *lhs, *rhs).or_else(|| {
-                            facts.indirect(position, dst, accesses.indexed.get(&position)?)
-                        });
+                        let indexed = facts
+                            .indexed(position, dst, *op, *lhs, *rhs, &accesses.stores)
+                            .or_else(|| {
+                                facts.indirect(position, dst, accesses.indexed.get(&position)?)
+                            });
                         if let Some(indexed) = indexed {
                             known[dst] = Some(indexed);
                             changed = true;
@@ -693,27 +715,44 @@ fn frames(program: &Program) -> Result<Vec<Frame>, String> {
 #[cfg(test)]
 fn initial_frames(program: &Program, graph: &CallGraph) -> Result<Vec<Frame>, String> {
     let bounds = global_writes::ProgramBounds::analyze(program, &mut ProofCache::default());
-    frames_with_bounds(program, graph, &bounds)
+    frames_with_bounds(program, graph, &bounds).map(|(frames, _)| frames)
 }
 
 fn frames_with_bounds(
     program: &Program,
     graph: &CallGraph,
     bounds: &global_writes::ProgramBounds,
-) -> Result<Vec<Frame>, String> {
+) -> Result<(Vec<Frame>, Vec<global_writes::AccessPlan>), String> {
     use crate::c99::range::{index_operand_maxima, IndexFacts};
     let mut arguments = HashMap::<&str, Vec<u32>>::new();
     let mut frames: Vec<_> = program.functions.iter().map(|_| Frame::default()).collect();
+    let mut plans: Vec<_> = frames
+        .iter()
+        .map(|_| global_writes::AccessPlan::default())
+        .collect();
     for &id in &graph.order {
         let f = &program.functions[id];
         let mut facts = IndexFacts {
             isolation: bounds.local_isolation(f),
             ..IndexFacts::default()
         };
-        if program.is_private(f) {
+        if graph.private[id] {
             facts.inputs = arguments.remove(f.name.as_str()).unwrap_or_default();
         }
         let bounds = index_operand_maxima(f, program, &mut facts).unwrap_or_default();
+        if !bounds.is_empty() {
+            for (at, base, index) in facts.page_reads {
+                plans[id].indexed.insert(
+                    at,
+                    global_writes::IndexedWindow {
+                        base,
+                        index,
+                        width: 1,
+                        page_read: true,
+                    },
+                );
+            }
+        }
         // Every call contributes, including repeated calls from one caller.
         // A missing analysis or unobserved site contributes the full domain.
         for (at, inst) in f.instructions.iter().enumerate() {
@@ -737,7 +776,7 @@ fn frames_with_bounds(
         frames[id] = frame_with_accesses(f, program, &Default::default(), bounds)?;
     }
     layout_frames(graph, &mut frames)?;
-    Ok(frames)
+    Ok((frames, plans))
 }
 
 /// Refine loads and indexed addresses once from caller-proven windows. The proof
@@ -941,10 +980,14 @@ fn emit_in(
     placement: Placement,
     cpu: MosCpu,
 ) -> Result<Layout, String> {
+    let projected = (cpu == MosCpu::Nmos6502 && options.register_allocation && !options.outline)
+        .then(|| fill::propagate(program, profile))
+        .flatten();
+    let program = projected.as_ref().unwrap_or(program);
     let mut proofs = ProofCache::default();
     if options.register_allocation {
         if let Some(candidate) = crate::c99::opt::deferred_fields(program, &mut proofs, profile) {
-            if let Ok(trial) = emit_variants(
+            if let Ok(trial) = emit_program(
                 &candidate.program,
                 options,
                 profile,
@@ -958,33 +1001,13 @@ fn emit_in(
                     return Ok(trial);
                 }
                 let mut best =
-                    emit_variants(program, options, profile, placement, cpu, &mut proofs)?;
+                    emit_program(program, options, profile, placement, cpu, &mut proofs)?;
                 best.consider(trial);
                 return Ok(best);
             }
         }
     }
-    emit_variants(program, options, profile, placement, cpu, &mut proofs)
-}
-
-fn emit_variants(
-    program: &Program,
-    options: EmitOptions,
-    profile: &crate::profile::Profile,
-    placement: Placement,
-    cpu: MosCpu,
-    proofs: &mut ProofCache,
-) -> Result<Layout, String> {
-    let mut select = |p: &Program| emit_program(p, options, profile, placement, cpu, proofs);
-    let mut best = select(program)?;
-    if options.register_allocation {
-        if let Some(expanded) = inline::repeated_leaves(program, profile) {
-            if let Ok(trial) = select(&expanded) {
-                best.consider(trial);
-            }
-        }
-    }
-    Ok(best)
+    emit_program(program, options, profile, placement, cpu, &mut proofs)
 }
 
 fn emit_program(
@@ -1016,7 +1039,10 @@ fn emit_program(
     if !options.register_allocation {
         return Ok(best);
     }
-    let forwarded = crate::c99::opt::forwarded_locals(program);
+    // Capture before considering any alternative. Rewrites may renumber
+    // values and instruction positions even if they do not change calls.
+    let stores = std::mem::take(&mut best.stores);
+    let (forwarded, mut stride_trial) = stride::alternatives(program, proofs, &stores);
     let mut costs = best.body_bytes.clone();
     if let Some(trial) = forwarded
         .as_ref()
@@ -1026,7 +1052,6 @@ fn emit_program(
         best.consider(trial);
     }
     let baseline = forwarded.as_ref().unwrap_or(program);
-    let mut stride_trial = stride::candidate(program, proofs);
     let mut priced_walks = None;
     if let Some(walks) = &mut stride_trial {
         if let Ok(trial) = select(&walks.program, &walks.advances, &windows) {
@@ -1043,9 +1068,25 @@ fn emit_program(
             }
         }
     }
+    // Settle the private argument representation before inlining. Price
+    // all callers and callees together, then inline only one ABI. The
+    // relative trial already includes independent scalar edits and walks.
+    let selected = priced_walks
+        .map(|walks| (&walks.program, &walks.advances))
+        .or_else(|| forwarded.as_ref().map(|p| (p, &empty)));
+    let relative = stride::relative_arguments(program, proofs, &windows, selected).filter(|r| {
+        select(&r.program, &r.advances, &windows).is_ok_and(|trial| best.consider(trial))
+    });
+    let baseline = if let Some(r) = &relative {
+        priced_walks = None;
+        &r.program
+    } else {
+        baseline
+    };
     // Inlining changes the call graph and can lengthen register lifetimes.
     // Rebuild all access proofs and price the resulting frame overlay.
-    if let Some(mut inlined) = inline::candidate(baseline, profile) {
+    let (single, repeated) = inline::candidates(baseline, profile);
+    if let Some(mut inlined) = single {
         let bounds = global_writes::ProgramBounds::analyze(&inlined, proofs);
         if let Ok(trial) = select(&inlined, &empty, &bounds) {
             best.consider(trial);
@@ -1060,10 +1101,11 @@ fn emit_program(
             }
         }
     }
-    // The relative representation changes the private calling convention.
-    // Price all affected callers and callees in the same linked layout.
-    if let Some(relative) = stride::relative_arguments(program, proofs, &windows, stride_trial) {
-        if let Ok(trial) = select(&relative.program, &relative.advances, &windows) {
+    // Repeated leaves get one layout, regardless of how many sites were
+    // expanded. Do not rerun forwarding, pointer or other inlining trials.
+    if let Some(expanded) = repeated {
+        let bounds = global_writes::ProgramBounds::analyze(&expanded, proofs);
+        if let Ok(trial) = select(&expanded, &empty, &bounds) {
             best.consider(trial);
         }
     }
@@ -1082,7 +1124,7 @@ fn emit_program(
 }
 
 impl Layout {
-    fn consider(&mut self, trial: Self) {
+    fn consider(&mut self, trial: Self) -> bool {
         // A longer lifetime or changed call graph can spill the entire
         // overlay. Charge the final placement, including aligned tables.
         if (trial.frame_spill.is_none() || self.frame_spill.is_some())
@@ -1090,48 +1132,13 @@ impl Layout {
                 (Some(new), Some(old)) if inline::prefer(new,trial.hot_calls,old,self.hot_calls))
         {
             *self = trial;
+            return true;
         }
+        false
     }
 }
 
 fn select_layout(
-    program: &Program,
-    options: EmitOptions,
-    profile: &crate::profile::Profile,
-    placement: Placement,
-    cpu: MosCpu,
-    windows: &global_writes::AccessBounds<'_>,
-) -> Result<Layout, String> {
-    let selected = emit_selected(program, options, profile, placement, cpu, windows)?;
-    if !options.switch_tables || !selected.text.contains("jmp (__eb_dst)") {
-        return Ok(selected);
-    }
-    let linear = emit_selected(
-        program,
-        EmitOptions {
-            switch_tables: false,
-            ..options
-        },
-        profile,
-        placement,
-        cpu,
-        windows,
-    )?;
-    // Outlining and section alignment can reverse a local win. Compare both
-    // final emitted images, including the gap before aligned RODATA, and keep
-    // the conservative chain when exact accounting cannot be established.
-    Ok(
-        if matches!((selected.bytes, linear.bytes),
-        (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code && rom <= old_rom)
-        {
-            selected
-        } else {
-            linear
-        },
-    )
-}
-
-fn emit_selected(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
@@ -1172,9 +1179,18 @@ fn emit_selected(
         }
     }
     let graph = call_graph(program)?;
-    let conservative_frames = frames_with_bounds(program, &graph, windows.program)?;
-    let proven_accesses = global_writes::plans(program, &conservative_frames, windows);
+    let (conservative_frames, mut proven_accesses) =
+        frames_with_bounds(program, &graph, windows.program)?;
+    global_writes::plans(program, &conservative_frames, windows, &mut proven_accesses);
     let mut frames = refine_frames(program, &graph, conservative_frames, &proven_accesses)?;
+    if options.aggregate_copy {
+        for (function, frame) in program.functions.iter().zip(&mut frames) {
+            if function.values.iter().any(|v| v.size > 4) {
+                frame.copies =
+                    aggregate_copy::plans(program, function, frame, &use_counts(function));
+            }
+        }
+    }
     let mut out = String::from(match cpu {
         MosCpu::Nmos6502 => "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
         MosCpu::W65C816 => "; Native W65C816. E=0, M=X=1, direct page and banks zero, binary mode.\n.setcpu \"65816\"\n.a8\n.i8\n",
@@ -1215,6 +1231,8 @@ fn emit_selected(
         let bounds = global_writes::bounded_accesses(program, &frames, windows);
         for (frame, bounded) in frames.iter_mut().zip(bounds) {
             frame.cpu = cpu;
+            frame.speed =
+                cpu == MosCpu::Nmos6502 && options.register_allocation && !options.outline;
             frame.bounded_accesses = bounded;
         }
         if options.register_allocation {
@@ -1321,12 +1339,9 @@ fn emit_selected(
         .unwrap();
     }
     out.push_str(".segment \"CODE\"\n");
-    let mut helpers = BTreeSet::new();
-    // The page-checked copy loop costs 22 additional bytes per image.
-    // In size builds, pay for it only for a profiled hot caller.
-    let mut index_copies = !options.outline;
-    let mut calls = call_preservation::call_effects(program);
+    let calls = call_preservation::call_effects(program, &graph);
     let mut bodies = Vec::with_capacity(frames.len());
+    let mut tables = Vec::new();
     let mut transfer_proofs = ProofCache::default();
     // Refinement and frame packing leave the IR and object identities
     // intact. Reuse the conservative store proofs for instruction selection.
@@ -1341,100 +1356,218 @@ fn emit_selected(
         } else {
             BTreeMap::new()
         };
-        let mut choice = selection::choose(
+        let (linear, table) = selection::choose(
             program,
             f,
             frame,
             &writes.stores,
-            &calls.inputs,
+            &calls,
             options,
             &transfers,
         )?;
-        index_copies |= choice.selected.helpers.contains("copy_small") && profile.protects(&f.name);
-        helpers.append(&mut choice.selected.helpers);
-        bodies.push(choice);
+        if let Some(table) = table {
+            tables.push((bodies.len(), table));
+        }
+        bodies.push(linear);
     }
-    let finish = |bodies: &[selection::Choice]| {
-        let mut assembly = out.clone();
-        for body in bodies {
-            body.selected.append_to(&mut assembly);
-        }
-        helpers::emit(&mut assembly, &helpers, cpu, index_copies);
-        if options.outline {
-            let mut indirect_edges = BTreeMap::new();
-            for body in bodies {
-                indirect_edges.extend(body.selected.switches.edges.clone());
-            }
-            let mut code = outline::optimize(assembly, program, &frames, &indirect_edges, profile);
-            // Prove the stack bound before indirect calls obscure the CFG.
-            // Each subsequent pass accounts for the extra return addresses.
-            if let Some(mut stack) = outline::stack_required(&code, program, &indirect_edges, 0) {
-                let mut changed = false;
-                if code.contains("jmp (__eb_dst)") {
-                    if let Some((text, required)) =
-                        crate::dispatch::optimize(&code, crate::dispatch::Cpu::Mos, profile, stack)
-                    {
-                        code = text;
-                        stack = required;
-                        changed = true;
-                    }
-                }
-                if let Some((text, required)) = suffix::share(&code, profile, stack) {
-                    code = text;
-                    stack = required;
-                    changed = true;
-                }
-                if changed {
-                    writeln!(code, "; Stack bound including switch calls, shared suffixes and IRQ reserve: {stack}/256.").unwrap();
-                }
-            }
-            finish::optimize(&code, &direct).unwrap_or(code)
-        } else if options.register_allocation {
-            // Inlining and register allocation shorten branches even in
-            // speed builds. Leave size-only placement and BRA substitutes
-            // to the outliner.
-            finish::simplify_jumps(&assembly, &direct).unwrap_or(assembly)
-        } else {
-            assembly
-        }
-    };
-    // Outlining can lose a repeated sequence after a locally profitable
-    // allocation. Keep the original complete image if that reverses the win.
-    let mut text = finish(&bodies);
-    let mut bytes = selection::placed_bytes(&text, &direct);
-    if options.register_allocation {
-        if let Some(summaries) = call_preservation::optimize(
-            program,
-            &frames,
-            &graph.order,
-            &calls,
-            &mut bodies,
-            &direct,
-        ) {
-            let improved = finish(&bodies);
-            let candidate = selection::placed_bytes(&improved, &direct);
-            if matches!((candidate, bytes),
-                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
-            {
-                bytes = candidate;
-                text = improved;
-                calls.summaries = summaries;
-            }
-        }
-    }
-    Ok(Layout {
+    let image = Image {
+        program,
+        options,
+        profile,
+        flat,
+        cpu,
+        frames: &frames,
+        graph: &graph,
+        out: &out,
+        direct: &direct,
         spare_page,
-        bytes,
-        hot_calls: inline::hot_calls(program, profile),
-        text,
-        body_bytes: bodies.iter().map(|body| body.selected.bytes()).collect(),
         frame_spill: (flat && size > available).then_some(FrameSpill {
             required: size,
             available,
         }),
-        calls,
-        direct,
-    })
+    };
+    // Switching alters machine-level edges, never the source graph, proof
+    // positions, ABI or frame assignment. Keep just two complete layouts
+    // regardless of how many functions contain switches.
+    let mut layout = if tables.is_empty() {
+        image.link(bodies, calls)
+    } else {
+        let linear = image.link(bodies.clone(), calls.clone());
+        // Call preservation can shorten one linear dispatch enough to
+        // reverse a local win. Use the settled body costs before grouping
+        // the remaining tables in our one alternative image.
+        let mut changed = false;
+        for (i, table) in tables {
+            if matches!((table.bytes(), linear.body_bytes[i]),
+                (Some(new), Some(old)) if new < old)
+            {
+                bodies[i] = table;
+                changed = true;
+            }
+        }
+        if changed {
+            let selected = image.link(bodies, calls);
+            // Compare complete placed images including aligned RODATA.
+            if matches!((selected.bytes, linear.bytes),
+                (Some((code, rom)), Some((old_code, old_rom))) if code <= old_code && rom <= old_rom)
+            {
+                selected
+            } else {
+                linear
+            }
+        } else {
+            linear
+        }
+    };
+    // Only the selected image needs the direct page symbols for final placement.
+    layout.direct = direct;
+    layout.stores = proven_accesses.into_iter().map(|p| p.stores).collect();
+    Ok(layout)
+}
+
+struct Image<'a> {
+    program: &'a Program,
+    options: EmitOptions,
+    profile: &'a crate::profile::Profile,
+    flat: bool,
+    cpu: MosCpu,
+    frames: &'a [Frame],
+    graph: &'a CallGraph,
+    out: &'a str,
+    direct: &'a BTreeSet<String>,
+    spare_page: usize,
+    frame_spill: Option<FrameSpill>,
+}
+
+impl Image<'_> {
+    fn link(&self, mut bodies: Vec<selection::Candidate>, calls: CallEffects) -> Layout {
+        let Self {
+            program,
+            options,
+            profile,
+            flat,
+            cpu,
+            frames,
+            graph,
+            out,
+            direct,
+            spare_page,
+            frame_spill,
+        } = *self;
+        let mut helpers = BTreeSet::new();
+        // The page-checked copy loop costs 22 additional bytes per image.
+        // In size builds, pay for it only for a profiled hot caller.
+        let mut index_copies = !options.outline;
+        let mut indirect_edges = BTreeMap::new();
+        for (f, body) in program.functions.iter().zip(&mut bodies) {
+            index_copies |= body.helpers.contains("copy_small") && profile.protects(&f.name);
+            helpers.append(&mut body.helpers);
+            indirect_edges.extend(body.switches.edges.clone());
+        }
+        let finish = |bodies: &[selection::Candidate]| {
+            let mut assembly = out.to_owned();
+            // Only the flat ABI reserves the entire hardware stack page.
+            // Custom adapters may observe even an inactive return address.
+            let speed = flat
+                && cpu == MosCpu::Nmos6502
+                && options.register_allocation
+                && !options.outline
+                && !program.roots.is_empty();
+            if speed {
+                single_call::append(&mut assembly, bodies, program, graph, profile);
+            } else {
+                for body in bodies {
+                    body.append_to(&mut assembly);
+                }
+            }
+            helpers::emit(
+                &mut assembly,
+                &helpers,
+                cpu,
+                index_copies,
+                options.register_allocation && !options.outline,
+            );
+            if options.outline {
+                let mut code =
+                    outline::optimize(assembly, program, frames, &indirect_edges, profile);
+                // Prove the stack bound before indirect calls obscure the CFG.
+                // Each subsequent pass accounts for the extra return addresses.
+                if let Some(mut stack) = outline::stack_required(&code, program, &indirect_edges, 0)
+                {
+                    let mut changed = false;
+                    if code.contains("jmp (__eb_dst)") {
+                        if let Some((text, required)) = crate::dispatch::optimize(
+                            &code,
+                            crate::dispatch::Cpu::Mos,
+                            profile,
+                            stack,
+                        ) {
+                            code = text;
+                            stack = required;
+                            changed = true;
+                        }
+                    }
+                    if let Some((text, required)) = suffix::share(&code, profile, stack) {
+                        code = text;
+                        stack = required;
+                        changed = true;
+                    }
+                    if changed {
+                        writeln!(code, "; Stack bound including switch calls, shared suffixes and IRQ reserve: {stack}/256.").unwrap();
+                    }
+                }
+                finish::optimize(&code, direct).unwrap_or(code)
+            } else if options.register_allocation {
+                // Inlining and register allocation shorten branches even in
+                // speed builds. Leave size-only placement and BRA substitutes
+                // to the outliner.
+                let assembly = if speed {
+                    outline::tail_calls(assembly, program).0
+                } else {
+                    assembly
+                };
+                finish::simplify_jumps(&assembly, direct).unwrap_or(assembly)
+            } else {
+                assembly
+            }
+        };
+        // Outlining can lose a repeated sequence after a locally profitable
+        // allocation. Keep the original complete image if that reverses the win.
+        let text = finish(&bodies);
+        let mut layout = Layout {
+            bytes: selection::placed_bytes(&text, direct),
+            hot_calls: inline::hot_calls(program, profile),
+            text,
+            body_bytes: bodies.iter().map(selection::Candidate::bytes).collect(),
+            stores: Vec::new(),
+            direct: BTreeSet::new(),
+            spare_page,
+            frame_spill,
+            calls,
+        };
+        if options.register_allocation {
+            if let Some(summaries) = call_preservation::optimize(
+                program,
+                frames,
+                &graph.order,
+                &layout.calls,
+                &mut bodies,
+                direct,
+            ) {
+                let improved = finish(&bodies);
+                let bytes = selection::placed_bytes(&improved, direct);
+                if matches!((bytes, layout.bytes),
+                (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)
+                {
+                    layout.bytes = bytes;
+                    layout.text = improved;
+                    layout.body_bytes = bodies.iter().map(selection::Candidate::bytes).collect();
+                    layout.calls.summaries = summaries;
+                }
+            }
+        }
+        layout
+    }
 }
 // Keep the bank-safety proof and the emitted segment order in agreement.
 fn object_segment(object: &Object) -> &'static str {
@@ -1535,8 +1668,11 @@ fn emit_objects(
     }
     Ok((zp_used, zp_alignment))
 }
+const SPEED_EXPANSION_BYTES: u8 = 48;
+
 struct Emitter<'a> {
     program: &'a Program,
+    calls: &'a CallEffects,
     function: &'a Function,
     frame: &'a Frame,
     text: String,
@@ -1547,6 +1683,9 @@ struct Emitter<'a> {
     pointers: [Option<[PointerByte; 2]>; 2],
     global_writes: &'a [bool],
     global_write: bool,
+    // One shared allowance for expanding inline operations in a speed build.
+    // Each choice consumes a conservative byte estimate once, in order.
+    expansion_budget: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1556,6 +1695,18 @@ enum PointerByte {
 }
 
 impl Emitter<'_> {
+    fn spend_expansion(&mut self, bytes: u8) -> bool {
+        let Some(left) = self.expansion_budget.checked_sub(bytes) else {
+            return false;
+        };
+        self.expansion_budget = left;
+        true
+    }
+
+    fn register_result(&self) -> Option<u16> {
+        self.calls.signatures[&self.function.name].result
+    }
+
     fn line(&mut self, opcode: &str, operand: impl AsRef<str>) {
         let operand = operand.as_ref();
         self.pointer_effect(opcode, operand);
@@ -2286,12 +2437,7 @@ impl Emitter<'_> {
             None
         };
         let coalesce_aggregates = coalesce_aggregates && cursor.is_none();
-        let mut uses = vec![0usize; self.function.values.len()];
-        for inst in &self.function.instructions {
-            for value in operands(inst) {
-                uses[value] += 1;
-            }
-        }
+        let uses = use_counts(self.function);
         let rerolled = if coalesce_aggregates {
             crate::c99::reroll::plans(self.program, self.function)
         } else {
@@ -2300,11 +2446,6 @@ impl Emitter<'_> {
         let transfers = match variant {
             selection::Variant::Standard { transfers, .. } => Some(transfers),
             selection::Variant::Cursor(_) => None,
-        };
-        let aggregate_copies = if coalesce_aggregates {
-            aggregate_copy::plans(self.program, self.function, self.frame, &uses)
-        } else {
-            BTreeMap::new()
         };
         let switches = if matches!(variant, selection::Variant::Standard { tables: true, .. }) {
             switch::plans(self.program, self.function, &self.frame.known, &uses)
@@ -2316,6 +2457,11 @@ impl Emitter<'_> {
             .flat_map(|plan| plan.omitted.iter().copied())
             .collect();
         let carry_plan = self.carry_plan();
+        let shifts = if cursor.is_none() && self.frame.cpu == MosCpu::Nmos6502 {
+            conditional_shift::plans(self.program, self.function, self.frame, &carry_plan)
+        } else {
+            BTreeMap::new()
+        };
         let mut arithmetic_result = None;
         let mut switch_output = switch::Output::default();
         let mut skip_until = 0;
@@ -2351,12 +2497,21 @@ impl Emitter<'_> {
                 skip_until = plan.end;
                 continue;
             }
-            if let Some(plan) = aggregate_copies.get(&position) {
-                self.aggregate_copy(plan);
-                skip = Some(position + 1);
+            if let Some(plan) = self.frame.copies.get(&position) {
+                debug_assert!(coalesce_aggregates);
+                skip_until = self.aggregate_copy(position, plan);
                 continue;
             }
             if self.carry_rotate(position, &carry_plan) {
+                continue;
+            }
+            if let Some(shift) = shifts.get(&position) {
+                self.conditional_shift(shift);
+                skip_until = shift.end;
+                continue;
+            }
+            if let Some(end) = self.lane_update(position, &uses, &shifts) {
+                skip_until = end;
                 continue;
             }
             if let Some(end) = self.byte_update(position, &uses) {
@@ -2367,8 +2522,14 @@ impl Emitter<'_> {
                 skip = Some(position + 1);
                 continue;
             }
-            if matches!(inst, Inst::Load { .. })
-                && !switches.contains_key(&(position + 1))
+            if matches!(
+                inst,
+                Inst::Load { .. }
+                    | Inst::Binary {
+                        op: Binary::Shl,
+                        ..
+                    }
+            ) && !switches.contains_key(&(position + 1))
                 && !omitted.contains(&(position + 1))
             {
                 if let Some(end) = self.memory_operand(position, &uses) {
@@ -2383,7 +2544,7 @@ impl Emitter<'_> {
                 }
             }
             if let Some(end) = self
-                .rounded_byte(position, &uses)
+                .shifted_sum(position, &uses)
                 .or_else(|| self.widening_shift(position, &uses))
             {
                 skip_until = end;
@@ -2400,7 +2561,7 @@ impl Emitter<'_> {
                 continue;
             }
             if let Inst::Rotate { dst, src, left } = inst {
-                if abi::register_result(self.program, self.function).is_none()
+                if self.register_result().is_none()
                     && uses[*dst] == 1
                     && matches!(self.function.instructions.get(position + 1),
                         Some(Inst::Return(Some(value))) if value == dst)
@@ -2414,7 +2575,7 @@ impl Emitter<'_> {
             if let Inst::WideningMul { dst, lhs, rhs } = inst {
                 // Address-taking counts as a use too: a sole return guarantees
                 // no observer requires this private temporary's storage.
-                if abi::register_result(self.program, self.function).is_none()
+                if self.register_result().is_none()
                     && uses[*dst] == 1
                     && matches!(
                         self.function.instructions.get(position + 1),
@@ -2427,24 +2588,7 @@ impl Emitter<'_> {
                     continue;
                 }
             }
-            if let Inst::BcdAdd {
-                dst,
-                lhs,
-                rhs,
-                bytes,
-            } = inst
-            {
-                if abi::register_result(self.program, self.function).is_none()
-                    && uses[*dst] == 1
-                    && matches!(self.function.instructions.get(position + 1),
-                        Some(Inst::Return(Some(value))) if value == dst)
-                {
-                    self.bcd_add(None, *lhs, *rhs, *bytes);
-                    self.line("rts", "");
-                    skip = Some(position + 1);
-                    continue;
-                }
-            }
+
             // A comparison used only by the following guard or branch can
             // select the successor directly, without storing a C boolean.
             if let Some(dst) = destination(inst).filter(|&v| uses[v] == 1) {
@@ -2539,6 +2683,9 @@ impl Emitter<'_> {
                     value,
                     count,
                 } => {
+                    if self.frame.speed && self.fixed_fill(*address, *value, *count) {
+                        continue;
+                    }
                     self.pointer(*address, "__eb_dst");
                     self.value_to_memory(*count, "__eb_len", 2);
                     self.line("lda", self.byte(*value, 0));
@@ -2579,7 +2726,7 @@ impl Emitter<'_> {
                     rhs,
                     bytes,
                 } => {
-                    self.bcd_add(Some(*dst), *lhs, *rhs, *bytes);
+                    self.bcd_add(&self.slot(*dst, 0), *lhs, *rhs, *bytes);
                     arithmetic_result = Some(self.arithmetic_result(position));
                 }
                 Inst::Label(l) => self.label(&self.block(*l)),
@@ -2618,7 +2765,7 @@ impl Emitter<'_> {
                     if args.len() != callee.params.len() {
                         return Err("call argument count mismatch".into());
                     }
-                    let register_argument = abi::register_argument(self.program, callee);
+                    let register_argument = self.calls.signatures[function].argument;
                     for (i, arg) in args.iter().enumerate() {
                         if self.frame.outgoing.contains_key(arg)
                             || register_argument

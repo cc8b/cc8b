@@ -3,42 +3,65 @@
 use super::*;
 use crate::machine::StateSet;
 
-/// Physical inputs are part of the selected native ABI, not properties that
-/// can be inferred from a JSR opcode. Helpers omitted from this map retain the
-/// machine model's conservative all-register input contract.
-pub(in crate::targets) fn call_inputs(program: &Program) -> BTreeMap<String, StateSet> {
-    program
-        .functions
-        .iter()
-        .map(|function| {
-            // Every native routine assumes binary arithmetic at entry.
-            let mut inputs = StateSet::D;
-            if let Some(argument) = register_argument(program, function) {
-                for register in [StateSet::A, StateSet::X, StateSet::Y]
-                    .into_iter()
-                    .take(argument.count)
-                {
-                    inputs |= register;
-                }
+/// One calling convention per selected program. The graph already knows
+/// which names are private and how many direct calls reach each function.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Signature {
+    pub argument: Option<RegisterArgument>,
+    pub result: Option<u16>,
+}
+
+impl Signature {
+    pub fn return_live(self) -> StateSet {
+        StateSet::D
+            | match self.result {
+                Some(1) => StateSet::A,
+                Some(2) => StateSet::A | StateSet::X,
+                _ => StateSet::EMPTY,
             }
-            (format!("__eb_fn_{}", function.name), inputs)
-        })
-        .collect()
+    }
+}
+
+fn scalar_result(function: &Function) -> Option<u16> {
+    let width = function.return_type?.size;
+    matches!(width, 1 | 2).then_some(width)
 }
 
 pub(in crate::targets) fn return_live(program: &Program, function: &Function) -> StateSet {
-    // Binary mode must also survive return to the caller.
-    StateSet::D
-        | match register_result(program, function) {
-            Some(1) => StateSet::A,
-            Some(2) => StateSet::A | StateSet::X,
-            _ => StateSet::EMPTY,
-        }
+    let result = scalar_result(function).filter(|_| program.is_private(function));
+    Signature {
+        result,
+        ..Default::default()
+    }
+    .return_live()
 }
 
-pub(super) fn register_result(program: &Program, function: &Function) -> Option<u16> {
-    let width = function.return_type?.size;
-    (matches!(width, 1 | 2) && program.is_private(function)).then_some(width)
+pub(super) fn signatures(program: &Program, graph: &CallGraph) -> CallEffects {
+    let mut calls = CallEffects::default();
+    for (id, f) in program.functions.iter().enumerate() {
+        let signature = if graph.private[id] {
+            Signature {
+                argument: register_argument(f, graph.sites[id]),
+                result: scalar_result(f),
+            }
+        } else {
+            Signature::default()
+        };
+        // Native routines enter in binary mode. Unknown helpers retain
+        // the conservative machine input contract.
+        let mut inputs = StateSet::D;
+        if let Some(argument) = signature.argument {
+            for register in [StateSet::A, StateSet::X, StateSet::Y]
+                .into_iter()
+                .take(argument.count)
+            {
+                inputs |= register;
+            }
+        }
+        calls.inputs.insert(format!("__eb_fn_{}", f.name), inputs);
+        calls.signatures.insert(f.name.clone(), signature);
+    }
+    calls
 }
 
 #[derive(Clone, Copy)]
@@ -49,22 +72,20 @@ pub(super) struct RegisterArgument {
     pub count: usize,
 }
 
-pub(super) fn register_argument(
-    program: &Program,
-    function: &Function,
-) -> Option<RegisterArgument> {
+fn register_argument(function: &Function, sites: CallSites) -> Option<RegisterArgument> {
+    let calls = match sites {
+        CallSites::Many(calls) => calls,
+        // A sole byte or word argument can use the result convention
+        // in reverse. Its snapshot then crosses a wrapper without a
+        // second argument copy, even when there is just one caller.
+        CallSites::One(_) if function.params.len() == 1 => 1,
+        _ => return None,
+    };
     let parameter = function.params.len().checked_sub(1)?;
-    if !program.is_private(function) || function.params.iter().any(|&p| function.locals[p].volatile)
-    {
+    if function.params.iter().any(|&p| function.locals[p].volatile) {
         return None;
     }
-    let calls = program
-        .functions
-        .iter()
-        .flat_map(|f| &f.instructions)
-        .filter(|i| matches!(i, Inst::Call { function: name, .. } if name == &function.name))
-        .take(4)
-        .count();
+
     let total: usize = function
         .params
         .iter()
@@ -112,7 +133,7 @@ pub(super) fn register_argument(
     // One prologue store replaces each call site's argument stores. Two sites
     // are profitable even for a word constant with identical high/low bytes:
     // that old path needs eight bytes per site, versus four plus six once.
-    (calls > 1).then_some(RegisterArgument {
+    Some(RegisterArgument {
         first_parameter: parameter,
         bytes: [(parameter, 0), (parameter, 1), (0, 0)],
         count: usize::from(width),
@@ -132,6 +153,7 @@ struct ArgumentSlot {
 fn outgoing_slots(
     program: &Program,
     frames: &[Frame],
+    graph: &CallGraph,
     id: usize,
 ) -> BTreeMap<ValueId, ArgumentSlot> {
     let (f, frame) = (&program.functions[id], &frames[id]);
@@ -152,13 +174,14 @@ fn outgoing_slots(
         let callee = &program.functions[child];
         let target = &frames[child];
         if args.len() != callee.params.len()
-            || !program.is_private(callee)
+            || !graph.private[child]
             || target.base < frame.base + frame.size
             || callee.params.iter().any(|&p| callee.locals[p].volatile)
         {
             continue;
         }
-        let count = register_argument(program, callee).map_or(args.len(), |a| a.first_parameter);
+        let count =
+            register_argument(callee, graph.sites[child]).map_or(args.len(), |a| a.first_parameter);
         if count == 0 {
             continue;
         }
@@ -224,14 +247,29 @@ pub(super) fn place_arguments(
     packing: frame_slots::Packing,
 ) -> Result<(), String> {
     let plans: Vec<_> = (0..frames.len())
-        .map(|id| outgoing_slots(program, frames, id))
+        .map(|id| outgoing_slots(program, frames, graph, id))
         .collect();
-    if plans.iter().any(|p| !p.is_empty()) {
-        for (id, plan) in plans.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-            allocate_storage(&program.functions[id], &mut frames[id], |v| {
-                plan.contains_key(&v)
-            })?;
+    let mut recolored = false;
+    for (id, plan) in plans.iter().enumerate() {
+        let frame = &mut frames[id];
+        if plan.is_empty() && frame.copies.is_empty() {
+            continue;
         }
+        let function = &program.functions[id];
+        // A coalesced snapshot has one definition, one use and no
+        // address. Giving it a slot also excludes all scalar lifetimes
+        // sharing its bytes from private-register forwarding.
+        let snapshots: BTreeSet<_> = frame
+            .copies
+            .keys()
+            .filter_map(|&at| destination(&function.instructions[at]))
+            .collect();
+        allocate_storage(function, frame, |v| {
+            plan.contains_key(&v) || snapshots.contains(&v)
+        })?;
+        recolored = true;
+    }
+    if recolored {
         layout_frames(graph, frames)?;
     }
     packing.apply(program, graph, frames)?;
@@ -253,7 +291,7 @@ pub(super) fn place_arguments(
 
 impl Emitter<'_> {
     pub(super) fn receive_register_argument(&mut self) {
-        if let Some(argument) = register_argument(self.program, self.function) {
+        if let Some(argument) = self.calls.signatures[&self.function.name].argument {
             for (register, &(parameter, byte)) in
                 argument.bytes[..argument.count].iter().enumerate()
             {
@@ -277,7 +315,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn return_in_registers(&mut self, value: ValueId) -> bool {
-        let Some(width) = register_result(self.program, self.function) else {
+        let Some(width) = self.register_result() else {
             return false;
         };
         // Values already capture any volatile source access. LDX preserves A;
@@ -290,7 +328,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn capture_register_result(&mut self, callee: &Function, value: ValueId) -> bool {
-        let Some(width) = register_result(self.program, callee) else {
+        let Some(width) = self.calls.signatures[&callee.name].result else {
             return false;
         };
         // Both bytes have been captured by the callee before either caller
@@ -315,13 +353,28 @@ mod tests {
         let inputs = |source: &str, roots: &[&str]| {
             let roots: Vec<_> = roots.iter().map(|s| s.to_string()).collect();
             let p = crate::c99::compile(source, &[], &roots, false).unwrap();
-            let mix = p.functions.iter().find(|f| f.name == "mix").unwrap();
-            let suffix = register_argument(&p, mix)
+            let calls = signatures(&p, &call_graph(&p).unwrap());
+            let suffix = calls.signatures["mix"]
+                .argument
                 .map(|arg| (arg.first_parameter, arg.bytes[..arg.count].to_vec()));
-            (suffix, call_inputs(&p)["__eb_fn_mix"])
+            (suffix, calls.inputs["__eb_fn_mix"])
         };
         let entry = &["entry"];
         let ax = StateSet::A | StateSet::X | StateSet::D;
+        let single = "#include <cc8b.h>\n\
+                      uint16_t mix(uint16_t x) { return x+1u; }\n\
+                      uint16_t entry(uint16_t x) { return mix(x); }";
+        assert_eq!(inputs(single, entry), (Some((0, vec![(0, 0), (0, 1)])), ax));
+        assert_eq!(inputs(single, &["entry", "mix"]), (None, StateSet::D));
+        let byte = single.replace("uint16_t", "uint8_t");
+        assert_eq!(
+            inputs(&byte, entry),
+            (Some((0, vec![(0, 0)])), StateSet::A | StateSet::D)
+        );
+        let two = single
+            .replace("mix(uint16_t x)", "mix(uint16_t x, uint8_t y)")
+            .replace("mix(x)", "mix(x, 1u)");
+        assert_eq!(inputs(&two, entry), (None, StateSet::D));
         assert_eq!(inputs(source, entry), (Some((1, vec![(2, 0), (1, 0)])), ax));
         assert_eq!(inputs(source, &["entry", "mix"]), (None, StateSet::D));
         let volatile = source.replace("uint8_t left", "volatile uint8_t left");

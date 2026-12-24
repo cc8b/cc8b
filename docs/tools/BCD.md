@@ -45,10 +45,12 @@ the previous byte’s decimal carry. A constant such as `0x3501` still adds
 The allocator checks the emitted instructions before retaining an index in Y
 across these calls. A result byte goes straight to its destination only when
 that write cannot overwrite any remaining input byte. Otherwise the compiler
-stages the result. The routine keeps the original sum in X and saves its decimal carry
-once. A carry from the low nibble forces a low correction. Otherwise
-the low digit determines whether to add six. Restoring the saved carry
-keeps both corrections independent, including for malformed digits.
+stages the result. The routine saves the original sum in scratch memory and keeps the
+upper correction in X. The half-carry marker and low digit share a comparison.
+When a low correction is required, adding five with carry set adds six and
+clears carry. The binary sum then receives the combined correction. Comparing
+X with `$60` restores decimal carry without a stack access, including for
+malformed digits.
 Using `SED` would require a separate proof of equivalence for the input domain.
 
 The Z80 backend directly emits ADD/ADC followed by DAA for each requested byte.

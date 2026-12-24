@@ -1,4 +1,4 @@
-//! Spill-free physical-byte promotion across the selected instruction CFG.
+//! Physical-byte promotion across the selected instruction CFG.
 //!
 //! A promoted byte has one X/Y home wherever its value is live, including loop
 //! backedges and joins with different reaching stores. The original RAM layout
@@ -6,7 +6,9 @@
 //! participate; unknown memory observations keep their canonical RAM homes.
 use super::register_alloc::{Facts, Location};
 use super::register_liveness::{Analysis, LineEffects};
-use super::{Frame, Function, Program};
+use super::Function;
+#[cfg(test)]
+use super::Program;
 use crate::machine::{Flow, MemoryEffect, Opcode, State, StateSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -69,6 +71,7 @@ fn observer(effect: &LineEffects, facts: &Facts) -> Observation {
 #[derive(Clone)]
 struct Candidate {
     references: Vec<usize>,
+    memory_use: Option<usize>,
     index: Option<State>,
     live_in: Vec<bool>,
     live_out: Vec<bool>,
@@ -99,10 +102,18 @@ fn candidate(
     }
     let mut index = None;
     let mut reloads = 0;
+    let mut updates = 0;
+    let mut memory_use = None;
     for &at in references {
         let flags_live = analysis.live_out[at].intersects(StateSet::N | StateSet::Z);
         match analysis.effects[at].opcode {
-            Some(Opcode::Lda | Opcode::Inc | Opcode::Dec) => {}
+            Some(Opcode::Lda) => {}
+            Some(Opcode::Inc | Opcode::Dec) => updates += 1,
+            // A single final ALU operand can keep its memory addressing
+            // mode. STX/STY immediately before it preserves A and all flags.
+            Some(
+                Opcode::Sbc | Opcode::Adc | Opcode::And | Opcode::Ora | Opcode::Eor | Opcode::Cmp,
+            ) if memory_use.is_none() => memory_use = Some(at),
             Some(Opcode::Sta) if flags[at] || !flags_live => {}
             Some(op @ (Opcode::Ldx | Opcode::Ldy)) if !flags_live => {
                 // Prefer the original index register. Removing the reload
@@ -119,6 +130,11 @@ fn candidate(
             }
             _ => return None,
         }
+    }
+    // Fewer than two other references cannot pay for one STX or STY.
+    // A private update may still be a load/store pair at this point.
+    if memory_use.is_some() && references.len() < 3 {
+        return None;
     }
     let n = analysis.effects.len();
     let mut used = vec![false; n];
@@ -148,11 +164,15 @@ fn candidate(
             }
         }
     }
+    if memory_use.is_some_and(|at| live_in[0] || live_out[at]) {
+        return None;
+    }
     // An observer may change a live cell as well as clobber its physical home.
     // A dead range alone is insufficient: an earlier promoted store can still
     // be observed through an unknown address after the last ordinary C use.
     // Track whether any removed write reaches each observer. There are no
-    // writebacks in this pass, so that may-dirty fact persists to function exit.
+    // general writebacks. Conservatively keep the dirty fact even beyond a
+    // store inserted for the last ALU operand.
     let mut dirty = vec![false; n];
     let mut pending: VecDeque<_> = (0..n).collect();
     let mut queued = vec![true; n];
@@ -183,29 +203,23 @@ fn candidate(
     if entry != 0 && analysis.live_in[0].intersects(StateSet::N | StateSet::Z) {
         return None;
     }
-    let bytes = references.len() * 2 + reloads;
-    let cycles = 2 * reloads
-        + references
-            .iter()
-            .map(|&at| {
-                if matches!(analysis.effects[at].opcode, Some(Opcode::Inc | Opcode::Dec)) {
-                    4
-                } else {
-                    2
-                }
-            })
-            .sum::<usize>();
-    if bytes <= entry * 3 || cycles < entry * 4 {
+    let stores = usize::from(memory_use.is_some());
+    let extra = entry + stores;
+    let replaced = references.len() - stores;
+    let bytes = replaced * 2 + reloads;
+    let cycles = 2 * (replaced + updates + reloads);
+    if bytes <= extra * 3 || cycles < extra * 4 {
         return None;
     }
     Some(Candidate {
         references: references.to_vec(),
+        memory_use,
         index,
         live_in,
         live_out,
         operand: format!("__eb_frames+{byte}"),
-        bytes_saved: bytes - entry * 3,
-        cycles_saved: cycles - entry * 4,
+        bytes_saved: bytes - extra * 3,
+        cycles_saved: cycles - extra * 4,
     })
 }
 
@@ -239,21 +253,21 @@ fn redirect_indices(
 pub(super) fn index_bytes(
     analysis: &Analysis,
     eligible: &BTreeSet<usize>,
-    program: &Program,
-    function: &Function,
-    frame: &Frame,
+    facts: &Facts,
 ) -> BTreeSet<usize> {
-    let mut facts = None;
     analysis
         .effects
-        .iter()
-        .filter_map(|effect| {
-            if !matches!(effect.opcode, Some(Opcode::Ldx | Opcode::Ldy))
+        .windows(2)
+        .filter_map(|pair| {
+            let effect = &pair[0];
+            // An ABI result is not an address index. Let forwarding
+            // preserve an incoming X before promoting ordinary values.
+            if pair[1].flow == Flow::Return
+                || !matches!(effect.opcode, Some(Opcode::Ldx | Opcode::Ldy))
                 || effect.operand.starts_with('#')
             {
                 return None;
             }
-            let facts = facts.get_or_insert_with(|| Facts::new(program, function, frame));
             match facts.access(effect) {
                 Some(Location::Frame(byte)) if eligible.contains(&byte) => Some(byte),
                 _ => None,
@@ -266,9 +280,8 @@ pub(super) fn optimize(
     lines: &[String],
     eligible: &BTreeSet<usize>,
     analysis: &Analysis,
-    program: &Program,
+    facts: &Facts,
     function: &Function,
-    frame: &Frame,
 ) -> Output {
     let mut output = Output {
         lines: lines.to_vec(),
@@ -289,12 +302,11 @@ pub(super) fn optimize(
     let Some(predecessors) = analysis.predecessors() else {
         return output;
     };
-    let facts = Facts::new(program, function, frame);
     let locations: Vec<_> = analysis.effects.iter().map(|e| facts.access(e)).collect();
     let observers: Vec<_> = analysis
         .effects
         .iter()
-        .map(|e| observer(e, &facts))
+        .map(|e| observer(e, facts))
         .collect();
     let flags = analysis.accumulator_flags();
     let mut references: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -316,13 +328,14 @@ pub(super) fn optimize(
                 &locations,
                 &observers,
                 &flags,
-                &predecessors,
+                predecessors,
             )
         })
         .collect();
     candidates.sort_by_key(|plan| (std::cmp::Reverse(plan.bytes_saved), plan.operand.clone()));
     let mut reserved = vec![StateSet::EMPTY; n];
     let mut entry_loads = Vec::new();
+    let mut stores = Vec::new();
     for plan in candidates {
         let reference_set: BTreeSet<_> = plan.references.iter().copied().collect();
         let active =
@@ -361,7 +374,7 @@ pub(super) fn optimize(
         let register = if let Some(register) = preferred {
             register
         } else if plan.index == Some(State::Y) && available(State::X) {
-            let Some(held) = redirect_indices(&plan, analysis, &predecessors, &reserved) else {
+            let Some(held) = redirect_indices(&plan, analysis, predecessors, &reserved) else {
                 continue;
             };
             for (at, replacement) in held {
@@ -392,6 +405,11 @@ pub(super) fn optimize(
             entry_loads.push(format!("    {load} {}", plan.operand));
         }
         for &at in &plan.references {
+            if plan.memory_use == Some(at) {
+                let store = if register == State::X { "stx" } else { "sty" };
+                stores.push((at, format!("    {store} {}", plan.operand)));
+                continue;
+            }
             let opcode = match analysis.effects[at].opcode {
                 Some(Opcode::Lda) => from,
                 Some(Opcode::Ldx | Opcode::Ldy) => {
@@ -406,9 +424,15 @@ pub(super) fn optimize(
             output.lines[at] = format!("    {opcode}");
         }
         output.stats.bytes_promoted += 1;
-        output.stats.instructions_replaced += plan.references.len();
+        output.stats.instructions_replaced +=
+            plan.references.len() - usize::from(plan.memory_use.is_some());
         output.stats.bytes_saved += plan.bytes_saved;
         output.stats.cycles_saved += plan.cycles_saved;
+    }
+    // Keep all original instruction indices valid until selection is over.
+    stores.sort_unstable();
+    for (at, store) in stores.into_iter().rev() {
+        output.lines.insert(at, store);
     }
     // Calls enter at the function label, so entry loads belong after that label.
     output.lines.splice(1..1, entry_loads);
@@ -466,10 +490,40 @@ mod tests {
             &lines,
             &BTreeSet::from([0, 1, 2]),
             &analysis,
-            &program,
+            &Facts::new(&program, function, &frame),
             function,
-            &frame,
         )
+    }
+
+    #[test]
+    fn one_terminal_read_can_use_a_private_counter_from_either_index() {
+        let code = "lda #7\nsta test__local1\nloop:\nlda __eb_obj_data,y\nbne hit\niny\ndec test__local1\nbne loop\nlda #0\nrts\nhit:\nsec\nlda #$41\nsbc test__local1\nrts";
+        for op in ["sbc", "adc", "and", "ora", "eor", "cmp"] {
+            let out = run(&code.replace("sbc", op), StateSet::A | StateSet::C);
+            assert_eq!(out.stats.bytes_saved, 1);
+            assert_eq!(out.stats.cycles_saved, 2);
+            let text = out.lines.join("\n");
+            assert!(text.contains("dex\nbne loop"));
+            assert!(
+                text.contains(&format!("stx __eb_frames+1\n{op} test__local1")),
+                "{text}"
+            );
+        }
+        let text = run(&code.replace(",y", ",x").replace("iny", "inx"), StateSet::A)
+            .lines
+            .join("\n");
+        assert!(text.contains("sty __eb_frames+1\nsbc test__local1"));
+        for (old, new) in [
+            ("sbc test__local1", "sbc test__local1\nlda test__local1"),
+            ("hit:", "hit:\nora test__local1"),
+            ("loop:", "loop:\nldx #0"),
+            ("hit:", "hit:\nlda ($80),y"),
+            ("hit:", "hit:\njsr unknown"),
+            ("sta test__local1", "nop"),
+        ] {
+            let body = code.replace(old, new);
+            assert_eq!(run(&body, StateSet::A).stats.bytes_promoted, 0, "{new}");
+        }
     }
 
     #[test]
