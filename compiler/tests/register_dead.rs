@@ -7,6 +7,8 @@ pub use eightbit_c::machine;
 mod register_constants;
 #[path = "../src/targets/mos6502/backend/register_dead.rs"]
 mod register_dead;
+#[path = "../src/targets/mos6502/backend/register_forward.rs"]
+mod register_forward;
 #[path = "../src/targets/mos6502/backend/register_liveness.rs"]
 mod register_liveness;
 mod support;
