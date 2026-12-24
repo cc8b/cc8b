@@ -1,5 +1,9 @@
-//! Use the carry from a one-bit shift when both arms shift the tested byte.
-use super::{finish, register_constants::immediate, register_liveness::Analysis};
+//! Reuse carry when a branch and a shift consume the same edge bit.
+use super::{
+    finish,
+    register_constants::immediate,
+    register_liveness::{Analysis, LineEffects},
+};
 use crate::machine::{Opcode, StateSet};
 
 struct Arm {
@@ -195,12 +199,80 @@ pub(super) fn optimize(
     finish::branches_fit(&out.join("\n")).then_some(out)
 }
 
+/// In `(bits & mask) ? value : 0` followed by `bits <<= 1`, a memory
+/// shift both updates the private byte and supplies carry for the choice.
+/// The skipped load used to leave A equal to the masked bit. Recreate
+/// that value explicitly, preserving the other arm and any output store.
+/// LDA and STA preserve carry. Only the shift's N and Z must be dead.
+fn selected_bit(
+    live: &Analysis,
+    incoming: &[usize],
+    start: usize,
+    private_byte: &impl Fn(&str) -> Option<usize>,
+    pointer: &impl Fn(&LineEffects) -> Option<usize>,
+) -> Option<(usize, &'static str, u8)> {
+    use Opcode::*;
+    let e = &live.effects;
+    let branch = start + 2;
+    let source = private_byte(&e[start].operand)?;
+    let mask = immediate(&e[start + 1].operand)?;
+    let shift = match mask {
+        1 => Lsr,
+        128 => Asl,
+        _ => return None,
+    };
+    let (test, default) = match e[branch].opcode? {
+        Beq => ("bcc", 0),
+        Bne => ("bcs", mask),
+        _ => return None,
+    };
+    let [fall, join] = *live.successors[branch].as_slice() else {
+        return None;
+    };
+    if fall != branch + 1 || join <= fall || e[fall..join - 1].iter().any(|op| op.opcode.is_some())
+    {
+        return None;
+    }
+    let other = &e[join - 1];
+    let independent = immediate(&other.operand).is_some()
+        || private_byte(&other.operand).is_some_and(|byte| byte != source);
+    if other.opcode != Some(Lda) || !independent {
+        return None;
+    }
+
+    let mut at = join;
+    while e.get(at)?.opcode.is_none() {
+        at += 1;
+    }
+    // A selected byte may be stored before the shift. Preserve both
+    // implicit pointer reads, even for an isolated indirect destination.
+    if e[at].opcode == Some(Sta) {
+        let store = &e[at];
+        let disjoint = store.global_access
+            || private_byte(&store.operand).is_some_and(|b| b != source)
+            || pointer(store).is_some_and(|lo| !(lo..=lo + 1).contains(&source));
+        if !disjoint {
+            return None;
+        }
+        at += 1;
+    }
+    if e.get(at)?.opcode != Some(shift)
+        || private_byte(&e[at].operand)? != source
+        || live.live_out[at].intersects(StateSet::N | StateSet::Z)
+        || (start + 1..=at).any(|i| incoming[i] != 1 + usize::from(i == join))
+    {
+        return None;
+    }
+    Some((at, test, default))
+}
+
 /// A materialized edge bit can be consumed directly after shifting its source.
 /// Independent ASL/LSR operations on private bytes may run before that shift.
 pub(super) fn eliminate_saved_bit(
     lines: &[String],
     live: &Analysis,
     private_byte: &impl Fn(&str) -> Option<usize>,
+    pointer: &impl Fn(&LineEffects) -> Option<usize>,
 ) -> Option<Vec<String>> {
     use Opcode::*;
     if live.effects.iter().any(|effect| !effect.known) {
@@ -214,9 +286,23 @@ pub(super) fn eliminate_saved_bit(
         let [load, extract, zero, materialize, save, shift] = &e[start..start + 6] else {
             unreachable!()
         };
-        if start < next
-            || load.opcode != Some(Lda)
-            || !matches!(extract.opcode, Some(Asl | Lsr))
+        if start < next || load.opcode != Some(Lda) {
+            continue;
+        }
+        if extract.opcode == Some(And) {
+            if let Some((at, test, default)) =
+                selected_bit(live, &incoming, start, private_byte, pointer)
+            {
+                out.extend_from_slice(&lines[next..start]);
+                out.push(lines[at].clone());
+                out.push(format!("    lda #{default}"));
+                out.push(format!("    {test} {}", e[start + 2].operand));
+                out.extend_from_slice(&lines[start + 3..at]);
+                next = at + 1;
+            }
+            continue;
+        }
+        if !matches!(extract.opcode, Some(Asl | Lsr))
             || !matches!(extract.operand.as_str(), "" | "a")
             || zero.opcode != Some(Lda)
             || immediate(&zero.operand) != Some(0)
@@ -318,11 +404,65 @@ mod tests {
     }
 
     #[test]
+    fn select_the_output_with_the_shift_carry() {
+        let input = "    lda value
+    and #128
+    beq use
+set:
+    lda other
+use:
+    sta (__eb_frames+2),y ; cc8b:global-store
+    asl value
+    rts";
+        let fold = |s: &str, result, base| {
+            select(s, result, |lines, live, private| {
+                eliminate_saved_bit(lines, live, &private, &|op| {
+                    (op.operand == "(__eb_frames+2),y").then_some(base)
+                })
+            })
+        };
+        let keep = StateSet::A | StateSet::C;
+        assert_eq!(
+            fold(input, keep, 2).unwrap(),
+            "    asl value\n    lda #0\n    bcc use\nset:\n    lda other\nuse:\n    sta (__eb_frames+2),y ; cc8b:global-store\n    rts"
+        );
+        let low = input
+            .replace("128", "1")
+            .replace("asl", "lsr")
+            .replace("beq", "bne")
+            .replace("lda other", "lda #17");
+        assert!(fold(&low, keep, 2)
+            .unwrap()
+            .contains("lsr value\n    lda #1\n    bcs use"));
+        assert!(fold(input, keep, 0).is_none());
+        let high_alias = input
+            .replace("lda other", "lda #2")
+            .replace("value", "other");
+        assert!(fold(&high_alias, keep, 0).is_none());
+        for bad in [
+            input.replace("lda other", "lda value"),
+            input.replace("lda other", "adc #12"),
+            input.replace("asl value", "lsr value"),
+            input.replace("asl value", "asl other"),
+            input.replace("and #128", "and #64"),
+            input.replace("sta (__eb_frames+2),y", "sta value"),
+            input.replace("sta (__eb_frames+2),y", "sta (unknown),y"),
+            format!("    beq use\n{input}"),
+            format!("    bne set\n{input}"),
+        ] {
+            assert!(fold(&bad, keep, 2).is_none(), "{bad}");
+        }
+        for flag in [StateSet::N, StateSet::Z] {
+            assert!(fold(input, flag, 2).is_none());
+        }
+    }
+
+    #[test]
     fn bypasses_a_saved_bit_only_across_independent_dead_state() {
         let source = "start:\n    lda value\n    asl a\n    lda #0\n    rol a\n    tay\n    asl value\n    lsr other\n    tya\n    bne done\n    lda #12\ndone:\n    rts";
         let fold = |s: &str, result| {
             select(s, result, |lines, live, slots| {
-                eliminate_saved_bit(lines, live, &slots)
+                eliminate_saved_bit(lines, live, &slots, &|_| None)
             })
         };
         assert_eq!(

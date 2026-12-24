@@ -336,7 +336,10 @@ fn emit(
             text = retained;
             (lines, live) = listing(&text);
         }
-        if let Some(folded) = super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot)
+        if let Some(folded) =
+            super::shift_branch::eliminate_saved_bit(&lines, &live, &private_slot, &|op| {
+                facts().indirect_frame_pointer(op)
+            })
         {
             text = peephole::optimize(&folded.join("\n"), f, frame, &switches.edges);
             (lines, live) = listing(&text);

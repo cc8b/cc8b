@@ -1903,6 +1903,34 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code <= 378);
 }
 
+#[path = "support/expand_bits.rs"]
+mod expand_bits;
+
+#[test]
+fn expand_both_edge_bits_with_exactly_one_write_per_element() {
+    let roots = ["high_first".into(), "low_first".into()];
+    let program = c99::compile(expand_bits::SOURCE, &[], &roots, true).unwrap();
+    let mut image = indirect_image(&program, true);
+    let start = image.symbols["out"];
+    let clocks = expand_bits::exercise(|name, packed, color, row| {
+        image.call(name, name, &[packed.into(), color.into()]);
+        let writes = image.cpu.memory_accesses();
+        assert_eq!(writes.len(), row.len());
+        for (i, &value) in row.iter().enumerate() {
+            assert_eq!(
+                writes[i],
+                MemoryAccess::Write {
+                    address: start + i as u16,
+                    value
+                }
+            );
+        }
+        image.cpu.last_cycles()
+    });
+    println!("NMOS bit rows, {} bytes, {clocks} clocks", image.code);
+    assert!(image.code <= 38);
+}
+
 #[path = "support/page_walk.rs"]
 mod page_walk;
 

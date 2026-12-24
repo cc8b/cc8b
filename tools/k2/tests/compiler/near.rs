@@ -1230,6 +1230,32 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code.len() <= 372);
 }
 
+#[path = "../../../../compiler/tests/support/expand_bits.rs"]
+mod expand_bits;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn expand_both_edge_bits_with_exactly_one_write_per_element() {
+    let mut image = Image::compile_source("-O1", &["high_first", "low_first"], expand_bits::SOURCE);
+    let start = image.symbols["out"];
+    image.trace = start..start + 8;
+    let clocks = expand_bits::exercise(|name, packed, color, row| {
+        image
+            .routine(name, 1, 0)
+            .run(&mut image, packed.into(), color.into());
+        assert_eq!(image.accesses.len(), row.len());
+        for (i, &value) in row.iter().enumerate() {
+            assert_eq!(image.accesses[i], ('W', (start + i) as u32, value));
+        }
+        image.cost.1
+    });
+    println!(
+        "W65C816 bit rows, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 38);
+}
+
 #[path = "../../../../compiler/tests/support/page_walk.rs"]
 mod page_walk;
 
