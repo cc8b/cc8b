@@ -433,7 +433,7 @@ fn high_offset_holes_and_complete_byte_tables_keep_defaults() {
     }
 }
 
-fn captured_program(mutation: u8) -> Program {
+fn captured_program(mutation: u8, cases: u32) -> Program {
     let mut f = Function {
         name: "captured".into(),
         params: vec![],
@@ -486,7 +486,7 @@ fn captured_program(mutation: u8) -> Program {
         ]);
     }
     let mut next = 5;
-    for key in 0..8 {
+    for key in 0..cases {
         let constant = next;
         let condition = next + 1;
         next += 2;
@@ -517,7 +517,7 @@ fn captured_program(mutation: u8) -> Program {
         ]);
     }
     f.instructions.push(Inst::Jump(300));
-    for key in 0..8 {
+    for key in 0..cases {
         f.values.push(ValueType::BYTE);
         f.instructions.extend([
             Inst::Label(100 + key as usize),
@@ -555,7 +555,7 @@ fn captured_program(mutation: u8) -> Program {
 fn a_promoted_snapshot_stays_captured_across_stores_and_mutable_ancestors() {
     for optimized in [false, true] {
         for mutation in 0..3 {
-            let mut p = captured_program(mutation);
+            let mut p = captured_program(mutation, 8);
             c99::verify::verify(&p).unwrap();
             if optimized {
                 c99::opt::optimize(&mut p).unwrap();
@@ -584,9 +584,11 @@ fn a_promoted_snapshot_stays_captured_across_stores_and_mutable_ancestors() {
 
 #[test]
 fn indirect_case_successors_preserve_private_temporaries_and_external_entries() {
-    for optimized in [false, true] {
+    // A short chain can beat a table once its comparisons are optimized.
+    // Keep that crossover and a dense chain that exercises indirect edges.
+    for (cases, optimized) in [(8, false), (8, true), (24, false), (24, true)] {
         for external in [false, true] {
-            let mut p = captured_program(0);
+            let mut p = captured_program(0, cases);
             let f = &mut p.functions[0];
             // Keep the selector's capture prefix pure, so this fixture still
             // exercises indirect CFG edges rather than the safe fallback.
@@ -667,15 +669,26 @@ fn indirect_case_successors_preserve_private_temporaries_and_external_entries() 
             if optimized {
                 c99::opt::optimize(&mut p).unwrap();
             }
-            let mut n = Native::program(p, "");
-            assert_eq!(n.assembly.contains("jmp (__eb_dst)"), !external);
+            let (_, mut n) = dispatch_pair(p);
+            if external || cases == 24 {
+                assert_eq!(n.assembly.contains("jmp (__eb_dst)"), !external);
+            }
+            if cases == 8 && optimized && !external {
+                // The previous indirect version cost 110 code bytes plus
+                // the two eight-byte halves of the address table.
+                assert!(
+                    n.rom < 126,
+                    "lost the short comparison chain: {} bytes",
+                    n.rom
+                );
+            }
             let input = usize::from(n.symbols["input"]);
             let payload = usize::from(n.symbols["payload"]);
             for key in 0..256u32 {
                 for seed in [0u8, 1, 127, 128, 255] {
                     n.cpu.memory[input] = key as u8;
                     n.cpu.memory[payload] = seed;
-                    let selected = if key < 8 && (!external || key >= 4) {
+                    let selected = if key < cases && (!external || key >= 4) {
                         key * 7 + 3
                     } else {
                         199
@@ -683,7 +696,7 @@ fn indirect_case_successors_preserve_private_temporaries_and_external_entries() 
                     assert_eq!(
                         n.call("captured", "captured", &[]),
                         selected ^ u32::from(seed ^ 0x5a),
-                        "key{key} seed{seed} external{external} optimized{optimized}"
+                        "key{key} seed{seed} cases{cases} external{external} optimized{optimized}"
                     );
                 }
             }
@@ -693,6 +706,10 @@ fn indirect_case_successors_preserve_private_temporaries_and_external_entries() 
 
 fn switch_pair(source: &str, optimized: bool) -> (Native, Native) {
     let p = c99::compile(source, &[], &[], optimized).unwrap();
+    dispatch_pair(p)
+}
+
+fn dispatch_pair(p: Program) -> (Native, Native) {
     let off = Native::program_with_options(
         p.clone(),
         "",
@@ -794,7 +811,7 @@ fn native_switch_selection_counts_split_tables_and_preserves_a_neighboring_chain
 /// repeated flag read, and back edge require the conservative linear fallback
 /// rather than treating the original load as a fresh dispatch-time read.
 fn loop_capture_program() -> Program {
-    let mut p = captured_program(0);
+    let mut p = captured_program(0, 8);
     let f = &mut p.functions[0];
     let flag_address = f.values.len();
     let flag = flag_address + 1;
