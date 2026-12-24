@@ -420,6 +420,45 @@ fn native_all_byte_pairs_and_wider_carry_chains_match_independent_references() {
 }
 
 #[test]
+fn shared_increment_handles_both_operand_orders_and_preserves_higher_bytes() {
+    let source = r#"
+        #include <cc8b.h>
+        uint8_t add8(uint8_t a, uint8_t b) {
+            (void)b;
+            return eb_bcd_add8(a, 1u);
+        }
+        uint16_t add16(uint16_t a, uint16_t b) {
+            (void)b;
+            return eb_bcd_add16(0x3501u, a);
+        }
+    "#;
+    let entries = roots(&[1, 2]);
+    for (optimized, outline) in [(false, false), (true, false), (true, true)] {
+        let program = c99::compile(source, &[], &entries, optimized).unwrap();
+        let options = c99::backend::EmitOptions {
+            outline,
+            ..Default::default()
+        };
+        let assembly = c99::backend::emit_with_options(&program, options).unwrap();
+        assert!(!assembly.contains("outlining declined"));
+        let mut image = Native::assembly(assembly, &entries, directory("increment"), "");
+        for low in 0..=255 {
+            let byte = raw_case(1, low, 1);
+            assert_eq!(image.call(byte), byte.expected, "{byte:?}");
+            for high in [0, 0x64, 0x65, 0x99, 0xaa, 0xff] {
+                let word = raw_case(2, (high << 8) | low, 0x3501);
+                assert_eq!(image.call(word), word.expected, "{word:?}");
+            }
+        }
+        assert!(
+            !optimized || image.code_bytes <= 83,
+            "{} bytes",
+            image.code_bytes
+        );
+    }
+}
+
+#[test]
 fn native_all_high_byte_pairs_receive_the_low_bytes_decimal_carry() {
     let cases = incoming_carry_cases();
     assert_eq!(cases.len(), 65_536);

@@ -43,8 +43,8 @@ pub(super) fn emit(
     if needed.contains("zero") {
         copy(out, true);
     }
-    if needed.contains("bcd_add_byte") {
-        bcd_add_byte(out);
+    if needed.contains("bcd_start") || needed.contains("bcd_increment") {
+        bcd_add_byte(out, needed.contains("bcd_increment"));
     }
     for size in [1, 2, 4] {
         if needed.contains(&format!("mul{size}")) {
@@ -59,28 +59,34 @@ pub(super) fn emit(
     }
 }
 
-/// Private binary-mode byte kernel: A + __eb_b + C -> adjusted A, decimal C.
+/// Private binary-mode byte kernel: A + X + C -> adjusted A, decimal C.
+/// The increment and low-byte entries fall through to the carry entry.
 /// The half carry is reconstructed from the operand/result XOR. Both decimal
 /// corrections test the original sum, so malformed digits match Z80 DAA too.
 /// Status saves are balanced and never nest; no decimal-mode transition occurs.
-fn bcd_add_byte(out: &mut String) {
+pub(super) fn bcd_add_byte(out: &mut String, increment: bool) {
+    if increment {
+        label(out, "__eb_bcd_increment");
+        line(out, "ldx", "#1");
+    }
+    label(out, "__eb_bcd_start");
+    line(out, "clc", "");
     label(out, "__eb_bcd_add_byte");
+    line(out, "stx", "__eb_b");
     line(out, "sta", "__eb_tmp");
     line(out, "adc", "__eb_b");
     line(out, "sta", "__eb_sign");
     line(out, "php", "");
     line(out, "eor", "__eb_tmp");
     line(out, "eor", "__eb_b");
+    line(out, "ldx", "#6");
     line(out, "and", "#$10");
-    line(out, "bne", "__eb_bcd_low");
+    line(out, "bne", "__eb_bcd_high_test");
     line(out, "lda", "__eb_sign");
     line(out, "and", "#$0f");
     line(out, "cmp", "#10");
-    line(out, "bcs", "__eb_bcd_low");
+    line(out, "bcs", "__eb_bcd_high_test");
     line(out, "ldx", "#0");
-    line(out, "beq", "__eb_bcd_high_test");
-    label(out, "__eb_bcd_low");
-    line(out, "ldx", "#6");
     label(out, "__eb_bcd_high_test");
     line(out, "plp", "");
     line(out, "bcs", "__eb_bcd_high");

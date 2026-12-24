@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–320 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–323 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -654,6 +654,9 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 318 | [Infer scalar return bounds](compiler/src/c99/range.rs) | Join all reachable returns after loops converge. Use the result in callers for arithmetic, branches and proofs while preserving the call and its memory effects. |
 | 319 | [Preserve truth through conversions](compiler/src/c99/opt.rs) | Branch directly on a boolean conversion’s input or on a predicate narrowed to a byte. Keep the converted value for numeric uses and retain truncations that can discard nonzero bits. |
 | 320 | [Thread repeated byte tests](compiler/src/c99/local_tests.rs) | When every path into a test just assigned the same byte, reuse an existing decision and test the other stored values directly. Check every incoming edge, keep volatile reads and leave store removal to alias analysis. |
+| 321 | [Share packed-decimal setup](compiler/src/targets/mos6502/backend/helpers.rs) | Pass packed bytes in A and X. Let the low byte and increments enter the same arithmetic routine at different points, while preserving the carry chain and the adjustment for malformed digits. |
+| 322 | [Account for shared entry points](compiler/src/targets/mos6502/backend/outline.rs) | Treat a balanced fallthrough into an adjacent routine like a tail jump when bounding hardware stack use. Reject gaps, unbalanced pushes and cycles. |
+| 323 | [Infer register use inside packed addition](compiler/src/targets/mos6502/backend/call_preservation.rs) | Analyze the emitted routine from each entry point and check the entire body for register writes and frame accesses. Keep a live index in Y only when those checks permit it. |
 
 </details>
 

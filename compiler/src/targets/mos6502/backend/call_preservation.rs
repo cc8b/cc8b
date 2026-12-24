@@ -41,15 +41,57 @@ fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
     }
 }
 
+/// Analyze the emitted leaf, including its optional prefix. Every entry
+/// uses the same suffix. Inputs depend on the point of entry, but registers
+/// preserved by the entire kernel survive every call. With no frame facts
+/// only compiler scratch and the hardware stack can establish isolation.
+pub(super) fn call_effects(program: &Program) -> CallEffects {
+    let mut calls = CallEffects {
+        inputs: abi::call_inputs(program),
+        ..Default::default()
+    };
+    if !program.functions.iter().any(|f| {
+        f.instructions
+            .iter()
+            .any(|i| matches!(i, Inst::BcdAdd { .. }))
+    }) {
+        return calls;
+    }
+    let mut text = String::new();
+    helpers::bcd_add_byte(&mut text, true);
+    let body: Vec<_> = text.lines().map(str::to_owned).collect();
+    let live = register_liveness::analyze(
+        &body,
+        &BTreeMap::new(),
+        &calls.inputs,
+        StateSet::A | StateSet::C | StateSet::D,
+    );
+    if live.effects.iter().all(|e| e.known) {
+        let summary = summarize(&live, &Facts::default(), usize::MAX);
+        for (at, line) in body.iter().enumerate() {
+            if let Some(name @ ("__eb_bcd_increment" | "__eb_bcd_start" | "__eb_bcd_add_byte")) =
+                line.strip_suffix(':')
+            {
+                calls
+                    .inputs
+                    .insert(name.into(), live.live_in[at] | StateSet::D);
+                calls.summaries.insert(name.into(), summary);
+            }
+        }
+    }
+    calls
+}
+
 pub(super) fn optimize(
     program: &Program,
     frames: &[Frame],
     order: &[usize],
-    inputs: &BTreeMap<String, StateSet>,
+    calls: &CallEffects,
     bodies: &mut [selection::Candidate],
 ) -> Option<BTreeMap<String, CallSummary>> {
     let mut changed = false;
-    let mut summaries = BTreeMap::new();
+    let inputs = &calls.inputs;
+    let mut summaries = calls.summaries.clone();
     for &id in order.iter().rev() {
         let f = &program.functions[id];
         let frame = &frames[id];
@@ -151,6 +193,31 @@ pub(super) fn optimize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_add_inputs_depend_on_the_selected_entry() {
+        let p = crate::c99::compile(
+            "#include <cc8b.h>\nuint16_t add(uint16_t n){return eb_bcd_add16(n,1u);}",
+            &[],
+            &["add".into()],
+            true,
+        )
+        .unwrap();
+        let calls = call_effects(&p);
+        for (name, inputs) in [
+            ("__eb_bcd_increment", StateSet::A),
+            ("__eb_bcd_start", StateSet::A | StateSet::X),
+            ("__eb_bcd_add_byte", StateSet::A | StateSet::X | StateSet::C),
+        ] {
+            assert_eq!(
+                calls.inputs[name].without(StateSet::SP | StateSet::I),
+                inputs | StateSet::D,
+                "{name}"
+            );
+            assert_eq!(calls.summaries[name].preserved, StateSet::Y);
+            assert!(calls.summaries[name].isolated);
+        }
+    }
 
     fn analysis(source: &str, calls: &BTreeMap<String, CallSummary>) -> Analysis {
         register_liveness::analyze_with_calls(

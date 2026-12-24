@@ -35,17 +35,19 @@ results, and dead operations disappear while argument side effects remain.
 Ordinary functions merely named `eb_bcd_add8` retain their ordinary C semantics.
 GCC/Clang use the header's portable C implementation.
 
-The 6502 backend unrolls only the requested number of bytes and shares one small
-native adjustment kernel. Its internal carry never becomes a C argument or
-global flag. A byte's destination can be written directly only after proving
-that it cannot overwrite a later input byte; otherwise the result is staged.
-No software C helper is compiled or called by this path. Unused widths need no
-runtime, including when all source functions are retained.
+The 6502 and 65816 backends unroll the requested bytes and share one
+binary-mode adjustment routine. Its low-byte entry takes A and X and clears
+carry. An optional increment entry supplies X when either low operand byte
+is the constant 1. Higher bytes enter after the carry clear and consume
+the previous byte’s decimal carry. A constant such as `0x3501` still adds
+`0x35` to the high byte along with that carry.
 
-Generated code stays in binary mode. The kernel reconstructs half carry and
-applies the original decimal adjustment, including malformed digits. `SED` is
-not a drop-in replacement for that contract; a future hardware decimal fast
-path must establish an equivalent input domain first.
+The allocator checks the emitted instructions before retaining an index in Y
+across these calls. A result byte goes straight to its destination only when
+that write cannot overwrite any remaining input byte. Otherwise the compiler
+stages the result. The routine reconstructs half carry and applies the same
+adjustment even for malformed digits. Using `SED` would require a separate
+proof of equivalence for the input domain.
 
 The Z80 backend directly emits ADD/ADC followed by DAA for each requested byte.
 Loads and stores between bytes preserve carry. Arguments remain independent

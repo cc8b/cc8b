@@ -1174,7 +1174,7 @@ fn emit_selected(
     // In size builds, pay for it only for a profiled hot caller.
     let mut index_copies = !options.outline;
     let mut indirect_edges = BTreeMap::new();
-    let call_inputs = abi::call_inputs(program);
+    let calls = call_preservation::call_effects(program);
     let mut bodies = Vec::with_capacity(frames.len());
     let mut transfer_proofs = ProofCache::default();
     // Refinement and frame packing leave the IR and object identities
@@ -1195,7 +1195,7 @@ fn emit_selected(
             f,
             frame,
             &writes.stores,
-            &call_inputs,
+            &calls.inputs,
             options,
             &transfers,
         )?;
@@ -1253,19 +1253,12 @@ fn emit_selected(
             required: size,
             available,
         }),
-        calls: CallEffects {
-            inputs: call_inputs,
-            summaries: BTreeMap::new(),
-        },
+        calls,
     };
     if options.register_allocation {
-        if let Some(summaries) = call_preservation::optimize(
-            program,
-            &frames,
-            &graph.order,
-            &layout.calls.inputs,
-            &mut bodies,
-        ) {
+        if let Some(summaries) =
+            call_preservation::optimize(program, &frames, &graph.order, &layout.calls, &mut bodies)
+        {
             let improved = finish(&bodies);
             if matches!((selection::image_bytes(&improved), selection::image_bytes(&layout.text)),
                 (Some((code, rom)), Some((old_code, old_rom))) if code < old_code && rom <= old_rom)

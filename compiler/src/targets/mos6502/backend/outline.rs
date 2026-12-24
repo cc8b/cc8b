@@ -413,9 +413,11 @@ pub(super) fn stack_required(
     let mut code = false;
     let mut instructions = Vec::<(String, String)>::new();
     let mut labels = BTreeMap::new();
+    let mut gaps = BTreeSet::new();
     let mut lines = source.lines().map(str::trim);
     while let Some(line) = lines.next() {
         if line.starts_with(".segment ") {
+            gaps.insert(instructions.len());
             code = line == ".segment \"CODE\"";
             continue;
         }
@@ -443,6 +445,8 @@ pub(super) fn stack_required(
         }
         if op.len() == 3 && op.bytes().all(|b| b.is_ascii_lowercase()) {
             instructions.push((op.to_owned(), operand.to_owned()));
+        } else if !line.is_empty() && !line.starts_with(';') {
+            gaps.insert(instructions.len());
         }
     }
     let mut entries: BTreeSet<String> = program
@@ -537,6 +541,18 @@ pub(super) fn stack_required(
                 _ => targets.push(at + 1),
             }
             for target in targets {
+                // Multiple entries may share a suffix by fallthrough. Like
+                // a tail JMP, it must inherit precisely the return address
+                // of the caller. Never infer adjacency across data or gaps.
+                if op != "jmp" && target == at + 1 {
+                    if gaps.contains(&target) {
+                        return None;
+                    }
+                    if target == end && after == 0 && region + 1 < starts.len() {
+                        edges[region].push((region + 1, 0));
+                        continue;
+                    }
+                }
                 pending.push((target, after));
             }
         }
@@ -1293,6 +1309,30 @@ mod tests {
             )
             .contains("outlining declined"));
         }
+    }
+    #[test]
+    fn contiguous_entry_points_share_the_callers_return_address() {
+        let bound = |prefix, suffix| {
+            let source = format!(
+                ".segment \"CODE\"\n__eb_fn_entry:\n jsr first\n jsr next\n rts\n\
+                 first:\n {prefix}\nnext:\n {suffix}\n"
+            );
+            stack_bound(&source, &program(), &BTreeMap::new())
+        };
+        // Entry, interrupt reserve, outline reserve, one JSR and one PHP.
+        assert_eq!(bound("clc", "php\n plp\n rts"), Some(23));
+        assert_eq!(bound("clc\n ; shared entry", "rts"), Some(22));
+        for prefix in [
+            "pha",
+            "clc\n .byte 0",
+            "clc\n .byte 0\n nop",
+            "clc\n .segment \"CODE\"",
+        ] {
+            assert_eq!(bound(prefix, "rts"), None, "{prefix}");
+        }
+        assert_eq!(bound("clc", "jsr first\n rts"), None);
+        assert_eq!(bound("clc", "pha\n rts"), None);
+        assert_eq!(bound("clc", "nop"), None);
     }
     #[test]
     fn terminal_guard_accounts_for_brk_and_requires_the_exact_return_path() {

@@ -3,6 +3,31 @@ use super::Image;
 
 #[test]
 #[ignore = "requires cc8b with the 65816 target"]
+fn packed_decimal_increment_propagates_only_the_low_byte_carry() {
+    let source = r#"
+        #include <cc8b.h>
+        uint16_t advance(uint16_t value, uint16_t other) {
+            uint16_t sum = eb_bcd_add16(0x3501u, value);
+            return eb_bcd_add16(sum, other);
+        }
+    "#;
+    for opt in ["-O0", "-O1"] {
+        let mut image = Image::compile_source(opt, &["advance"], source);
+        let advance = image.routine("advance", 2, 2);
+        for value in 0..10_000 {
+            let other = (value * 17) % 10_000;
+            let actual = advance.run(
+                &mut image,
+                super::pack_decimal(value),
+                super::pack_decimal(other),
+            );
+            assert_eq!(actual, super::pack_decimal((value + 3501 + other) % 10_000));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
 fn disjoint_record_copies_use_the_full_index_range() {
     for width in [16, 255, 256, 257] {
         let source = format!(

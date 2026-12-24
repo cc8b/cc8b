@@ -37,6 +37,7 @@ pub(super) enum Location {
 
 /// Each alias retains its own extent, so an out-of-object expression cannot
 /// accidentally acquire the disjointness of its base symbol.
+#[derive(Default)]
 pub(super) struct Facts {
     frame_extent: usize,
     /// Bytes captured directly in the callee's frame by `abi::place_arguments`.

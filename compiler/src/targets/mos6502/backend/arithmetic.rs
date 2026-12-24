@@ -220,12 +220,29 @@ impl Emitter<'_> {
                 })
             })
         });
-        self.line("clc", "");
+        // Only the low byte has a known carry-in. A literal 1 on either
+        // side can also share the kernel's immediate operand setup.
+        let one = |v| self.scalar_constant(v).is_some_and(|n| n as u8 == 1);
+        let increment = if one(rhs) {
+            Some(lhs)
+        } else if one(lhs) {
+            Some(rhs)
+        } else {
+            None
+        };
         for byte in 0..usize::from(bytes) {
-            self.line("lda", self.byte(rhs, byte));
-            self.line("sta", "__eb_b");
-            self.line("lda", self.byte(lhs, byte));
-            self.helper("bcd_add_byte");
+            if let (0, Some(value)) = (byte, increment) {
+                self.line("lda", self.byte(value, 0));
+                self.helper("bcd_increment");
+            } else {
+                self.line("lda", self.byte(lhs, byte));
+                self.line("ldx", self.byte(rhs, byte));
+                self.helper(if byte == 0 {
+                    "bcd_start"
+                } else {
+                    "bcd_add_byte"
+                });
+            }
             self.line(
                 "sta",
                 if direct {
