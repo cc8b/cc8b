@@ -32,6 +32,7 @@ mod register_distance;
 mod register_flow;
 mod register_forward;
 mod register_globals;
+mod register_indices;
 mod register_liveness;
 mod register_loops;
 mod register_promotion;
@@ -1290,9 +1291,14 @@ fn emit_selected(
         calls,
     };
     if options.register_allocation {
-        if let Some(summaries) =
-            call_preservation::optimize(program, &frames, &graph.order, &layout.calls, &mut bodies)
-        {
+        if let Some(summaries) = call_preservation::optimize(
+            program,
+            &frames,
+            &graph.order,
+            &layout.calls,
+            &mut bodies,
+            &direct,
+        ) {
             let improved = finish(&bodies);
             let bytes = selection::placed_bytes(&improved, &direct);
             if matches!((bytes, layout.bytes),

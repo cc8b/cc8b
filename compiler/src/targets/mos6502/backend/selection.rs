@@ -399,7 +399,7 @@ pub(in crate::targets) fn instruction_bytes(code: &str) -> Option<usize> {
     instruction_bytes_in(code, &BTreeSet::new())
 }
 
-fn instruction_bytes_in(code: &str, direct: &BTreeSet<String>) -> Option<usize> {
+pub(super) fn instruction_bytes_in(code: &str, direct: &BTreeSet<String>) -> Option<usize> {
     let (op, operand) = code
         .split_once(char::is_whitespace)
         .map_or((code, ""), |(op, operand)| (op, operand.trim()));

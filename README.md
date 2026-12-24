@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–334 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–335 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -668,6 +668,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 332 | [Remove redundant flag refreshes](compiler/src/targets/mos6502/backend/register_dead.rs) | Drop an identity mask or a transfer to an unused register when retained instructions already set N and Z for the source byte. Keep the operation when a flag or the destination is still needed. |
 | 333 | [Direct byte operands](compiler/src/targets/mos6502/backend/arithmetic.rs) | Use a single memory operand for an adjacent byte calculation or branch comparison when the other input is a captured frame byte. Preserve the count and order of volatile reads. |
 | 334 | [Select operands before promotion](compiler/src/targets/mos6502/backend/register_select.rs) | On 6502 and 65816, retain private byte identities across disjoint stores and commute an operation before deciding which locals fit in X and Y. |
+| 335 | [Choose X for zero-page arrays](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, exchange X and Y across a loop or branch join when the whole live range permits it. Price the placed instructions before extending caller values across calls. |
 
 </details>
 

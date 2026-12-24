@@ -1833,6 +1833,34 @@ fn nested_record_arguments_keep_page_carries_and_ordered_accesses() {
 #[path = "support/condition_join.rs"]
 mod condition_join;
 
+#[path = "support/index_placement.rs"]
+mod index_placement;
+
+#[test]
+fn direct_page_indexing_keeps_backedges_and_both_arms_of_a_join() {
+    let roots = index_placement::ENTRIES.map(String::from);
+    for placement in ["CC8B_HOT", "CC8B_BSS"] {
+        let source = index_placement::SOURCE.replace("CC8B_HOT", placement);
+        let p = c99::compile(&source, &[], &roots, true).unwrap();
+        let mut image = indirect_image(&p, true);
+        let base = usize::from(image.symbols["cells"]);
+        assert_eq!(base < 256, placement == "CC8B_HOT");
+        let clocks = index_placement::exercise(|entry, tag, data, result, expected| {
+            image.cpu.memory[base..base + data.len()].copy_from_slice(data);
+            assert_eq!(image.call(entry, entry, &[tag.into()]), u32::from(result));
+            assert_eq!(&image.cpu.memory[base..base + data.len()], expected);
+            image.cpu.last_cycles()
+        });
+        println!(
+            "NMOS index placement {placement}, {} bytes, {clocks} clocks",
+            image.code
+        );
+        if placement == "CC8B_HOT" {
+            assert!(image.code <= 46);
+        }
+    }
+}
+
 #[path = "support/memory_operands.rs"]
 mod memory_operands;
 

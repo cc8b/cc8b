@@ -1173,6 +1173,34 @@ fn packed_fields_keep_the_carry_on_overlapping_paths() {
 #[path = "../../../../compiler/tests/support/condition_join.rs"]
 mod condition_join;
 
+#[path = "../../../../compiler/tests/support/index_placement.rs"]
+mod index_placement;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn direct_page_indexing_keeps_backedges_and_both_arms_of_a_join() {
+    let mut image =
+        Image::compile_source("-O1", &index_placement::ENTRIES, index_placement::SOURCE);
+    let base = image.symbols["cells"];
+    assert!(base < 256);
+    let clocks = index_placement::exercise(|entry, tag, data, result, expected| {
+        image.memory[base..base + data.len()].copy_from_slice(data);
+        image.memory[image.symbols[&format!("{entry}__arg0")]] = tag;
+        image.execute(image.symbols[entry] as u16, tag, |cpu, bus| cpu.step(bus));
+        assert_eq!(
+            image.memory[image.symbols[&format!("{entry}__result")]],
+            result
+        );
+        assert_eq!(&image.memory[base..base + data.len()], expected);
+        image.cost.1
+    });
+    println!(
+        "W65C816 index placement, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 45);
+}
+
 #[path = "../../../../compiler/tests/support/memory_operands.rs"]
 mod memory_operands;
 

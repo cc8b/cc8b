@@ -89,6 +89,7 @@ pub(super) fn optimize(
     order: &[usize],
     calls: &CallEffects,
     bodies: &mut [selection::Candidate],
+    direct: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, CallSummary>> {
     let mut changed = false;
     let inputs = &calls.inputs;
@@ -110,8 +111,28 @@ pub(super) fn optimize(
                 abi::return_live(program, f),
             )
         };
-        let original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
+        let mut original: Vec<_> = body.text[start..].lines().map(str::to_owned).collect();
         let mut live = analyze(&original);
+        // Orient index ranges before extending lifetimes across calls. The
+        // register that a callee actually preserves can then hold a caller
+        // snapshot, even when it was previously used for indexing.
+        let saved = register_indices::optimize(&mut original, &live, direct);
+        let start = if saved == 0 {
+            start
+        } else {
+            live = analyze(&original);
+            body.text.truncate(start);
+            writeln!(
+                body.text,
+                "; index-placement {}: {saved} bytes saved before outlining",
+                f.name
+            )
+            .unwrap();
+            let offset = body.text.len();
+            writeln!(body.text, "{}", original.join("\n")).unwrap();
+            changed = true;
+            offset
+        };
         let facts = Facts::new(program, f, frame);
         if live.effects.iter().any(|e| {
             e.flow == Flow::Call && (e.isolated_call || e.call_sets_nz || e.writes != StateSet::ALL)
