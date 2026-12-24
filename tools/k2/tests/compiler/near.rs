@@ -1230,6 +1230,25 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code.len() <= 372);
 }
 
+#[path = "../../../../compiler/tests/support/loop_fold.rs"]
+mod loop_fold;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn infer_repeated_branch_calls_without_profile_hints() {
+    let mut image = Image::compile_source("-O1", &["entry"], loop_fold::SOURCE);
+    let routine = image.routine("entry", 1, 1);
+    let clocks = loop_fold::exercise(|n, x| {
+        let result = routine.run(&mut image, n.into(), x.into());
+        (result, image.cost.1)
+    });
+    println!(
+        "W65C816 loop calls, {} bytes, {clocks} clocks",
+        image.code.len()
+    );
+    assert!(image.code.len() <= 33 && clocks <= 3_200_000);
+}
+
 #[path = "../../../../compiler/tests/support/register_copies.rs"]
 mod register_copies;
 

@@ -233,6 +233,43 @@ fn specialize(f: &Function, args: &[ValueId], constants: &[Option<u32>]) -> Opti
     (candidate(&leaf) && cheap_to_duplicate(&leaf)).then_some(leaf)
 }
 
+/// Direct calls inside a local backward edge are candidates for expansion.
+/// This estimates cost only. A branch can skip a call or exit on the first
+/// iteration. Merge overlapping intervals in one scan of each caller.
+pub(crate) fn loop_callees(program: &Program) -> HashSet<&str> {
+    let mut calls = HashSet::new();
+    for caller in &program.functions {
+        if !caller
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Inst::Call { .. }))
+        {
+            continue;
+        }
+        let Ok(edges) = successors(caller) else {
+            continue;
+        };
+        let mut ends = vec![0; edges.len()];
+        for (from, next) in edges.iter().enumerate() {
+            for &to in next {
+                if to < from {
+                    ends[to] = from;
+                }
+            }
+        }
+        let mut end = 0;
+        for (at, inst) in caller.instructions.iter().enumerate() {
+            end = end.max(ends[at]);
+            if let Inst::Call { function, .. } = inst {
+                if at < end {
+                    calls.insert(function.as_str());
+                }
+            }
+        }
+    }
+    calls
+}
+
 pub(super) fn call_counts(program: &Program) -> HashMap<&str, usize> {
     let mut calls = HashMap::<&str, usize>::new();
     for function in &program.functions {

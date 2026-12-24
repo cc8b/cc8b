@@ -1903,6 +1903,25 @@ fn unsigned_wrap_flags_match_binary_and_packed_decimal_order() {
     assert!(image.code <= 378);
 }
 
+#[path = "support/loop_fold.rs"]
+mod loop_fold;
+
+#[test]
+fn infer_repeated_branch_calls_without_profile_hints() {
+    let program = c99::compile(loop_fold::SOURCE, &[], &["entry".into()], true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&program, flat);
+        let clocks = loop_fold::exercise(|n, x| {
+            let result = image.call("entry", "entry", &[n.into(), x.into()]);
+            (result, image.cpu.last_cycles())
+        });
+        println!("NMOS loop calls, {} bytes, {clocks} clocks", image.code);
+        if flat {
+            assert!(image.code <= 36 && clocks <= 3_400_000);
+        }
+    }
+}
+
 #[path = "support/register_copies.rs"]
 mod register_copies;
 

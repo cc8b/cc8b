@@ -138,19 +138,22 @@ pub(super) fn candidate(program: &Program, profile: &Profile) -> Option<Program>
     Some(trial)
 }
 
-/// Make one additional layout trial for small repeated leaves. Require both
-/// ends of each expanded call to be hot, and retain the original body for
-/// any cold or over-budget callers.
-pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<Program> {
-    if program.roots.is_empty() || !program.functions.iter().any(|f| profile.protects(&f.name)) {
+/// Try one extra layout for small repeated branch leaves. A measured
+/// profile controls both ends of each expanded call. Without one, try
+/// helpers called in loops, including their other sites so a private
+/// definition can disappear. The unprofiled trial must still win on both
+/// code and linked size, with no credit for presumed execution counts.
+pub(super) fn repeated_leaves(program: &Program, profile: &Profile) -> Option<Program> {
+    if program.roots.is_empty() {
         return None;
     }
+    let measured = program.functions.iter().any(|f| profile.protects(&f.name));
     let callers = callers(program);
-    let targets: BTreeMap<_, _> = program
+    let mut targets: BTreeMap<_, _> = program
         .functions
         .iter()
         .filter(|f| {
-            profile.protects(&f.name)
+            (!measured || profile.protects(&f.name))
                 && callers.get(f.name.as_str()) == Some(&None)
                 && f.params.len() == 1
                 && f.return_type.is_some()
@@ -159,6 +162,10 @@ pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<Program
         })
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
+    if !measured && !targets.is_empty() {
+        let loops = inline::loop_callees(program);
+        targets.retain(|name, _| loops.contains(name.as_str()));
+    }
     if targets.is_empty() {
         return None;
     }
@@ -166,7 +173,7 @@ pub(super) fn hot_leaves(program: &Program, profile: &Profile) -> Option<Program
     let mut growth = 0;
     let mut sites = 0;
     for caller in &mut trial.functions {
-        if !profile.protects(&caller.name) {
+        if measured && !profile.protects(&caller.name) {
             continue;
         }
         let cost: usize = caller
@@ -253,14 +260,14 @@ uint8_t entry(uint8_t x) {
         let hot = Profile::train([("fold", 1), ("entry", 1)]);
         let body = parse(source);
         for one in ["fold", "entry"] {
-            assert!(hot_leaves(&body, &Profile::train([(one, 1)])).is_none());
+            assert!(repeated_leaves(&body, &Profile::train([(one, 1)])).is_none());
         }
-        let expanded = hot_leaves(&body, &hot).unwrap();
+        let expanded = repeated_leaves(&body, &hot).unwrap();
         assert_eq!(hot_calls(&body, &hot), 2);
         assert_eq!(hot_calls(&expanded, &hot), 0);
         assert_eq!(expanded.functions.len(), 1);
         let mixed = c99::compile(source, &[], &["entry".into(), "cold".into()], true).unwrap();
-        let expanded = hot_leaves(&mixed, &hot).unwrap();
+        let expanded = repeated_leaves(&mixed, &hot).unwrap();
         assert_eq!(hot_calls(&mixed, &hot), 2);
         assert_eq!(hot_calls(&expanded, &hot), 0);
         assert!(expanded.functions.iter().any(|f| f.name == "fold"));
@@ -273,7 +280,28 @@ uint8_t entry(uint8_t x) {
         }
         let mut public = body;
         public.roots.push("fold".into());
-        assert!(hot_leaves(&public, &hot).is_none());
+        assert!(repeated_leaves(&public, &hot).is_none());
+    }
+
+    #[test]
+    fn infer_repeated_helpers_only_from_loop_calls_without_a_profile() {
+        let source = include_str!("../../../../tests/fixtures/loop_fold.c");
+        let plain = Profile::default();
+        let p = parse(source);
+        let expanded = repeated_leaves(&p, &plain).unwrap();
+        assert_eq!(expanded.functions.len(), 1);
+        assert_eq!(hot_calls(&p, &plain), 0);
+        assert_eq!(hot_calls(&expanded, &plain), 0);
+        for marked in ["fold", "entry"] {
+            let partial = Profile::train([(marked, 1)]);
+            assert!(repeated_leaves(&p, &partial).is_none());
+        }
+        let straight = source.replace("while (n)", "if (n)");
+        assert!(repeated_leaves(&parse(&straight), &plain).is_none());
+        let outside = source
+            .replace("v = fold((uint8_t)(v + n));", "v += n;")
+            .replace("return v;", "return fold(v);");
+        assert!(repeated_leaves(&parse(&outside), &plain).is_none());
     }
 
     #[test]
@@ -291,7 +319,7 @@ uint8_t entry(uint8_t x) {
                 &format!("{}return x;", "x = helper(x);".repeat(16)),
             ),
         ] {
-            assert!(hot_leaves(&parse(&source), &hot).is_none(), "{source}");
+            assert!(repeated_leaves(&parse(&source), &hot).is_none(), "{source}");
         }
     }
 

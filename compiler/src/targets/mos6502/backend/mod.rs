@@ -971,7 +971,7 @@ fn emit_variants(
     let mut select = |p: &Program| emit_program(p, options, profile, placement, cpu, proofs);
     let mut best = select(program)?;
     if options.register_allocation {
-        if let Some(expanded) = inline::hot_leaves(program, profile) {
+        if let Some(expanded) = inline::repeated_leaves(program, profile) {
             if let Ok(trial) = select(&expanded) {
                 best.consider(trial);
             }

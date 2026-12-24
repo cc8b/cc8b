@@ -289,29 +289,6 @@ impl<'a> Wrapper<'a> {
     }
 }
 
-/// Use the same local backedge heuristic as the native call cost model.
-/// This is a profitability estimate only. It carries no proof about how
-/// often the wrapper or either arm of its predicate actually executes.
-fn called_in_loop(program: &Program, name: &str) -> bool {
-    program.functions.iter().any(|f| {
-        let sites: Vec<_> = f
-            .instructions
-            .iter()
-            .enumerate()
-            .filter_map(|(at, inst)| {
-                matches!(inst, Inst::Call { function, .. } if function == name).then_some(at)
-            })
-            .collect();
-        !sites.is_empty()
-            && successors(f).is_ok_and(|edges| {
-                edges.iter().enumerate().any(|(from, next)| {
-                    next.iter()
-                        .any(|&to| to <= from && sites.iter().any(|at| (to..=from).contains(at)))
-                })
-            })
-    })
-}
-
 pub(crate) struct DeferredFields {
     pub program: Program,
     /// Shared predicate bodies for which a second copy could be profitable.
@@ -333,13 +310,19 @@ pub(crate) fn deferred_fields(
     let mut result = None;
     let mut duplicated = BTreeSet::new();
     let counts = inline::call_counts(program);
+    let loops = std::cell::OnceCell::new();
     let mut remaining = inline::MAX_PROGRAM_GROWTH;
     for (id, f) in program.functions.iter().enumerate() {
         let Some(w) = Wrapper::parse(program, f) else {
             continue;
         };
         let shared = counts.get(w.test.name.as_str()) != Some(&1);
-        if shared && !profile.protects(&f.name) && !called_in_loop(program, &f.name) {
+        if shared
+            && !profile.protects(&f.name)
+            && !loops
+                .get_or_init(|| inline::loop_callees(program))
+                .contains(f.name.as_str())
+        {
             continue;
         }
         let Some(body) = w.expand(cache.bounded_loads(program)) else {
