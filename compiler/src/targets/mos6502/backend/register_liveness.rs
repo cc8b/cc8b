@@ -16,6 +16,8 @@ pub(super) struct CallSummary {
     /// On every normal return, N and Z describe the byte in A. These are
     /// newly computed flags, independent of the caller's incoming flags.
     pub accumulator_flags: bool,
+    /// Indices known to contain the incoming A byte at every return.
+    pub copies_of_a: StateSet,
 }
 
 #[derive(Clone, Debug)]
@@ -38,9 +40,33 @@ pub(super) struct LineEffects {
     pub global_access: bool,
     pub isolated_call: bool,
     pub call_sets_nz: bool,
+    pub copies_of_a: StateSet,
 }
 
 impl LineEffects {
+    /// Where a byte known to be in `before` still lives after this instruction.
+    /// A register written with that byte is a new copy, not a preserved register.
+    pub(super) fn copies(&self, before: StateSet) -> StateSet {
+        use Opcode::*;
+        if !self.known {
+            return StateSet::EMPTY;
+        }
+        let retained = before.without(self.writes);
+        let (from, to) = match self.opcode {
+            Some(Tax) => (StateSet::A, StateSet::X),
+            Some(Tay) => (StateSet::A, StateSet::Y),
+            Some(Txa) => (StateSet::X, StateSet::A),
+            Some(Tya) => (StateSet::Y, StateSet::A),
+            Some(Jsr) => (StateSet::A, self.copies_of_a),
+            _ => return retained,
+        };
+        if before.intersects(from) {
+            retained | to
+        } else {
+            retained
+        }
+    }
+
     /// These operands have the same addressing syntax on A, X and Y.
     /// Indexed and indirect operands require a separate mode proof.
     pub(super) fn plain_operand(&self) -> bool {
@@ -127,6 +153,7 @@ impl LineEffects {
             global_access: false,
             isolated_call: false,
             call_sets_nz: false,
+            copies_of_a: StateSet::EMPTY,
         }
     }
 
@@ -502,6 +529,7 @@ fn line_effects(line: &str, call_inputs: &BTreeMap<String, StateSet>) -> LineEff
         global_access,
         isolated_call: false,
         call_sets_nz: false,
+        copies_of_a: StateSet::EMPTY,
     }
 }
 
@@ -589,6 +617,9 @@ pub(super) fn analyze_fragment(
                     | clobbered;
                 effect.isolated_call = summary.isolated;
                 effect.call_sets_nz = summary.accumulator_flags;
+                if effect.reads.intersects(StateSet::A) {
+                    effect.copies_of_a = summary.copies_of_a;
+                }
             }
         }
         let effect = &effects[index];

@@ -1520,3 +1520,36 @@ fn cursor_address_preserves_each_byte_and_the_pointer_snapshot() {
         assert_eq!(image.memory[ptr..ptr + 2], [0x7e, 0xa5]);
     }
 }
+
+#[path = "../../../../compiler/tests/support/returned_index.rs"]
+mod returned_index;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn descending_calls_restore_the_index_on_each_continue() {
+    let mut image = Image::compile_source("-O1", &returned_index::ENTRIES, returned_index::SOURCE);
+    let base = image.symbols["trace"];
+    let clocks = returned_index::exercise(|entry, tag, input, expected, result| {
+        image.memory[base..base + input.len()].copy_from_slice(input);
+        image.memory[image.symbols[&format!("{entry}__arg0")]] = tag;
+        image.execute(image.symbols[entry] as u16, tag, |cpu, bus| cpu.step(bus));
+        if let Some(byte) = result {
+            assert_eq!(
+                image.memory[image.symbols[&format!("{entry}__result")]],
+                byte,
+                "{entry}({tag})"
+            );
+        }
+        assert_eq!(
+            &image.memory[base..base + input.len()],
+            expected,
+            "{entry}({tag})"
+        );
+        image.cost.1
+    });
+    assert!(
+        image.code.len() <= 68 && clocks < 640_000,
+        "{} bytes, {clocks} clocks",
+        image.code.len()
+    );
+}

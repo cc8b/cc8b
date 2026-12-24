@@ -151,25 +151,39 @@ fn accumulator_flags(
     )
 }
 
-/// Check the final machine body, including paths through shared exits.
+/// Intersect the proof at every normal return. An unresolved instruction,
+/// a trap or a return without a known input cannot establish a contract.
+fn on_return(analysis: &Analysis, incoming: Option<Vec<Option<StateSet>>>) -> StateSet {
+    let Some(incoming) = incoming else {
+        return StateSet::EMPTY;
+    };
+    let mut common = None;
+    for (effect, value) in analysis.effects.iter().zip(incoming) {
+        if effect.flow == Flow::Return {
+            let (Some(Opcode::Rts), Some(value)) = (effect.opcode, value) else {
+                return StateSet::EMPTY;
+            };
+            common = Some(common.map_or(value, |prior| prior & value));
+        }
+    }
+    common.unwrap_or_default()
+}
+
 /// A caller can test A without refreshing the flags only when every RTS
 /// has this property. An unreachable or unresolved exit supplies no proof.
 pub(super) fn returns_accumulator_flags(analysis: &Analysis) -> bool {
-    let Some(flags) = accumulator_flags(analysis, |_| false, |_| false) else {
-        return false;
-    };
-    let mut returns = false;
-    for (effect, known) in analysis.effects.iter().zip(flags) {
-        if effect.flow == Flow::Return {
-            if effect.opcode != Some(Opcode::Rts)
-                || !known.is_some_and(|set| set.intersects(StateSet::A))
-            {
-                return false;
-            }
-            returns = true;
-        }
-    }
-    returns
+    on_return(analysis, accumulator_flags(analysis, |_| false, |_| false)).intersects(StateSet::A)
+}
+
+/// Index registers holding the original accumulator input on every return.
+pub(super) fn argument_copies(analysis: &Analysis) -> StateSet {
+    let incoming = solve(
+        analysis,
+        StateSet::A,
+        |a, b| *a & *b,
+        |at, &before| analysis.effects[at].copies(before),
+    );
+    on_return(analysis, incoming) & (StateSet::X | StateSet::Y)
 }
 
 /// Validate simultaneous reload deletions for both private and global bytes.

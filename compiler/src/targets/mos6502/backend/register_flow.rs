@@ -213,6 +213,25 @@ impl Registers {
 
     fn transfer(&self, effect: &LineEffects, source: Source, bounded_memory: bool) -> Self {
         use Opcode::*;
+        if effect.known && effect.isolated_call {
+            // A copied argument and a preserved register are separate facts.
+            // Neither keeps a private-memory relation without frame isolation.
+            let copy = |index, prior: &Values| {
+                if effect.copies_of_a.contains(index) {
+                    self.a.clone()
+                } else if !effect.writes.contains(index) {
+                    prior.clone()
+                } else {
+                    Values::default()
+                }
+            };
+            return Self {
+                a: copy(State::A, &self.a),
+                x: copy(State::X, &self.x),
+                y: copy(State::Y, &self.y),
+            };
+        }
+
         let indirect = matches!(source, Source::Indirect(_));
         if !effect.known
             || matches!(effect.flow, Flow::Call | Flow::Return)
@@ -1059,6 +1078,52 @@ mod tests {
         assert_eq!(output.stats.stores_removed, 2);
         assert_eq!(output.stats.bytes_saved, 9);
         assert!(output.lines.iter().any(|line| line == "sta test__result"));
+    }
+
+    #[test]
+    fn carrying_a_value_through_a_call_needs_register_and_memory_proofs() {
+        use super::super::register_liveness::{analyze_with_calls, CallSummary};
+        let (program, frame) = fixture();
+        let run = |store: &str, input, isolated, preserved, copies_of_a| {
+            let lines = [store, "jsr leaf", "ldx test__local1", "txa", "rts"].map(str::to_owned);
+            let call = CallSummary {
+                isolated,
+                preserved,
+                copies_of_a,
+                ..CallSummary::default()
+            };
+            let analysis = analyze_with_calls(
+                &lines,
+                &BTreeMap::new(),
+                &BTreeMap::from([("leaf".into(), input)]),
+                &BTreeMap::from([("leaf".into(), call)]),
+                StateSet::A,
+            );
+            let out = optimize(
+                &lines,
+                &BTreeSet::from([1]),
+                &analysis,
+                &program,
+                &program.functions[0],
+                &frame,
+            );
+            assert!(out.lines.iter().any(|l| l == "jsr leaf"));
+            out.lines.iter().any(|l| l.contains("test__local1"))
+        };
+        use StateSet as S;
+        for isolated in [false, true] {
+            assert_eq!(
+                run("stx test__local1", S::A, isolated, S::X, S::EMPTY),
+                !isolated
+            );
+            assert_eq!(
+                run("sta test__local1", S::A, isolated, S::EMPTY, S::X),
+                !isolated
+            );
+        }
+        assert!(run("sta test__local1", S::EMPTY, true, S::EMPTY, S::X));
+        assert!(run("sta test__local1", S::A, true, S::X, S::EMPTY));
+        assert!(run("stx test__local1", S::A, true, S::EMPTY, S::X));
     }
 
     #[test]

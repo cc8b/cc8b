@@ -38,7 +38,7 @@ fn summarize(live: &Analysis, facts: &Facts, base: usize) -> CallSummary {
     CallSummary {
         preserved,
         isolated,
-        accumulator_flags: false,
+        ..CallSummary::default()
     }
 }
 
@@ -179,19 +179,21 @@ fn optimize_body(
     }) {
         let private = register_flow::eligible_bytes(&peephole::private_bytes(f, frame), f, frame);
         let mut lines = original.clone();
-        // Recompute liveness after every rewrite. No memory value or
-        // incoming flag crosses a call. Private snapshot allocation also
-        // needs independent evidence of a disjoint activation.
+        // Recompute liveness after every rewrite. Retaining a private byte
+        // across a call also requires proof of a disjoint activation.
         let update = |next: Vec<String>, live: &mut Analysis, lines: &mut Vec<String>| {
             let text = peephole::optimize(&next.join("\n"), f, frame, &body.switches.edges);
             *lines = text.lines().map(str::to_owned).collect();
             *live = analyze(lines);
         };
-        if live.effects.iter().any(|e| e.isolated_call) {
-            let retained = register_flow::optimize(&lines, &private, &live, program, f, frame);
+        let forward = |lines: &mut Vec<String>, live: &mut Analysis| {
+            let retained = register_flow::optimize(lines, &private, live, program, f, frame);
             if retained.stats.bytes_saved != 0 {
-                update(retained.lines, &mut live, &mut lines);
+                update(retained.lines, live, lines);
             }
+        };
+        if live.effects.iter().any(|e| e.isolated_call) {
+            forward(&mut lines, &mut live);
         }
         let promoted = register_promotion::optimize(&lines, &private, &live, program, f, frame);
         if promoted.stats.bytes_promoted != 0 {
@@ -221,6 +223,9 @@ fn optimize_body(
             register_globals::ordinary_loads(f),
         ) {
             update(folded, &mut live, &mut lines);
+            // Carrying the counter in X/Y can remove its last frame read.
+            // Recompute private byte liveness before pricing the new loop.
+            forward(&mut lines, &mut live);
         }
         if lines != original {
             let before = body.bytes();
@@ -248,6 +253,12 @@ fn optimize_body(
         }
     }
     let mut summary = summarize(&live, &facts, frame.base);
+    if inputs
+        .get(&name)
+        .is_some_and(|mask| mask.intersects(StateSet::A))
+    {
+        summary.copies_of_a = register_forward::argument_copies(&live);
+    }
     summary.accumulator_flags = abi::register_result(program, f) == Some(1)
         && register_forward::returns_accumulator_flags(&live);
     Some((summary, changed))
@@ -304,6 +315,35 @@ mod tests {
             &Facts::new(&p, &p.functions[0], &frame),
             frame.base,
         )
+    }
+
+    #[test]
+    fn index_argument_is_proved_from_the_selected_code_on_every_path() {
+        use StateSet as S;
+        let proof = |source| register_forward::argument_copies(&analysis(source, &BTreeMap::new()));
+        assert_eq!(proof("tax\nlda #1\nrts"), S::X);
+        assert_eq!(proof("tax\nlda #1\ntxa\ntay\nrts"), S::X | S::Y);
+        assert_eq!(proof("bcc other\ntay\nrts\nother:\ntax\ntay\nrts"), S::Y);
+        for stale in [
+            "tax\ninx\nrts",
+            "tax\njsr leaf\nrts",
+            "tax\nbcc done\ninx\ndone:\nrts",
+            "tax\nbcs loop\nrts\nloop:\ninx\nrts",
+            "tax\nagain:\nbcc done\ninx\nbne again\ndone:\nrts",
+            "tax\nbne missing\nrts",
+            "ldx #1\ntxa\nrts",
+        ] {
+            assert_eq!(proof(stale), S::EMPTY, "{stale}");
+        }
+        let leaf = CallSummary {
+            copies_of_a: S::X,
+            ..CallSummary::default()
+        };
+        let through = analysis(
+            "jsr leaf\ntxa\ntay\nrts",
+            &BTreeMap::from([("leaf".into(), leaf)]),
+        );
+        assert_eq!(register_forward::argument_copies(&through), S::X | S::Y);
     }
 
     #[test]

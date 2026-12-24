@@ -595,7 +595,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–355 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–357 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -689,6 +689,8 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 353 | [Avoid taken branch page crossings](compiler/src/targets/mos6502/backend/finish/placement.rs) | The NMOS 6502 flat linker aligns code to a page. Swap independent neighboring groups of routines to remove branch penalties without padding. Keep shared exits together and reject any swap that introduces a crossing on another path. |
 | 354 | [Keep byte identities past a guard](compiler/src/targets/mos6502/backend/register_select.rs) | On 6502 and 65816, keep track of the byte in A along the fallthrough of a conditional branch. Commute a later operation when that removes a reload. Stop at other incoming edges. |
 | 355 | [Use a free index for an intervening copy](compiler/src/targets/mos6502/backend/register_indices.rs) | On 6502 and 65816, keep a saved value in A and use the freed X or Y for a direct load and store. Preserve memory order and reject the change if the copy needs A afterward. |
+| 356 | [Track argument copies on return](compiler/src/targets/mos6502/backend/register_forward.rs) | Check every normal return of a 6502 or 65816 callee for a copy of its input byte in X or Y. Reuse private frame values across a call only when the callee cannot access the caller’s frame. |
+| 357 | [Recover a counter after a call](compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, keep a descending counter in X or Y when every path back to the loop preserves or restores it. Recheck whether any instruction still reads the frame copy. |
 
 </details>
 

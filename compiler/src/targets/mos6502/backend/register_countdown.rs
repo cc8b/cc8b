@@ -110,7 +110,7 @@ impl Guard {
         Some(body)
     }
 
-    /// Match LDA slot / guard / SEC / SBC #1 / STA slot / TAY (or TAX).
+    /// Match LDA slot / guard / SEC / SBC #1 / store and index transfer.
     /// Prefer an index that survives every path to the guard. Keep the
     /// store on each successful trip so even early exits see the right
     /// byte. Otherwise count in the slot itself, which leaves $ff there
@@ -136,13 +136,20 @@ impl Guard {
             || e[step].opcode != Some(Sec)
             || e[step + 1].opcode != Some(Sbc)
             || immediate(&e[step + 1].operand) != Some(1)
-            || e[step + 2].opcode != Some(Sta)
             || live.live_out[step + 3].intersects(StateSet::A | StateSet::C | StateSet::V)
             || !live.binary_arithmetic()
         {
             return None;
         }
-        let (reg, index) = match e[step + 3].opcode? {
+        // A private direct store neither consumes the new index nor
+        // changes flags. Earlier register allocation may put it on either
+        // side of the transfer. Both orders leave N/Z describing the step.
+        let (store, transfer) = match (e[step + 2].opcode?, e[step + 3].opcode?) {
+            (Sta, transfer) => (step + 2, transfer),
+            (transfer, Sta) => (step + 3, transfer),
+            _ => return None,
+        };
+        let (reg, index) = match transfer {
             Tax => ('x', StateSet::X),
             Tay => ('y', StateSet::Y),
             _ => return None,
@@ -151,17 +158,52 @@ impl Guard {
         let Location::Frame(byte) = slot else {
             return None;
         };
-        if !private.contains(&byte)
-            || access(&e[head - 1])? != slot
-            || access(&e[step + 2])? != slot
-        {
+        if !private.contains(&byte) || access(&e[head - 1])? != slot || access(&e[store])? != slot {
             return None;
         }
         let body = self.returning_body(live, step + 4, jump)?;
         unchanged(body.iter().map(|&at| &e[at]), byte, access)?;
         let carried = !live.live_in[head].intersects(index)
-            && !body.iter().any(|&at| e[at].writes.intersects(index));
+            && (!body.iter().any(|&at| e[at].writes.intersects(index))
+                || self.restores_index(live, slot, index, access));
         Some(FrameIndex { reg, carried })
+    }
+
+    /// A clobber is harmless if every continue reestablishes the private
+    /// counter in its index. Simulate the proposed seed and step. The slot
+    /// has already been proved immutable along every path back to the guard.
+    fn restores_index(
+        self,
+        live: &Analysis,
+        slot: Location,
+        index: StateSet,
+        access: &impl Fn(&LineEffects) -> Option<Location>,
+    ) -> bool {
+        use Opcode::*;
+        let incoming = super::register_forward::solve(
+            live,
+            StateSet::EMPTY,
+            |a, b| *a & *b,
+            |at, &before| {
+                if at == self.head - 1 || at == self.step + 3 {
+                    return index;
+                }
+                let effect = &live.effects[at];
+                let after = effect.copies(before);
+                let loaded = match effect.opcode {
+                    Some(Lda) => StateSet::A,
+                    Some(Ldx) => StateSet::X,
+                    Some(Ldy) => StateSet::Y,
+                    _ => return after,
+                };
+                if access(effect) == Some(slot) {
+                    after | loaded
+                } else {
+                    after
+                }
+            },
+        );
+        incoming.is_some_and(|facts| facts[self.head].is_some_and(|regs| regs.intersects(index)))
     }
 }
 
@@ -607,11 +649,20 @@ body:
         preserved: StateSet,
         ordinary: bool,
     ) -> Option<String> {
-        let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let summary = CallSummary {
             preserved,
             ..CallSummary::default()
         };
+        fold_with_summary(source, result, summary, ordinary)
+    }
+
+    fn fold_with_summary(
+        source: &str,
+        result: StateSet,
+        summary: CallSummary,
+        ordinary: bool,
+    ) -> Option<String> {
+        let lines: Vec<_> = source.lines().map(str::to_owned).collect();
         let live = analyze_with_calls(
             &lines,
             &BTreeMap::new(),
@@ -765,6 +816,12 @@ done:
         let expected = "    ldy #128\ntop:\n    dey\n    bpl body\nexit:\nrts\nbody:\n    sty alias\nlda data,y\njmp top";
         let changed = |source: &str, live| fold(source, live, S::EMPTY);
         assert_eq!(changed(source, S::EMPTY).as_deref(), Some(expected));
+        let early = source.replace("sta slot\ntay", "tay\nsta slot");
+        assert_eq!(changed(&early, S::EMPTY).as_deref(), Some(expected));
+        for late in ["sta result", "sty slot", "sta slot,y"] {
+            let other = early.replace("tay\nsta slot", &format!("tay\n{late}"));
+            assert!(changed(&other, S::EMPTY).is_none(), "{other}");
+        }
         let short = source
             .replace("bne body\nexit:\nrts", "beq exit")
             .replace("tay\nlda data,y", "tax\nlda data,x")
@@ -805,6 +862,39 @@ done:
             let body = source.replace("lda data,y", &format!("{effect}\nlda data,y"));
             assert!(changed(&body, S::EMPTY).is_none(), "{body}");
         }
+    }
+
+    #[test]
+    fn every_retry_can_restore_the_counter_from_a_load_or_a_call_argument() {
+        use StateSet as S;
+        let text = "lda #12\nsta slot\ntop:\nlda slot\nbne body\nexit:\nrts\nbody:\nsec\nsbc #1\nsta slot\ntax\nlda table,x\nbeq top\nbpl next\nldy alias\ntya\njsr leaf\njmp top\nnext:\nldx alias\ntxa\njsr leaf\njmp top";
+        let summary = CallSummary {
+            isolated: true,
+            copies_of_a: S::X,
+            ..CallSummary::default()
+        };
+        let count = |source: &str, call| fold_with_summary(source, S::EMPTY, call, true).unwrap();
+        assert!(count(text, summary).contains("    dex\n    bpl body"));
+        let load = text.replace("jsr leaf", "ldx #0\nldx slot");
+        assert!(count(&load, summary).contains("    dex\n    bpl body"));
+        for wrong in [
+            text.replace("ldy alias", "ldy result"),
+            text.replace("tya", "lda #3"),
+            text.replace("txa", "lda result"),
+            text.replacen("jsr leaf", "jsr leaf\ninx", 1),
+        ] {
+            assert!(count(&wrong, summary).contains("    dec slot\n"), "{wrong}");
+        }
+        let other = CallSummary {
+            copies_of_a: S::Y,
+            ..summary
+        };
+        assert!(count(text, other).contains("    dec slot\n"));
+        let aliases = CallSummary {
+            isolated: false,
+            ..summary
+        };
+        assert!(fold_with_summary(text, S::EMPTY, aliases, true).is_none());
     }
 
     #[test]

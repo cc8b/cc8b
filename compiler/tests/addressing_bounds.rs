@@ -2356,3 +2356,37 @@ fn flat_layout_preserves_size_and_never_adds_a_taken_page_crossing() {
     );
     assert!(totals[1] < totals[0]);
 }
+
+#[path = "support/returned_index.rs"]
+mod returned_index;
+
+#[test]
+fn descending_calls_restore_the_index_on_each_continue() {
+    let roots = returned_index::ENTRIES.map(String::from);
+    let p = c99::compile(returned_index::SOURCE, &[], &roots, true).unwrap();
+    for flat in [true, false] {
+        let mut image = indirect_image(&p, flat);
+        let base = usize::from(image.symbols["trace"]);
+        let clocks = returned_index::exercise(|entry, tag, input, expected, result| {
+            image.cpu.memory[base..base + input.len()].copy_from_slice(input);
+            let value = image.call(entry, entry, &[tag.into()]);
+            if let Some(byte) = result {
+                assert_eq!(value, u32::from(byte), "{entry}({tag})");
+            }
+            assert_eq!(
+                &image.cpu.memory[base..base + input.len()],
+                expected,
+                "{entry}({tag})"
+            );
+            image.cpu.last_cycles()
+        });
+        // The flat ABI passes the index in A. External callers supply a
+        // frame byte, so a callee cannot make the same entry guarantee.
+        let (bytes, cycles) = if flat { (68, 640_000) } else { (81, 790_000) };
+        assert!(
+            image.code <= bytes && clocks < cycles,
+            "flat={flat}, {} bytes, {clocks} clocks",
+            image.code
+        );
+    }
+}
