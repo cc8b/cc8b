@@ -353,12 +353,7 @@ fn solve<T: Clone + PartialEq>(
     transfer: impl Fn(usize, &T) -> T,
 ) -> Option<Vec<Option<T>>> {
     let n = analysis.effects.len();
-    let mut predecessors = vec![Vec::new(); n];
-    for (from, successors) in analysis.successors.iter().enumerate() {
-        for &next in successors {
-            predecessors.get_mut(next)?.push(from);
-        }
-    }
+    let predecessors = analysis.predecessors()?;
     let mut incoming: Vec<Option<T>> = vec![None; n];
     let mut outgoing: Vec<Option<T>> = vec![None; n];
     if n == 0 {
@@ -418,11 +413,8 @@ fn dead_stores(
     let mut used = vec![vec![0u64; words]; n];
     let mut defined = vec![None; n];
     let mut ordinary_store = vec![false; n];
-    let mut predecessors = vec![Vec::new(); n];
+    let predecessors = analysis.predecessors()?;
     for at in 0..n {
-        for &next in &analysis.successors[at] {
-            predecessors.get_mut(next)?.push(at);
-        }
         if removed_loads[at] || analysis.effects[at].isolated_call {
             continue;
         }

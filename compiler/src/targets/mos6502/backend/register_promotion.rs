@@ -281,12 +281,14 @@ pub(super) fn optimize(
         || analysis.successors.len() != n
         || analysis.live_in.len() != n
         || analysis.live_out.len() != n
-        || analysis.successors.iter().flatten().any(|&next| next >= n)
         || lines[0].trim() != format!("__eb_fn_{}:", function.name)
         || !analysis.complete_control_flow()
     {
         return output;
     }
+    let Some(predecessors) = analysis.predecessors() else {
+        return output;
+    };
     let facts = Facts::new(program, function, frame);
     let locations: Vec<_> = analysis.effects.iter().map(|e| facts.access(e)).collect();
     let observers: Vec<_> = analysis
@@ -301,12 +303,6 @@ pub(super) fn optimize(
             if eligible.contains(byte) {
                 references.entry(*byte).or_default().push(at);
             }
-        }
-    }
-    let mut predecessors = vec![Vec::new(); n];
-    for (at, successors) in analysis.successors.iter().enumerate() {
-        for &next in successors {
-            predecessors[next].push(at);
         }
     }
     let mut candidates: Vec<_> = references

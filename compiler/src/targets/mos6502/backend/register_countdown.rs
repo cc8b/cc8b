@@ -20,6 +20,11 @@ struct Guard {
     exit: usize,
 }
 
+struct FrameIndex {
+    reg: char,
+    carried: bool,
+}
+
 impl Guard {
     fn find(live: &Analysis, incoming: &[usize], jump: usize) -> Option<Self> {
         use Opcode::*;
@@ -85,18 +90,38 @@ impl Guard {
         out.extend_from_slice(&lines[self.head + 3..self.step]);
     }
 
-    /// When calls prevent promotion, the slot itself can count down. Match
-    /// LDA slot / guard / SEC / SBC #1 / STA slot / TAY (or TAX).
-    /// Successful trips load the same index and N/Z. On exhaustion the
-    /// private slot holds $ff instead of zero, so require an immediate
-    /// return with no observable accumulator or test flags.
+    /// Trace every continue edge back to the end of the step. An early
+    /// return may clobber the counter or index without affecting another
+    /// iteration. Guard::find has already excluded entries from outside.
+    fn returning_body(self, live: &Analysis, start: usize, jump: usize) -> Option<Vec<usize>> {
+        let predecessors = live.predecessors()?;
+        let mut seen = vec![false; jump + 1 - start];
+        let mut work = vec![self.head];
+        let mut body = Vec::new();
+        while let Some(to) = work.pop() {
+            for &from in &predecessors[to] {
+                if (start..=jump).contains(&from) && !seen[from - start] {
+                    seen[from - start] = true;
+                    work.push(from);
+                    body.push(from);
+                }
+            }
+        }
+        Some(body)
+    }
+
+    /// Match LDA slot / guard / SEC / SBC #1 / STA slot / TAY (or TAX).
+    /// Prefer an index that survives every path to the guard. Keep the
+    /// store on each successful trip so even early exits see the right
+    /// byte. Otherwise count in the slot itself, which leaves $ff there
+    /// on exhaustion. Only a private slot with an immediate return qualifies.
     fn frame_index(
         self,
         live: &Analysis,
         jump: usize,
         private: &BTreeSet<usize>,
         access: &impl Fn(&LineEffects) -> Option<Location>,
-    ) -> Option<char> {
+    ) -> Option<FrameIndex> {
         use Opcode::*;
         let Self { head, step, exit } = self;
         let e = &live.effects;
@@ -117,9 +142,9 @@ impl Guard {
         {
             return None;
         }
-        let reg = match e[step + 3].opcode? {
-            Tax => 'x',
-            Tay => 'y',
+        let (reg, index) = match e[step + 3].opcode? {
+            Tax => ('x', StateSet::X),
+            Tay => ('y', StateSet::Y),
             _ => return None,
         };
         let slot = access(&e[head + 1])?;
@@ -132,13 +157,16 @@ impl Guard {
         {
             return None;
         }
-        unchanged(&e[step + 4..jump], byte, access)?;
-        Some(reg)
+        let body = self.returning_body(live, step + 4, jump)?;
+        unchanged(body.iter().map(|&at| &e[at]), byte, access)?;
+        let carried = !live.live_in[head].intersects(index)
+            && !body.iter().any(|&at| e[at].writes.intersects(index));
+        Some(FrameIndex { reg, carried })
     }
 }
 
-fn unchanged(
-    effects: &[LineEffects],
+fn unchanged<'a>(
+    effects: impl IntoIterator<Item = &'a LineEffects>,
     byte: usize,
     access: &impl Fn(&LineEffects) -> Option<Location>,
 ) -> Option<()> {
@@ -368,12 +396,24 @@ pub(super) fn optimize(
                 next = plan.emit(lines, live, invariant, backedge, &mut out);
             }
         } else if guard.head >= next + 2 {
-            if let Some(reg) = guard.frame_index(live, jump, private, access) {
+            if let Some(FrameIndex { reg, carried }) =
+                guard.frame_index(live, jump, private, access)
+            {
                 let operand = &live.effects[guard.head + 1].operand;
-                out.extend_from_slice(&lines[next..=guard.head]);
-                out.push(format!("    dec {operand}"));
-                guard.emit_branch(lines, live, &mut out);
-                out.push(format!("    ld{reg} {operand}"));
+                if carried {
+                    let seed = guard.head - 2;
+                    out.extend_from_slice(&lines[next..seed]);
+                    out.push(format!("    ld{reg} {}", live.effects[seed].operand));
+                    out.push(lines[guard.head].clone());
+                    out.push(format!("    de{reg}"));
+                    guard.emit_branch(lines, live, &mut out);
+                    out.push(format!("    st{reg} {operand}"));
+                } else {
+                    out.extend_from_slice(&lines[next..=guard.head]);
+                    out.push(format!("    dec {operand}"));
+                    guard.emit_branch(lines, live, &mut out);
+                    out.push(format!("    ld{reg} {operand}"));
+                }
                 next = guard.step + 4;
             }
         }
@@ -487,7 +527,7 @@ body:
     fn frame_countdown_requires_a_private_counter_and_a_dead_exhaustion_result() {
         use StateSet as S;
         let source = "lda #128\nsta slot\ntop:\nlda alias\nbne body\nexit:\nrts\nbody:\nsec\nsbc #1\nsta slot\ntay\nlda data,y\njmp top";
-        let expected = "lda #128\nsta slot\ntop:\n    dec alias\n    bpl body\nexit:\nrts\nbody:\n    ldy alias\nlda data,y\njmp top";
+        let expected = "    ldy #128\ntop:\n    dey\n    bpl body\nexit:\nrts\nbody:\n    sty alias\nlda data,y\njmp top";
         let changed = |source: &str, live| fold(source, live, S::EMPTY);
         assert_eq!(changed(source, S::EMPTY).as_deref(), Some(expected));
         let short = source
@@ -496,7 +536,11 @@ body:
             + "\nexit:\nrts";
         assert!(changed(&short, S::EMPTY)
             .unwrap()
-            .contains("    dec alias\n    bmi exit\nbody:\n    ldx alias"));
+            .contains("    dex\n    bmi exit\nbody:\n    stx alias"));
+        // An observable Y on the empty path needs the frame-only variant.
+        assert!(changed(source, S::Y)
+            .unwrap()
+            .contains("    dec alias\n    bpl body\nexit:\nrts\nbody:\n    ldy alias"));
         for result in [S::A, S::N, S::Z, S::C, S::V] {
             assert!(changed(source, result).is_none());
         }
@@ -525,6 +569,28 @@ body:
         ] {
             let body = source.replace("lda data,y", &format!("{effect}\nlda data,y"));
             assert!(changed(&body, S::EMPTY).is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn frame_index_must_survive_all_continues_but_may_change_on_early_exits() {
+        let scan = "lda #14\nsta slot\ntop:\nlda slot\nbne body\nexit:\nrts\nbody:\nsec\nsbc #1\nsta slot\ntay\nlda data,y\nbeq top\nbpl again\njsr leaf\nldy alias\nrts\nagain:\njmp top";
+        let change = |source: &str| fold(source, StateSet::EMPTY, StateSet::EMPTY);
+        let carried = change(scan).unwrap();
+        assert!(carried.contains("    dey\n    bpl body"));
+        assert!(carried.contains("    sty slot\nlda data,y"));
+        assert!(carried.contains("jsr leaf\nldy alias\nrts"));
+        for write in ["iny", "ldy result"] {
+            let source = scan.replace("beq top", &format!("bne skip\n{write}\njmp top\nskip:"));
+            let spilled = change(&source).unwrap();
+            assert!(spilled.contains("    dec slot\n    bpl body"));
+        }
+        for write in ["jsr leaf", "stx alias", "sta (addr),y"] {
+            let source = scan.replace(
+                "jsr leaf\nldy alias\nrts",
+                &format!("{write}\nbne top\nrts"),
+            );
+            assert!(change(&source).is_none(), "{write}");
         }
     }
 

@@ -183,6 +183,18 @@ impl Analysis {
         })
     }
 
+    /// Reverse the internal control-flow edges without adding a synthetic
+    /// entry. A failed lookup invalidates the whole predecessor relation.
+    pub(super) fn predecessors(&self) -> Option<Vec<Vec<usize>>> {
+        let mut predecessors = vec![Vec::new(); self.effects.len()];
+        for (from, successors) in self.successors.iter().enumerate() {
+            for &to in successors {
+                predecessors.get_mut(to)?.push(from);
+            }
+        }
+        Some(predecessors)
+    }
+
     /// Include the external function entry as a predecessor. A label with
     /// one incoming branch at the start of a function is still a join.
     pub(super) fn incoming_counts(&self) -> Vec<usize> {
