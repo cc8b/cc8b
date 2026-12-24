@@ -146,8 +146,8 @@ uint8_t mutable_index(uint8_t index,uint8_t replacement,uint8_t mode) {
 uint8_t observed_index(void) {if(watched>=6u)return 0xffu;return input[watched].low;}
 "#;
 
-fn program(padding: usize) -> Program {
-    let mut program = c99::compile(SOURCE, &[], &[], true).unwrap();
+fn padded_program(source: &str, padding: usize) -> Program {
+    let mut program = c99::compile(source, &[], &[], true).unwrap();
     program.objects.insert(
         0,
         Object {
@@ -211,7 +211,7 @@ fn long_scans_keep_the_loop_guard_without_truncating_a_wide_record_offset() {
 fn guarded_pairs_and_counted_loop_match_hosts_across_native_pages() {
     let mut expected = Vec::new();
     for padding in [238usize, 250] {
-        let program = program(padding);
+        let program = padded_program(SOURCE, padding);
         let mut native = Native::new(&program, "");
         let input = usize::from(native.symbols["input"]);
         let output = usize::from(native.symbols["output"]);
@@ -276,7 +276,7 @@ int main(void) {{uint16_t seed,index,i,result;for(seed=0;seed<256u;++seed){{
 
 #[test]
 fn later_mutations_and_volatile_reloads_do_not_inherit_stale_guard_bounds() {
-    let program = program(250);
+    let program = padded_program(SOURCE, 250);
     let mut native = Native::new(
         &program,
         include_str!("fixtures/addressing_bounds_handwritten_6502.s"),
@@ -1255,15 +1255,41 @@ fn split_word_indices_only_for_bounded_ordinary_byte_accesses() {
             return 0;
         }
     "#;
-    let p = c99::compile(source, &[], &[], true).unwrap();
+    let p = padded_program(source, 251);
     let asm = c99::backend::emit(&p).unwrap();
     // A crossing with a nonzero Y can cause an extra read on NMOS.
     // A two-byte access starting at Y=255 would wrap its second index.
-    assert!(body(&asm, "bounded").contains("lda #<__eb_obj_bytes"));
+    let code = body(&asm, "bounded");
+    // The base low byte can travel through A or X. The index low byte
+    // belongs in Y and must not be added to the base a second time.
+    assert!(code.contains("#<__eb_obj_bytes"), "{code}");
+    assert!(!code.contains("adc #<__eb_obj_bytes"), "{code}");
+    assert!(code.contains("adc #>__eb_obj_bytes"), "{code}");
+    assert!(code.contains("lda (__eb_src),y"), "{code}");
     for entry in ["unchecked", "read_port", "write_port", "pair"] {
         let code = body(&asm, entry);
         assert!(code.contains("adc #<__eb_obj_"), "{code}");
         assert!(code.contains("ldy #0"), "{code}");
+    }
+
+    let mut image = Native::link(&p, asm, "");
+    let base = usize::from(image.symbols["bytes"]);
+    assert_eq!(base & 255, 251);
+    // Make each page distinguishable even at the same low byte.
+    let bytes = &mut image.cpu.memory[base..base + 1024];
+    for (i, value) in bytes.iter_mut().enumerate() {
+        *value = (i as u8) ^ ((i >> 8) as u8 * 67);
+    }
+    for i in 0..1024 {
+        let expected = image.cpu.memory[base + i];
+        assert_eq!(
+            image.call("bounded", "bounded", &[i as u32]),
+            u32::from(expected),
+            "index {i}"
+        );
+    }
+    for i in [1024, 1025, 32768, 65535] {
+        assert_eq!(image.call("bounded", "bounded", &[i]), 0, "index {i}");
     }
 }
 

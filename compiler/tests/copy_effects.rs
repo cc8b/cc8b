@@ -882,21 +882,10 @@ return 0;}}
     }
 }
 
-// The fused path writes the last byte first and uses X for the first byte.
-// Normal register allocation may keep the *last* byte in X. Check the exact
-// destination and the actual bus order, including indirect destinations.
+// Fusion writes the last byte first. An ordinary copy may use X for any
+// byte, so distinguish the paths by the order of the actual bus accesses.
 fn check_unfused_snapshot(program: Program, output: &str, width: usize) {
     let assembly = c99::backend::emit(&program).unwrap();
-    let first = format!("stx __eb_obj_{output}+{width}");
-    let first_plus_zero = format!("{first}+0");
-    assert!(
-        !assembly
-            .lines()
-            .map(str::trim)
-            .any(|line| line == first || line == first_plus_zero),
-        "{assembly}"
-    );
-
     let name = program.roots[0].clone();
     let nargs = program.functions[0].params.len();
     let mut n = Native::assembly(program, assembly, "");
@@ -906,7 +895,9 @@ fn check_unfused_snapshot(program: Program, output: &str, width: usize) {
         usize::from(n.symbols[output]) + width
     };
     let bytes = &[0x81, 0x42, 0x23, 0x14][..width];
-    for src in [BASE, dst] {
+    let crossing = BASE + 255;
+    n.cpu.allow_user_memory(crossing as u16, width).unwrap();
+    for src in [BASE, dst, crossing] {
         n.cpu.memory[dst..dst + width].fill(0);
         n.cpu.memory[src..src + width].copy_from_slice(bytes);
         n.cpu.trace_user_memory(true);
