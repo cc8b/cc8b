@@ -8,6 +8,21 @@ portable C on your desktop with GCC or Clang, then build native 8-bit code.
 [Install](#install) · [Use cc8b](#use-cc8b) · [Port with agents](#port-with-agents) ·
 [Emulators](#emulators) · [Benchmarks](#benchmarks)
 
+## Arcade games compiled from C
+
+| Game | CPU | ROM bytes (budget → used) | Mean clocks per update (original → cc8b) | Fewer clocks |
+| --- | --- | ---: | ---: | ---: |
+| Pac-Man | Z80 | 16,384 → 15,136 | 16,272 → 15,599 | **4.14%** |
+| Donkey Kong | Z80 | 16,384 → 16,314 | 12,359 → 11,242 | **9.04%** |
+| Centipede (core) | 6502 | 8,192 → 7,927 | 8,824 → 8,567 | **2.91%** |
+
+Both Z80 ROMs boot in MAME. Centipede’s core ran at the original addresses
+in a 6502 test harness. Its [clock comparison](docs/PERFORMANCE.md#arcade-rom-comparison)
+excludes cabinet overhead.
+
+In [compiler benchmarks](#benchmarks), cc8b was fastest in **12 of 14**
+standalone tests and **5 of 6** game batches across the two CPUs.
+
 ## What cc8b does
 
 We tune cc8b for coding agents that port software or build new programs.
@@ -48,9 +63,7 @@ cc8b --version
 ## One program, several machines
 
 We test cc8b on ports that share the **same C code** across the Commander
-X16, Wildbits K2, Mac, Windows and Linux. (For several ports, you can build
-a [working replacement ROM](docs/PERFORMANCE.md#z80-rom-comparison) with
-smaller, faster code.)
+X16, Wildbits K2, Mac, Windows and Linux.
 
 **A port runs native code on the destination CPU.** It uses the destination
 machine’s own hardware. It needs neither an emulator for the original CPU

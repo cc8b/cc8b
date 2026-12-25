@@ -55,36 +55,58 @@ The first two rows use the kernel compiler. The last two use
 `--whole-program`. The copy timings include page crossings in the linked
 image. The handwritten table starts on a page boundary. In the pointer
 example, `(uint16_t)p[4] + p[6]`, hand code saves 24 bytes and 32 cycles.
-See the [Z80 ROM comparison](#z80-rom-comparison) for complete programs.
+See the [arcade ROM comparison](#arcade-rom-comparison) for gameplay results.
 
-## Z80 ROM comparison
+## Arcade ROM comparison
 
-Two C ports fit the original **16,384-byte program ROM** and used fewer
-Z80 T-states per active update on average. We replayed the same inputs
-against each original and its C translation built with
-[cc8b at `9df355b`](https://github.com/cc8b/cc8b/commit/9df355b503ee7482c60ed289303582e89386d58b).
+We compiled each portable C port for its original CPU with
+[cc8b at `05c0143`](https://github.com/cc8b/cc8b/commit/05c0143f7d59a10252f01e640f3a4108c19fc999)
+and replayed the same inputs against the original and the C build.
+The [README table](../README.md#arcade-games-compiled-from-c) compares
+linked program bytes before padding with the original ROM capacity.
+Clock savings use unrounded means over active gameplay updates.
 
-| Game | cc8b bytes | Free bytes | Active updates | Original mean | cc8b mean | Fewer T-states |
+| Game | Updates timed | Bytes free | Original mean | cc8b mean | Original peak | cc8b peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pac-Man | 15,364 | 1,020 | 8,796 | 16,272 | 15,612 | 4.06% |
-| Donkey Kong | 16,313 | 71 | 13,122 | 12,359 | 11,273 | 8.79% |
+| Pac-Man | 8,796 | 1,248 | 16,272.14 | 15,598.57 | 29,054 | 30,609 |
+| Donkey Kong | 13,122 | 70 | 12,359.02 | 11,241.64 | 20,956 | 20,769 |
+| Centipede (core) | 44,457 | 265 | 8,823.55 | 8,567.19 | 67,238 | 68,941 |
 
-Sizes include the board adapter, vectors and constant data before padding.
-Graphics and sound ROMs are separate. Both builds use target profiles.
-The ports and original ROMs live outside this repository.
+We measured Z80 T-states and 6502 cycles per update. The C builds used
+fewer clocks on average in all three games. Pac-Man and Centipede had
+higher peaks. The ports and original ROMs live outside this repository.
 
-**How much did the C tell the compiler?** We rebuilt Donkey Kong with
-the same C tokens and the same compiler. Removing its 30 trusted bounds
-and its profile produced a 17,756-byte diagnostic image averaging 14,763
-T-states. Restoring the bounds alone brought it to 16,166 bytes and
-11,433 T-states. The profile spent another 147 bytes to reduce the mean
-by 160 T-states and the peak by 413.
+### Z80 ROM comparison
 
-Pac-Man’s busiest active update took 30,361 T-states against 29,054
-in the original. Donkey Kong’s took 20,874 against 20,956. Both stayed
-below 50,688 T-states on every active update tested. These results depend
-on the C translation, data layout and inputs. They do not establish a
-speed advantage for every program.
+Pac-Man and Donkey Kong booted in MAME with the replacement program ROMs.
+Both 16 KiB budgets include the board adapter, vectors and constants.
+Graphics and sound ROMs are separate. Both builds used target profiles
+and stayed below 50,688 T-states on every active update tested.
+
+**How much did the C tell the compiler?** In an earlier
+[Donkey Kong experiment at `9df355b`](https://github.com/cc8b/cc8b/commit/9df355b503ee7482c60ed289303582e89386d58b),
+we kept the C tokens fixed. Removing the 30 trusted bounds and the
+profile produced a 17,756-byte diagnostic image averaging 14,763 T-states.
+Restoring the bounds alone brought it to 16,166 bytes and 11,433 T-states.
+Adding the profile cost 147 bytes and saved 160 T-states on average
+and 413 at the peak.
+
+### Centipede on the 6502
+
+The 7,927-byte gameplay core ran at the original board addresses in a
+test harness. The build used `-O1 --outline --auto-zp --zp-range 0..256`
+without profile training. The harness supplied startup and cabinet I/O.
+A bootable replacement still needs those routines and CPU vectors.
+
+The original 8,192 bytes include 1,196 bytes of operator diagnostics.
+The C build with the operator panel enabled takes 9,381 bytes. The
+265-byte margin applies only to the gameplay core.
+
+The original averaged 9,805.55 clocks per paid update. For equivalent
+work, we excluded 790 clocks for physical coin handling and program
+checks, plus 192 clocks for interrupt overhead. Both sides still sample
+inputs four times per update. All 48,192 replay updates matched, including
+the order of display accesses and sound writes.
 
 [Porting workflow](PORTING.md) · [Tool guides](tools/README.md) ·
 [Compiler internals](internals/README.md) · [Porting skills](../skills/)
