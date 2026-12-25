@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="images/cc8b.svg" width="312" alt="cc8b!">
+  <img src="https://raw.githubusercontent.com/cc8b/cc8b/main/images/cc8b.svg?raw=true" width="312" alt="cc8b!">
 </h1>
 
 **cc8b is an optimizing C compiler for the 6502, 65816 and Z80.** Test
@@ -69,7 +69,7 @@ machine’s own hardware. It needs neither an emulator for the original CPU
 nor an FPGA recreation of the original machine.
 
 <p align="center">
-  <img src="images/native-port.png" width="640" alt="Native graphics output from an 8-bit port running on the Commander X16.">
+  <img src="https://raw.githubusercontent.com/cc8b/cc8b/main/images/native-port.png?raw=true" width="640" alt="Native graphics output from an 8-bit port running on the Commander X16.">
   <br>
   <em>A native build compiled with cc8b, captured in the Commander X16 emulator.</em>
 </p>
