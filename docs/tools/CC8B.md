@@ -687,6 +687,14 @@ The compiler regenerates the program with that placement and keeps it
 only if the code shrinks, the ROM estimate does not grow and no frames
 spill. This extra compilation can increase build time.
 
+If the initial frame overlay overflows, `--auto-zp` first tries to recover
+space from unused compiler scratch blocks. The linker still needs a window
+of at least 21 bytes. The compiler checks every scratch reference in the
+new assembly, including helper routines. It accepts the layout only when
+all frames fit, code shrinks and the ROM estimate stays within the original
+size. Otherwise the original placement and overflow warning remain.
+Use the linked symbols and the layout file for zero-page addresses.
+
 Use `CC8B_BSS` for objects that must stay in ordinary RAM. Startup code
 must clear the linked zero-page BSS range even if the source declares
 no `CC8B_HOT` objects.

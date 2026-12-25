@@ -158,6 +158,10 @@ impl Image {
     }
 
     fn compile_source(level: &str, entries: &[&str], text: &str) -> Self {
+        Self::compile_with_options(level, entries, text, &[])
+    }
+
+    fn compile_with_options(level: &str, entries: &[&str], text: &str, options: &[&str]) -> Self {
         let executable = std::env::var_os("CC8B")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -184,6 +188,7 @@ impl Image {
         fs::write(&source, text).unwrap();
         let mut command = Command::new(executable);
         command.args(["--target", "65816", "--whole-program", "--link", level]);
+        command.args(options);
         for name in entries {
             command.args(["--entry", name]);
         }

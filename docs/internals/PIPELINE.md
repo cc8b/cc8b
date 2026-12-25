@@ -285,10 +285,12 @@ Use `--no-register-allocation` for comparisons with identical optimized IR.
 See [the allocator design and measurements](REGISTER_ALLOCATION.md), including
 its limited adoption of NESFab's state-aware instruction-selection approach.
 
-The emitted ZEROPAGE segment currently needs **21 bytes** for native arithmetic
-and pointer helpers. The linker chooses its location; the test configuration
-starts it at `$40`. Callers must enter with decimal mode clear. The backend
-exports original C names through private assembler symbols, so a valid C name
+The standard ZEROPAGE layout reserves **21 bytes** for native arithmetic
+and pointer helpers. On flat links with `--auto-zp`, an overflowing frame
+overlay can reclaim unused scratch blocks after a second code generation
+and reference check. The linker chooses the segment location. The test
+configuration starts it at `$40`. Callers must enter with decimal mode clear.
+The backend exports original C names through private assembler symbols, so a valid C name
 such as `and` cannot collide with a ca65 opcode.
 
 Constant object/member addresses use absolute accesses. Pointer-plus-constant

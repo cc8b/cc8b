@@ -60,7 +60,7 @@ mod wrap;
 
 pub use crate::targets::w65816::{emit_65816_with_profile, image_stats_65816};
 pub use selection::image_stats;
-use symbols::{global_symbol, local_symbol, scratch_byte};
+use symbols::{global_symbol, local_symbol, scratch_byte, Scratch};
 
 // The 65816 selector runs on the same byte-width stream. Only expose
 // the shared ABI, expression parser, size model and live-out facts.
@@ -953,31 +953,60 @@ pub(in crate::targets) fn emit_layout(
     placement: Placement,
     cpu: MosCpu,
 ) -> Result<Layout, String> {
-    let emit = |p: &Program| emit_in(p, options, profile, placement, cpu);
-    let original = emit(program)?;
-    if !placement.auto_globals || original.frame_spill.is_some() {
+    let emit =
+        |p: &Program, scratch| emit_in(p, options, profile, MemoryPlan { placement, scratch }, cpu);
+    let original = emit(program, Scratch::ALL)?;
+    if !placement.auto_globals {
         return Ok(original);
     }
-    let Some(candidate) = auto_page::candidate(program, &original.text, original.spare_page) else {
+
+    // Give an overflowing call overlay first claim on any unreferenced
+    // compiler scratch. For layouts that already fit, keep the full ABI
+    // and offer the spare bytes to automatic globals as before.
+    let (candidate, scratch) = if let Some(spill) = original.frame_spill {
+        if spill.required > placement.page.available(1) {
+            return Ok(original);
+        }
+        let used = Scratch::referenced(&original.text);
+        if used == Scratch::ALL {
+            return Ok(original);
+        }
+        (None, used)
+    } else {
+        let Some(candidate) = auto_page::candidate(program, &original.text, original.spare_page)
+        else {
+            return Ok(original);
+        };
+        (Some(candidate), Scratch::ALL)
+    };
+    // Moving objects can change pointer proofs, call-frame lifetimes and
+    // helper selection. Recompile, then verify the new layout's own needs.
+    let Ok(trial) = emit(candidate.as_ref().unwrap_or(program), scratch) else {
         return Ok(original);
     };
-    // Moving an object can invalidate relative BSS addresses and change
-    // call-frame lifetimes. Recompute proofs for the new layout.
-    if let Ok(trial) = emit(&candidate) {
-        if let (Some((code, rom)), Some((old_code, old_rom))) = (trial.bytes, original.bytes) {
-            if trial.frame_spill.is_none() && code < old_code && rom <= old_rom {
-                return Ok(trial);
-            }
+    if let (Some((code, rom)), Some((old_code, old_rom))) = (trial.bytes, original.bytes) {
+        if trial.frame_spill.is_none()
+            && code < old_code
+            && rom <= old_rom
+            && (scratch == Scratch::ALL || scratch.covers(Scratch::referenced(&trial.text)))
+        {
+            return Ok(trial);
         }
     }
     Ok(original)
+}
+
+#[derive(Clone, Copy)]
+struct MemoryPlan {
+    placement: Placement,
+    scratch: Scratch,
 }
 
 fn emit_in(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    placement: Placement,
+    memory: MemoryPlan,
     cpu: MosCpu,
 ) -> Result<Layout, String> {
     let projected = (cpu == MosCpu::Nmos6502 && options.register_allocation && !options.outline)
@@ -991,7 +1020,7 @@ fn emit_in(
                 &candidate.program,
                 options,
                 profile,
-                placement,
+                memory,
                 cpu,
                 &mut proofs,
             ) {
@@ -1000,21 +1029,20 @@ fn emit_in(
                 if !options.outline && trial.frame_spill.is_none() {
                     return Ok(trial);
                 }
-                let mut best =
-                    emit_program(program, options, profile, placement, cpu, &mut proofs)?;
+                let mut best = emit_program(program, options, profile, memory, cpu, &mut proofs)?;
                 best.consider(trial);
                 return Ok(best);
             }
         }
     }
-    emit_program(program, options, profile, placement, cpu, &mut proofs)
+    emit_program(program, options, profile, memory, cpu, &mut proofs)
 }
 
 fn emit_program(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    placement: Placement,
+    memory: MemoryPlan,
     cpu: MosCpu,
     proofs: &mut ProofCache,
 ) -> Result<Layout, String> {
@@ -1032,7 +1060,7 @@ fn emit_program(
                   advances: &stride::Advances,
                   program: &global_writes::ProgramBounds| {
         let bounds = global_writes::AccessBounds { program, advances };
-        select_layout(candidate, options, profile, placement, cpu, &bounds)
+        select_layout(candidate, options, profile, memory, cpu, &bounds)
     };
     let empty = stride::Advances::new();
     let mut best = select(program, &empty, &windows)?;
@@ -1142,7 +1170,7 @@ fn select_layout(
     program: &Program,
     options: EmitOptions,
     profile: &crate::profile::Profile,
-    placement: Placement,
+    memory: MemoryPlan,
     cpu: MosCpu,
     windows: &global_writes::AccessBounds<'_>,
 ) -> Result<Layout, String> {
@@ -1195,13 +1223,15 @@ fn select_layout(
         MosCpu::Nmos6502 => "; Native C99 6502, static nonrecursive ABI, binary-mode entry.\n.setcpu \"6502\"\n",
         MosCpu::W65C816 => "; Native W65C816. E=0, M=X=1, direct page and banks zero, binary mode.\n.setcpu \"65816\"\n.a8\n.i8\n",
     });
-    out.push_str(".segment \"ZEROPAGE\"\n__eb_a: .res 4\n__eb_b: .res 4\n__eb_r: .res 4\n__eb_src: .res 2\n__eb_dst: .res 2\n__eb_len: .res 2\n__eb_tmp: .res 1\n__eb_sign: .res 2\n");
+    let MemoryPlan { placement, scratch } = memory;
+    scratch.emit(&mut out);
     let mut globals = BTreeMap::new();
     let flat = placement.zp_frames;
     let (zp_used, object_alignment) = emit_objects(
         &mut out,
         program,
         placement.page,
+        scratch.bytes(),
         (flat || placement.auto_globals).then_some(&mut globals),
     )?;
     // Use the actual placement, including alignment, skipped objects and
@@ -1587,9 +1617,10 @@ fn emit_objects(
     out: &mut String,
     program: &Program,
     page: ZeroPage,
+    scratch: usize,
     mut direct: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<(usize, usize), String> {
-    let mut zp_used = ZeroPage::SCRATCH;
+    let mut zp_used = scratch;
     let mut zp_alignment = 1;
     for object in &program.objects {
         object.validate_placement()?;
@@ -1601,7 +1632,7 @@ fn emit_objects(
             let required = alignment.max(zp_alignment);
             if next <= page.available(required) {
                 zp_alignment = required;
-                if zp_used == ZeroPage::SCRATCH {
+                if zp_used == scratch {
                     // The flat emitter may address a placed pointer directly.
                     // Its assembly must also work without the link preamble.
                     if direct.is_some() {
@@ -1663,7 +1694,7 @@ fn emit_objects(
             }
         }
     }
-    if zp_used > ZeroPage::SCRATCH {
+    if zp_used > scratch {
         out.push_str(".segment \"BSS\"\n.ifdef CC8B_ZP_GLOBALS\n.segment \"ZEROPAGE\"\n.exportzp __cc8b_zp_bss_end\n__cc8b_zp_bss_end:\n.endif\n");
     }
     Ok((zp_used, zp_alignment))

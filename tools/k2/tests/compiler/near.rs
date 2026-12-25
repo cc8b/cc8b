@@ -1569,3 +1569,37 @@ fn descending_calls_restore_the_index_on_each_continue() {
         image.code.len()
     );
 }
+
+#[path = "../../../../compiler/tests/support/compact_scratch.rs"]
+mod compact_scratch;
+
+#[test]
+#[ignore = "requires cc8b with the 65816 target"]
+fn recovered_direct_page_frames_keep_helper_and_array_disjoint() {
+    let mut image = Image::compile_with_options(
+        "-O1",
+        &["tick"],
+        compact_scratch::SOURCE,
+        &["--auto-zp", "--zp-range", "64..104"],
+    );
+    let at = |key: &str| image.symbols[key];
+    let timers = at("timers")..at("timers") + 16;
+    let (entry, arg, result, saved) = (
+        at("tick"),
+        at("tick__arg0"),
+        at("tick__result"),
+        at("sample"),
+    );
+    assert!(image.zp.end <= 104 && image.zp.contains(&arg));
+    assert!(image.zp.contains(&result) && image.ram.contains(&saved));
+    compact_scratch::exercise(|n, initial| {
+        image.memory[timers.clone()].copy_from_slice(initial);
+        image.memory[arg] = n;
+        image.execute(entry as u16, n, |cpu, bus| cpu.step(bus));
+        (
+            image.memory[result],
+            image.memory[saved],
+            image.memory[timers.clone()].try_into().unwrap(),
+        )
+    });
+}

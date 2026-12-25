@@ -564,6 +564,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 357 | [Recover a counter after a call](../../compiler/src/targets/mos6502/backend/register_countdown.rs) | On 6502 and 65816, keep a descending counter in X or Y when every path back to the loop preserves or restores it. Recheck whether any instruction still reads the frame copy. |
 | 358 | [Clear consecutive bytes](../../compiler/src/targets/w65816/mod.rs) | On 65816, replace a zero load and consecutive stores with STZ, including stores indexed by X. Keep the original order and count. Require A and its N and Z flags to be dead after the last store. |
 | 359 | [Price hot calls inside loops](../../compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, allow six bytes for a hot call inside a loop, including nested loops. A call to the same function outside the loop keeps the three-byte budget. Unprofiled builds still require a size reduction. |
+| 360 | [Recover zero-page frames](../../compiler/src/targets/mos6502/backend/symbols.rs) | When a 6502 or 65816 frame overlay overflows with `--auto-zp`, retry with only the scratch blocks referenced in the selected assembly. Check the new helper references and keep a smaller image only if the full overlay fits. |
 
 </details>
 

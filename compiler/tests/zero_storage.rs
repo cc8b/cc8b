@@ -519,3 +519,87 @@ fn automatic_arrays_only_take_space_left_after_frames() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "support/compact_scratch.rs"]
+mod compact_scratch;
+
+#[test]
+fn automatic_placement_can_recover_an_overflowing_frame_from_unused_scratch() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/compact-scratch-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("tick.c");
+    fs::write(&source, compact_scratch::SOURCE).unwrap();
+    for target in ["6502", "65816"] {
+        let mut original_size = 0;
+        // 40 bytes needs recovery, 24 cannot fit even after recovery,
+        // and 64 should leave the standard scratch and hot objects intact.
+        for (end, auto, spills) in [
+            (104, false, true),
+            (104, true, false),
+            (88, true, true),
+            (128, true, false),
+        ] {
+            let image = dir.join(format!("{target}-{end}-{auto}.bin"));
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cc8b"));
+            cmd.args([
+                "--target",
+                target,
+                "--whole-program",
+                "-O1",
+                "--link",
+                "--entry",
+                "tick",
+                "--zp-range",
+            ])
+            .arg(format!("64..{end}"));
+            if auto {
+                cmd.arg("--auto-zp");
+            }
+            let out = cmd.arg(&source).arg("-o").arg(&image).output().unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{cmd:?}\n{stderr}");
+            assert_eq!(stderr.contains("ZERO PAGE OVERFLOW"), spills, "{stderr}");
+            let meta = fs::read_to_string(image.with_extension("json")).unwrap();
+            let labels = linked_symbols(&image);
+            let at = |key: &str| usize::from(labels[key]);
+            assert_eq!(at("tick__arg0") >= 512, spills);
+            assert!(field(&meta, "zero_page_origin") + field(&meta, "zero_page_bytes") <= end);
+            if !auto {
+                original_size = field(&meta, "code_bytes");
+            }
+            if end == 88 {
+                assert!(at("timers") >= 512);
+                assert_eq!(field(&meta, "zero_page_bss_bytes"), 0);
+                continue;
+            }
+            if !auto || end == 128 {
+                assert_eq!(at("timers"), 64 + 21);
+                continue;
+            }
+            assert!(field(&meta, "code_bytes") < original_size);
+            assert_eq!(field(&meta, "zero_page_bss_origin"), at("timers"));
+            assert_eq!(field(&meta, "zero_page_bss_bytes"), 16);
+            assert!(at("sample") >= 512);
+            if target == "6502" {
+                let origin = field(&meta, "rom_origin");
+                let mut cpu = support::Cpu::new(&fs::read(&image).unwrap(), origin as u16);
+                cpu.allow_user_memory(512, origin - 512).unwrap();
+                cpu.clear_zero_page_bss(&labels);
+                let timers = at("timers")..at("timers") + 16;
+                compact_scratch::exercise(|n, initial| {
+                    cpu.memory[timers.clone()].copy_from_slice(initial);
+                    cpu.memory[at("tick__arg0")] = n;
+                    cpu.call(labels["tick"], &[]).unwrap();
+                    (
+                        cpu.memory[at("tick__result")],
+                        cpu.memory[at("sample")],
+                        cpu.memory[timers.clone()].try_into().unwrap(),
+                    )
+                });
+                assert!(cpu.memory[end..256].iter().all(|&byte| byte == 0xa5));
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
