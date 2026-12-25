@@ -1,5 +1,10 @@
 use super::*;
 
+#[test]
+fn standard_scratch_layout_matches_the_linker_budget() {
+    assert_eq!(Scratch::ALL.bytes(), ZeroPage::SCRATCH);
+}
+
 fn emitter_test(test: impl FnOnce(&mut Emitter<'_>)) {
     with_indirect_bytes(BTreeSet::new(), test);
 }

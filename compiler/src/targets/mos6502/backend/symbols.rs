@@ -142,11 +142,9 @@ pub(super) fn frame_aliases(program: &Program, frames: &[Frame]) -> BTreeMap<Str
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
-    use crate::targets::mos6502::link::ZeroPage;
 
     #[test]
-    fn scratch_reservations_use_the_linkers_full_budget() {
-        assert_eq!(Scratch::ALL.bytes(), ZeroPage::SCRATCH);
+    fn scratch_references_keep_complete_blocks_but_ignore_declarations() {
         let mut declarations = String::new();
         Scratch::ALL.emit(&mut declarations);
         assert_eq!(Scratch::referenced(&declarations).bytes(), 0);
