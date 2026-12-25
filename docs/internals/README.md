@@ -35,8 +35,8 @@ C examples. Individual Cargo commands below select a smaller suite.
 
 - [Register allocation](REGISTER_ALLOCATION.md) explains when A, X and Y can
   hold values across branches and how flag liveness limits instruction removal.
-- [Handwritten benchmarks](BENCHMARKS.md) compare generated functions with
-  independent 6502 routines using actual instruction bytes and cycle counts.
+- [Benchmarks](BENCHMARKS.md) report 6502 and Z80 compiler timings and
+  linked sizes, then compare individual routines with handwritten 6502.
 - The [optimization checklist](6502-OPTIMIZATIONS.md) tracks which Z80
   optimizations carry over to the 6502 and 65816 and how to test them.
 

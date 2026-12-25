@@ -1,4 +1,287 @@
-# Hand-written 6502 comparison
+# Compiler benchmarks
+
+[6502](#6502-results) · [Z80](#z80-results) · [Prog8](#prog8-on-6502) ·
+[Same C before and after](#same-source-checks) · [Validation](#validation-and-exclusions) ·
+[Board replays](#board-replay-checks) ·
+[Handwritten 6502](#hand-written-6502-comparison)
+
+## 6502 and Z80 compiler comparison
+
+cc8b was fastest on **33 of 33 original rows** and **one of six added
+rows**. It produced the smallest linked image on **26 of 39**. In
+**16** cases a single cc8b build reached both competing records.
+[Performance](../PERFORMANCE.md) summarizes the results by CPU and
+separately compares replacement ROMs with the original arcade programs.
+
+These are the best validated results we found for each compiler across
+multiple source arrangements and options. They measure what a programmer
+can get from each toolchain on these inputs. Some rows time parts of
+other rows, so adding the clocks or treating the rows as independent
+experiments would double-count work.
+
+- **cc8b fast** shows clocks and linked bytes for the fastest cc8b image.
+  **Other time** is the fastest competing C compiler and its clock count.
+- **cc8b min** and **Other min** give the smallest byte counts, selected
+  independently of speed. Lower is better in all columns.
+- **Both** gives clocks and bytes for one cc8b image that matches or beats
+  both competing records. A dash means we found no such image. For example,
+  the fastest 6502 BCD build uses 243 bytes. A 167-byte build still beats
+  Oscar64’s time, while the smallest cc8b build uses 139 bytes.
+- Game batches include input processing. Sections time only the marked
+  work and charge the entire instrumented image. The self-test reports
+  total clocks. Other full-game and replay rows show mean clocks per
+  frame, rounded to two decimals after ranking.
+
+### 6502 results
+
+Time is in NMOS 6502 cycles. Bold shows the better result in each comparison.
+
+**Standalone tests**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BCD sum | **647,960** / 243 | Oscar64 705,463 | **139** | Oscar64 180 | 675,826 / 167 |
+| Byte sieve | **975,090** / 271 | Oscar64 1,026,510 | 205 | **Oscar64 173** | — |
+| CRC-16 | **1,303,513** / 348 | Oscar64 1,385,645 | **94** | Oscar64 97 | — |
+| CRC-32 | **2,485,503** / 635 | Oscar64 2,792,922 | 143 | **Oscar64 135** | — |
+| CRC-8 | **517,067** / 160 | Oscar64 533,131 | 76 | **Oscar64 68** | — |
+| Dot product | **714,047** / 228 | SDCC 999,803 | **109** | SDCC 118 | 872,895 / 118 |
+| Packed sieve | **3,049,840** / 852 | Oscar64 3,193,724 | 307 | **Oscar64 247** | — |
+
+**Game batches**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong | **888,904** / 3,095 | Oscar64 904,122 | 1,149 | **Oscar64 1,140** | — |
+| Galaga | **343,768** / 815 | Oscar64 349,423 | 788 | **Oscar64 764** | — |
+| Pac-Man | **487,828** / 842 | LLVM-MOS 502,120 | **594** | Oscar64 603 | — |
+
+**Sections within batches**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong | **122,698** / 3,105 | LLVM-MOS 130,393 | 1,159 | **Oscar64 1,158** | — |
+| Galaga | **331,207** / 829 | Oscar64 340,822 | 802 | **Oscar64 774** | — |
+| Pac-Man | **273,616** / 852 | Oscar64 353,400 | **604** | Oscar64 613 | — |
+
+**Complete game logic**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong self-test | **1,340,529** / 24,325 | LLVM-MOS 1,890,581 | **22,388** | LLVM-MOS 27,808 | 1,340,529 / 24,325 |
+| Galaga, all | **10,276.14** / 23,147 | LLVM-MOS 11,333.14 | **23,147** | LLVM-MOS 23,516 | 10,276.14 / 23,147 |
+| Galaga, flying | **14,540.04** / 23,147 | LLVM-MOS 15,855.41 | **23,147** | LLVM-MOS 23,516 | 14,540.04 / 23,147 |
+| Pac-Man, active | **5,180.51** / 20,847 | Oscar64 5,266.28 | **18,564** | Oscar64 19,340 | — |
+| Pac-Man, all | **5,882.27** / 20,847 | LLVM-MOS 5,888.89 | **18,564** | Oscar64 19,340 | — |
+
+**Added utilities**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fletcher-16 | 345,327 / 141 | **Oscar64 248,523** | 101 | **Oscar64 86** | — |
+| Bit reversal | 236,837 / 478 | **Oscar64 162,287** | 102 | **Oscar64 74** | — |
+
+**Added replays**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong, attract | 3,482.26 / 23,923 | **LLVM-MOS 3,266.92** | **22,388** | LLVM-MOS 27,808 | — |
+| Donkey Kong, play | **1,138.60** / 24,325 | LLVM-MOS 1,238.99 | **22,388** | LLVM-MOS 27,808 | 1,138.60 / 24,325 |
+
+### Z80 results
+
+Time is in Z80 T-states. Bold shows the better result in each comparison.
+
+**Standalone tests**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BCD sum | **905,379** / 68 | LLVM-Z80 3,484,258 | **68** | SDCC 181 | 905,379 / 68 |
+| Byte sieve | **1,924,435** / 148 | LLVM-Z80 1,992,105 | 108 | **LLVM-Z80 99** | — |
+| CRC-16 | **3,228,058** / 133 | z88dk SDCC 4,465,901 | **72** | z88dk SDCC 74 | — |
+| CRC-32 | **5,624,968** / 259 | LLVM-Z80 10,714,466 | **114** | z88dk SDCC 197 | 7,092,946 / 122 |
+| CRC-8 | **1,556,886** / 67 | LLVM-Z80 1,565,000 | **38** | z88dk SDCC 42 | — |
+| Dot product | **1,584,595** / 82 | SDCC 1,868,454 | 57 | **z88dk SDCC 52** | — |
+| Packed sieve | **8,958,908** / 317 | LLVM-Z80 9,887,301 | **182** | LLVM-Z80 230 | — |
+
+**Game batches**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong | **4,714,127** / 1,250 | z88dk SDCC 5,679,271 | **1,246** | z88dk SDCC 1,685 | 4,714,127 / 1,250 |
+| Galaga | **1,417,870** / 999 | SDCC 2,342,236 | **999** | SDCC 1,402 | 1,417,870 / 999 |
+| Pac-Man | **1,587,783** / 555 | SDCC 2,600,930 | **555** | z88dk SDCC 760 | 1,587,783 / 555 |
+
+**Complete game logic**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Donkey Kong self-test | **3,754,996** / 20,059 | SDCC 8,879,173 | **20,055** | SDCC 28,204 | 3,754,996 / 20,059 |
+| Galaga, all | **39,525.79** / 21,275 | SDCC 56,073.40 | **21,275** | SDCC 27,675 | 39,525.79 / 21,275 |
+| Galaga, flying | **56,456.79** / 21,275 | SDCC 80,655.92 | **21,275** | SDCC 27,675 | 56,456.79 / 21,275 |
+| Pac-Man, active | **14,506.18** / 16,828 | SDCC 34,433.33 | **16,828** | SDCC 25,931 | 14,506.18 / 16,828 |
+| Pac-Man, all | **17,208.14** / 16,828 | SDCC 40,211.74 | **16,828** | SDCC 25,931 | 17,208.14 / 16,828 |
+
+**Added utilities**
+
+| Work | cc8b fast (time / B) | Other time | cc8b min (B) | Other min (B) | Both (time / B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fletcher-16 | 1,056,597 / 215 | **z88dk SDCC 790,917** | **73** | SDCC 86 | — |
+| Bit reversal | 970,931 / 483 | **z88dk SDCC 729,342** | 66 | **z88dk SDCC 64** | — |
+
+### Prog8 on 6502
+
+[Prog8](https://prog8.readthedocs.io/en/latest/) is a separate language.
+We hand-translated these workloads, checked their outputs and kept them
+out of the C rankings. The fastest cc8b C build took fewer cycles on all
+12 shared rows. Prog8 produced a smaller packed sieve at 301 bytes
+against cc8b’s 307.
+
+| Set | Work | Prog8 cycles | Bytes at speed | Min bytes |
+| --- | --- | ---: | ---: | ---: |
+| Test | BCD sum | 1,249,853 | 211 | 211 |
+| Test | Byte sieve | 1,377,950 | 214 | 199 |
+| Test | CRC-16 | 2,348,275 | 681 | 124 |
+| Test | CRC-32 | 8,497,732 | 963 | 259 |
+| Test | CRC-8 | 1,197,983 | 368 | 91 |
+| Test | Dot product | 1,509,550 | 143 | 143 |
+| Test | Packed sieve | 4,106,984 | 548 | 301 |
+| Batch | Donkey Kong | 1,463,452 | 1,331 | 1,331 |
+| Batch | Galaga | 429,382 | 938 | 938 |
+| Batch | Pac-Man | 722,361 | 790 | 790 |
+| Added | Fletcher-16 | 664,326 | 128 | 128 |
+| Added | Bit reversal | 453,296 | 331 | 124 |
+
+### Same-source checks
+
+Each row holds the C and flags fixed across compiler versions. The
+[previous compiler](https://github.com/cc8b/cc8b/commit/74ef672935ae02299688c23a1d768ac7c044cf7b)
+and this revision both used `-O1 --whole-program --no-profile` with
+`--auto-zp` on 6502. Values are clocks / linked bytes. Pac-Man uses
+clocks per frame. Compare **across** a row for a compiler change and
+**between** layouts for a source change.
+
+| CPU | Work | C layout | Previous | This revision |
+| --- | --- | --- | ---: | ---: |
+| 6502 | Donkey Kong batch | Original | 993,404 / 1,212 | 985,980 / 1,209 |
+| 6502 | Donkey Kong batch | Staged inputs | 896,328 / 3,098 | 888,904 / 3,095 |
+| 6502 | Donkey Kong section | Original | 219,743 / 1,222 | 219,743 / 1,219 |
+| 6502 | Donkey Kong section | Staged inputs | 122,698 / 3,108 | 122,698 / 3,105 |
+| 6502 | Donkey Kong self-test | Original | 1,552,687 / 23,659 | 1,551,997 / 23,657 |
+| 6502 | Donkey Kong self-test | Grouped clears | 1,340,512 / 24,327 | 1,340,529 / 24,325 |
+| 6502 | Pac-Man, all | Original | 5,952.38 / 20,819 | 5,951.16 / 20,805 |
+| 6502 | Pac-Man, all | Grouped copy | 5,885.67 / 20,861 | 5,882.27 / 20,847 |
+| Z80 | byte sieve | Bounded scan | 3,523,156 / 175 | 1,924,435 / 148 |
+| Z80 | packed sieve | Fixed masks | 11,347,144 / 344 | 8,958,908 / 317 |
+
+The 6502 Donkey Kong batch saved 7,424 cycles and three bytes on the
+original C. Staging the inputs and expanding the bounded scan saved
+another 97,076 cycles at a cost of 1,886 bytes. Grouping the clears in
+the self-test accounted for most of its improvement. On that layout
+the new compiler actually took 17 more cycles and saved two bytes.
+
+On Z80 the compiler can now retain private values across stores when
+the complete destination range is provably disjoint. The byte sieve
+scans past cleared entries. The packed sieve groups marks by bit
+position so each group has a constant mask. Both layouts benefited
+from the [Z80 changes](OPTIMIZATIONS.md#individual-optimizations).
+
+A smaller image can run slower. In a separate check of the 6502 call
+optimization, 249 of 463 matched builds shrank. Of those, 242 ran
+faster. Seven byte-sieve variants saved 15 cycles in the changed code
+but paid 224 more in page crossings, a net loss of 209 cycles each.
+
+### Workloads and measurement
+
+- The bitwise CRCs and odd-only sieves adapt
+  [C-Bench-64](https://github.com/thred/c-bench-64/tree/17f7ca21ac5b3f6602c12fbddc4250302761dd1e/benchmarks/src).
+  Each CRC reads 8,192 generated bytes. The byte and packed sieves
+  use 8,191 and 16,000 odd slots. We checked the counts of 1,900 and
+  3,432 primes and every flag. The dot product sums 4,096 unsigned
+  byte pairs modulo 65,536. The BCD test adds 4,096 four-digit packed
+  numbers modulo 10,000. Each added utility processes 8,192 bytes.
+- The batches exercise routines from Pac-Man, Donkey Kong and Galaga
+  on 256 records. We also ran shorter, empty and alternate inputs.
+  The game logic runs exclude rendering and audio playback. Pac-Man
+  checks 2,683 state bytes on every one of 30,976 frames, including
+  8,796 active frames. Galaga checks 3,423 bytes on 3,602 snapshots
+  across two sessions. Its frame means exclude the two resets.
+- We tried common C, different loop directions, indexed and pointer
+  walks, grouped operations, and speed and size options where supported.
+  cc8b builds used hot variables, intrinsics and explicit bounds where
+  appropriate. For the contract checks we removed redundant assertions
+  and required identical linked output. A caller who supplies
+  `EIGHTBIT_ASSUME` is responsible for the stated guarantee.
+- All linking and timing ran locally on an Apple silicon Mac.
+  We used sim65 with a calibrated harness and the
+  [superzazu Z80 core](https://github.com/superzazu/z80/tree/d64fe10a2274e5e40019b1086bf7d8990cbc5f23)
+  through the final return. These CPU measurements exclude interrupts,
+  bus contention and wait states. Linked bytes include helpers, constants,
+  initialized data and in-image padding. The harness, stack and zero-filled
+  RAM are separate.
+- 6502 tools included [cc65](https://github.com/cc65/cc65/commit/568b49d4794efd9e65b376452a2ea2883dde4363)
+  (`-Oirs` with and without `-Cl`), Oscar64 1.32.273 (native `-O3` and
+  `-Os`), LLVM-MOS SDK 23.4.0 (LTO), and Prog8 14.0 with 64tass 1.60.3243.
+  SDCC 4.6.0 #16555 ran on both CPUs. Z80 also used z88dk 2.5 with
+  SCCZ80 and zsdcc. [Compiler Explorer](https://godbolt.org/) supplied
+  LLVM-Z80 and Z80 Clang 15 assembly for standalone examples only.
+  Game inputs stayed local.
+
+### Validation and exclusions
+
+We checked generated results and memory against independent references.
+The cc8b grid contains 1,231 passing run records including repeated
+layouts and options. We cross-checked 64 distinct selected records on
+independent CPU models. A fresh cc8b build matched the measured compiler
+byte for byte. The comparison harness and private game sources are
+outside this repository. The
+[tests below](#hand-written-6502-comparison) can be run from this checkout.
+
+Coverage differs across rows. We left out incorrect results, failed
+builds, missing runtime helpers and timeouts. For example, the complete
+Z80 game logic rows compare cc8b with SDCC alone. A missing result gives
+no information about the speed of that compiler.
+
+**Donkey Kong on 6502.** We extended the self-test with 1,600 attract
+frames and 1,600 play frames. Two host Clang builds agreed on all 2,366
+state bytes after each of 3,202 calls, including resets. Of 56 images
+that passed the original test, 47 matched the longer replay. Nine Oscar64
+images diverged. We could not establish the cause. We excluded them
+from these full-game rows and retained valid Oscar64 results elsewhere.
+
+The fastest excluded self-test took 1,354,045 cycles. The smallest
+excluded image used 22,126 bytes. Counting those earlier results would
+leave the original 33 speed wins unchanged and reduce the size wins
+from 23 to 22 and the single-image count from 15 to 14.
+
+### Board replay checks
+
+These are separate release checks. We rebuilt the three ports, ran the
+packaged images in headless MAME and measured clocks in deterministic
+CPU replays. The [previous ROM results](../PERFORMANCE.md#arcade-rom-comparison)
+used [cc8b at `05c0143`](https://github.com/cc8b/cc8b/commit/05c0143f7d59a10252f01e640f3a4108c19fc999).
+We checked the same active updates for each version. Sizes include board
+code and vectors before padding. Times are T-states on Z80 and cycles on
+6502. The two means compare the previous cc8b build with this revision.
+
+| Game | CPU | Bytes used / free | Active updates | Previous mean | New mean | New peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pac-Man | Z80 | 15,117 / 1,267 | 8,796 | 15,598.57 | 15,574.02 | 30,538 |
+| Donkey Kong | Z80 | 16,304 / 80 | 13,122 | 11,241.64 | 11,240.00 | 20,769 |
+| Centipede | 6502 | 8,174 / 18 | 44,457 | 8,917.42 | 8,917.42 | 71,055 |
+
+- Pac-Man matched 30,977 checkpoints including boot. The image saved
+  19 bytes. Its mean fell by 24.55 T-states per active update.
+- Donkey Kong saved 10 bytes. The 39,502-frame replay matched 37,335
+  screen images, 20,877 player records and the audio write sequence.
+  Both Z80 games stayed within 50,688 T-states on every active update.
+- Centipede saved one byte. Of the 44,457 paid updates, 20 took one extra
+  cycle each and the other 44,437 were unchanged. The peak rose by one
+  cycle. Across 48,192 updates we checked state, saved records, 4,358,594
+  video accesses and 226,412 sound writes. The replay counts four
+  interrupts per update and skips idle waits.
+
+## Hand-written 6502 comparison
 
 `compiler/tests/fixtures/handwritten_6502.s` contains independently derived reference
 routines, with comments explaining the arithmetic, register use, and expected

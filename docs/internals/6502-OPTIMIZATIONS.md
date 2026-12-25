@@ -104,6 +104,17 @@ the Rust library directly. The 65816 harness uses the executable in `CC8B`.
   when every read has the original logical value. Keep increments on
   skipped paths. The [loop selector](../../compiler/src/targets/mos6502/backend/register_loops.rs)
   checks the full control flow, observations and flags.
+- [x] **Long loop exits and carry.** Recognize a branch over an exit
+  jump as well as a short branch. Preserve the exit label and the first
+  iteration's carry. A leading `CLC` can move before the loop only if
+  every later entry comes from a carry-clear branch. Check the
+  [long-loop test](../../compiler/tests/addressing_bounds.rs) for every
+  column write and the final index.
+- [x] **Repeated definitions of X or Y.** The
+  [register allocator](../../compiler/src/targets/mos6502/backend/register_promotion.rs)
+  can keep a private byte in the index register when `STA local` is
+  followed immediately by `TAX` or `TAY` with no other path into the
+  transfer. A second predecessor makes the two values uncertain.
 - [x] **Parallel searches and retries.** Consider an X or Y home before
   folding the first index reload, then retry after register forwarding.
   Keep first-match order, early exits and the original byte wraparound.
@@ -142,6 +153,13 @@ the Rust library directly. The 65816 harness uses the executable in `CC8B`.
 
 ### Calls, frames and code sharing
 
+- [x] **Adjacent argument loads and result stores.** When the private
+  calling convention already uses A or A/X, omit a temporary for a
+  single-use direct load before a call or a matching store just after it.
+  Check the input and output independently. Keep low-byte-first access
+  even when a word wraps at `$FFFF`. The
+  [call tests](../../compiler/tests/addressing_bounds.rs) cover overlap,
+  volatile order and later uses of the return value.
 - [x] **Argument placement.** Capture eligible single-use expressions
   directly in their final argument slots. Recompute the static frames
   before resolving aliases. Preserve public and address-escaped signatures.

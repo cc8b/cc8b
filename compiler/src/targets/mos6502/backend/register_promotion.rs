@@ -363,9 +363,17 @@ pub(super) fn optimize(
                         _ => true,
                     };
                 }
-                // Existing reads are unchanged. Only an original overwrite
-                // can invalidate the promoted value before its next use.
+                // STA slot followed by TAX/TAY writes the same value
+                // twice after promotion. Only allow this exact reaching
+                // store. A join or an intervening instruction breaks it.
                 !effect.writes.contains(register)
+                    || matches!(
+                        (register, effect.opcode),
+                        (State::X, Some(Opcode::Tax)) | (State::Y, Some(Opcode::Tay))
+                    ) && at > 0
+                        && predecessors[at] == [at - 1]
+                        && reference_set.contains(&(at - 1))
+                        && analysis.effects[at - 1].opcode == Some(Opcode::Sta)
             })
         };
         let preferred = [State::X, State::Y].into_iter().find(|&register| {
@@ -493,6 +501,27 @@ mod tests {
             &Facts::new(&program, function, &frame),
             function,
         )
+    }
+
+    #[test]
+    fn accumulator_can_define_the_promoted_index_twice_in_a_row() {
+        for (transfer, index, busy) in [("tay", "y", "ldx #0"), ("tax", "x", "ldy #0")] {
+            let body = format!(
+                "lda #0\nsta test__local1\nstep:\n{busy}\nclc\nlda test__local1\nadc #7\n\
+                 sta test__local1\n{transfer}\nlda __eb_obj_data,{index}\nbne step\nrts"
+            );
+            let plan = run(&body, StateSet::A);
+            assert_eq!(plan.stats.bytes_promoted, 1, "{body}");
+            assert!(!plan.lines.join("\n").contains("test__local1"));
+            for new in [
+                format!("lda #0\n{transfer}"),
+                format!("beq join\njoin:\n{transfer}"),
+                format!("nop\n{transfer}"),
+            ] {
+                let bad = body.replace(transfer, &new);
+                assert_eq!(run(&bad, StateSet::A).stats.bytes_promoted, 0, "{bad}");
+            }
+        }
     }
 
     #[test]

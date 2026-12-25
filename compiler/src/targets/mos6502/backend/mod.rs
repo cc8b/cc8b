@@ -2495,6 +2495,7 @@ impl Emitter<'_> {
         };
         let mut arithmetic_result = None;
         let mut switch_output = switch::Output::default();
+        let mut argument_ready = None;
         let mut skip_until = 0;
         let mut skip = None;
         for (position, inst) in self.function.instructions.iter().enumerate() {
@@ -2684,7 +2685,13 @@ impl Emitter<'_> {
                 },
                 Inst::Copy { dst, src } => self.copy_value(*dst, *src),
                 Inst::Cast { dst, src, boolean } => self.cast(*dst, *src, *boolean),
-                Inst::Load { dst, address, .. } => self.load(*dst, *address),
+                Inst::Load { dst, address, .. } => {
+                    if self.load_register_argument(position, *dst, *address, &uses) {
+                        argument_ready = Some(position + 1);
+                    } else {
+                        self.load(*dst, *address);
+                    }
+                }
                 Inst::Store { address, src, .. } => self.store(*address, *src),
                 // A constant zero bank uses the normal near modes, including
                 // direct-page pointers. Each IR operation still touches one byte.
@@ -2810,12 +2817,17 @@ impl Emitter<'_> {
                             callee.locals[callee.params[i]].size,
                         );
                     }
-                    if let Some(argument) = register_argument {
+                    if let Some(argument) =
+                        register_argument.filter(|_| argument_ready != Some(position))
+                    {
                         self.pass_register_argument(args, argument);
                     }
                     self.line("jsr", format!("__eb_fn_{function}"));
                     if let Some(dst) = dst {
-                        if self.capture_register_result(callee, *dst) {
+                        if let Some(width) = self.calls.signatures[function].result {
+                            if self.capture_register_result(*dst, width, position, &uses) {
+                                skip = Some(position + 1);
+                            }
                             continue;
                         }
                         if coalesce_aggregates

@@ -172,6 +172,47 @@ fn body<'a>(assembly: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
+fn long_byte_loop_preserves_column_writes_and_the_exit_index() {
+    // The body spans more than a relative branch, even with zero-page slots.
+    let mut source = String::from(
+        r#"
+        #include <stdint.h>
+        volatile uint8_t display[25];
+        uint8_t send(uint8_t seed, uint8_t stop) {
+            uint8_t i;
+            for (i = 0; i < 17; ++i) {
+                uint8_t value = seed + i;
+    "#,
+    );
+    for column in 0..25 {
+        source.push_str(&format!("display[{column}] = value ^ {column};\n"));
+    }
+    source.push_str("if (i == stop) break; } return seed ^ i; }");
+    let program = c99::compile(&source, &[], &["send".into()], true).unwrap();
+    let assembly =
+        c99::backend::emit_flat_with_profile(&program, EmitOptions::default(), &Default::default())
+            .unwrap();
+    let mut image = Native::link(&program, assembly, "");
+    let display = image.symbols["display"];
+    image.cpu.trace_user_memory(true);
+    for seed in [0u8, 1, 127, 240, 255] {
+        for stop in (0..=17u8).chain([255]) {
+            let actual = image.call("send", "send", &[seed.into(), stop.into()]);
+            assert_eq!(actual, u32::from(seed ^ stop.min(17)));
+            let expected: Vec<_> = (0..=stop.min(16))
+                .flat_map(|i| {
+                    (0..25u8).map(move |x| MemoryAccess::Write {
+                        address: display + u16::from(x),
+                        value: seed.wrapping_add(i) ^ x,
+                    })
+                })
+                .collect();
+            assert_eq!(image.cpu.memory_accesses(), expected);
+        }
+    }
+}
+
+#[test]
 fn long_scans_keep_the_loop_guard_without_truncating_a_wide_record_offset() {
     let source = r#"
         #include <stdint.h>
@@ -1046,6 +1087,94 @@ mod byte_predicates;
 
 #[path = "support/hot_leaf.rs"]
 mod hot_leaf;
+
+#[test]
+fn register_returns_keep_order_overlap_and_live_values() {
+    let source = r#"
+#include <stdint.h>
+uint16_t rotate_word(uint16_t word) {
+    uint8_t n = 3;
+    do {
+        word = (uint16_t)((word << 1) | (word >> 15));
+    } while (--n);
+    return word;
+}
+uint16_t deliver(void) {
+    *(volatile uint16_t *)0x9100u = rotate_word(*(volatile uint16_t *)0x90ffu);
+    return 1u;
+}
+uint16_t repeat(void) {
+    uint16_t pair = rotate_word(*(volatile uint16_t *)0x90ffu);
+    *(volatile uint16_t *)0x9100u = pair;
+    return pair;
+}
+uint16_t indirect(uint16_t address) {
+    *(volatile uint16_t *)address = rotate_word(*(volatile uint16_t *)0x90ffu);
+    return 2u;
+}
+uint16_t wrap(void) {
+    *(volatile uint16_t *)0xffffu = rotate_word(*(volatile uint16_t *)0x90ffu);
+    return 3u;
+}
+"#;
+    let roots = ["deliver", "repeat", "indirect", "wrap"].map(String::from);
+    let p = c99::compile(source, &[], &roots, true).unwrap();
+    let mut image = Native::new(&p, "");
+    let asm = &image.assembly;
+    assert!(
+        asm.contains("lda $90ff+0\n    ldx $90ff+1\n    jsr __eb_fn_rotate_word\n    sta $9100+0\n    stx $9100+1"),
+        "{asm}"
+    );
+    assert!(asm.contains("sta $ffff+0\n    stx $0000"), "{asm}");
+    image.cpu.trace_user_memory(true);
+    for word in [0u16, 0x00ff, 0xff00, 0xa55a, 0xffff] {
+        for (entry, destination, result) in [
+            ("deliver", 0x9100, 1),
+            ("repeat", 0x9100, u32::from(word.rotate_left(3))),
+            ("indirect", 0x90fe, 2),
+        ] {
+            let [low, high] = word.to_le_bytes();
+            image.cpu.memory[0x90ff..=0x9100].copy_from_slice(&[low, high]);
+            let [first, second] = word.rotate_left(3).to_le_bytes();
+            let arg = [u32::from(destination)];
+            assert_eq!(
+                image.call(entry, entry, if entry == "indirect" { &arg } else { &[] }),
+                result
+            );
+            use MemoryAccess::{Read, Write};
+            let io: Vec<_> = image
+                .cpu
+                .memory_accesses()
+                .iter()
+                .copied()
+                .filter(|access| match access {
+                    Read { address, .. } | Write { address, .. } => usize::from(*address) >= BASE,
+                })
+                .collect();
+            assert_eq!(
+                io.as_slice(),
+                &[
+                    Read {
+                        address: 0x90ff,
+                        value: low
+                    },
+                    Read {
+                        address: 0x9100,
+                        value: high
+                    },
+                    Write {
+                        address: destination,
+                        value: first
+                    },
+                    Write {
+                        address: destination + 1,
+                        value: second
+                    },
+                ]
+            );
+        }
+    }
+}
 
 #[test]
 fn hot_leaf_keeps_volatile_arguments_and_live_results() {

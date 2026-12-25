@@ -21,6 +21,7 @@ struct Rotation<'a> {
     byte: usize,
     head: usize,
     branch: usize,
+    body_at: usize,
     body: &'a str,
 }
 
@@ -172,10 +173,35 @@ fn rotation<'a>(
     let load = &effects[head + 1];
     let cmp = &effects[head + 2];
     let branch = head + 3;
-    let body = branch + 1;
-    if load.opcode != Some(Lda) || cmp.opcode != Some(Cmp) || effects[branch].opcode != Some(Bcs) {
+    if load.opcode != Some(Lda) || cmp.opcode != Some(Cmp) {
         return None;
     }
+    // The assembler can only decide the distance after allocating the
+    // frame. A long guard branches over a jump to the same loop exit.
+    let body_at = match effects[branch].opcode? {
+        Bcs => {
+            body_label(lines, live, branch, jump)?;
+            branch + 1
+        }
+        Bcc if branch + 3 < jump => {
+            let skip = branch + 1;
+            let body = branch + 3;
+            let [exit] = *live.successors[skip + 1].as_slice() else {
+                return None;
+            };
+            if live.successors[branch] != [skip, body]
+                || !lines[skip].ends_with(':')
+                || effects[skip + 1].opcode != Some(Jmp)
+                || lines[exit].trim().strip_suffix(':') != Some(effects[skip + 1].operand.as_str())
+                || exit <= jump
+                || !lines[jump + 1..=exit].iter().all(|s| s.ends_with(':'))
+            {
+                return None;
+            }
+            body
+        }
+        _ => return None,
+    };
     let Location::Frame(byte) = facts.location(&load.operand, false)? else {
         return None;
     };
@@ -186,23 +212,46 @@ fn rotation<'a>(
     // Other stores of the same literal leave A intact. A later cursor
     // initializer can replace it before the body uses the counter.
     if !private.contains(&byte)
-        || (live.live_in[body].intersects(StateSet::A)
+        || (live.live_in[body_at].intersects(StateSet::A)
             && effects[store + 1..head]
                 .iter()
                 .any(|op| op.writes.intersects(StateSet::A)))
-        || live.live_in[body].intersects(StateSet::N | StateSet::Z | StateSet::C)
+        || live.live_in[body_at].intersects(StateSet::N | StateSet::Z)
     {
         return None;
     }
-    let body = body_label(lines, live, branch, jump)?;
+    let body = lines[body_at].trim().strip_suffix(':')?;
     Some(Rotation {
         seed,
         store,
         byte,
         head,
         branch,
+        body_at,
         body,
     })
+}
+
+/// Retain the long form until final placement can shorten it. The old
+/// jump label is still an entry to exactly the same exit.
+fn backedge(
+    out: &mut Vec<String>,
+    lines: &[String],
+    branch: usize,
+    body_at: usize,
+    repeat: &str,
+    body: &str,
+) {
+    if body_at == branch + 1 {
+        out.push(format!("    {repeat} {body}"));
+    } else {
+        let skip = &lines[branch + 1];
+        let exit = skip.trim().trim_end_matches(':');
+        let stop = if repeat == "bcc" { "bcs" } else { "beq" };
+        out.push(format!("    {stop} {exit}"));
+        out.push(format!("    jmp {body}"));
+        out.push(skip.clone());
+    }
 }
 
 impl Rotation<'_> {
@@ -226,7 +275,7 @@ impl Rotation<'_> {
     /// dead. Every path after INC must reach the jump and every memory
     /// access crossed must name a different physical frame byte.
     fn increment(&self, live: &Analysis, facts: &Facts, jump: usize) -> Option<usize> {
-        for at in (self.branch + 1..jump).rev() {
+        for at in (self.body_at..jump).rev() {
             let e = &live.effects[at];
             if !matches!(e.flow, Flow::Next | Flow::Branch)
                 || live.successors[at].iter().any(|&to| to <= at || to > jump)
@@ -304,7 +353,7 @@ impl Rotation<'_> {
     ) -> Option<Vec<String>> {
         use Opcode::*;
         let effects = &live.effects;
-        let body = self.branch + 1;
+        let body = self.body_at;
         let end = self.increment(live, facts, jump)?;
         let slot = Some(Location::Frame(self.byte));
         let changed = StateSet::A | StateSet::N | StateSet::Z | StateSet::C;
@@ -362,7 +411,15 @@ impl Rotation<'_> {
             at += 1;
         }
         result.extend_from_slice(&lines[end + 1..jump]);
-        result.extend([lines[end].clone(), format!("    bne {}", self.body)]);
+        result.push(lines[end].clone());
+        backedge(
+            &mut result,
+            lines,
+            self.branch,
+            self.body_at,
+            "bne",
+            self.body,
+        );
         Some(result)
     }
 
@@ -378,7 +435,7 @@ impl Rotation<'_> {
         result: &mut Vec<String>,
     ) -> Option<()> {
         use Opcode::*;
-        let body = self.branch + 1;
+        let body = self.body_at;
         let slot = Some(Location::Frame(self.byte));
         let effects = &live.effects;
         let op = &effects[at];
@@ -451,6 +508,7 @@ pub(super) fn optimize(
         }
         let mut guard_start = head + 1;
         let mut preload = None;
+        let body_at;
         let (branch, body, repeat) = if let Some(guard) = entry_guard(lines, live, head, jump) {
             out.extend_from_slice(&lines[start..head]);
             // The fallthrough from the rotated body already has the
@@ -476,6 +534,7 @@ pub(super) fn optimize(
                 }
             }
             out.push(lines[jump].clone());
+            body_at = guard.0 + 1;
             guard
         } else if allow_first_test_removal {
             let Some(plan) = rotation(lines, live, private, facts, head, jump) else {
@@ -491,19 +550,30 @@ pub(super) fn optimize(
                 continue;
             }
             out.extend_from_slice(&lines[start..head]);
+            // The original unsigned first test passed, so C was clear.
+            // Every subsequent entry from the latch still has that carry.
+            if live.live_in[plan.body_at].intersects(StateSet::C) {
+                out.push("    clc".into());
+            } else if live.effects[plan.body_at + 1].opcode == Some(Opcode::Clc)
+                && live.incoming_counts()[plan.body_at] == 1
+            {
+                preload = Some(plan.body_at + 1);
+                out.push(lines[plan.body_at + 1].clone());
+            }
+            body_at = plan.body_at;
             (plan.branch, plan.body, "bcc")
         } else {
             continue;
         };
         if let Some(i) = preload {
-            out.extend_from_slice(&lines[branch + 1..i]);
+            out.extend_from_slice(&lines[body_at..i]);
             out.extend_from_slice(&lines[i + 1..jump]);
         } else {
-            out.extend_from_slice(&lines[branch + 1..jump]);
+            out.extend_from_slice(&lines[body_at..jump]);
         }
         out.push(lines[head].clone());
         out.extend_from_slice(&lines[guard_start..branch]);
-        out.push(format!("    {repeat} {body}"));
+        backedge(&mut out, lines, branch, body_at, repeat, body);
         start = jump + 1;
     }
     if start == 0 {
@@ -749,7 +819,41 @@ rts";
     }
 
     #[test]
-    fn enter_only_when_the_first_guard_passes_and_its_flags_are_dead() {
+    fn long_entry_preserves_the_exit_and_first_carry() {
+        let far = SOURCE.replace("bcs done", "bcc body\nskip:\njmp done");
+        for s in [SOURCE, far.as_str()] {
+            for step in ["adc #7", "clc\nadc #7"] {
+                let text = s.replace("body:", &format!("body:\n{step}"));
+                let moved = run(&text).unwrap();
+                assert!(moved.contains("clc\nbody:\nadc #7"), "{moved}");
+                assert_eq!(moved.matches("clc").count(), 1);
+            }
+            let other = s
+                .replace("lda #0", "bcs body\nlda #0")
+                .replace("body:", "body:\nclc\nadc #1");
+            assert!(run(&other).unwrap().contains("body:\nclc"));
+        }
+        let long = far.replace("body:", &format!("body:\n{}", "nop\n".repeat(170)));
+        let plain = run(&long).unwrap();
+        assert!(plain.contains("cmp #10\n    bcs skip\n    jmp body\nskip:\ndone:"));
+        let biased = trial(&long, true, StateSet::D).unwrap();
+        assert!(biased.contains("inc __eb_frames+1\n    beq skip\n    jmp body\nskip:\ndone:"));
+        for (before, after) in [
+            ("lda #0", "lda #10"),
+            ("bcc body", "bcs body"),
+            ("bcc body", "bcc done"),
+            ("jmp done", "jmp body"),
+            ("jmp done", "sta sensor\njmp done"),
+            ("jmp head", "jmp head\nsta sensor"),
+            ("body:", "body:\nbmi done"),
+            ("body:", "body:\nbeq done"),
+        ] {
+            assert!(run(&far.replacen(before, after, 1)).is_none(), "{after}");
+        }
+    }
+
+    #[test]
+    fn enter_only_when_the_first_guard_passes_and_nz_are_dead() {
         let result = run(SOURCE).unwrap();
         assert!(result
             .contains("body:\ninc __eb_frames+1\nhead:\nlda __eb_frames+1\ncmp #10\n    bcc body"));
@@ -759,7 +863,6 @@ rts";
             ("lda #0", "lda __eb_frames+1"),
             ("cmp #10", "cmp #0"),
             ("sta __eb_frames+1", "sta __eb_frames+2"),
-            ("body:", "body:\nadc #7"),
             ("body:", "body:\nbeq done"),
             ("body:", "body:\nbmi done"),
             ("jmp head", "jmp body"),

@@ -272,6 +272,122 @@ fn unsigned_byte_distances_share_the_subtraction_after_c_lowering() {
 }
 
 #[test]
+fn word_ordering_propagates_only_the_low_byte_borrow_and_keeps_the_operand() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t less(uint16_t a, uint16_t b) { return a < b; }
+        uint8_t at_most(uint16_t a, uint16_t b) { return a <= b; }
+        uint16_t adjust(uint16_t a, uint16_t b) {
+            if (a >= b) return a - 1u;
+            return a + 1u;
+        }
+        uint8_t equal(uint16_t a, uint16_t b) { return a == b; }
+    "#;
+    let roots = ["less", "at_most", "adjust", "equal"].map(str::to_owned);
+    let program = eightbit_c::c99::compile(source, &[], &roots, true).unwrap();
+    let mut native = Native::new(&program, true, true);
+    // Equal high bytes exercise all low-byte borrows. Swapping the
+    // high bytes checks that they can override either low-byte order.
+    for pair in 0..=u16::MAX {
+        let [x, y] = pair.to_le_bytes();
+        for (a, b) in [
+            (u16::from_le_bytes([x, 0x80]), u16::from_le_bytes([y, 0x80])),
+            (pair, pair.swap_bytes()),
+        ] {
+            let expected = [
+                u16::from(a < b),
+                u16::from(a <= b),
+                if a >= b {
+                    a.wrapping_sub(1)
+                } else {
+                    a.wrapping_add(1)
+                },
+                u16::from(a == b),
+            ];
+            for (name, want) in roots.iter().zip(expected) {
+                native.put(name, 0, a.into(), 2);
+                native.put(name, 1, b.into(), 2);
+                native.cpu.call(native.labels[name]).unwrap();
+                let width = if name == "adjust" {
+                    // The destructive word comparison required 127 T.
+                    assert!(native.cpu.cycles <= 116, "{} T", native.cpu.cycles);
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(
+                    native.result(name, width),
+                    u32::from(want),
+                    "{name}({a}, {b})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn word_steps_keep_the_low_byte_and_compare_both_halves_before_branching() {
+    let source = r#"
+        #include <stdint.h>
+        uint16_t update(uint16_t x, uint16_t y) {
+            if (x != y) return x - 0x3400u;
+            return x + 256u;
+        }
+        uint16_t move(uint16_t x, uint16_t y) {
+            if (x == y) return x - 256u;
+            return x - 0x109u;
+        }
+    "#;
+    let roots = ["update", "move"].map(str::to_owned);
+    let program = eightbit_c::c99::compile(source, &[], &roots, true).unwrap();
+    let mut native = Native::new(&program, true, true);
+    for x in 0..=u16::MAX {
+        for y in [x, x ^ 0x0080, x ^ 0x0100] {
+            let expected = [
+                if x != y {
+                    x.wrapping_sub(0x3400)
+                } else {
+                    x.wrapping_add(256)
+                },
+                if x == y {
+                    x.wrapping_sub(256)
+                } else {
+                    x.wrapping_sub(0x109)
+                },
+            ];
+            for (name, want) in roots.iter().zip(expected) {
+                native.put(name, 0, x.into(), 2);
+                native.put(name, 1, y.into(), 2);
+                native.cpu.call(native.labels[name]).unwrap();
+                assert_eq!(native.result(name, 2), u32::from(want), "{name}({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn word_ordering_uses_adjacent_thresholds_without_dropping_a_borrow() {
+    let source = r#"
+        #include <stdint.h>
+        uint8_t before(uint16_t a) { return a <= 0x80aau; }
+        uint8_t after(uint16_t a) { return 0xf2u < a; }
+        uint8_t page(uint16_t a) { return a <= 0x7fffu; }
+        uint8_t negative(int16_t a) { return a < -151; }
+    "#;
+    let roots = ["before", "after", "page", "negative"].map(str::to_owned);
+    let program = eightbit_c::c99::compile(source, &[], &roots, true).unwrap();
+    let mut native = Native::new(&program, true, true);
+    for a in 0..=u16::MAX {
+        let expected = [a <= 0x80aa, a > 0xf2, a < 0x8000, (a as i16) < -151];
+        for (name, want) in roots.iter().zip(expected) {
+            native.put(name, 0, a.into(), 2);
+            native.cpu.call(native.labels[name]).unwrap();
+            assert_eq!(native.result(name, 1), u32::from(want), "{name}({a})");
+        }
+    }
+}
+
+#[test]
 fn unsigned_dword_ordering_carries_borrow_across_the_word_boundary() {
     let source = r#"
         #include <stdint.h>

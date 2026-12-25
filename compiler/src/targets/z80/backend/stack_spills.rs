@@ -349,6 +349,31 @@ pub(in super::super) fn allocate(
     used
 }
 
+/// A folded byte update still names its precise frame byte when the
+/// address is loaded immediately before it. No branch may enter between
+/// the two instructions. Unknown addresses keep the normal barrier.
+fn other_frame_update(
+    lines: &[Line],
+    at: usize,
+    slots: &Slots<'_>,
+    cell: usize,
+    width: usize,
+) -> bool {
+    if at == 0
+        || !matches!(&lines[at], Line::Op(op, args)
+        if matches!(op.as_str(), "inc" | "dec") && args == &["(hl)"])
+    {
+        return false;
+    }
+    let Some([pair, src]) = operands(&lines[at - 1], "ld") else {
+        return false;
+    };
+    pair == "hl"
+        && slots
+            .address(src, 1)
+            .is_some_and(|byte| !(cell..cell + width).contains(&byte))
+}
+
 pub(in super::super) fn apply(
     source: &str,
     values: &BTreeMap<String, (usize, usize)>,
@@ -436,7 +461,10 @@ pub(in super::super) fn apply(
                     valid = false;
                     break;
                 }
-                if active[at] && slots.web_barrier(&lines[at]) {
+                if active[at]
+                    && slots.web_barrier(&lines[at])
+                    && !other_frame_update(&lines, at, &slots, cell, width)
+                {
                     valid = false;
                     break;
                 }
@@ -717,6 +745,40 @@ mod tests {
             body.replace("cp 5", "adc a,5"),
         ] {
             assert!(trial(&changed, 2).is_none(), "{changed}");
+        }
+    }
+
+    #[test]
+    fn a_folded_frame_update_needs_an_exact_disjoint_address() {
+        let slots = BTreeMap::from([
+            ("word".to_owned(), (0x210, 2)),
+            ("index".to_owned(), (0x212, 1)),
+            ("alias".to_owned(), (0x211, 1)),
+        ]);
+        for (update, safe) in [
+            ("ld hl,index\ndec (hl)", true),
+            ("ld hl,index\ninc (hl)", true),
+            ("ld hl,alias\ndec (hl)", false),
+            ("ld hl,word+1\ndec (hl)", false),
+            ("ld hl,index+1\ndec (hl)", false),
+            ("ld hl,(word)\ndec (hl)", false),
+            ("ld hl,index\ndec hl\ndec (hl)", false),
+            ("ld hl,index\n__eb_label_join:\ndec (hl)", false),
+            ("ld de,index\ndec (hl)", false),
+        ] {
+            let body = format!("ld (word),hl\n{update}\nld de,(word)\nret");
+            assert_eq!(
+                apply(
+                    &body,
+                    &slots,
+                    &BTreeSet::new(),
+                    2,
+                    &MachineOptions::default()
+                )
+                .is_some(),
+                safe,
+                "{update}"
+            );
         }
     }
 

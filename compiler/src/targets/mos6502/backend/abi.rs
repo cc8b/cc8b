@@ -301,6 +301,40 @@ impl Emitter<'_> {
         }
     }
 
+    /// Adjacent single-use scalar argument. All bytes go to the callee
+    /// in address order and there are no intervening argument stores.
+    pub(super) fn load_register_argument(
+        &mut self,
+        position: usize,
+        dst: ValueId,
+        address: ValueId,
+        uses: &[usize],
+    ) -> bool {
+        let Some(Inst::Call { function, args, .. }) = self.function.instructions.get(position + 1)
+        else {
+            return false;
+        };
+        if args.as_slice() != [dst] || uses[dst] != 1 {
+            return false;
+        }
+        let Some(arg) = self.calls.signatures[function].argument else {
+            return false;
+        };
+        let Some(source) = self.direct_address(address) else {
+            return false;
+        };
+        if arg.count != usize::from(self.ty(dst).size)
+            || !matches!(&arg.bytes[..arg.count], [(0, 0)] | [(0, 0), (0, 1)])
+        {
+            return false;
+        }
+        self.line("lda", Self::direct_byte(&source, 0));
+        if arg.count == 2 {
+            self.line("ldx", Self::direct_byte(&source, 1));
+        }
+        true
+    }
+
     pub(super) fn pass_register_argument(&mut self, args: &[ValueId], argument: RegisterArgument) {
         // Ordinary argument objects are initialized in their original order.
         // The selected suffix is captured after all earlier memory copies.
@@ -327,17 +361,37 @@ impl Emitter<'_> {
         true
     }
 
-    pub(super) fn capture_register_result(&mut self, callee: &Function, value: ValueId) -> bool {
-        let Some(width) = self.calls.signatures[&callee.name].result else {
-            return false;
+    /// Both bytes are already captured when the callee returns. A single
+    /// adjacent direct store can consume A/X without a caller spill. This
+    /// retains low-to-high byte order even for volatile, overlapping or
+    /// wrapping destinations. Return whether the store was consumed.
+    pub(super) fn capture_register_result(
+        &mut self,
+        value: ValueId,
+        width: u16,
+        position: usize,
+        uses: &[usize],
+    ) -> bool {
+        let output = match self.function.instructions.get(position + 1) {
+            Some(Inst::Store { address, src, .. })
+                if *src == value && uses[value] == 1 && self.ty(value).size == width =>
+            {
+                self.direct_address(*address)
+            }
+            _ => None,
         };
-        // Both bytes have been captured by the callee before either caller
-        // destination write. Physical destination overlap is therefore safe.
-        self.line("sta", self.slot(value, 0));
-        if width == 2 {
-            self.line("stx", self.slot(value, 1));
+        for (byte, op) in ["sta", "stx"]
+            .into_iter()
+            .take(usize::from(width))
+            .enumerate()
+        {
+            let operand = match &output {
+                Some(address) => Self::direct_byte(address, byte),
+                None => self.slot(value, byte),
+            };
+            self.line(op, operand);
         }
-        true
+        output.is_some()
     }
 }
 

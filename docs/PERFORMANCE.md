@@ -4,38 +4,52 @@
 
 ## How fast is the generated code?
 
-Among the C compilers we tested, cc8b generated the fastest code for
-**7/7 standalone tests and 2/3 game-code batches on 6502**, and **5/7 and
-3/3 on Z80**. Oscar64’s lead on Donkey Kong gave it the lowest geometric
-mean cycle count across the three 6502 batches. It also often produced
-smaller binaries. LLVM-Z80 won both Z80 sieves.
+cc8b had the lowest time in **34 of 39 comparisons** and the smallest
+linked image in **26**. On **16**, a single cc8b build matched or beat
+both the fastest and the smallest competing C builds. The two records
+can come from different compilers.
 
-We measured cycles and linked bytes for each compiler’s fastest correct
-variant in local emulators on an Apple silicon Mac. The batches exercise
-Pac-Man, Donkey Kong and Galaga routines. [Compiler Explorer](https://godbolt.org/)
-supplied assembly for some standalone tests.
+| Set | Rows | Fastest | Smallest | Both in one build |
+| --- | ---: | ---: | ---: | ---: |
+| Original 6502 | 18 | 18 | 10 | 5 |
+| Original Z80 | 15 | 15 | 13 | 10 |
+| Added 6502 | 4 | 1 | 2 | 1 |
+| Added Z80 | 2 | 0 | 1 | 0 |
+
+The original set covers seven standalone tests and three game batches
+per CPU, three timed sections on 6502 and ten measurements of complete
+game logic. Some sections and frame subsets overlap. The additions
+exposed five speed losses. Oscar64 won both 6502 utilities, z88dk SDCC
+won both Z80 utilities and LLVM-MOS won the 6502 Donkey Kong attract
+replay. cc8b won the corresponding play replay.
+
+[All timings and linked sizes](internals/BENCHMARKS.md#6502-and-z80-compiler-comparison) ·
+[Same C before and after](internals/BENCHMARKS.md#same-source-checks) ·
+[Validation and exclusions](internals/BENCHMARKS.md#validation-and-exclusions) ·
+[Board replays for this revision](internals/BENCHMARKS.md#board-replay-checks)
+
+### What we compared
 
 | CPU | C toolchains tested alongside cc8b |
 | --- | --- |
 | 6502 | [Oscar64](https://github.com/drmortalwombat/oscar64/blob/main/oscar64.md), [cc65](https://cc65.github.io/doc/cc65.html), [LLVM-MOS](https://github.com/llvm-mos/llvm-mos-sdk), [SDCC](https://sdcc.sourceforge.net/) |
 | Z80 | [SDCC](https://sdcc.sourceforge.net/), [z88dk](https://github.com/z88dk/z88dk) (SCCZ80 and zsdcc), [LLVM-Z80](https://github.com/llvm-z80/llvm-z80), [Z80 Clang](https://github.com/CE-Programming/llvm-project) |
 
-We tested [Prog8](https://prog8.readthedocs.io/en/latest/) separately
-using hand translations of the 6502 workloads. Prog8 is a different language.
+We tried multiple equivalent C layouts and compiler options, including
+speed and size settings. We selected each compiler’s fastest and smallest
+correct builds independently. The results include the effect of choosing
+good C for the target. Coverage varies by workload. SDCC was the only
+other C compiler with complete Z80 game logic results. We measured
+[Prog8](https://prog8.readthedocs.io/en/latest/) separately using
+[hand translations](internals/BENCHMARKS.md#prog8-on-6502). It is a different language.
 
-The seven standalone tests cover CRC-8, CRC-16, CRC-32, two sieves,
-an unsigned dot product and packed decimal addition. We tried multiple
-source layouts and compiler options, checked the results against independent
-references and excluded incorrect output and timeouts. A timeout says
-nothing about the speed of the code a compiler might have produced.
-
-The game batches run selected routines, including the cost of processing
-their input records. They measure neither a whole game nor its renderer.
-We counted 6502 cycles with sim65 and Z80 T-states with an instruction-level
-emulator. We cross-checked selected images with independent CPU models.
-Size includes linked code, helpers, constants and initialized data.
-The harness, stack and uninitialized RAM are separate. The fastest build
-can differ from the smallest build.
+We assembled, linked and timed the code locally on an Apple silicon Mac.
+[Compiler Explorer](https://godbolt.org/) supplied assembly for some
+standalone Z80 examples. We measured 6502 cycles with sim65 and Z80
+T-states with an instruction-level emulator. We checked outputs against
+references and replayed selected images on independent CPU models.
+Linked size includes code, helpers, constants, padding and initialized
+data. It excludes the test harness, stack and uninitialized storage.
 
 ## How close is cc8b to handwritten assembly?
 

@@ -1361,9 +1361,35 @@ pub(super) fn apply(lines: &[Line], slots: &Slots<'_>, options: &MachineOptions)
     while at < lines.len() {
         let rest = &lines[at..];
         let state = &live[at..];
-        if fixed_displacement(rest, state, options) == Some(0) {
-            at += 2;
-            continue;
+        if let Some(delta) = fixed_displacement(rest, state, options) {
+            if delta == 0 {
+                at += 2;
+                continue;
+            }
+            // Whole-page numeric displacements leave L intact. Preserve
+            // symbolic operands for subsequent folding and relocation.
+            if options.spill_webs
+                && delta & 255 == 0
+                && ld(&lines[at]).and_then(|(_, src)| number(src)).is_some()
+            {
+                match delta >> 8 {
+                    1 => out.push(Line::Op("inc".into(), vec!["h".into()])),
+                    255 => out.push(Line::Op("dec".into(), vec!["h".into()])),
+                    _ if state[1].registers & register_mask("a") == 0 => {
+                        out.push(Line::Op("ld".into(), vec!["a".into(), "h".into()]));
+                        out.push(Line::Op(
+                            "add".into(),
+                            vec!["a".into(), (delta >> 8).to_string()],
+                        ));
+                        out.push(Line::Op("ld".into(), vec!["h".into(), "a".into()]));
+                    }
+                    _ => {
+                        out.extend_from_slice(&rest[..2]);
+                    }
+                }
+                at += 2;
+                continue;
+            }
         }
         if let Some((n, mut patch)) = stack_shuffle(rest, state)
             .or_else(|| indirect_pair(rest, state))

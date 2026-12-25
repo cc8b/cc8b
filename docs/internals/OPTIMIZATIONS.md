@@ -43,7 +43,9 @@ reuses a load or changes the order of accesses.
 
 - **[Bounds](../tools/EXAMPLES.md#prove-first-then-assert)** let the compiler narrow more
   operations. `EIGHTBIT_PROVE` requires a proof, `EIGHTBIT_ASSUME` supplies
-  a trusted fact and `EIGHTBIT_ASSERT` checks a condition at runtime.
+  a trusted fact and `EIGHTBIT_ASSERT` can check an unproved condition at
+  runtime. Use `EIGHTBIT_ASSUME` only for a guarantee the caller actually
+  enforces. A false promise can make optimized code incorrect.
 - **[Placement](../tools/CC8B.md#zero-initialized-globals)** lets
   `CC8B_HOT` request zero page on 6502 or direct page on 65816.
   `CC8B_BSS` keeps bulk data in ordinary RAM. Both use ordinary RAM on Z80.
@@ -466,7 +468,7 @@ The final two searches require `--search size` or `--search speed`. The compiler
 </details>
 
 <details>
-<summary><strong>266–359 · Predicates, arrays, native calls and bit operations</strong></summary>
+<summary><strong>266–360 · Predicates, arrays, native calls and bit operations</strong></summary>
 
 | # | Optimization | What the compiler does |
 | ---: | --- | --- |
@@ -565,6 +567,52 @@ The final two searches require `--search size` or `--search speed`. The compiler
 | 358 | [Clear consecutive bytes](../../compiler/src/targets/w65816/mod.rs) | On 65816, replace a zero load and consecutive stores with STZ, including stores indexed by X. Keep the original order and count. Require A and its N and Z flags to be dead after the last store. |
 | 359 | [Price hot calls inside loops](../../compiler/src/targets/mos6502/backend/inline.rs) | On 6502 and 65816, allow six bytes for a hot call inside a loop, including nested loops. A call to the same function outside the loop keeps the three-byte budget. Unprofiled builds still require a size reduction. |
 | 360 | [Recover zero-page frames](../../compiler/src/targets/mos6502/backend/symbols.rs) | When a 6502 or 65816 frame overlay overflows with `--auto-zp`, retry with only the scratch blocks referenced in the selected assembly. Check the new helper references and keep a smaller image only if the full overlay fits. |
+
+</details>
+
+<details>
+<summary><strong>361–371 · Loop entry, register calls and Z80 word operations</strong></summary>
+
+| # | Optimization | What the compiler does |
+| ---: | --- | --- |
+| 361 | [Rotate long 6502 loop tests](../../compiler/src/targets/mos6502/backend/register_loops.rs) | Recognize both a short exit branch and a branch over a jump to the same exit. Move the test to the end only when the initial counter passes it and the body needs neither N nor Z from the first compare. Preserve the exit for ordinary and biased counters. Keep the long jump until placement resolves the distance. |
+| 362 | [Reuse clear carry at loop entry](../../compiler/src/targets/mos6502/backend/register_loops.rs) | A successful unsigned less-than test clears carry. Supply `CLC` on first entry if the body reads carry. Move a leading `CLC` out of the loop only when no other path enters the body and the repeat branch supplies clear carry. |
+| 363 | [Keep a local in X or Y](../../compiler/src/targets/mos6502/backend/register_promotion.rs) | After `STA local`, an immediate `TAX` or `TAY` puts the same byte in the chosen register. Allow promotion across that transfer only if the store is its sole predecessor. A join or any intervening instruction prevents this shortcut. |
+| 364 | [Load a 6502 call argument directly](../../compiler/src/targets/mos6502/backend/abi.rs) | For a single direct load used only by the next call, load the low byte into A and the optional high byte into X. Require the callee to take exactly those argument bytes in that order. |
+| 365 | [Store a register return directly](../../compiler/src/targets/mos6502/backend/abi.rs) | If a matching direct store immediately consumes the entire result once, emit `STA` and, for a word, `STX`. Both bytes are captured before the first write. Preserve low-to-high order for volatile, overlapping and wrapping destinations. |
+| 366 | [Prove writes disjoint from frame storage](../../compiler/src/c99/copy.rs) | Use the [final Z80 RAM map](../../compiler/src/targets/z80/backend/mod.rs) for flat images as well as ROMs. Check every possible destination byte of a store or fill against every protected range. An empty map, a possible wrap or an overlap cannot establish disjointness. Keep the write itself and its ordering. |
+| 367 | [Retain Z80 spills across unrelated byte updates](../../compiler/src/targets/z80/backend/stack_spills.rs) | For `LD HL,slot` immediately followed by `INC (HL)` or `DEC (HL)`, resolve the exact frame byte. Allow a live spill to cross the update only if the byte misses every byte of the spill. A label, an unknown pointer or an alias blocks the change. |
+| 368 | [Compare unsigned Z80 words by borrow](../../compiler/src/targets/z80/backend/mod.rs) | When only the final borrow matters, subtract the low bytes in A, load H without disturbing carry and subtract the high bytes with `SBC`. This preserves HL and works with a register pair or an immediate bound. |
+| 369 | [Branch on unequal low bytes](../../compiler/src/targets/z80/backend/mod.rs) | For equality or inequality of two variable words, first load both operands completely. Compare L with E and take the unequal path immediately on a mismatch. Otherwise compare H with D. Both pairs survive either branch. |
+| 370 | [Combine constant word displacements](../../compiler/src/targets/z80/backend/mod.rs) | Represent a larger constant subtraction as addition of its 16-bit modular negative. Keep the offset whole until it can cancel or fold into an address. Small steps still use `INC HL` or `DEC HL`. |
+| 371 | [Adjust only H for whole pages](../../compiler/src/targets/z80/backend/compact.rs) | After folding, a numeric multiple of 256 leaves L unchanged. Use `INC H` or `DEC H` for one page, or add to H through a free A. Require dead flags and a dead temporary pair. Leave symbolic displacements available for relocation. |
+
+For example, when the branch needs only the unsigned less-than result
+of `HL < DE`, the Z80 can keep both inputs intact in 16 T-states.
+
+```asm
+    ld a,l
+    sub e
+    ld a,h      ; LD preserves the low-byte borrow
+    sbc a,d     ; carry now means HL < DE
+```
+
+This count excludes loading the pairs and branching. Testing the final
+zero flag would be wrong for word equality. If the high bytes cancel,
+the low bytes can still differ.
+
+The [6502 execution tests](../../compiler/tests/addressing_bounds.rs) cover
+long branches, the final index, overlapping returns and a result used
+again. The [Z80 execution tests](../../compiler/tests/z80_arithmetic.rs)
+check word boundaries, low-byte borrow and reuse of the original operands.
+See the [same-source measurements](BENCHMARKS.md#same-source-checks) for
+the effects of these changes on linked programs.
+
+Run the execution tests from the repository root.
+
+```sh
+cargo test --release --locked --manifest-path compiler/Cargo.toml --test addressing_bounds --test z80_arithmetic
+```
 
 </details>
 

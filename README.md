@@ -24,8 +24,8 @@ easily to another platform, even if it has a different processor, video/audio ha
 All three builds boot and play in MAME. Centipede’s gameplay build omits
 operator diagnostics. [ROM sizes and clock measurements](docs/PERFORMANCE.md#arcade-rom-comparison)
 
-In [compiler benchmarks](#benchmarks), cc8b was fastest in **12 of 14**
-standalone tests and **5 of 6** game batches across the two CPUs.
+In [compiler benchmarks](#benchmarks), cc8b was fastest on **33 of 33**
+original comparisons and **1 of 6** added comparisons across the two CPUs.
 
 ## What cc8b does
 
@@ -112,18 +112,22 @@ Use Make, Python 3 and the dependencies in each guide.
 
 ## Benchmarks
 
-We compared cc8b with other C compilers in local emulators on an Apple
-silicon Mac. We measured cycles and linked bytes for the fastest correct
-variants. Game batches use Pac-Man, Donkey Kong and Galaga code.
+We timed validated builds in local emulators on an Apple silicon Mac.
+The original set includes 14 standalone tests, six game batches and 13
+other measurements of game logic. Some rows cover the same code.
 
-| cc8b speed wins | Standalone | Game batches |
-| --- | ---: | ---: |
-| 6502 | 7/7 | 2/3 |
-| Z80 | 5/7 | 3/3 |
+| cc8b vs. other C compilers | Fastest | Smallest | Both in one build |
+| --- | ---: | ---: | ---: |
+| 6502 | 19/22 | 12/22 | 6/22 |
+| Z80 | 15/17 | 14/17 | 10/17 |
+| **Total** | **34/39** | **26/39** | **16/39** |
 
-Oscar64’s Donkey Kong lead gave it the lowest geometric mean cycle count
-across the three 6502 batches. LLVM-Z80 won both Z80 sieves.
+We tried several C layouts and compiler options. The fastest and smallest
+builds can differ. Fletcher-16 and bit reversal were faster elsewhere on
+both CPUs, as was Donkey Kong attract mode on 6502.
 
+[Results by workload](docs/internals/BENCHMARKS.md) ·
+[New board replays](docs/internals/BENCHMARKS.md#board-replay-checks) ·
 [Toolchains, method and assembly comparisons](docs/PERFORMANCE.md)
 
 [Compiler guide](docs/tools/CC8B.md) · [Build and test](docs/tools/README.md) ·

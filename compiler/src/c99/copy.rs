@@ -1534,31 +1534,29 @@ fn write_bounded(
     objects: &BTreeMap<&str, &Object>,
     rom_ram: Option<&[std::ops::Range<u16>]>,
 ) -> bool {
-    let (address, width, volatile_store) = match instruction {
-        Inst::Store {
-            address,
-            src,
-            volatile,
-        } => (*address, u32::from(analysis.f.values[*src].size), *volatile),
+    let (address, width) = match instruction {
+        Inst::Store { address, src, .. } => (*address, u32::from(analysis.f.values[*src].size)),
         // The bank may be zero. Device activity can also invalidate
         // ordinary RAM facts even if its own result is discarded.
         Inst::FarStore { .. } | Inst::FarLoad { .. } | Inst::Vram { .. } => return false,
-        Inst::Fill { address, count, .. } => (*address, analysis.values[*count].fact.max, false),
+        Inst::Fill { address, count, .. } => (*address, analysis.values[*count].fact.max),
         _ => return true,
     };
     if within_object(analysis, address, width, true, objects) {
         return true;
     }
-    if volatile_store {
-        if let Some(ranges) = rom_ram {
-            let fact = &analysis.values[address].fact;
-            let lo = u64::from(fact.min);
-            let end = u64::from(fact.max) + u64::from(width);
-            if lo < end && end <= 65536 {
-                return ranges
-                    .iter()
-                    .all(|ram| end <= u64::from(ram.start) || u64::from(ram.end) <= lo);
-            }
+    // The target can supply the full, final set of RAM allocations. A
+    // numeric destination entirely outside them cannot overlap a frame.
+    // This reasoning is independent of volatility and never removes or
+    // reorders the write itself. The width includes every byte of a fill.
+    if let Some(ranges) = rom_ram {
+        let fact = &analysis.values[address].fact;
+        let lo = u64::from(fact.min);
+        let end = u64::from(fact.max) + u64::from(width);
+        if !ranges.is_empty() && lo < end && end <= 65536 {
+            return ranges
+                .iter()
+                .all(|ram| end <= u64::from(ram.start) || u64::from(ram.end) <= lo);
         }
     }
     false
@@ -2049,6 +2047,46 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn numeric_write_proof_needs_the_final_map_and_every_destination_byte() {
+        let mut cache = ProofCache::default();
+        let map = [0x200..0x300, 0x4000..0x4100];
+        for (expr, safe) in [
+            ("p", false),
+            ("0x01feu", true),
+            ("0x01ffu", false),
+            ("0x0200u", false),
+            ("0x02ffu", false),
+            ("0x0300u", true),
+            ("0x3fffu", false),
+            ("0x4000u", false),
+            ("0x4100u", true),
+            ("0xffffu", false),
+        ] {
+            for qualifier in ["", "volatile"] {
+                let source = format!(
+                    "#include <stdint.h>\nvoid entry(uint16_t p) {{
+                       *({qualifier} uint16_t *)({expr}) = 0x1234u;
+                     }}"
+                );
+                let program = crate::c99::compile(&source, &[], &["entry".into()], true).unwrap();
+                assert!(!cache.bounded_writes(&program).contains("entry"));
+                assert_eq!(
+                    cache
+                        .bounded_writes_with_rom(&program, Some(&map))
+                        .contains("entry"),
+                    safe,
+                    "{source}"
+                );
+                // Reuse the same cache and program with a different allocation.
+                let moved = [0x100..0x5000, 0x8000..0x9000];
+                assert!(!cache
+                    .bounded_writes_with_rom(&program, Some(&moved))
+                    .contains("entry"));
+            }
+        }
+    }
+
     #[test]
     fn write_bounds_reject_readonly_wrap_and_overrun_but_accept_zero_fill() {
         let mut cache = ProofCache::default();
