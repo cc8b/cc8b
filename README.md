@@ -2,8 +2,13 @@
   <img src="https://raw.githubusercontent.com/cc8b/cc8b/main/images/cc8b.svg?raw=true" width="312" alt="cc8b!">
 </h1>
 
-**cc8b is an optimizing C compiler for the 6502, 65816 and Z80.** Test
-portable C on your desktop with GCC or Clang, then build native 8-bit code.
+**cc8b is a hyper-optimizing 8bit C compiler for the 6502, 65816 and Z80.** It is designed 
+to support c as a portable assembly language to document (in source form) and port classic 
+8bit games and software to other 8bit retro platforms (and modern desktop/mobile) natively.
+
+cc8b is designed to be used by agents to auto-port software to other platforms. This is 
+called "platform-shifting" - where an 8bit program for one plaform can be moved relatively
+easily to another platform, even if it has a different processor, video/audio hardware, etc.
 
 [Install](#install) · [Use cc8b](#use-cc8b) · [Port with agents](#port-with-agents) ·
 [Emulators](#emulators) · [Benchmarks](#benchmarks)
