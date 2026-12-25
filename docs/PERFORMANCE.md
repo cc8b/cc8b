@@ -70,7 +70,7 @@ Clock savings use unrounded means over active gameplay updates.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Pac-Man | 8,796 | 1,248 | 16,272.14 | 15,598.57 | 29,054 | 30,609 |
 | Donkey Kong | 13,122 | 70 | 12,359.02 | 11,241.64 | 20,956 | 20,769 |
-| Centipede (core) | 44,457 | 265 | 8,823.55 | 8,567.19 | 67,238 | 68,941 |
+| Centipede | 44,457 | 17 | 9,015.55 | 8,917.42 | 67,430 | 71,054 |
 
 We measured Z80 T-states and 6502 cycles per update. The C builds used
 fewer clocks on average in all three games. Pac-Man and Centipede had
@@ -93,20 +93,28 @@ and 413 at the peak.
 
 ### Centipede on the 6502
 
-The 7,927-byte gameplay core ran at the original board addresses in a
-test harness. The build used `-O1 --outline --auto-zp --zp-range 0..256`
-without profile training. The harness supplied startup and cabinet I/O.
-A bootable replacement still needs those routines and CPU vectors.
+The 8,175-byte replacement booted in MAME and passed a human
+playtest. It includes 6,969 bytes of generated code, 1,044 bytes of
+constants, 156 bytes of startup and device handling, and 6 bytes of
+vectors. The four 2 KiB program sockets have 17 bytes of padding.
+The build used `-O1 --outline --auto-zp --zp-range 0..256` without
+profile training. It uses the existing graphics and timing chips.
 
-The original 8,192 bytes include 1,196 bytes of operator diagnostics.
-The C build with the operator panel enabled takes 9,381 bytes. The
-265-byte margin applies only to the gameplay core.
+The original averaged 9,805.55 cycles per paid update. The table removes
+790 original cycles for cabinet meter handling and program checks missing
+from the replacement. This leaves 9,015.55 cycles against 8,917.42 for
+cc8b, a **1.09%** saving. Both counts include four interrupt entries,
+acknowledgements and returns, input sampling and foreground work. The
+comparison excludes idle waits. The original peak was 68,220 cycles
+before the adjustment. The replacement peaked at 71,054, so some
+updates span more than one refresh.
 
-The original averaged 9,805.55 clocks per paid update. For equivalent
-work, we excluded 790 clocks for physical coin handling and program
-checks, plus 192 clocks for interrupt overhead. Both sides still sample
-inputs four times per update. All 48,192 replay updates matched, including
-the order of display accesses and sound writes.
+The two programs matched on 48,192 updates with the same inputs and
+random samples. The replay checked game state, saved records, 4,358,594
+ordered display accesses and 226,412 ordered sound writes. MAME also ran
+the linked image with live devices. The 8 KiB gameplay build omits the
+operator diagnostics, which occupy 1,196 bytes in the original. Enabling
+the optional operator interface takes 9,381 bytes before board integration.
 
 [Porting workflow](PORTING.md) · [Tool guides](tools/README.md) ·
 [Compiler internals](internals/README.md) · [Porting skills](../skills/)

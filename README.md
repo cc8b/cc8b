@@ -14,11 +14,10 @@ portable C on your desktop with GCC or Clang, then build native 8-bit code.
 | --- | --- | ---: | ---: | ---: |
 | Pac-Man | Z80 | 16,384 → 15,136 | 16,272 → 15,599 | **4.14%** |
 | Donkey Kong | Z80 | 16,384 → 16,314 | 12,359 → 11,242 | **9.04%** |
-| Centipede (core) | 6502 | 8,192 → 7,927 | 8,824 → 8,567 | **2.91%** |
+| Centipede | 6502 | 8,192 → 8,175 | 9,016 → 8,917 | **1.09%** |
 
-Both Z80 ROMs boot in MAME. Centipede’s core ran at the original addresses
-in a 6502 test harness. Its [clock comparison](docs/PERFORMANCE.md#arcade-rom-comparison)
-excludes cabinet overhead.
+All three builds boot and play in MAME. Centipede’s gameplay build omits
+operator diagnostics. [ROM sizes and clock measurements](docs/PERFORMANCE.md#arcade-rom-comparison)
 
 In [compiler benchmarks](#benchmarks), cc8b was fastest in **12 of 14**
 standalone tests and **5 of 6** game batches across the two CPUs.
