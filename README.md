@@ -64,7 +64,7 @@ cargo install --locked --path compiler --bins
 cc8b --version
 ```
 
-## One program, several machines
+## One C program, any machine
 
 We test cc8b on ports that share the **same C code** across the Commander
 X16, Wildbits K2, Mac, Windows and Linux.
